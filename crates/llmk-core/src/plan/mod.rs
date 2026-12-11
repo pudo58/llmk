@@ -16,7 +16,7 @@ pub use file::{ExpertUnit, FilePlan, plan_file};
 pub use perf::{
     Bandwidths, HierarchyTransfer, PinLayout, PreloadRank, RoutedLoad, TokenTraffic,
     SpareSplit, bandwidth_bound, compare_slot_to_ngram, expert_ram_matching_preload,
-    feasible_misses, feasible_misses_hierarchy, finishes_within, gathered_bytes,
+    feasible_misses, feasible_misses_hierarchy, feasible_misses_sequential, finishes_within, gathered_bytes,
     hierarchy_lower_nanos, hierarchy_overlap_gain_nanos, hierarchy_sequential_nanos,
     hierarchy_transfer, hits_to_beat_ngram, misses_matching_preload, moe_expert_bytes,
     one_reader_covers, optimal_spare_split, pinned_traffic, preload_rank, quant_speed_ratio,

@@ -25,7 +25,7 @@ pub use plan::{
     PinLayout, PlanError, PreloadRank, RoutedLoad, TokenTraffic, bandwidth_bound,
     PlanTokenEstimate, bandwidths_from_probe, blocks_to_guarantee, compare_slot_to_ngram, decide,
     expert_ram_matching_preload, plan_token_estimate,
-    feasible_misses, feasible_misses_hierarchy, finishes_within, gathered_bytes,
+    feasible_misses, feasible_misses_hierarchy, feasible_misses_sequential, finishes_within, gathered_bytes,
     guaranteed_blocks, hierarchy_lower_nanos, hierarchy_overlap_gain_nanos,
     hierarchy_sequential_nanos, hierarchy_transfer, hits_to_beat_ngram,
     misses_matching_preload, moe_expert_bytes, one_reader_covers, optimal_spare_split,

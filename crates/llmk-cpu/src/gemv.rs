@@ -1,7 +1,7 @@
 use std::fmt;
 
 use super::convert::{bf16_to_f32, f16_to_f32};
-use super::pool::{self, F32Ptr, RowPtr, SrcPtr};
+use super::pool::{self, RowPtr};
 
 #[derive(Debug)]
 pub enum GemvError {
@@ -27,22 +27,15 @@ pub fn gemv_f32(
         return Err(GemvError::Shape);
     }
     let y_ptr = RowPtr::new(y.as_mut_ptr());
-    let weight_ptr = SrcPtr::new(weight.as_ptr());
-    let x_ptr = F32Ptr::new(x.as_ptr());
+    let row_bytes = cols * 4;
     pool::map_rows(rows, &|start, end| {
         for row in start..end {
+            let w_row = &weight[row * row_bytes..(row + 1) * row_bytes];
             let mut acc = 0f32;
-            for col in 0..cols {
-                // SAFETY: shape đã kiểm; mỗi luồng đọc một hàng.
-                let w = unsafe {
-                    let i = (row * cols + col) * 4;
-                    let p = weight_ptr.get().add(i);
-                    f32::from_le_bytes([*p, *p.add(1), *p.add(2), *p.add(3)])
-                };
-                let input = unsafe { *x_ptr.get().add(col) };
-                acc += w * input;
+            for (w, input) in w_row.as_chunks::<4>().0.iter().zip(x) {
+                acc += f32::from_le_bytes(*w) * input;
             }
-            // SAFETY: ghi đúng hàng `row`, không chồng luồng khác.
+            // SAFETY: `y` dài `rows`; mỗi hàng do đúng một luồng ghi; `map_rows` join trước khi trả.
             unsafe { y_ptr.get().add(row).write(acc) };
         }
     });
@@ -60,21 +53,15 @@ pub fn gemv_bf16(
         return Err(GemvError::Shape);
     }
     let y_ptr = RowPtr::new(y.as_mut_ptr());
-    let weight_ptr = SrcPtr::new(weight.as_ptr());
-    let x_ptr = F32Ptr::new(x.as_ptr());
+    let row_bytes = cols * 2;
     pool::map_rows(rows, &|start, end| {
         for row in start..end {
+            let w_row = &weight[row * row_bytes..(row + 1) * row_bytes];
             let mut acc = 0f32;
-            for col in 0..cols {
-                // SAFETY: shape đã kiểm; mỗi luồng đọc một hàng.
-                let bits = unsafe {
-                    let i = (row * cols + col) * 2;
-                    let p = weight_ptr.get().add(i);
-                    u16::from_le_bytes([*p, *p.add(1)])
-                };
-                let input = unsafe { *x_ptr.get().add(col) };
-                acc += bf16_to_f32(bits) * input;
+            for (bits, input) in w_row.as_chunks::<2>().0.iter().zip(x) {
+                acc += bf16_to_f32(u16::from_le_bytes(*bits)) * input;
             }
+            // SAFETY: `y` dài `rows`; mỗi hàng do đúng một luồng ghi; `map_rows` join trước khi trả.
             unsafe { y_ptr.get().add(row).write(acc) };
         }
     });
@@ -97,26 +84,19 @@ pub fn gemv_q8_0(
         return Err(GemvError::Shape);
     }
     let y_ptr = RowPtr::new(y.as_mut_ptr());
-    let weight_ptr = SrcPtr::new(weight.as_ptr());
-    let x_ptr = F32Ptr::new(x.as_ptr());
     pool::map_rows(rows, &|start, end| {
         for row in start..end {
+            let w_row = &weight[row * row_bytes..(row + 1) * row_bytes];
             let mut acc = 0f32;
-            for block in 0..blocks {
-                // SAFETY: shape đã kiểm; mỗi luồng đọc một hàng.
-                let (d, partial) = unsafe {
-                    let off = row * row_bytes + block * 34;
-                    let p = weight_ptr.get().add(off);
-                    let d = f16_to_f32(u16::from_le_bytes([*p, *p.add(1)]));
-                    let mut partial = 0f32;
-                    for j in 0..32 {
-                        let q = *p.add(2 + j) as i8;
-                        partial += f32::from(q) * *x_ptr.get().add(block * 32 + j);
-                    }
-                    (d, partial)
-                };
+            for (block, xb) in w_row.as_chunks::<34>().0.iter().zip(x.as_chunks::<32>().0) {
+                let d = f16_to_f32(u16::from_le_bytes([block[0], block[1]]));
+                let mut partial = 0f32;
+                for (&q, v) in block[2..].iter().zip(xb) {
+                    partial += f32::from(q as i8) * v;
+                }
                 acc += d * partial;
             }
+            // SAFETY: `y` dài `rows`; mỗi hàng do đúng một luồng ghi; `map_rows` join trước khi trả.
             unsafe { y_ptr.get().add(row).write(acc) };
         }
     });

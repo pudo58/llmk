@@ -127,6 +127,55 @@ impl Session {
         Ok(out)
     }
 
+    /// Giữ cùng lúc nhiều expert trong cache rồi gọi `f` với byte của từng expert, đúng thứ
+    /// tự `keys`. Không chép expert ra ngoài cache. Cần ít nhất `keys.len()` slot rảnh hoặc
+    /// đã chứa khoá; nếu không, trả lỗi `NoFreeSlot` và không giữ slot nào.
+    pub fn with_experts<R>(
+        &mut self,
+        keys: &[ExpertKey],
+        f: impl FnOnce(&[&[u8]]) -> Result<R, SessionError>,
+    ) -> Result<R, SessionError> {
+        let catalog = self.catalog.as_ref().ok_or_else(|| {
+            SessionError::ExpertLayout("model không có expert routed để cache".into())
+        })?;
+        let len = catalog.per_expert_bytes;
+        let mut held = Vec::with_capacity(keys.len());
+        let mut failure = None;
+        for &key in keys {
+            match self.expert_cache.acquire_fill(key, len, |reader, buf| {
+                catalog.read_expert(reader, key, buf)
+            }) {
+                Ok(slot) => held.push(slot),
+                Err(err) => {
+                    failure = Some(SessionError::from(err));
+                    break;
+                }
+            }
+        }
+        let result = match failure {
+            Some(err) => Err(err),
+            None => {
+                let views: Result<Vec<&[u8]>, _> =
+                    held.iter().map(|&slot| self.expert_cache.bytes(slot)).collect();
+                match views {
+                    Ok(views) => f(&views),
+                    Err(err) => Err(err.into()),
+                }
+            }
+        };
+        // Nhả mọi slot đã giữ, kể cả khi `f` hay một lần đọc lỗi.
+        let mut release_err = None;
+        for slot in held {
+            if let Err(err) = self.expert_cache.release(slot) {
+                release_err.get_or_insert(SessionError::from(err));
+            }
+        }
+        match (result, release_err) {
+            (Ok(_), Some(err)) => Err(err),
+            (result, _) => result,
+        }
+    }
+
     /// Đọc các hàng của tensor gather/n-gram theo chỉ số hàng (trục cuối ggml).
     pub fn gather_tensor_rows(
         &mut self,
@@ -240,6 +289,19 @@ mod tests {
             .unwrap();
         assert_eq!(again, 2);
         assert_eq!(session.expert_cache().read_count(), 1);
+        let keys = [3u32, 1, 0, 1].map(|expert| ExpertKey { layer: 0, expert });
+        let firsts = session
+            .with_experts(&keys, |blobs| Ok(blobs.iter().map(|b| b[0]).collect::<Vec<_>>()))
+            .unwrap();
+        assert_eq!(firsts, vec![4, 2, 1, 2]);
+        // Expert 1 đã có trong cache; 3 và 0 mới đọc. Khoá lặp không đọc lại.
+        assert_eq!(session.expert_cache().read_count(), 3);
+        let err = session.with_experts(&keys, |_| Err::<(), _>(SessionError::ForwardPending));
+        assert!(matches!(err, Err(SessionError::ForwardPending)));
+        // Lỗi trong `f` được trả nguyên và không làm hỏng cache: lần sau vẫn trúng, không đọc thêm.
+        let again = session.with_experts(&keys[..1], |blobs| Ok(blobs[0][0])).unwrap();
+        assert_eq!(again, 4);
+        assert_eq!(session.expert_cache().read_count(), 3);
         assert!(session.resident_tensor("token_embd.weight").is_err());
         let err = session.step_token(7).unwrap_err();
         assert!(matches!(err, SessionError::ForwardPending));

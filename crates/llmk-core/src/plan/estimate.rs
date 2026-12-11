@@ -4,7 +4,8 @@ use crate::gguf::GgufIndex;
 
 use super::file::{ExpertUnit, FilePlan};
 use super::perf::{
-    Bandwidths, PreloadRank, feasible_misses, feasible_misses_hierarchy, hierarchy_lower_nanos,
+    Bandwidths, PreloadRank, feasible_misses, feasible_misses_hierarchy,
+    feasible_misses_sequential, hierarchy_lower_nanos,
     hierarchy_overlap_gain_nanos, hierarchy_sequential_nanos, hierarchy_transfer, preload_rank,
     RoutedLoad,
 };
@@ -24,7 +25,10 @@ pub struct PlanTokenEstimate {
     pub overlap_gain_all_miss_nanos: Option<u128>,
     pub tokens_per_sec_lower_all_miss: Option<u64>,
     pub tokens_per_sec_lower_all_hit: Option<u64>,
-    pub feasible_misses_at_1s: Option<(u64, u64)>,
+    /// Cận lạc quan (`T_lower`): SSD chồng hoàn toàn với RAM. Chỉ để in trần.
+    pub feasible_misses_bound_at_1s: Option<(u64, u64)>,
+    /// Ngân sách thận trọng (`T_seq`): SSD và RAM nối tiếp. Dùng để lập kế hoạch.
+    pub feasible_misses_budget_at_1s: Option<(u64, u64)>,
     pub feasible_misses_swap_at_1s: Option<(u64, u64)>,
     pub preload_rank: Option<PreloadRank>,
 }
@@ -107,7 +111,15 @@ pub fn plan_token_estimate(
         overlap_gain_all_miss_nanos: overlap,
         tokens_per_sec_lower_all_miss: to_tps(nanos_miss),
         tokens_per_sec_lower_all_hit: to_tps(nanos_hit),
-        feasible_misses_at_1s: feasible_misses_hierarchy(
+        feasible_misses_bound_at_1s: feasible_misses_hierarchy(
+            hot,
+            row,
+            expert_unit,
+            routed_accesses,
+            bw,
+            NANOS_PER_SEC,
+        ),
+        feasible_misses_budget_at_1s: feasible_misses_sequential(
             hot,
             row,
             expert_unit,
@@ -178,8 +190,9 @@ mod tests {
             est.tokens_per_sec_lower_all_miss.unwrap()
                 < est.tokens_per_sec_lower_all_hit.unwrap()
         );
-        assert!(
-            est.feasible_misses_at_1s.unwrap().1 >= est.feasible_misses_swap_at_1s.unwrap().1
-        );
+        let bound = est.feasible_misses_bound_at_1s.unwrap().1;
+        let swap = est.feasible_misses_swap_at_1s.unwrap().1;
+        let budget = est.feasible_misses_budget_at_1s.unwrap().1;
+        assert!(bound >= swap && swap >= budget);
     }
 }

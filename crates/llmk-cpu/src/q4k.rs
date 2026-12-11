@@ -2,7 +2,7 @@
 
 use super::convert::f16_to_f32;
 use super::gemv::GemvError;
-use super::pool::{self, F32Ptr, RowPtr, SrcPtr};
+use super::pool::{self, RowPtr};
 
 const QK_K: usize = 256;
 const BLOCK_BYTES: usize = 144;
@@ -66,22 +66,16 @@ pub fn gemv_q4_k(
         return Err(GemvError::Shape);
     }
     let y_ptr = RowPtr::new(y.as_mut_ptr());
-    let weight_ptr = SrcPtr::new(weight.as_ptr());
-    let x_ptr = F32Ptr::new(x.as_ptr());
     pool::map_rows(rows, &|start, end| {
         for row in start..end {
+            let w_row = &weight[row * row_bytes..(row + 1) * row_bytes];
             let mut acc = 0f32;
             for block in 0..blocks {
-                // SAFETY: shape đã kiểm; mỗi luồng đọc một hàng.
-                let block_bytes = unsafe {
-                    std::slice::from_raw_parts(
-                        weight_ptr.get().add(row * row_bytes + block * BLOCK_BYTES),
-                        BLOCK_BYTES,
-                    )
-                };
-                let x_block = unsafe { std::slice::from_raw_parts(x_ptr.get().add(block * QK_K), QK_K) };
+                let block_bytes = &w_row[block * BLOCK_BYTES..(block + 1) * BLOCK_BYTES];
+                let x_block = &x[block * QK_K..(block + 1) * QK_K];
                 acc += dot_q4k_block(block_bytes, x_block).unwrap_or(0.0);
             }
+            // SAFETY: `y` dài `rows`; mỗi hàng do đúng một luồng ghi; `map_rows` join trước khi trả.
             unsafe { y_ptr.get().add(row).write(acc) };
         }
     });

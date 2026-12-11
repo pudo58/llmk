@@ -151,6 +151,7 @@ pub unsafe fn gemv_q8_0_llama(
                 let w = std::slice::from_raw_parts(weight_ptr.get().add(row * row_bytes), row_bytes);
                 dot_q8_0_row(w, &act)
             };
+            // SAFETY: `y` dài `rows`; mỗi hàng do đúng một luồng ghi; `map_rows` join trước khi trả.
             unsafe { y_ptr.get().add(row).write(acc) };
         }
     });
@@ -200,6 +201,7 @@ pub unsafe fn gemv_q4_k_llama(
                 let w = std::slice::from_raw_parts(weight_ptr.get().add(row * row_bytes), row_bytes);
                 dot_q4_k_row(w, &act)
             };
+            // SAFETY: `y` dài `rows`; mỗi hàng do đúng một luồng ghi; `map_rows` join trước khi trả.
             unsafe { y_ptr.get().add(row).write(acc) };
         }
     });
@@ -223,16 +225,14 @@ unsafe fn dot_q4_k_row(weight: &[u8], act: &[u8]) -> f32 {
         let yd = f32::from_le_bytes(d_bytes);
         let d = f16_at(wb) * yd;
         let dmin = f16_at(&wb[2..]) * yd;
+        // SAFETY: `aux32` đúng 8 i32 = 32 byte; loadu không đòi căn; AVX2+FMA bật ở hàm này.
         unsafe {
-            let aux = _mm256_loadu_ps(aux32.as_ptr().cast());
-            // cvt từ i32: load lại từ bộ nhớ i32
-            let aux_i = _mm256_loadu_si256(aux32.as_ptr().cast());
-            let aux_f = _mm256_cvtepi32_ps(aux_i);
-            let _ = aux;
+            let aux_f = _mm256_cvtepi32_ps(_mm256_loadu_si256(aux32.as_ptr().cast()));
             sums = _mm256_fmadd_ps(_mm256_set1_ps(d), aux_f, sums);
         }
         sumf -= dmin * (sum_min as f32);
     }
+    // SAFETY: AVX2+FMA bật ở hàm này.
     sumf + unsafe { hsum_ps(sums) }
 }
 
@@ -271,6 +271,7 @@ pub unsafe fn gemv_q8_0_f32(
                 }
                 acc
             };
+            // SAFETY: `y` dài `rows`; mỗi hàng do đúng một luồng ghi; `map_rows` join trước khi trả.
             unsafe { y_ptr.get().add(row).write(acc) };
         }
     });
@@ -279,18 +280,19 @@ pub unsafe fn gemv_q8_0_f32(
 
 #[target_feature(enable = "avx2,fma")]
 unsafe fn dot_q8_f32_block(qs: &[u8], x: &[f32]) -> f32 {
+    assert!(qs.len() >= QK8_0 && x.len() >= QK8_0, "khối Q8_0 thiếu phần tử");
     let mut acc = _mm256_setzero_ps();
     for lane in 0..4 {
-        let mut qtmp = [0i8; 8];
-        qtmp.copy_from_slice(unsafe {
-            std::slice::from_raw_parts(qs.as_ptr().add(lane * 8).cast(), 8)
-        });
+        let qtmp = &qs[lane * 8..lane * 8 + 8];
+        // SAFETY: `qtmp` đủ 8 byte cho loadl; `x` có ≥ 32 phần tử (assert trên) nên đọc 8 f32
+        // từ `lane * 8` không vượt; AVX2+FMA bật ở hàm này.
         unsafe {
             let qv = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_loadl_epi64(qtmp.as_ptr().cast())));
             let xv = _mm256_loadu_ps(x.as_ptr().add(lane * 8));
             acc = _mm256_fmadd_ps(qv, xv, acc);
         }
     }
+    // SAFETY: AVX2+FMA bật ở hàm này.
     unsafe { hsum_ps(acc) }
 }
 
@@ -316,6 +318,8 @@ pub unsafe fn gemv_q4_k_f32(
     let x_ptr = F32Ptr::new(x.as_ptr());
     pool::map_rows(rows, &|start, end| {
         for row in start..end {
+            // SAFETY: shape đã kiểm nên hàng `row` và từng khối `x` nằm trong buffer, sống tới khi
+            // `map_rows` trả; `dot_f32_256` cần AVX2+FMA, đã kiểm trước khi vào hàm này.
             let acc = unsafe {
                 let w = std::slice::from_raw_parts(weight_ptr.get().add(row * row_bytes), row_bytes);
                 let mut acc = 0f32;
@@ -331,6 +335,7 @@ pub unsafe fn gemv_q4_k_f32(
                 }
                 acc
             };
+            // SAFETY: `y` dài `rows`; mỗi hàng do đúng một luồng ghi; `map_rows` join trước khi trả.
             unsafe { y_ptr.get().add(row).write(acc) };
         }
     });
@@ -339,14 +344,17 @@ pub unsafe fn gemv_q4_k_f32(
 
 #[target_feature(enable = "avx2,fma")]
 unsafe fn dot_f32_256(w: &[f32], x: &[f32]) -> f32 {
+    assert!(w.len() >= QK_K && x.len() >= QK_K, "khối f32 thiếu phần tử");
     let mut acc = _mm256_setzero_ps();
     for lane in 0..(QK_K / 8) {
+        // SAFETY: `w` và `x` có ≥ 256 phần tử (assert trên); AVX2+FMA bật ở hàm này.
         unsafe {
             let wv = _mm256_loadu_ps(w.as_ptr().add(lane * 8));
             let xv = _mm256_loadu_ps(x.as_ptr().add(lane * 8));
             acc = _mm256_fmadd_ps(wv, xv, acc);
         }
     }
+    // SAFETY: AVX2+FMA bật ở hàm này.
     unsafe { hsum_ps(acc) }
 }
 

@@ -113,8 +113,11 @@ fn windows_memory() -> io::Result<MemoryStatus> {
         avail_virtual: 0,
         avail_extended: 0,
     };
+    // SAFETY: hai struct `#[repr(C)]` đúng bố cục Win32, `cb`/`length` đã đặt bằng kích thước
+    // struct; con trỏ trỏ tới biến cục bộ sống suốt lời gọi. `GetCurrentProcess` là pseudo-handle.
     let process_ok =
         unsafe { GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, counters.cb) };
+    // SAFETY: như trên.
     let status_ok = unsafe { GlobalMemoryStatusEx(&mut status) };
     if process_ok == 0 || status_ok == 0 {
         return Err(io::Error::other("không đọc được bộ nhớ Windows"));

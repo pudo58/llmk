@@ -28,7 +28,8 @@ Tài liệu này **không thay** [DINH_LY_TRUYEN_THAM_SO.md](DINH_LY_TRUYEN_THAM
 
 **Hệ quả tối ưu (prefetch).**
 
-- Prefetch expert **trước** khi biết router → chỉ hợp lệ nếu tập prefetch \(\subseteq S(x)\) **chắc chắn**; nếu không, tồn tại input \(x\) làm một phần prefetch ngoài giá.
+- Prefetch expert **trước** khi biết router không đổi logits, nhưng nếu tập prefetch không chắc chắn \(\subseteq S(x)\) thì tồn tại input \(x\) làm một phần prefetch nằm ngoài giá, tức tốn byte SSD thừa.
+- Định lý này nói về **byte**, không nói về **thời gian**. Prefetch theo dự đoán (ví dụ dùng router lớp \(\ell\) đoán lớp \(\ell+1\)) đổi byte thừa lấy độ trễ thấp hơn. Nó đáng làm khi SSD còn rảnh trong lúc CPU chạy phần dày, và tỉ lệ đoán trúng đủ cao để byte đúng đến trước khi GEMV cần. Đánh giá bằng thời gian đo được, không bằng \(|S|\).
 - `gather_rows` chỉ đọc chỉ số phân biệt: đọc lại cùng hàng **không** tăng \(|S|\) (định lý truyền tham số mục 4). Runtime nên dedup (đã có trong `RowCache`).
 
 **Code:** `wasted_prefetch_bytes(prefetched, in_support)` — cảnh báo benchmark, không đổi logits.
@@ -48,9 +49,22 @@ T_{\mathrm{seq}} = \frac{|S|}{B_{\mathrm{ram}}} + \frac{W_{\mathrm{fill}}}{B_{\m
 
 **Chứng minh.** \(\max(a,b) \le a+b\) với \(a,b\ge 0\). □
 
-**Hệ quả tối ưu.** Khi lập `budget` token/giây cho runtime thật, dùng `feasible_misses_hierarchy` (cận \(T_{\mathrm{lower}}\)), **không** dùng `token_traffic` + tổng (thay thiết bị) — tránh **ước lượng quá lạc quan** miss.
+**Thứ tự ba mô hình.** Với cùng \(M\), gọi \(T_{\mathrm{swap}}\) là thời gian của mô hình thay thiết bị ([DINH_LY_THOI_GIAN_TOKEN.md](DINH_LY_THOI_GIAN_TOKEN.md) mục 2). Khi đó
 
-**Code:** `hierarchy_overlap_gain_nanos`, `feasible_misses_hierarchy`.
+\[
+T_{\mathrm{lower}}(M) \le T_{\mathrm{swap}}(M) \le T_{\mathrm{seq}}(M).
+\]
+
+**Chứng minh.** Viết \(a = (W_{\mathrm{hot}}+(A-M)E)/B_{\mathrm{ram}}\), \(c = (N+ME)/B_{\mathrm{ssd}}\), \(d = (N+ME)/B_{\mathrm{ram}}\). Ta có \(T_{\mathrm{swap}} = a + c\), \(T_{\mathrm{seq}} = a + d + c\), \(T_{\mathrm{lower}} = \max(a+d,\ c)\). Vế phải bất đẳng thức đầu là \(a+c\). Nó \(\ge c\), và \(\ge a+d\) vì \(c \ge d\) khi \(B_{\mathrm{ssd}} \le B_{\mathrm{ram}}\). Bất đẳng thức sau vì \(d \ge 0\). □
+
+**Hệ quả.** Tập miss khả thi dưới cùng một trần thời gian thu hẹp dần theo thứ tự `lower` → `swap` → `seq`.
+
+- \(T_{\mathrm{lower}}\) là **cận lạc quan**: nó giả sử SSD chồng hoàn toàn với RAM trên cả token. Chuỗi phụ thuộc router lớp \(\ell\) → miss lớp \(\ell\) → GEMV lớp \(\ell\) (định lý truyền tham số mục 4) thường không cho phép điều đó. Dùng nó để in **trần** token/giây, không dùng để lập ngân sách.
+- Khi lập `budget` token/giây, dùng `feasible_misses_sequential` (\(T_{\mathrm{seq}}\)) cho tới khi runtime có overlap I/O thật và một mô hình thời gian theo từng lớp.
+
+> **Đính chính.** Bản trước viết ngược: khuyên lập ngân sách bằng `feasible_misses_hierarchy` (\(T_{\mathrm{lower}}\)) để “tránh quá lạc quan”. Theo thứ tự trên, \(T_{\mathrm{lower}}\) cho **nhiều** miss nhất, tức lạc quan nhất. Test `estimate_on_small_moe_gguf` đã assert đúng điều này.
+
+**Code:** `hierarchy_overlap_gain_nanos`, `feasible_misses_hierarchy` (trần), `feasible_misses_sequential` (ngân sách). `llmk plan` in cả ba: `feasible_misses_at_1s_budget`, `feasible_misses_at_1s_bound`, `feasible_misses_at_1s_device_swap`.
 
 ---
 
@@ -62,13 +76,15 @@ T_{\mathrm{seq}} = \frac{|S|}{B_{\mathrm{ram}}} + \frac{W_{\mathrm{fill}}}{B_{\m
 
 **Chứng minh.** Như [DINH_LY_THOI_GIAN_TOKEN.md](DINH_LY_THOI_GIAN_TOKEN.md) mục 2. □
 
-**Mô hình phân cấp:** Khi \(M\) tăng, chỉ \(W_{\mathrm{fill}}\) tăng; \(|S|\) không đổi. Với \(B_{\mathrm{ssd}} \le B_{\mathrm{ram}}\),
+**Mô hình phân cấp:** Khi \(M\) tăng, chỉ \(W_{\mathrm{fill}}\) tăng; \(|S|\) không đổi. Với **mọi** cặp băng thông,
 
 \[
-T_{\mathrm{lower}}(M) = \max\left(C,\ \frac{N + ME}{B_{\mathrm{ssd}}}\right)
+T_{\mathrm{lower}}(M) = \max\left(C,\ \frac{N + ME}{B_{\mathrm{ssd}}}\right), \qquad T_{\mathrm{seq}}(M) = C + \frac{N + ME}{B_{\mathrm{ssd}}}
 \]
 
-với \(C = |S|/B_{\mathrm{ram}}\) hằng. Vế trong `max` tăng theo \(M\), nên tập miss khả thi vẫn là **tiền tố** → binary search trong `feasible_misses` / `feasible_misses_hierarchy` là đúng.
+với \(C = |S|/B_{\mathrm{ram}}\) hằng. Cả hai không giảm theo \(M\), nên tập miss khả thi luôn là **tiền tố**, kể cả khi SSD nhanh hơn RAM: lõi vẫn đọc mọi expert từ RAM, nên miss không bao giờ làm token nhanh hơn. Binary search trong `feasible_misses_hierarchy` / `feasible_misses_sequential` là đúng.
+
+> **Đính chính.** Bản trước của `feasible_misses_hierarchy` chép nhánh “SSD nhanh hơn RAM → tập khả thi là hậu tố” từ mô hình thay thiết bị. Trong mô hình phân cấp nhánh đó sai: khi \(M = A\) quá trần, hàm trả “không khả thi” dù \(M = 0\) vẫn kịp. Đã bỏ nhánh này.
 
 ---
 
@@ -105,11 +121,12 @@ với \(C = |S|/B_{\mathrm{ram}}\) hằng. Vế trong `max` tăng theo \(M\), n�
 | Mục tiêu | Định lý | Hành động runtime |
 |--------|---------|-------------------|
 | Chia `--ram` | 1, 5, 6 | `decide`, `optimal_spare_split` |
-| Trần token/giây thật | 3, 4 | `feasible_misses_hierarchy`, `hierarchy_overlap_gain_nanos` |
-| Prefetch / đọc sớm | 2 | Chỉ sau router; n-gram trước L0 hợp lệ |
+| Trần token/giây (lạc quan) | 3, 4 | `feasible_misses_hierarchy`, `hierarchy_overlap_gain_nanos` |
+| Ngân sách token/giây (thận trọng) | 3, 4 | `feasible_misses_sequential` |
+| Prefetch / đọc sớm | 2 | N-gram trước L0 không thừa byte. Expert trước router: chỉ khi đo thấy lợi về thời gian |
 | So sánh với nạp hết | 6 | `preload_rank` |
 | Kernel block 80B | 7 | `blocks_to_guarantee`, `pinned_traffic` |
 
-**`llmk plan`:** sau dòng `can_run`, in băng thông từ `probe`, `tokens_per_sec_lower_*`, `feasible_misses_at_1s_hierarchy`, `overlap_gain_all_miss_ms`, `preload_rank` (hàm `plan_token_estimate`).
+**`llmk plan`:** sau dòng `can_run`, in băng thông từ `probe`, `tokens_per_sec_lower_*`, `feasible_misses_at_1s_budget` / `_bound` / `_device_swap`, `overlap_gain_all_miss_ms`, `preload_rank` (hàm `plan_token_estimate`).
 
 **Việc tiếp (chưa code):** lịch trình IO chồng thật trong `Session` để tiến tới \(T_{\mathrm{lower}}\); quantization theo Định lý 7 DINH_LY_THOI_GIAN (tỉ lệ \(b\)) khi chọn dtype planner.

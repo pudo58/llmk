@@ -156,19 +156,13 @@ fn print_plan_token_estimate(
     if let Some(tps) = est.tokens_per_sec_lower_all_miss {
         println!("tokens_per_sec_lower_all_miss: {tps}");
     }
-    if let (Some(lo), Some(hi)) = (
-        est.feasible_misses_at_1s,
-        est.feasible_misses_swap_at_1s,
-    ) {
-        println!(
-            "feasible_misses_at_1s_hierarchy: {}..={}",
-            lo.0, lo.1
-        );
-        println!(
-            "feasible_misses_at_1s_device_swap: {}..={}",
-            hi.0, hi.1
-        );
-    }
+    let show = |label: &str, range: Option<(u64, u64)>| match range {
+        Some((lo, hi)) => println!("{label}: {lo}..={hi}"),
+        None => println!("{label}: không đạt 1 token/giây"),
+    };
+    show("feasible_misses_at_1s_budget", est.feasible_misses_budget_at_1s);
+    show("feasible_misses_at_1s_bound", est.feasible_misses_bound_at_1s);
+    show("feasible_misses_at_1s_device_swap", est.feasible_misses_swap_at_1s);
     if let Some(gain) = est.overlap_gain_all_miss_nanos {
         println!("overlap_gain_all_miss_ms: {:.3}", gain as f64 / 1_000_000.0);
     }

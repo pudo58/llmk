@@ -34,7 +34,7 @@ GEMV dùng hai phép tính trên mỗi trọng số và đọc trọng số đó
 \frac{2 B_{\mathrm{ram}}}{b} < P,
 \]
 
-với \(P\) là đỉnh FLOP/giây của các lõi đang chạy GEMV. Cộng expert theo id tăng dần, nên đổi lịch đọc không đổi tổng. Điều đó cho phép phát lệnh SSD trong lúc RAM vẫn bận, mà logits giữ nguyên.
+với \(P\) là đỉnh FLOP/giây của các lõi đang chạy GEMV. Điều kiện này chỉ đếm 2 phép tính mỗi trọng số. Giải lượng tử (tách nibble, nhân scale, trừ min của Q4_K) tốn thêm nhiều lệnh mỗi trọng số. Nên thay \(2\) bằng số lệnh thật trên mỗi trọng số của kernel đang dùng, hoặc đo trực tiếp. Kernel scalar một luồng hiện tại kẹt ở phần tính, chưa kẹt băng thông, nên các mục dựa trên băng thông dưới đây mô tả chế độ mà kernel SIMD nhiều luồng mới đạt tới. Cộng expert theo id tăng dần, nên đổi lịch đọc không đổi tổng. Điều đó cho phép phát lệnh SSD trong lúc RAM vẫn bận, mà logits giữ nguyên.
 
 ## 2. Miss trong mô hình thay thiết bị (`token_traffic`)
 
@@ -72,6 +72,8 @@ hE \gtrless N.
 
 Ngưỡng là \(h = N/E\). Slot tốt hơn cache đủ 16 hàng khi \(h\) lớn hơn ngưỡng.
 
+Kết luận chỉ đi **một chiều**. \(N\) là mức tiết kiệm tối đa của *mọi* cache hàng, nên \(hE > N\) đủ để slot thắng. Khi \(hE \le N\), slot chưa chắc thua: \(E\) byte RAM giao cho cache hàng chỉ tiết kiệm phần hàng thực sự trúng trong \(E\) byte đó, thường ít hơn \(N\) nhiều. Muốn quyết định ở biên phải so \(hE\) với số byte SSD n-gram mà thêm \(E\) byte cache giảm được, đo trên trace. Phép so này đúng ở cả mô hình thay thiết bị và mô hình phân cấp, vì hai vế có cùng hệ số trên mỗi byte SSD.
+
 Với expert SwiGLU ba ma trận \(512\times 2048\) và khối Q4_K 144 byte cho 256 trọng số:
 
 \[
@@ -106,6 +108,10 @@ Một expert đã nằm trong RAM, cùng cỡ \(E\), chỉ tạo được khoả
 
 `ssd_fully_hidden` và `ram_bytes_to_hide` kiểm tra điều kiện này.
 
+Điều kiện trên là điều kiện **cần**, chưa phải điều kiện đủ. Nó so tổng cả token. Miss của lớp \(\ell\) chỉ biết sau router lớp \(\ell\), nên chỉ chồng được với phần RAM chạy sau router đó: phần expert trúng và shared expert của lớp \(\ell\), cùng các lớp sau nếu lịch cho phép. Muốn điều kiện đủ phải xét từng lớp.
+
+Hai băng thông trong ví dụ là số đo của một máy. \(B_{\mathrm{ram}} = 15\) GiB/s nhiều khả năng là số đo một luồng của `llmk probe`. RAM hai kênh đọc nhiều luồng thường đạt vài chục GB/s. Khi probe đổi, tính lại các con số ở mục này và mục 10.
+
 ## 6. LRU không làm giảm lượng đọc xấu nhất
 
 Router nhìn thấy cache rồi chọn expert nằm ngoài cache. Lớp \(\ell\) đang giữ \(c_\ell\) expert thì số miss xấu nhất của lớp là \(\min(k, n-c_\ell)\). Khi \(c_\ell \le n-k\) ở mọi lớp, miss của token là \(A\). Cách xếp đó tồn tại khi tổng slot \(S \le L(n-k)\).
@@ -136,7 +142,7 @@ Gọi \(\Theta(n)\) là thông lượng đọc thẳng với \(n\) luồng. Nế
 1. Lấy \(B_{\mathrm{ram}}\) từ `llmk probe`, \(B_{\mathrm{ssd}}\) từ lần đọc thẳng cùng cỡ một expert.
 2. Lấy \(W_{\mathrm{hot}}\) từ phần resident của `llmk plan`, \(E\) từ `moe_expert_bytes` đúng kiểu trong file, \(N\) từ 16 hàng của tensor n-gram.
 3. `preload_rank` xác nhận nhánh nạp hết. Hết chỗ thì `feasible_misses` cho biết còn được trượt bao nhiêu expert để giữ một trần token/giây.
-4. Trace router sau này chỉ việc so \(h\) của slot biên với `hits_to_beat_ngram`. Còn dưới ngưỡng thì slot đó trả RAM cho cache hàng. Trên ngưỡng thì giữ expert.
+4. Trace router sau này so \(h\) của slot biên với `hits_to_beat_ngram`. Trên ngưỡng thì giữ expert. Dưới ngưỡng thì chưa kết luận: so tiếp \(hE\) với lượng byte n-gram mà \(E\) byte cache hàng thực sự giảm được trên cùng trace (mục 4).
 5. `misses_matching_preload` cho biết được bỏ bao nhiêu lượt expert khỏi RAM mà thời gian chồng vẫn bằng lúc những lượt đó đọc từ RAM.
 
 ## 10. Giữ ít trọng số hơn, tốc độ không đổi
@@ -146,8 +152,10 @@ Gọi \(U_t\) là byte thực sự đọc để sinh token \(t\), \(C\) là byte
 Khi hai lần đọc xếp nối tiếp và \(B_{\mathrm{ram}} > B_{\mathrm{ssd}}\):
 
 \[
-T(C) = T(C') \iff U_t \cap C = U_t \cap C' \text{ với mọi token } t.
+U_t \cap C = U_t \cap C' \text{ với mọi token } t \implies T(C) = T(C').
 \]
+
+Chiều ngược lại không đúng: \(T\) chỉ phụ thuộc **kích thước** \(|U_t \cap C|\) và \(|U_t \setminus C|\), nên hai tập khác nhau có cùng kích thước giao vẫn cho cùng \(T\).
 
 Tập nhỏ nhất cùng tốc độ là phần hợp các byte đã đọc:
 
@@ -156,6 +164,8 @@ C_{\min} = \bigcup_t U_t.
 \]
 
 Với expert, bảng đủ có \(L n = 40 \times 256 = 10\,240\) expert, tức \(10\,240 E = 18\,119\,393\,280\) byte. Một token đọc \(A = 320\) expert, \(320 E = 566\,231\,040\) byte. Bỏ \(9\,920\) expert không được chọn thì RAM expert giảm \(17\,553\,162\,240\) byte và \(T\) giữ nguyên, với điều kiện 320 expert của token đó có mặt trong \(C\) trước khi GEMV của chúng chạy. Router chạy xong mới biết 320 expert này là expert nào.
+
+Con số này chỉ đúng cho **một** token và với một bộ biết trước router. Trên một đoạn văn dài, \(C_{\min} = \bigcup_t U_t\) tiến dần tới toàn bộ expert, nên mục này không cho phép giữ ít expert hơn trong thực tế. Giá trị thực của nó là định nghĩa giới hạn: mọi chính sách cache chỉ có thể tiến gần tới \(C_{\min}\) bằng dự đoán hoặc tần suất.
 
 Mỗi expert đang dùng mà bị chuyển sang SSD, khi chưa chồng I/O, làm tăng
 
@@ -183,7 +193,7 @@ Byte expert còn phải nằm trong RAM:
 R_{\mathrm{expert}} = (A - M^\star)\, E.
 \]
 
-Với \(W_{\mathrm{hot}} = 0\), \(N = 65\,536\), \(E = 1\,769\,472\), \(A = 320\) và hai băng thông ở trên, \(M^\star = 36\) và \(R_{\mathrm{expert}} = 502\,530\,048\) byte. Slack này chỉ bỏ được 36 trong 320 lượt của chính token đó. Khoản lớn vẫn là 9.920 expert không được chọn. `misses_matching_preload` và `expert_ram_matching_preload` tính \(M^\star\) và \(R_{\mathrm{expert}}\).
+Với \(W_{\mathrm{hot}} = 0\), \(N = 65\,536\), \(E = 1\,769\,472\), \(A = 320\) và hai băng thông ở trên, \(M^\star = 36\) và \(R_{\mathrm{expert}} = 502\,530\,048\) byte. Slack này chỉ bỏ được 36 trong 320 lượt của chính token đó. Ví dụ đặt \(W_{\mathrm{hot}} = 0\) nên \(M^\star\) nhỏ hơn thực tế. Tử số tăng thêm \(B_{\mathrm{ssd}} W_{\mathrm{hot}}\), nên với attention, DeltaNet, shared expert và LM head thật, \(M^\star\) lớn hơn. Công thức \(T_{\parallel}\) ở đây dùng mô hình thay thiết bị và giả sử chồng trên cả token, nên nó là cận lạc quan theo [Định lý 3](DINH_LY_TOI_UU.md). Khoản lớn vẫn là 9.920 expert không được chọn. `misses_matching_preload` và `expert_ram_matching_preload` tính \(M^\star\) và \(R_{\mathrm{expert}}\).
 
 ## 11. Bảng tra theo hàng không được tính vào \(W_{\mathrm{hot}}\)
 

@@ -70,6 +70,7 @@ pub fn ggml_gemv_dtype(ty: GgmlType) -> Option<GemvDType> {
         GgmlType::Q8_0 => GemvDType::Q8_0,
         GgmlType::Q5_0 => GemvDType::Q5_0,
         GgmlType::Q4K => GemvDType::Q4K,
+        GgmlType::Q6K => GemvDType::Q6K,
         _ => return None,
     })
 }
@@ -140,6 +141,10 @@ fn outranks(new_v: f32, new_i: u32, old_v: f32, old_i: u32) -> bool {
 pub fn top_k_indices(logits: &[f32], top_k: usize, out: &mut [u32]) -> Result<(), MoeError> {
     if top_k > TOPK_MAX || out.len() < top_k || top_k > logits.len() {
         return Err(MoeError::TopK);
+    }
+    if top_k == 0 {
+        out.fill(u32::MAX);
+        return Ok(());
     }
     let mut best = [(f32::NAN, u32::MAX); TOPK_MAX];
     let mut filled = 0usize;
@@ -459,9 +464,10 @@ pub fn moe_layer_session(
     .map_err(MoeError::Gemv)?;
 
     let part_lens = session.catalog()?.part_byte_lens(layer)?;
-    let parallel = WorkerPool::with_current(|pool| {
-        pool.is_some_and(|pool| pool.workers() > 1 && top_k > 1)
-    });
+    // Song song cần giữ cùng lúc `top_k` expert trong cache, nên cần đủ slot.
+    let parallel = top_k > 1
+        && session.expert_cache().capacity() >= top_k
+        && WorkerPool::with_current(|pool| pool.is_some_and(|pool| pool.workers() > 1));
     if !parallel {
         for &eid in picked.iter().take(top_k) {
             let scale = scratch_logits[eid as usize];
@@ -493,31 +499,27 @@ pub fn moe_layer_session(
             }
         }
     } else {
-        let mut owned = Vec::with_capacity(top_k);
-        for &eid in picked.iter().take(top_k) {
-            session.with_expert(
-                ExpertKey {
-                    layer,
-                    expert: eid,
+        let keys: Vec<ExpertKey> = picked
+            .iter()
+            .take(top_k)
+            .map(|&eid| ExpertKey { layer, expert: eid })
+            .collect();
+        // Đọc thẳng từ slot cache, không chép expert ra buffer riêng.
+        session.with_experts(&keys, |blobs| {
+            Ok(add_routed(
+                &picked[..top_k],
+                scratch_logits,
+                hidden,
+                out,
+                scratch_hidden,
+                &|index, _eid, dst| {
+                    let ew =
+                        expert_weights_from_packed(blobs[index], &part_lens, hidden, intermediate)
+                            .map_err(|_| GemvError::Shape)?;
+                    swiglu(ty, ew.gate, ew.up, ew.down, hidden, intermediate, x, dst)
                 },
-                |blob| {
-                    owned.push(blob.to_vec());
-                    Ok::<(), SessionError>(())
-                },
-            )?;
-        }
-        add_routed(
-            &picked[..top_k],
-            scratch_logits,
-            hidden,
-            out,
-            scratch_hidden,
-            &|index, _eid, dst| {
-                let ew = expert_weights_from_packed(&owned[index], &part_lens, hidden, intermediate)
-                    .map_err(|_| GemvError::Shape)?;
-                swiglu(ty, ew.gate, ew.up, ew.down, hidden, intermediate, x, dst)
-            },
-        )?;
+            ))
+        })??;
     }
     picked.sort_unstable();
     Ok(picked)
@@ -538,6 +540,15 @@ mod tests {
         let s: f32 = v.iter().sum();
         assert!((s - 1.0).abs() < 1e-6);
         assert!(v[2] > v[1] && v[1] > v[0]);
+    }
+
+    #[test]
+    fn top_k_zero_returns_empty() {
+        let logits = [1.0f32, 2.0];
+        let mut out = [7u32; 2];
+        top_k_indices(&logits, 0, &mut out).unwrap();
+        assert_eq!(out, [u32::MAX; 2]);
+        top_k_indices(&[], 0, &mut []).unwrap();
     }
 
     #[test]

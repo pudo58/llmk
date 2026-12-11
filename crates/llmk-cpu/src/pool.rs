@@ -95,6 +95,10 @@ pub struct WorkerPool {
     shared: Arc<Shared>,
     workers: usize,
     handles: Vec<JoinHandle<()>>,
+    /// Mỗi lúc chỉ một `join_n` dùng `State`. Không có khoá này, hai luồng cùng gọi
+    /// `join_n` sẽ ghi đè `func` của nhau và một lời gọi có thể trả về khi worker còn
+    /// chạy closure trên stack của nó.
+    job: Mutex<()>,
 }
 
 thread_local! {
@@ -138,6 +142,7 @@ impl WorkerPool {
             shared,
             workers,
             handles,
+            job: Mutex::new(()),
         }
     }
 
@@ -174,12 +179,16 @@ impl WorkerPool {
         if n == 0 {
             return;
         }
-        if self.workers <= 1 || n == 1 {
+        // Gọi lồng từ bên trong một job: worker đang bận job ngoài, chạy luôn trên luồng này.
+        let nested = IN_JOB.with(|flag| flag.get());
+        if self.workers <= 1 || n == 1 || nested {
             for i in 0..n {
                 f(i);
             }
             return;
         }
+        // Khoá bị poison chỉ khi một job trước panic; `State` đã được dọn trước khi panic.
+        let _job = self.job.lock().unwrap_or_else(|err| err.into_inner());
         self.shared.panicked.store(false, Ordering::Relaxed);
         self.shared.next.store(0, Ordering::Relaxed);
         {
@@ -252,6 +261,8 @@ impl Drop for TlsGuard {
 unsafe fn noop_call(_ptr: *const (), _i: usize) {}
 
 unsafe fn call_fn<F: Fn(usize)>(ptr: *const (), i: usize) {
+    // SAFETY: `join_n` đặt `ptr` từ `&F` cùng kiểu `F` với `call_fn::<F>`, và chờ mọi worker
+    // xong trước khi closure ra khỏi phạm vi.
     let f = unsafe { &*ptr.cast::<F>() };
     f(i);
 }
@@ -330,6 +341,36 @@ mod tests {
         });
         assert_eq!(hits.load(Ordering::Relaxed), 32);
         assert!(seen.lock().unwrap().iter().all(|v| *v == 1));
+    }
+
+    #[test]
+    fn concurrent_joins_do_not_mix_jobs() {
+        let pool = WorkerPool::new(4);
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    for _ in 0..50 {
+                        let hits = AtomicUsize::new(0);
+                        pool.join_n(16, &|_| {
+                            hits.fetch_add(1, Ordering::Relaxed);
+                        });
+                        assert_eq!(hits.load(Ordering::Relaxed), 16);
+                    }
+                });
+            }
+        });
+    }
+
+    #[test]
+    fn nested_join_runs_inline() {
+        let pool = WorkerPool::new(4);
+        let hits = AtomicUsize::new(0);
+        pool.join_n(4, &|_| {
+            pool.join_n(3, &|_| {
+                hits.fetch_add(1, Ordering::Relaxed);
+            });
+        });
+        assert_eq!(hits.load(Ordering::Relaxed), 12);
     }
 
     #[test]

@@ -428,6 +428,10 @@ fn lm_weight_bytes(ty: GgmlType, rows: usize, cols: usize) -> Result<usize, Deco
         GgmlType::F32 => Ok(rows * cols * 4),
         GgmlType::BF16 => Ok(rows * cols * 2),
         GgmlType::Q8_0 => Ok(rows * (cols / 32 * 34).max(34)),
+        GgmlType::Q5_0 if cols.is_multiple_of(32) => Ok(rows * (cols / 32 * 22)),
+        GgmlType::Q4K if cols.is_multiple_of(256) => Ok(rows * (cols / 256 * 144)),
+        // `output.weight` của file Q4_K_M thường là Q6_K.
+        GgmlType::Q6K if cols.is_multiple_of(256) => Ok(rows * (cols / 256 * 210)),
         _ => Err(DecoderError::Layout(format!("{ty:?} chưa hỗ trợ LM head"))),
     }
 }

@@ -454,7 +454,9 @@ pub fn hierarchy_overlap_gain_nanos(
         .checked_sub(hierarchy_lower_nanos(transfer, bw)?)
 }
 
-/// Miss khả thi theo cận `hierarchy_lower_nanos` (runtime thật), không mô hình thay thiết bị.
+/// Miss khả thi theo cận `hierarchy_lower_nanos`. Đây là **cận lạc quan**: nó cho
+/// nhiều miss nhất trong ba mô hình (`lower` ≤ thay thiết bị ≤ `sequential`), vì giả
+/// sử SSD chồng hoàn toàn với RAM trên cả token. Dùng để in trần, không dùng lập ngân sách.
 pub fn feasible_misses_hierarchy(
     hot_bytes: u64,
     row_bytes: u64,
@@ -462,6 +464,48 @@ pub fn feasible_misses_hierarchy(
     accesses: u64,
     bw: Bandwidths,
     budget_nanos: u128,
+) -> Option<(u64, u64)> {
+    feasible_misses_hierarchy_by(
+        hot_bytes,
+        row_bytes,
+        expert_bytes,
+        accesses,
+        budget_nanos,
+        |transfer| hierarchy_lower_nanos(transfer, bw),
+    )
+}
+
+/// Miss khả thi theo `hierarchy_sequential_nanos`: SSD và RAM xếp nối tiếp, không chồng.
+/// Đây là mô hình **thận trọng** để lập ngân sách token/giây cho tới khi runtime có
+/// overlap I/O thật và mô hình theo từng lớp (router lớp ℓ → miss lớp ℓ → GEMV lớp ℓ).
+pub fn feasible_misses_sequential(
+    hot_bytes: u64,
+    row_bytes: u64,
+    expert_bytes: u64,
+    accesses: u64,
+    bw: Bandwidths,
+    budget_nanos: u128,
+) -> Option<(u64, u64)> {
+    feasible_misses_hierarchy_by(
+        hot_bytes,
+        row_bytes,
+        expert_bytes,
+        accesses,
+        budget_nanos,
+        |transfer| hierarchy_sequential_nanos(transfer, bw),
+    )
+}
+
+/// Trong mô hình phân cấp, lõi luôn đọc đủ `|S|` từ RAM và mỗi miss chỉ cộng thêm byte
+/// SSD. Thời gian vì vậy không giảm theo số miss, với **mọi** cặp băng thông, nên tập
+/// miss khả thi luôn là tiền tố `0..=m`.
+fn feasible_misses_hierarchy_by(
+    hot_bytes: u64,
+    row_bytes: u64,
+    expert_bytes: u64,
+    accesses: u64,
+    budget_nanos: u128,
+    nanos: impl Fn(HierarchyTransfer) -> Option<u128>,
 ) -> Option<(u64, u64)> {
     if expert_bytes == 0 && accesses > 0 {
         return None;
@@ -474,39 +518,22 @@ pub fn feasible_misses_hierarchy(
             accesses,
             misses,
         )?;
-        Some(hierarchy_lower_nanos(transfer, bw)? <= budget_nanos)
+        Some(nanos(transfer)? <= budget_nanos)
     };
-    if bw.ssd_bytes_per_sec <= bw.ram_bytes_per_sec {
-        if !ok(0)? {
-            return None;
-        }
-        let mut lo = 0;
-        let mut hi = accesses;
-        while lo < hi {
-            let mid = lo + (hi - lo).div_ceil(2);
-            if ok(mid)? {
-                lo = mid;
-            } else {
-                hi = mid - 1;
-            }
-        }
-        Some((0, lo))
-    } else {
-        if !ok(accesses)? {
-            return None;
-        }
-        let mut lo = 0;
-        let mut hi = accesses;
-        while lo < hi {
-            let mid = lo + (hi - lo) / 2;
-            if ok(mid)? {
-                hi = mid;
-            } else {
-                lo = mid + 1;
-            }
-        }
-        Some((lo, accesses))
+    if !ok(0)? {
+        return None;
     }
+    let mut lo = 0;
+    let mut hi = accesses;
+    while lo < hi {
+        let mid = lo + (hi - lo).div_ceil(2);
+        if ok(mid)? {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    Some((0, lo))
 }
 
 /// Byte expert prefetch vượt phần nằm trong giá đã chọn — không đổi logits (Định lý 2).
@@ -604,6 +631,47 @@ mod tests {
         )
         .unwrap();
         assert!(hier.1 >= swap.1);
+    }
+
+    #[test]
+    fn sequential_budget_is_never_more_permissive_than_swap_or_lower() {
+        let bw = Bandwidths {
+            ram_bytes_per_sec: 1000,
+            ssd_bytes_per_sec: 100,
+        };
+        for budget_tenths in 10..=60u128 {
+            let budget = budget_tenths * NANOS / 10;
+            let load = RoutedLoad {
+                hot_ram_bytes: 1000,
+                expert_bytes: 100,
+                accesses: 4,
+                ngram_ssd_bytes: 50,
+            };
+            let args = (load.hot_ram_bytes, load.ngram_ssd_bytes, load.expert_bytes, 4);
+            let seq = feasible_misses_sequential(args.0, args.1, args.2, args.3, bw, budget);
+            let lower = feasible_misses_hierarchy(args.0, args.1, args.2, args.3, bw, budget);
+            let swap = feasible_misses(load, bw, budget);
+            if let Some(seq) = seq {
+                assert!(swap.unwrap().1 >= seq.1, "budget {budget}");
+                assert!(lower.unwrap().1 >= seq.1, "budget {budget}");
+            }
+        }
+    }
+
+    #[test]
+    fn hierarchy_misses_are_a_prefix_even_when_ssd_is_faster() {
+        // Lõi vẫn đọc mọi expert từ RAM, nên miss không bao giờ làm token nhanh hơn.
+        let bw = Bandwidths {
+            ram_bytes_per_sec: 100,
+            ssd_bytes_per_sec: 1000,
+        };
+        // Lõi: (1000 + 4·100 + 50) / 100 = 14,5 s. SSD: (50 + 100·M) / 1000 s.
+        let budget = 14_700_000_000;
+        let lower = feasible_misses_hierarchy(1000, 50, 100, 4, bw, budget).unwrap();
+        let seq = feasible_misses_sequential(1000, 50, 100, 4, bw, budget).unwrap();
+        assert_eq!(lower, (0, 4));
+        // 14,5 + 0,05 + 0,1·M ≤ 14,7 ⇔ M ≤ 1. Trước đây nhánh "SSD nhanh hơn" trả `None`.
+        assert_eq!(seq, (0, 1));
     }
 
     #[test]

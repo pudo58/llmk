@@ -4,6 +4,7 @@ use std::sync::OnceLock;
 use super::gemv::{GemvError, gemv_bf16, gemv_f32, gemv_q8_0};
 use super::q4k::gemv_q4_k;
 use super::q5_0::gemv_q5_0;
+use super::q6k::{gemv_q6_k, gemv_q6_k_llama};
 use super::quant::{gemv_q4_k_llama, gemv_q8_0_llama};
 
 /// Kiểu lượng tử GGUF mà `llmk-cpu` đã có GEMV scalar.
@@ -14,6 +15,7 @@ pub enum GemvDType {
     Q8_0,
     Q5_0,
     Q4K,
+    Q6K,
 }
 
 /// `F32` nhân thẳng với activation float. `LlamaCompat` lượng tử hoá activation như llama.cpp.
@@ -68,6 +70,9 @@ pub fn gemv_mode(
         (GemvDType::Q8_0, ActMode::LlamaCompat) => gemv_q8_llama(weight, rows, cols, x, y),
         (GemvDType::Q4K, ActMode::F32) => gemv_q4_f32(weight, rows, cols, x, y),
         (GemvDType::Q4K, ActMode::LlamaCompat) => gemv_q4_llama(weight, rows, cols, x, y),
+        // Q6_K chưa có AVX2: scalar ở cả hai chế độ.
+        (GemvDType::Q6K, ActMode::F32) => gemv_q6_k(weight, rows, cols, x, y),
+        (GemvDType::Q6K, ActMode::LlamaCompat) => gemv_q6_k_llama(weight, rows, cols, x, y),
     }
 }
 
@@ -95,6 +100,7 @@ fn gemv_q8_llama(
 ) -> Result<(), GemvError> {
     #[cfg(target_arch = "x86_64")]
     if use_avx() {
+        // SAFETY: `use_avx` đã kiểm AVX2 và FMA.
         return unsafe { super::avx2::gemv_q8_0_llama(weight, rows, cols, x, y) };
     }
     gemv_q8_0_llama(weight, rows, cols, x, y)
@@ -109,6 +115,7 @@ fn gemv_q4_f32(
 ) -> Result<(), GemvError> {
     #[cfg(target_arch = "x86_64")]
     if use_avx() {
+        // SAFETY: `use_avx` đã kiểm AVX2 và FMA.
         return unsafe { super::avx2::gemv_q4_k_f32(weight, rows, cols, x, y) };
     }
     gemv_q4_k(weight, rows, cols, x, y)
@@ -123,6 +130,7 @@ fn gemv_q4_llama(
 ) -> Result<(), GemvError> {
     #[cfg(target_arch = "x86_64")]
     if use_avx() {
+        // SAFETY: `use_avx` đã kiểm AVX2 và FMA.
         return unsafe { super::avx2::gemv_q4_k_llama(weight, rows, cols, x, y) };
     }
     gemv_q4_k_llama(weight, rows, cols, x, y)

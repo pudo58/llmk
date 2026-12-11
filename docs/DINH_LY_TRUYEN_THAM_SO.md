@@ -8,7 +8,7 @@ Gọi \(\theta\) là toàn bộ tham số trong file, \(x\) là token cùng tr�
 
 Với đồ thị decode đúng như kế hoạch Qwen4, \(S(x)\) gồm:
 
-- mọi trọng số của GEMV dày đang chạy, vì từng trọng số được nhân đúng một lần;
+- mọi trọng số của GEMV dày đang chạy, vì từng trọng số được nhân đúng một lần (khi phần tử tương ứng của vector đầu vào khác 0, xem mục 2);
 - expert mà router gán hệ số khác 0, tức đúng top-k mỗi lớp, cộng shared expert;
 - một hàng `token_embd`, không phải cả bảng;
 - các hàng n-gram có chỉ số phân biệt, không phải 10 triệu hàng;
@@ -34,7 +34,11 @@ Gọi \(|S|\) là số byte của giá, \(W_{\mathrm{fill}}\) là phần của \
 T \ge \max\left(\frac{|S|}{B_{\mathrm{ram}}}, \frac{W_{\mathrm{fill}}}{B_{\mathrm{ssd}}}\right), \qquad \tau = \frac{1}{T} \le \frac{B_{\mathrm{ram}}}{|S|}.
 \]
 
-Cận thứ nhất vì lõi đọc hết \(S\). Cận thứ hai vì phần fill phải tới từ SSD. Khi hai chặng xếp nối tiếp,
+Cận thứ nhất vì lõi đọc hết \(S\). Cận thứ hai vì phần fill phải tới từ SSD.
+
+**Giả định của cận.** (i) Mỗi lượt forward cho ra **một** token. Speculative decoding, MTP hay batch dùng một lần đọc trọng số cho nhiều token, nên khi đó \(\tau \le B_{\mathrm{ram}}/|S|\) chỉ đúng tính trên mỗi **lượt**, không phải mỗi token xuất ra. (ii) DMA từ SSD cũng ghi \(W_{\mathrm{fill}}\) byte vào RAM, nên bus RAM thật chở \(|S| + W_{\mathrm{fill}}\) byte. Phần này nhỏ khi \(B_{\mathrm{ssd}} \ll B_{\mathrm{ram}}\) và được bỏ qua ở đây. (iii) Cận \(\max\) xét cả token. Expert lớp \(\ell\) chỉ biết sau router lớp \(\ell\) (mục 4), nên phần SSD của lớp \(\ell\) chỉ chồng được với phần RAM chạy sau router đó. Cận theo từng lớp chặt hơn và chưa được viết ở đây.
+
+Khi hai chặng xếp nối tiếp,
 
 \[
 T_{\mathrm{seq}} = \frac{|S|}{B_{\mathrm{ram}}} + \frac{W_{\mathrm{fill}}}{B_{\mathrm{ssd}}}.
@@ -48,7 +52,9 @@ Một miss expert vì thế không đổi \(|S|\): expert đó vẫn bị lõi �
 
 Chỉ số 16 hàng n-gram là hàm của token \(t, t-1, t-2\). Chúng không phụ thuộc hidden state, nên lệnh đọc phát được trước layer 0.
 
-Tập expert lớp \(\ell\) là hàm của router lớp \(\ell\), và router phụ thuộc hidden state. Đọc expert trước router thì hoặc phải chờ, hoặc phải đọc một tập lớn hơn \(S(x)\). Phần đọc thừa nằm ngoài giá. Lịch đúng là: router trên trọng số resident, rồi chuyển đúng top-k.
+Tập expert lớp \(\ell\) là hàm của router lớp \(\ell\), và router phụ thuộc hidden state. Đọc expert trước router thì hoặc phải chờ, hoặc phải đọc một tập lớn hơn \(S(x)\). Phần đọc thừa nằm ngoài giá. Lịch **ít byte nhất** là: router trên trọng số resident, rồi chuyển đúng top-k.
+
+Ít byte nhất không đồng nghĩa nhanh nhất. Prefetch theo dự đoán đọc thừa byte nhưng có thể giấu độ trễ SSD sau phần tính dày, khi SSD đang rảnh và dự đoán đủ trúng. Hai lịch được so bằng thời gian đo được.
 
 Hàng lặp trong một lần gather có cùng tọa độ trong \(S(x)\). Chuyển lần thứ hai không đổi \(f\). `gather_rows` đọc mỗi chỉ số một lần và chép vào các chỗ lặp.
 
