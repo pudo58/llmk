@@ -6,7 +6,9 @@ use crate::error::Stop;
 
 pub(crate) enum Cmd {
     Help,
-    Probe,
+    Probe {
+        ssd_file_mib: u64,
+    },
     Tensors {
         model: PathBuf,
     },
@@ -14,6 +16,7 @@ pub(crate) enum Cmd {
         model: PathBuf,
         ram: u64,
         state: u64,
+        ssd_file_mib: u64,
     },
     Run(Job),
     Bench(Job),
@@ -35,10 +38,10 @@ pub(crate) fn parse(args: &[String]) -> Result<Cmd, Stop> {
     match cmd.as_str() {
         "-h" | "--help" | "help" => Ok(Cmd::Help),
         "probe" => {
-            if args.len() != 1 {
-                return Err(Stop::Usage("probe không nhận thêm đối số".into()));
-            }
-            Ok(Cmd::Probe)
+            reject_unknown(args)?;
+            Ok(Cmd::Probe {
+                ssd_file_mib: ssd_file_mib(args)?,
+            })
         }
         "tensors" => {
             reject_unknown(args)?;
@@ -56,6 +59,7 @@ pub(crate) fn parse(args: &[String]) -> Result<Cmd, Stop> {
                     Some(text) => parse_bytes(&text).map_err(|err| Stop::Usage(err.to_string()))?,
                     None => 0,
                 },
+                ssd_file_mib: ssd_file_mib(args)?,
             })
         }
         "run" => {
@@ -131,6 +135,21 @@ fn optional_raw(args: &[String], flag: &str) -> Result<Option<String>, Stop> {
     Ok(found)
 }
 
+fn ssd_file_mib(args: &[String]) -> Result<u64, Stop> {
+    match optional_raw(args, "--ssd-file-mib")? {
+        Some(text) => {
+            let n: u64 = text
+                .parse()
+                .map_err(|_| Stop::Usage("ssd-file-mib không phải số".into()))?;
+            if n == 0 {
+                return Err(Stop::Usage("ssd-file-mib phải lớn hơn 0".into()));
+            }
+            Ok(n)
+        }
+        None => Ok(1024),
+    }
+}
+
 fn reject_unknown(args: &[String]) -> Result<(), Stop> {
     const KNOWN: &[&str] = &[
         "--model",
@@ -140,6 +159,7 @@ fn reject_unknown(args: &[String]) -> Result<(), Stop> {
         "--ctx",
         "--max-new",
         "--json",
+        "--ssd-file-mib",
     ];
     let mut i = 1;
     while i < args.len() {
@@ -177,10 +197,16 @@ mod tests {
     fn parses_plan_flags() {
         let cmd = parse(&args("plan --ram 24GiB --model m.gguf")).unwrap();
         match cmd {
-            Cmd::Plan { model, ram, state } => {
+            Cmd::Plan {
+                model,
+                ram,
+                state,
+                ssd_file_mib,
+            } => {
                 assert_eq!(model, PathBuf::from("m.gguf"));
                 assert_eq!(ram, 24 * (1 << 30));
                 assert_eq!(state, 0);
+                assert_eq!(ssd_file_mib, 1024);
             }
             _ => panic!("không phải plan"),
         }

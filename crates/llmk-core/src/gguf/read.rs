@@ -12,12 +12,16 @@ use super::{MAGIC, VERSION};
 const MAX_DIMS: usize = 16;
 const MAX_STRING: u64 = 16 * 1024 * 1024;
 const MAX_ARRAY: u64 = 50_000_000;
+/// Tổng số phần tử mảng được duyệt trong toàn bộ metadata của một file.
+const MAX_META_ELEMS: u64 = 100_000_000;
+const MAX_META_DEPTH: u32 = 8;
 const MAX_TENSORS: u64 = 1_000_000;
 const MAX_KV: u64 = 1_000_000;
 
 struct Track<R> {
     inner: R,
     pos: u64,
+    meta_elems_left: u64,
 }
 
 impl<R: Read> Read for Track<R> {
@@ -74,60 +78,87 @@ impl<R: Read> Track<R> {
         Ok(())
     }
 
-    fn skip_typed(&mut self, ty: u32) -> Result<(), GgufError> {
-        match ty {
-            0 | 1 | 7 => self.discard(1),
-            2 | 3 => self.discard(2),
-            4..=6 => self.discard(4),
-            10..=12 => self.discard(8),
-            8 => self.skip_string(),
-            9 => {
-                let elem = self.u32()?;
-                let len = self.u64()?;
-                if len > MAX_ARRAY {
-                    return Err(GgufError::Limit(format!("mảng dài {len}")));
-                }
-                for _ in 0..len {
-                    self.skip_typed(elem)?;
-                }
-                Ok(())
-            }
-            other => Err(GgufError::Limit(format!("metadata type {other}"))),
+    fn charge(&mut self, n: u64) -> Result<(), GgufError> {
+        if n > self.meta_elems_left {
+            return Err(GgufError::Limit(format!(
+                "metadata vượt ngân sách {MAX_META_ELEMS} phần tử"
+            )));
         }
+        self.meta_elems_left -= n;
+        Ok(())
+    }
+
+    /// Đọc một mảng và bỏ payload. `depth` là số mảng đã lồng bên ngoài.
+    fn consume_array(&mut self, depth: u32) -> Result<(u32, u64), GgufError> {
+        if depth >= MAX_META_DEPTH {
+            return Err(GgufError::Limit(format!(
+                "mảng lồng sâu hơn {MAX_META_DEPTH}"
+            )));
+        }
+        let elem = self.u32()?;
+        let len = self.u64()?;
+        if len > MAX_ARRAY {
+            return Err(GgufError::Limit(format!("mảng dài {len}")));
+        }
+        self.charge(len)?;
+        if let Some(size) = scalar_bytes(elem) {
+            let nbytes = len.checked_mul(size).ok_or(GgufError::Overflow)?;
+            self.discard(nbytes)?;
+        } else if elem == 8 {
+            for _ in 0..len {
+                self.skip_string()?;
+            }
+        } else if elem == 9 {
+            for _ in 0..len {
+                let _ = self.consume_array(depth + 1)?;
+            }
+        } else {
+            return Err(GgufError::Limit(format!("metadata type {elem}")));
+        }
+        Ok((elem, len))
     }
 
     fn value(&mut self) -> Result<MetaValue, GgufError> {
         let ty = self.u32()?;
-        self.read_typed(ty)
+        self.read_typed(ty, 0)
     }
 
-    fn read_typed(&mut self, ty: u32) -> Result<MetaValue, GgufError> {
+    fn read_typed(&mut self, ty: u32, depth: u32) -> Result<MetaValue, GgufError> {
         Ok(match ty {
             0 => MetaValue::U64(self.bytes(1)?[0] as u64),
             1 => MetaValue::I64(self.bytes(1)?[0] as i8 as i64),
-            2 => MetaValue::U64(u16::from_le_bytes(self.bytes(2)?.try_into().unwrap()) as u64),
-            3 => MetaValue::I64(i16::from_le_bytes(self.bytes(2)?.try_into().unwrap()) as i64),
-            4 => MetaValue::U64(u32::from_le_bytes(self.bytes(4)?.try_into().unwrap()) as u64),
-            5 => MetaValue::I64(i32::from_le_bytes(self.bytes(4)?.try_into().unwrap()) as i64),
-            6 => MetaValue::F64(f32::from_le_bytes(self.bytes(4)?.try_into().unwrap()) as f64),
+            2 => MetaValue::U64(u16::from_le_bytes(self.fixed::<2>()?) as u64),
+            3 => MetaValue::I64(i16::from_le_bytes(self.fixed::<2>()?) as i64),
+            4 => MetaValue::U64(u32::from_le_bytes(self.fixed::<4>()?) as u64),
+            5 => MetaValue::I64(i32::from_le_bytes(self.fixed::<4>()?) as i64),
+            6 => MetaValue::F64(f32::from_le_bytes(self.fixed::<4>()?) as f64),
             7 => MetaValue::Bool(self.bytes(1)?[0] != 0),
             8 => MetaValue::String(self.string()?),
-            10 => MetaValue::U64(u64::from_le_bytes(self.bytes(8)?.try_into().unwrap())),
-            11 => MetaValue::I64(i64::from_le_bytes(self.bytes(8)?.try_into().unwrap())),
-            12 => MetaValue::F64(f64::from_le_bytes(self.bytes(8)?.try_into().unwrap())),
+            10 => MetaValue::U64(u64::from_le_bytes(self.fixed::<8>()?)),
+            11 => MetaValue::I64(i64::from_le_bytes(self.fixed::<8>()?)),
+            12 => MetaValue::F64(f64::from_le_bytes(self.fixed::<8>()?)),
             9 => {
-                let elem = self.u32()?;
-                let len = self.u64()?;
-                if len > MAX_ARRAY {
-                    return Err(GgufError::Limit(format!("mảng dài {len}")));
-                }
-                for _ in 0..len {
-                    self.skip_typed(elem)?;
-                }
+                let (elem, len) = self.consume_array(depth)?;
                 MetaValue::Array { elem, len }
             }
             other => return Err(GgufError::Limit(format!("metadata type {other}"))),
         })
+    }
+
+    fn fixed<const N: usize>(&mut self) -> Result<[u8; N], GgufError> {
+        let mut buf = [0u8; N];
+        self.read_exact(&mut buf)?;
+        Ok(buf)
+    }
+}
+
+fn scalar_bytes(ty: u32) -> Option<u64> {
+    match ty {
+        0 | 1 | 7 => Some(1),
+        2 | 3 => Some(2),
+        4..=6 => Some(4),
+        10..=12 => Some(8),
+        _ => None,
     }
 }
 
@@ -137,6 +168,7 @@ pub fn open(path: &Path) -> Result<GgufIndex, GgufError> {
     let mut reader = Track {
         inner: BufReader::new(file),
         pos: 0,
+        meta_elems_left: MAX_META_ELEMS,
     };
     let magic = reader.u32()?;
     if magic != MAGIC {
@@ -203,4 +235,90 @@ pub fn open(path: &Path) -> Result<GgufIndex, GgufError> {
         metadata,
         tensors,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{self, Cursor, Read};
+
+    use super::*;
+
+    fn parse_value(reader: impl Read) -> Result<MetaValue, GgufError> {
+        let mut track = Track {
+            inner: reader,
+            pos: 0,
+            meta_elems_left: MAX_META_ELEMS,
+        };
+        track.value()
+    }
+
+    /// `head`, rồi đúng `zeros` byte 0, rồi `tail`.
+    struct Sandwich {
+        head: Vec<u8>,
+        zeros: u64,
+        tail: Vec<u8>,
+        pos: u64,
+    }
+
+    impl Read for Sandwich {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if buf.is_empty() {
+                return Ok(0);
+            }
+            let head = self.head.len() as u64;
+            let mid_end = head + self.zeros;
+            let total = mid_end + self.tail.len() as u64;
+            if self.pos >= total {
+                return Ok(0);
+            }
+            let mut filled = 0;
+            while filled < buf.len() && self.pos < total {
+                if self.pos < head {
+                    buf[filled] = self.head[self.pos as usize];
+                } else if self.pos < mid_end {
+                    buf[filled] = 0;
+                } else {
+                    buf[filled] = self.tail[(self.pos - mid_end) as usize];
+                }
+                self.pos += 1;
+                filled += 1;
+            }
+            Ok(filled)
+        }
+    }
+
+    #[test]
+    fn nested_array_past_depth_is_rejected() {
+        let mut raw = Vec::new();
+        raw.extend_from_slice(&9u32.to_le_bytes());
+        for _ in 0..MAX_META_DEPTH {
+            raw.extend_from_slice(&9u32.to_le_bytes());
+            raw.extend_from_slice(&1u64.to_le_bytes());
+        }
+        let err = parse_value(Cursor::new(raw)).unwrap_err();
+        let text = err.to_string();
+        assert!(text.contains("sâu"), "{text}");
+    }
+
+    #[test]
+    fn two_max_arrays_hit_element_budget_without_hanging() {
+        let mut head = Vec::new();
+        head.extend_from_slice(&9u32.to_le_bytes());
+        head.extend_from_slice(&9u32.to_le_bytes());
+        head.extend_from_slice(&2u64.to_le_bytes());
+        head.extend_from_slice(&0u32.to_le_bytes());
+        head.extend_from_slice(&MAX_ARRAY.to_le_bytes());
+        let mut tail = Vec::new();
+        tail.extend_from_slice(&0u32.to_le_bytes());
+        tail.extend_from_slice(&MAX_ARRAY.to_le_bytes());
+        let reader = Sandwich {
+            head,
+            zeros: MAX_ARRAY,
+            tail,
+            pos: 0,
+        };
+        let err = parse_value(reader).unwrap_err();
+        let text = err.to_string();
+        assert!(text.contains("ngân sách"), "{text}");
+    }
 }

@@ -1,13 +1,19 @@
-//! GEMV scalar. Q4_K của file Qwen4 nối vào `gemv` ở mốc 4.
+//! GEMV. Q4_K / Q8_0 có đường float và đường llama.cpp (activation lượng tử).
 
+#[cfg(target_arch = "x86_64")]
+mod avx2;
 mod convert;
 mod dispatch;
 mod gemv;
+mod pool;
 mod q4k;
 mod q5_0;
+mod quant;
 
-pub use convert::{bf16_to_f32, f16_to_f32};
-pub use dispatch::{GemvDType, gemv};
+pub use convert::{bf16_to_f32, f16_to_f32, f32_to_f16};
+pub use dispatch::{ActMode, GemvDType, gemv, gemv_mode};
 pub use gemv::{GemvError, gemv_bf16, gemv_f32, gemv_q8_0};
+pub use pool::WorkerPool;
 pub use q4k::{dequant_block_q4_k, gemv_q4_k};
 pub use q5_0::gemv_q5_0;
+pub use quant::{quantize_row_q8_0, quantize_row_q8_k};

@@ -1,6 +1,7 @@
 use std::fmt;
 
 use super::convert::{bf16_to_f32, f16_to_f32};
+use super::pool::{self, F32Ptr, RowPtr, SrcPtr};
 
 #[derive(Debug)]
 pub enum GemvError {
@@ -25,15 +26,26 @@ pub fn gemv_f32(
     if x.len() != cols || y.len() != rows || weight.len() != rows * cols * 4 {
         return Err(GemvError::Shape);
     }
-    for (row, out) in y.iter_mut().enumerate() {
-        let mut acc = 0f32;
-        for (col, input) in x.iter().enumerate() {
-            let i = (row * cols + col) * 4;
-            let w = f32::from_le_bytes(weight[i..i + 4].try_into().expect("4 byte"));
-            acc += w * input;
+    let y_ptr = RowPtr::new(y.as_mut_ptr());
+    let weight_ptr = SrcPtr::new(weight.as_ptr());
+    let x_ptr = F32Ptr::new(x.as_ptr());
+    pool::map_rows(rows, &|start, end| {
+        for row in start..end {
+            let mut acc = 0f32;
+            for col in 0..cols {
+                // SAFETY: shape đã kiểm; mỗi luồng đọc một hàng.
+                let w = unsafe {
+                    let i = (row * cols + col) * 4;
+                    let p = weight_ptr.get().add(i);
+                    f32::from_le_bytes([*p, *p.add(1), *p.add(2), *p.add(3)])
+                };
+                let input = unsafe { *x_ptr.get().add(col) };
+                acc += w * input;
+            }
+            // SAFETY: ghi đúng hàng `row`, không chồng luồng khác.
+            unsafe { y_ptr.get().add(row).write(acc) };
         }
-        *out = acc;
-    }
+    });
     Ok(())
 }
 
@@ -47,15 +59,25 @@ pub fn gemv_bf16(
     if x.len() != cols || y.len() != rows || weight.len() != rows * cols * 2 {
         return Err(GemvError::Shape);
     }
-    for (row, out) in y.iter_mut().enumerate() {
-        let mut acc = 0f32;
-        for (col, input) in x.iter().enumerate() {
-            let i = (row * cols + col) * 2;
-            let bits = u16::from_le_bytes(weight[i..i + 2].try_into().expect("2 byte"));
-            acc += bf16_to_f32(bits) * input;
+    let y_ptr = RowPtr::new(y.as_mut_ptr());
+    let weight_ptr = SrcPtr::new(weight.as_ptr());
+    let x_ptr = F32Ptr::new(x.as_ptr());
+    pool::map_rows(rows, &|start, end| {
+        for row in start..end {
+            let mut acc = 0f32;
+            for col in 0..cols {
+                // SAFETY: shape đã kiểm; mỗi luồng đọc một hàng.
+                let bits = unsafe {
+                    let i = (row * cols + col) * 2;
+                    let p = weight_ptr.get().add(i);
+                    u16::from_le_bytes([*p, *p.add(1)])
+                };
+                let input = unsafe { *x_ptr.get().add(col) };
+                acc += bf16_to_f32(bits) * input;
+            }
+            unsafe { y_ptr.get().add(row).write(acc) };
         }
-        *out = acc;
-    }
+    });
     Ok(())
 }
 
@@ -74,22 +96,30 @@ pub fn gemv_q8_0(
     if weight.len() != rows * row_bytes {
         return Err(GemvError::Shape);
     }
-    for (row, out) in y.iter_mut().enumerate() {
-        let mut acc = 0f32;
-        for block in 0..blocks {
-            let off = row * row_bytes + block * 34;
-            let d = f16_to_f32(u16::from_le_bytes(
-                weight[off..off + 2].try_into().expect("2 byte"),
-            ));
-            let mut partial = 0f32;
-            for j in 0..32 {
-                let q = weight[off + 2 + j] as i8;
-                partial += f32::from(q) * x[block * 32 + j];
+    let y_ptr = RowPtr::new(y.as_mut_ptr());
+    let weight_ptr = SrcPtr::new(weight.as_ptr());
+    let x_ptr = F32Ptr::new(x.as_ptr());
+    pool::map_rows(rows, &|start, end| {
+        for row in start..end {
+            let mut acc = 0f32;
+            for block in 0..blocks {
+                // SAFETY: shape đã kiểm; mỗi luồng đọc một hàng.
+                let (d, partial) = unsafe {
+                    let off = row * row_bytes + block * 34;
+                    let p = weight_ptr.get().add(off);
+                    let d = f16_to_f32(u16::from_le_bytes([*p, *p.add(1)]));
+                    let mut partial = 0f32;
+                    for j in 0..32 {
+                        let q = *p.add(2 + j) as i8;
+                        partial += f32::from(q) * *x_ptr.get().add(block * 32 + j);
+                    }
+                    (d, partial)
+                };
+                acc += d * partial;
             }
-            acc += d * partial;
+            unsafe { y_ptr.get().add(row).write(acc) };
         }
-        *out = acc;
-    }
+    });
     Ok(())
 }
 
@@ -133,5 +163,25 @@ mod tests {
         gemv_q8_0(&weight, 1, 32, &x, &mut y).unwrap();
         assert_eq!(y[0], 3.0);
         assert!(gemv_q8_0(&weight, 1, 16, &x[..16], &mut y).is_err());
+    }
+
+    #[test]
+    fn wide_gemv_matches_with_pool() {
+        const ROWS: usize = 1024;
+        const COLS: usize = 4;
+        let mut weight = Vec::with_capacity(ROWS * COLS * 4);
+        for row in 0..ROWS {
+            for col in 0..COLS {
+                let value = row as f32 * 0.001 + col as f32;
+                weight.extend_from_slice(&value.to_le_bytes());
+            }
+        }
+        let x = [1.0, -1.0, 0.5, 2.0];
+        let mut serial = vec![0f32; ROWS];
+        gemv_f32(&weight, ROWS, COLS, &x, &mut serial).unwrap();
+        let pool = crate::WorkerPool::new(2);
+        let mut parallel = vec![0f32; ROWS];
+        pool.install(|| gemv_f32(&weight, ROWS, COLS, &x, &mut parallel).unwrap());
+        assert_eq!(serial, parallel);
     }
 }

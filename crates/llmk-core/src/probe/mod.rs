@@ -5,28 +5,48 @@ mod cpu;
 mod direct;
 mod memory;
 
-pub use bandwidth::ram_read_bytes_per_sec;
+pub use bandwidth::{ram_read_bytes_per_sec, ram_read_mt};
 pub use cpu::{CpuFeatures, cpu_features};
-pub use direct::direct_read_bytes_per_sec;
+pub use direct::{DiskRates, disk_probe};
 pub use memory::{MemoryStatus, memory_status};
+
+#[derive(Clone, Copy, Debug)]
+pub struct ProbeConfig {
+    pub ram_bytes: usize,
+    pub ssd_file_bytes: usize,
+}
+
+impl Default for ProbeConfig {
+    fn default() -> Self {
+        Self {
+            ram_bytes: 256 * 1024 * 1024,
+            ssd_file_bytes: 1024 * 1024 * 1024,
+        }
+    }
+}
 
 #[derive(Debug)]
 pub struct ProbeReport {
     pub features: CpuFeatures,
     pub memory: MemoryStatus,
-    pub ram_read_bytes_per_sec: f64,
-    pub direct_read: Result<f64, String>,
+    pub ram_read_1t: f64,
+    pub ram_read_mt: f64,
+    pub disk: Result<DiskRates, String>,
 }
 
 pub fn probe_report() -> std::io::Result<ProbeReport> {
+    probe_with(ProbeConfig::default())
+}
+
+pub fn probe_with(config: ProbeConfig) -> std::io::Result<ProbeReport> {
     let memory = memory_status()?;
-    let direct_read = direct_read_bytes_per_sec(&std::env::temp_dir(), 8 * 1024 * 1024)
-        .map_err(|err| err.to_string());
+    let disk = disk_probe(&std::env::temp_dir(), config.ssd_file_bytes).map_err(|err| err.to_string());
     Ok(ProbeReport {
         features: cpu_features(),
         memory,
-        ram_read_bytes_per_sec: ram_read_bytes_per_sec(64 * 1024 * 1024),
-        direct_read,
+        ram_read_1t: ram_read_bytes_per_sec(config.ram_bytes),
+        ram_read_mt: ram_read_mt(config.ram_bytes),
+        disk,
     })
 }
 
@@ -39,6 +59,8 @@ mod tests {
         let _ = cpu_features();
         let rate = ram_read_bytes_per_sec(64 * 1024);
         assert!(rate > 0.0);
+        let many = ram_read_mt(64 * 1024);
+        assert!(many > 0.0);
         let memory = memory_status().unwrap();
         assert!(memory.rss_bytes > 0);
     }

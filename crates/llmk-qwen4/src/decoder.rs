@@ -1,9 +1,10 @@
 //! Greedy decode: embed → (nhóm lớp)×N → LM head (mốc 7).
 
 use std::path::Path;
+use std::sync::Arc;
 
 use llmk_core::{GgmlType, Session, SessionError};
-use llmk_cpu::{GemvDType, GemvError, gemv};
+use llmk_cpu::{GemvDType, GemvError, WorkerPool, gemv};
 
 use crate::block_group::{
     BlockGroupError, BlockGroupState, block_group_step, merged_hidden_from_branches,
@@ -140,6 +141,7 @@ pub struct GreedyDecoder {
     norm_weight: Option<Vec<f32>>,
     tokens_seen: u32,
     group: Option<BlockGroupRunner>,
+    pool: Arc<WorkerPool>,
 }
 
 impl GreedyDecoder {
@@ -175,6 +177,11 @@ impl GreedyDecoder {
             norm_weight,
             tokens_seen: 0,
             group: None,
+            pool: Arc::new(WorkerPool::new(
+                std::thread::available_parallelism()
+                    .map(|n| n.get())
+                    .unwrap_or(1),
+            )),
         };
         if block_group_enabled(dec.session.index()) {
             let heap0 = BlockGroupHeap::load(&dec.session, 0)?;
@@ -249,12 +256,15 @@ impl GreedyDecoder {
         token_id: u32,
         generate: bool,
     ) -> Result<Option<u32>, DecoderError> {
-        if generate {
-            Ok(Some(self.generate_next(token_id)?))
-        } else {
-            self.prefill(token_id)?;
-            Ok(None)
-        }
+        let pool = Arc::clone(&self.pool);
+        pool.install(|| {
+            if generate {
+                Ok(Some(self.generate_next(token_id)?))
+            } else {
+                self.prefill(token_id)?;
+                Ok(None)
+            }
+        })
     }
 
     pub fn prefill(&mut self, token_id: u32) -> Result<(), DecoderError> {

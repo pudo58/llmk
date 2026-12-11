@@ -1,6 +1,10 @@
+#[cfg(target_arch = "x86_64")]
+use std::sync::OnceLock;
+
 use super::gemv::{GemvError, gemv_bf16, gemv_f32, gemv_q8_0};
 use super::q4k::gemv_q4_k;
 use super::q5_0::gemv_q5_0;
+use super::quant::{gemv_q4_k_llama, gemv_q8_0_llama};
 
 /// Kiểu lượng tử GGUF mà `llmk-cpu` đã có GEMV scalar.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -12,7 +16,29 @@ pub enum GemvDType {
     Q4K,
 }
 
+/// `F32` nhân thẳng với activation float. `LlamaCompat` lượng tử hoá activation như llama.cpp.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ActMode {
+    F32,
+    LlamaCompat,
+}
+
+#[cfg(target_arch = "x86_64")]
+fn force_scalar() -> bool {
+    static FLAG: OnceLock<bool> = OnceLock::new();
+    *FLAG.get_or_init(|| std::env::var_os("LLMK_FORCE_SCALAR").is_some_and(|v| v == "1"))
+}
+
+#[cfg(target_arch = "x86_64")]
+fn use_avx() -> bool {
+    if force_scalar() {
+        return false;
+    }
+    std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma")
+}
+
 /// `weight` là bytes của tensor `[rows, cols]` theo layout ggml.
+/// Decode thật dùng `LlamaCompat`.
 pub fn gemv(
     ty: GemvDType,
     weight: &[u8],
@@ -21,13 +47,85 @@ pub fn gemv(
     x: &[f32],
     y: &mut [f32],
 ) -> Result<(), GemvError> {
-    match ty {
-        GemvDType::F32 => gemv_f32(weight, rows, cols, x, y),
-        GemvDType::BF16 => gemv_bf16(weight, rows, cols, x, y),
-        GemvDType::Q8_0 => gemv_q8_0(weight, rows, cols, x, y),
-        GemvDType::Q5_0 => gemv_q5_0(weight, rows, cols, x, y),
-        GemvDType::Q4K => gemv_q4_k(weight, rows, cols, x, y),
+    gemv_mode(ty, ActMode::LlamaCompat, weight, rows, cols, x, y)
+}
+
+pub fn gemv_mode(
+    ty: GemvDType,
+    mode: ActMode,
+    weight: &[u8],
+    rows: usize,
+    cols: usize,
+    x: &[f32],
+    y: &mut [f32],
+) -> Result<(), GemvError> {
+    match (ty, mode) {
+        (GemvDType::F32, _) => gemv_f32(weight, rows, cols, x, y),
+        (GemvDType::BF16, _) => gemv_bf16(weight, rows, cols, x, y),
+        // Q5_0 chưa có dot với activation Q8_0. BF16 giữ đường float.
+        (GemvDType::Q5_0, _) => gemv_q5_0(weight, rows, cols, x, y),
+        (GemvDType::Q8_0, ActMode::F32) => gemv_q8_f32(weight, rows, cols, x, y),
+        (GemvDType::Q8_0, ActMode::LlamaCompat) => gemv_q8_llama(weight, rows, cols, x, y),
+        (GemvDType::Q4K, ActMode::F32) => gemv_q4_f32(weight, rows, cols, x, y),
+        (GemvDType::Q4K, ActMode::LlamaCompat) => gemv_q4_llama(weight, rows, cols, x, y),
     }
+}
+
+fn gemv_q8_f32(
+    weight: &[u8],
+    rows: usize,
+    cols: usize,
+    x: &[f32],
+    y: &mut [f32],
+) -> Result<(), GemvError> {
+    #[cfg(target_arch = "x86_64")]
+    if use_avx() {
+        // SAFETY: `use_avx` đã kiểm AVX2 và FMA.
+        return unsafe { super::avx2::gemv_q8_0_f32(weight, rows, cols, x, y) };
+    }
+    gemv_q8_0(weight, rows, cols, x, y)
+}
+
+fn gemv_q8_llama(
+    weight: &[u8],
+    rows: usize,
+    cols: usize,
+    x: &[f32],
+    y: &mut [f32],
+) -> Result<(), GemvError> {
+    #[cfg(target_arch = "x86_64")]
+    if use_avx() {
+        return unsafe { super::avx2::gemv_q8_0_llama(weight, rows, cols, x, y) };
+    }
+    gemv_q8_0_llama(weight, rows, cols, x, y)
+}
+
+fn gemv_q4_f32(
+    weight: &[u8],
+    rows: usize,
+    cols: usize,
+    x: &[f32],
+    y: &mut [f32],
+) -> Result<(), GemvError> {
+    #[cfg(target_arch = "x86_64")]
+    if use_avx() {
+        return unsafe { super::avx2::gemv_q4_k_f32(weight, rows, cols, x, y) };
+    }
+    gemv_q4_k(weight, rows, cols, x, y)
+}
+
+fn gemv_q4_llama(
+    weight: &[u8],
+    rows: usize,
+    cols: usize,
+    x: &[f32],
+    y: &mut [f32],
+) -> Result<(), GemvError> {
+    #[cfg(target_arch = "x86_64")]
+    if use_avx() {
+        return unsafe { super::avx2::gemv_q4_k_llama(weight, rows, cols, x, y) };
+    }
+    gemv_q4_k_llama(weight, rows, cols, x, y)
 }
 
 #[cfg(test)]

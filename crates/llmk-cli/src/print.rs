@@ -17,10 +17,14 @@ pub(crate) fn print_probe(report: &ProbeReport) {
         "available_mib: {:.1}",
         report.memory.available_bytes as f64 / MIB
     );
-    println!("ram_read_gib_s: {:.2}", report.ram_read_bytes_per_sec / GIB);
-    match &report.direct_read {
-        Ok(rate) => println!("direct_read_mib_s: {:.1}", rate / MIB),
-        Err(err) => println!("direct_read_error: {err}"),
+    println!("ram_read_1t_gib_s: {:.2}", report.ram_read_1t / GIB);
+    println!("ram_read_mt_gib_s: {:.2}", report.ram_read_mt / GIB);
+    match &report.disk {
+        Ok(disk) => {
+            println!("disk_seq_mib_s: {:.1}", disk.sequential / MIB);
+            println!("disk_rand_mib_s: {:.1}", disk.random / MIB);
+        }
+        Err(err) => println!("disk_error: {err}"),
     }
 }
 
@@ -123,8 +127,12 @@ fn print_plan_token_estimate(
         println!("token_time_estimate: chạy kèm probe (mặc định trên `llmk plan`)");
         return;
     };
-    let direct = report.direct_read.as_ref().map_err(|e| e.as_str()).copied();
-    let Some(bw) = bandwidths_from_probe(report.ram_read_bytes_per_sec / GIB, direct) else {
+    let random = report
+        .disk
+        .as_ref()
+        .map(|disk| disk.random)
+        .map_err(|err| err.as_str());
+    let Some(bw) = bandwidths_from_probe(report.ram_read_mt / GIB, random) else {
         println!("token_time_estimate: băng thông RAM không hợp lệ");
         return;
     };
@@ -189,9 +197,9 @@ pub(crate) fn print_help() {
 llmk 0.1.0
 Runtime suy luận Qwen4 MoE (GGUF). Planner, cache expert, greedy decode (mốc 7 đang hoàn thiện).
 
-  llmk probe
+  llmk probe [--ssd-file-mib 1024]
   llmk tensors --model MODEL
-  llmk plan --model MODEL --ram 24GiB [--state 256MiB]
+  llmk plan --model MODEL --ram 24GiB [--state 256MiB] [--ssd-file-mib 1024]
   llmk run --model MODEL --ids-file IDS --ctx 4096 --max-new 128 --ram 24GiB [--state 256MiB]
   llmk bench --model MODEL --ids-file IDS --ctx 4096 --max-new 128 --ram 24GiB [--state 256MiB] [--json]"
     );

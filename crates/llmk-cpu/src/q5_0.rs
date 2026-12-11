@@ -26,8 +26,13 @@ pub fn gemv_q5_0(
         let row_off = row * row_bytes;
         for block in 0..blocks {
             let off = row_off + block * BLOCK_BYTES;
-            let d = f16_to_f32(u16::from_le_bytes(weight[off..off + 2].try_into().expect("2")));
-            let qh = u32::from_le_bytes(weight[off + 2..off + 6].try_into().expect("4"));
+            let d = f16_to_f32(u16::from_le_bytes([weight[off], weight[off + 1]]));
+            let qh = u32::from_le_bytes([
+                weight[off + 2],
+                weight[off + 3],
+                weight[off + 4],
+                weight[off + 5],
+            ]);
             let qs = &weight[off + 6..off + BLOCK_BYTES];
             let x_base = block * QK;
             for j in 0..QK / 2 {

@@ -1,4 +1,4 @@
-//! Ước lượng thời gian một token từ `FilePlan` + băng thông đo được (`DINH_LY_TOI_UU`).
+//! Ước lượng thời gian một token từ `FilePlan` + băng thông đo được (`docs/DINH_LY_TOI_UU.md`).
 
 use crate::gguf::GgufIndex;
 

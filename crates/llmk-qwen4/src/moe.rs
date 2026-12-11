@@ -2,8 +2,10 @@
 
 use std::fmt;
 
+use std::sync::atomic::{AtomicU8, Ordering};
+
 use llmk_core::{ExpertKey, GgmlType, Session, SessionError};
-use llmk_cpu::{GemvDType, GemvError, gemv, gemv_f32};
+use llmk_cpu::{GemvDType, GemvError, WorkerPool, gemv, gemv_f32};
 
 const TOPK_MAX: usize = 8;
 
@@ -122,20 +124,48 @@ fn softmax(logits: &mut [f32]) {
     }
 }
 
+/// `new` đứng trước `old`: logit hữu hạn lớn hơn; hoà thì chỉ số nhỏ hơn.
+/// NaN xếp sau mọi số hữu hạn. Hai NaN thì chỉ số nhỏ hơn đứng trước.
+fn outranks(new_v: f32, new_i: u32, old_v: f32, old_i: u32) -> bool {
+    match (new_v.is_nan(), old_v.is_nan()) {
+        (false, true) => true,
+        (true, false) => false,
+        (false, false) => new_v > old_v || (new_v == old_v && new_i < old_i),
+        (true, true) => new_i < old_i,
+    }
+}
+
 /// Trả về `top_k` chỉ số expert theo logit giảm dần, tie-break chỉ số nhỏ hơn trước.
+/// Không cấp phát. NaN xếp sau mọi số hữu hạn.
 pub fn top_k_indices(logits: &[f32], top_k: usize, out: &mut [u32]) -> Result<(), MoeError> {
     if top_k > TOPK_MAX || out.len() < top_k || top_k > logits.len() {
         return Err(MoeError::TopK);
     }
-    let mut order: Vec<usize> = (0..logits.len()).collect();
-    order.sort_by(|a, b| {
-        logits[*b]
-            .partial_cmp(&logits[*a])
-            .unwrap_or(std::cmp::Ordering::Equal)
-            .then_with(|| a.cmp(b))
-    });
-    for (slot, &idx) in order.iter().take(top_k).enumerate() {
-        out[slot] = idx as u32;
+    let mut best = [(f32::NAN, u32::MAX); TOPK_MAX];
+    let mut filled = 0usize;
+    for (i, &logit) in logits.iter().enumerate() {
+        let idx = i as u32;
+        if filled == top_k && !outranks(logit, idx, best[top_k - 1].0, best[top_k - 1].1) {
+            continue;
+        }
+        let mut pos = 0usize;
+        while pos < filled && !outranks(logit, idx, best[pos].0, best[pos].1) {
+            pos += 1;
+        }
+        if pos == top_k {
+            continue;
+        }
+        let last = if filled < top_k { filled } else { top_k - 1 };
+        for slot in (pos..last).rev() {
+            best[slot + 1] = best[slot];
+        }
+        best[pos] = (logit, idx);
+        if filled < top_k {
+            filled += 1;
+        }
+    }
+    for slot in 0..top_k {
+        out[slot] = best[slot].1;
     }
     out[top_k..].fill(u32::MAX);
     Ok(())
@@ -184,6 +214,74 @@ fn swiglu_f32(
     )
 }
 
+#[derive(Clone, Copy)]
+struct OutPtr(*mut f32);
+// SAFETY: mỗi chỉ số một luồng ghi một đoạn riêng, không chồng.
+unsafe impl Send for OutPtr {}
+unsafe impl Sync for OutPtr {}
+
+impl OutPtr {
+    fn with_row<R>(self, index: usize, hidden: usize, body: impl FnOnce(&mut [f32]) -> R) -> R {
+        // SAFETY: caller giữ buffer đến khi `join_n` xong và chỉ số không chồng.
+        let dst = unsafe { std::slice::from_raw_parts_mut(self.0.add(index * hidden), hidden) };
+        body(dst)
+    }
+}
+
+/// Cộng expert theo đúng thứ tự `picked`. Nhiều luồng chỉ khi pool đang gắn và top-k > 1.
+fn add_routed<F>(
+    picked: &[u32],
+    scales: &[f32],
+    hidden: usize,
+    out: &mut [f32],
+    scratch: &mut [f32],
+    one: &F,
+) -> Result<(), MoeError>
+where
+    F: Fn(usize, u32, &mut [f32]) -> Result<(), GemvError> + Sync,
+{
+    let parallel = WorkerPool::with_current(|pool| {
+        pool.is_some_and(|pool| pool.workers() > 1 && picked.len() > 1)
+    });
+    if !parallel {
+        for (i, &eid) in picked.iter().enumerate() {
+            scratch.fill(0.0);
+            one(i, eid, scratch).map_err(MoeError::Gemv)?;
+            let scale = scales[eid as usize];
+            for (slot, value) in out.iter_mut().zip(scratch.iter()) {
+                *slot += scale * value;
+            }
+        }
+        return Ok(());
+    }
+    WorkerPool::with_current(|pool| {
+        let pool = pool.expect("pool expert");
+        let k = picked.len();
+        let mut buf = vec![0f32; k * hidden];
+        let ptr = OutPtr(buf.as_mut_ptr());
+        let flags: Vec<AtomicU8> = (0..k).map(|_| AtomicU8::new(0)).collect();
+        let flag_ref = flags.as_slice();
+        pool.join_n(k, &move |i| {
+            ptr.with_row(i, hidden, |dst| {
+                if one(i, picked[i], dst).is_err() {
+                    flag_ref[i].store(1, Ordering::Relaxed);
+                }
+            });
+        });
+        if flags.iter().any(|flag| flag.load(Ordering::Relaxed) != 0) {
+            return Err(MoeError::Gemv(GemvError::Shape));
+        }
+        for (i, &eid) in picked.iter().enumerate() {
+            let scale = scales[eid as usize];
+            let part = &buf[i * hidden..(i + 1) * hidden];
+            for (slot, value) in out.iter_mut().zip(part) {
+                *slot += scale * value;
+            }
+        }
+        Ok(())
+    })
+}
+
 /// Router + shared + top-k routed expert. `routed[i]` là bộ ba gate/up/down của expert `i`.
 #[allow(clippy::too_many_arguments)]
 pub fn moe_layer_f32(
@@ -223,24 +321,25 @@ pub fn moe_layer_f32(
     )
     .map_err(MoeError::Gemv)?;
 
-    for &eid in picked.iter().take(top_k) {
-        let ew = routed[eid as usize];
-        scratch_hidden.fill(0.0);
-        let scale = scratch_logits[eid as usize];
-        swiglu_f32(
-            ew.gate,
-            ew.up,
-            ew.down,
-            hidden,
-            ew.intermediate,
-            x,
-            scratch_hidden,
-        )
-        .map_err(MoeError::Gemv)?;
-        for (o, h) in out.iter_mut().zip(scratch_hidden.iter()) {
-            *o += scale * h;
-        }
-    }
+    add_routed(
+        &picked,
+        scratch_logits,
+        hidden,
+        out,
+        scratch_hidden,
+        &|_index, eid, dst| {
+            let ew = routed[eid as usize];
+            swiglu_f32(
+                ew.gate,
+                ew.up,
+                ew.down,
+                hidden,
+                ew.intermediate,
+                x,
+                dst,
+            )
+        },
+    )?;
     picked.sort_unstable();
     Ok(picked)
 }
@@ -286,25 +385,26 @@ pub fn moe_layer(
     )
     .map_err(MoeError::Gemv)?;
 
-    for &eid in picked.iter().take(top_k) {
-        let ew = routed[eid as usize];
-        scratch_hidden.fill(0.0);
-        let scale = scratch_logits[eid as usize];
-        swiglu(
-            ty,
-            ew.gate,
-            ew.up,
-            ew.down,
-            hidden,
-            ew.intermediate,
-            x,
-            scratch_hidden,
-        )
-        .map_err(MoeError::Gemv)?;
-        for (o, h) in out.iter_mut().zip(scratch_hidden.iter()) {
-            *o += scale * h;
-        }
-    }
+    add_routed(
+        &picked,
+        scratch_logits,
+        hidden,
+        out,
+        scratch_hidden,
+        &|_index, eid, dst| {
+            let ew = routed[eid as usize];
+            swiglu(
+                ty,
+                ew.gate,
+                ew.up,
+                ew.down,
+                hidden,
+                ew.intermediate,
+                x,
+                dst,
+            )
+        },
+    )?;
     picked.sort_unstable();
     Ok(picked)
 }
@@ -359,35 +459,65 @@ pub fn moe_layer_session(
     .map_err(MoeError::Gemv)?;
 
     let part_lens = session.catalog()?.part_byte_lens(layer)?;
-    for &eid in picked.iter().take(top_k) {
-        let scale = scratch_logits[eid as usize];
-        scratch_hidden.fill(0.0);
-        session.with_expert(
-            ExpertKey {
-                layer,
-                expert: eid,
-            },
-            |blob| {
-                let ew = expert_weights_from_packed(blob, &part_lens, hidden, intermediate).map_err(
-                    |e| SessionError::ExpertLayout(format!("{e}")),
-                )?;
-                swiglu(
-                    ty,
-                    ew.gate,
-                    ew.up,
-                    ew.down,
-                    hidden,
-                    intermediate,
-                    x,
-                    scratch_hidden,
-                )
-                .map_err(|e| SessionError::ExpertLayout(format!("{e}")))?;
-                Ok::<(), SessionError>(())
+    let parallel = WorkerPool::with_current(|pool| {
+        pool.is_some_and(|pool| pool.workers() > 1 && top_k > 1)
+    });
+    if !parallel {
+        for &eid in picked.iter().take(top_k) {
+            let scale = scratch_logits[eid as usize];
+            scratch_hidden.fill(0.0);
+            session.with_expert(
+                ExpertKey {
+                    layer,
+                    expert: eid,
+                },
+                |blob| {
+                    let ew = expert_weights_from_packed(blob, &part_lens, hidden, intermediate)
+                        .map_err(|e| SessionError::ExpertLayout(format!("{e}")))?;
+                    swiglu(
+                        ty,
+                        ew.gate,
+                        ew.up,
+                        ew.down,
+                        hidden,
+                        intermediate,
+                        x,
+                        scratch_hidden,
+                    )
+                    .map_err(|e| SessionError::ExpertLayout(format!("{e}")))?;
+                    Ok::<(), SessionError>(())
+                },
+            )?;
+            for (slot, value) in out.iter_mut().zip(scratch_hidden.iter()) {
+                *slot += scale * value;
+            }
+        }
+    } else {
+        let mut owned = Vec::with_capacity(top_k);
+        for &eid in picked.iter().take(top_k) {
+            session.with_expert(
+                ExpertKey {
+                    layer,
+                    expert: eid,
+                },
+                |blob| {
+                    owned.push(blob.to_vec());
+                    Ok::<(), SessionError>(())
+                },
+            )?;
+        }
+        add_routed(
+            &picked[..top_k],
+            scratch_logits,
+            hidden,
+            out,
+            scratch_hidden,
+            &|index, _eid, dst| {
+                let ew = expert_weights_from_packed(&owned[index], &part_lens, hidden, intermediate)
+                    .map_err(|_| GemvError::Shape)?;
+                swiglu(ty, ew.gate, ew.up, ew.down, hidden, intermediate, x, dst)
             },
         )?;
-        for (o, h) in out.iter_mut().zip(scratch_hidden.iter()) {
-            *o += scale * h;
-        }
     }
     picked.sort_unstable();
     Ok(picked)
@@ -464,6 +594,48 @@ mod tests {
         assert_eq!(idx[1], 1);
     }
 
+    /// Bản sort cũ, chỉ dùng làm oracle cho logit hữu hạn.
+    fn top_k_sort_oracle(logits: &[f32], top_k: usize) -> Vec<u32> {
+        let mut order: Vec<usize> = (0..logits.len()).collect();
+        order.sort_by(|a, b| {
+            logits[*b]
+                .partial_cmp(&logits[*a])
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.cmp(b))
+        });
+        order.into_iter().take(top_k).map(|i| i as u32).collect()
+    }
+
+    #[test]
+    fn top_k_puts_nan_after_finite() {
+        let logits = [f32::NAN, 0.0, f32::NAN, 1.5];
+        let mut idx = [u32::MAX; 3];
+        top_k_indices(&logits, 3, &mut idx).unwrap();
+        assert_eq!(&idx[..3], &[3, 1, 0]);
+        let only_nan = [f32::NAN, f32::NAN];
+        let mut one = [u32::MAX; 1];
+        top_k_indices(&only_nan, 1, &mut one).unwrap();
+        assert_eq!(one[0], 0);
+    }
+
+    #[test]
+    fn top_k_matches_sort_oracle_on_finite_logits() {
+        let mut state = 0x1234_5678_u32;
+        let mut next = || {
+            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+(state % 1000) as f32 - 500.0
+        };
+        for n in [1usize, 8, 64, 256] {
+            let logits: Vec<f32> = (0..n).map(|_| next()).collect();
+            for k in 1..=n.min(TOPK_MAX) {
+                let mut got = [u32::MAX; TOPK_MAX];
+                top_k_indices(&logits, k, &mut got).unwrap();
+                let want = top_k_sort_oracle(&logits, k);
+                assert_eq!(&got[..k], want.as_slice(), "n={n} k={k}");
+            }
+        }
+    }
+
     #[test]
     fn tiny_moe_matches_manual_two_expert_paths() {
         const HIDDEN: usize = 2;
@@ -509,6 +681,70 @@ mod tests {
         assert_eq!(picked, vec![0]);
         assert!(out[0] > 0.5);
         assert!(out[1].abs() < 1e-5);
+    }
+
+    #[test]
+    fn parallel_experts_match_one_thread() {
+        use llmk_cpu::WorkerPool;
+        const H: usize = 2;
+        const I: usize = 2;
+        let router = f32_row(&[2.0, 0.0, 1.0, 0.0]);
+        let zero = f32_row(&[0.0; H * I]);
+        let shared = ExpertWeights {
+            gate: &zero,
+            up: &zero,
+            down: &zero,
+            intermediate: I,
+            hidden: H,
+        };
+        let gate0 = f32_row(&[4.0, 0.0, 0.0, 0.0]);
+        let up0 = f32_row(&[1.0, 0.0, 0.0, 0.0]);
+        let down0 = f32_row(&[1.0, 0.0, 0.0, 1.0]);
+        let gate1 = f32_row(&[0.0, 3.0, 0.0, 0.0]);
+        let up1 = f32_row(&[0.0, 1.0, 0.0, 0.0]);
+        let down1 = f32_row(&[0.5, 0.0, 1.0, 0.0]);
+        let experts = [
+            ExpertWeights {
+                gate: &gate0,
+                up: &up0,
+                down: &down0,
+                intermediate: I,
+                hidden: H,
+            },
+            ExpertWeights {
+                gate: &gate1,
+                up: &up1,
+                down: &down1,
+                intermediate: I,
+                hidden: H,
+            },
+        ];
+        let x = [1.0, 1.0];
+        let run = |out: &mut [f32]| {
+            let mut logits = [0.0; 2];
+            let mut scratch = [0.0; 2];
+            moe_layer_f32(
+                &router,
+                &experts,
+                shared,
+                2,
+                2,
+                H,
+                &x,
+                out,
+                &mut logits,
+                &mut scratch,
+            )
+            .unwrap()
+        };
+        let mut serial = [0.0; 2];
+        let picked_serial = run(&mut serial);
+        let pool = WorkerPool::new(2);
+        let mut parallel = [0.0; 2];
+        let picked_parallel = pool.install(|| run(&mut parallel));
+        assert_eq!(picked_serial, picked_parallel);
+        assert_eq!(serial, parallel);
+        assert_ne!(serial, [0.0, 0.0]);
     }
 
     fn f32_mat(rows: usize, cols: usize, fill: impl Fn(usize, usize) -> f32) -> Vec<u8> {

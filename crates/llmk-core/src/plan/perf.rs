@@ -1,6 +1,6 @@
 //! Thời gian một token theo byte RAM, byte SSD và băng thông đã đo.
 //!
-//! Các hàm là dạng tính được của các định lý trong `DINH_LY_THOI_GIAN_TOKEN.md`.
+//! Các hàm là dạng tính được của các định lý trong `docs/DINH_LY_THOI_GIAN_TOKEN.md`.
 
 use std::cmp::Ordering;
 

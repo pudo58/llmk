@@ -2,6 +2,7 @@
 
 use super::convert::f16_to_f32;
 use super::gemv::GemvError;
+use super::pool::{self, F32Ptr, RowPtr, SrcPtr};
 
 const QK_K: usize = 256;
 const BLOCK_BYTES: usize = 144;
@@ -20,16 +21,17 @@ fn dot_q4k_block(block: &[u8], x: &[f32]) -> Result<f32, GemvError> {
     if block.len() != BLOCK_BYTES || x.len() != QK_K {
         return Err(GemvError::Shape);
     }
-    let d = f16_to_f32(u16::from_le_bytes(block[0..2].try_into().expect("2")));
-    let min = f16_to_f32(u16::from_le_bytes(block[2..4].try_into().expect("2")));
-    let scales: &[u8; 12] = block[4..16].try_into().expect("12");
+    let d = f16_to_f32(u16::from_le_bytes([block[0], block[1]]));
+    let min = f16_to_f32(u16::from_le_bytes([block[2], block[3]]));
+    let mut scales = [0u8; 12];
+    scales.copy_from_slice(&block[4..16]);
     let q = &block[16..144];
     let mut acc = 0f32;
     let mut q_off = 0usize;
     let mut is = 0usize;
     for chunk in 0..4 {
-        let (sc1, m1) = get_scale_min_k4(is, scales);
-        let (sc2, m2) = get_scale_min_k4(is + 1, scales);
+        let (sc1, m1) = get_scale_min_k4(is, &scales);
+        let (sc2, m2) = get_scale_min_k4(is + 1, &scales);
         let d1 = d * f32::from(sc1);
         let m1f = min * f32::from(m1);
         let d2 = d * f32::from(sc2);
@@ -63,16 +65,26 @@ pub fn gemv_q4_k(
     if weight.len() != rows * row_bytes {
         return Err(GemvError::Shape);
     }
-    for (row, out) in y.iter_mut().enumerate().take(rows) {
-        let mut acc = 0f32;
-        let row_off = row * row_bytes;
-        for block in 0..blocks {
-            let b_off = row_off + block * BLOCK_BYTES;
-            let x_off = block * QK_K;
-            acc += dot_q4k_block(&weight[b_off..b_off + BLOCK_BYTES], &x[x_off..x_off + QK_K])?;
+    let y_ptr = RowPtr::new(y.as_mut_ptr());
+    let weight_ptr = SrcPtr::new(weight.as_ptr());
+    let x_ptr = F32Ptr::new(x.as_ptr());
+    pool::map_rows(rows, &|start, end| {
+        for row in start..end {
+            let mut acc = 0f32;
+            for block in 0..blocks {
+                // SAFETY: shape đã kiểm; mỗi luồng đọc một hàng.
+                let block_bytes = unsafe {
+                    std::slice::from_raw_parts(
+                        weight_ptr.get().add(row * row_bytes + block * BLOCK_BYTES),
+                        BLOCK_BYTES,
+                    )
+                };
+                let x_block = unsafe { std::slice::from_raw_parts(x_ptr.get().add(block * QK_K), QK_K) };
+                acc += dot_q4k_block(block_bytes, x_block).unwrap_or(0.0);
+            }
+            unsafe { y_ptr.get().add(row).write(acc) };
         }
-        *out = acc;
-    }
+    });
     Ok(())
 }
 
@@ -81,16 +93,17 @@ pub fn dequant_block_q4_k(block: &[u8], out: &mut [f32]) -> Result<(), GemvError
     if block.len() != BLOCK_BYTES || out.len() != QK_K {
         return Err(GemvError::Shape);
     }
-    let d = f16_to_f32(u16::from_le_bytes(block[0..2].try_into().expect("2")));
-    let min = f16_to_f32(u16::from_le_bytes(block[2..4].try_into().expect("2")));
-    let scales: &[u8; 12] = block[4..16].try_into().expect("12");
+    let d = f16_to_f32(u16::from_le_bytes([block[0], block[1]]));
+    let min = f16_to_f32(u16::from_le_bytes([block[2], block[3]]));
+    let mut scales = [0u8; 12];
+    scales.copy_from_slice(&block[4..16]);
     let q = &block[16..144];
     let mut y = 0usize;
     let mut q_off = 0usize;
     let mut is = 0usize;
     for _ in 0..4 {
-        let (sc1, m1) = get_scale_min_k4(is, scales);
-        let (sc2, m2) = get_scale_min_k4(is + 1, scales);
+        let (sc1, m1) = get_scale_min_k4(is, &scales);
+        let (sc2, m2) = get_scale_min_k4(is + 1, &scales);
         let d1 = d * f32::from(sc1);
         let m1f = min * f32::from(m1);
         let d2 = d * f32::from(sc2);

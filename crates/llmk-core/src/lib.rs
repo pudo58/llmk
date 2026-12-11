@@ -34,8 +34,8 @@ pub use plan::{
     worst_case_read_bytes, SpareSplit,
 };
 pub use probe::{
-    CpuFeatures, MemoryStatus, ProbeReport, cpu_features, direct_read_bytes_per_sec, memory_status,
-    probe_report,
+    CpuFeatures, DiskRates, MemoryStatus, ProbeConfig, ProbeReport, cpu_features, disk_probe,
+    memory_status, probe_report, probe_with, ram_read_bytes_per_sec, ram_read_mt,
 };
 pub use hot_pool::HotPool;
 pub use session::{ExpertCatalog, Session, SessionError, SessionPlan};

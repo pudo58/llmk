@@ -1,7 +1,7 @@
 use std::env;
 use std::process::ExitCode;
 
-use llmk_core::{open, plan_file, probe_report};
+use llmk_core::{ProbeConfig, open, plan_file, probe_with};
 use llmk_qwen4::{DecodeRequest, decode};
 
 mod args;
@@ -37,10 +37,11 @@ fn run() -> Result<(), Stop> {
     let args: Vec<String> = env::args().skip(1).collect();
     match parse(&args)? {
         Cmd::Help => print_help(),
-        Cmd::Probe => {
-            let report = probe_report().map_err(|err| Stop::Data(err.to_string()))?;
+        Cmd::Probe { ssd_file_mib } => {
+            let report = probe_with(probe_config(ssd_file_mib))
+                .map_err(|err| Stop::Data(err.to_string()))?;
             print_probe(&report);
-            if let Err(err) = &report.direct_read {
+            if let Err(err) = &report.disk {
                 return Err(Stop::Data(format!("đọc thẳng đĩa thất bại: {err}")));
             }
         }
@@ -48,10 +49,16 @@ fn run() -> Result<(), Stop> {
             let index = open(&model).map_err(|err| Stop::Data(err.to_string()))?;
             print_tensors(&index);
         }
-        Cmd::Plan { model, ram, state } => {
+        Cmd::Plan {
+            model,
+            ram,
+            state,
+            ssd_file_mib,
+        } => {
             let index = open(&model).map_err(|err| Stop::Data(err.to_string()))?;
             let plan = plan_file(&index, ram, state).map_err(|err| Stop::Data(err.to_string()))?;
-            let probe = probe_report().map_err(|err| Stop::Data(err.to_string()))?;
+            let probe = probe_with(probe_config(ssd_file_mib))
+                .map_err(|err| Stop::Data(err.to_string()))?;
             print_plan(&index, ram, state, &plan, Some(&probe));
             if !plan.decision.can_run() {
                 return Err(Stop::Data("trần RAM không chứa phần resident".into()));
@@ -61,6 +68,13 @@ fn run() -> Result<(), Stop> {
         Cmd::Bench(job) => run_or_bench(job, true)?,
     }
     Ok(())
+}
+
+fn probe_config(ssd_file_mib: u64) -> ProbeConfig {
+    ProbeConfig {
+        ssd_file_bytes: (ssd_file_mib as usize).saturating_mul(1024 * 1024),
+        ..ProbeConfig::default()
+    }
 }
 
 fn run_or_bench(job: args::Job, json: bool) -> Result<(), Stop> {
