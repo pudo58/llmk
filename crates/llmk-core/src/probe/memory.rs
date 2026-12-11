@@ -1,0 +1,126 @@
+use std::io;
+
+#[derive(Clone, Copy, Debug)]
+pub struct MemoryStatus {
+    pub rss_bytes: u64,
+    pub available_bytes: u64,
+}
+
+pub fn memory_status() -> io::Result<MemoryStatus> {
+    #[cfg(target_os = "linux")]
+    {
+        linux_memory()
+    }
+    #[cfg(target_os = "windows")]
+    {
+        windows_memory()
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "chưa đọc được RAM trên hệ này",
+        ))
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn linux_memory() -> io::Result<MemoryStatus> {
+    let status = std::fs::read_to_string("/proc/self/status")?;
+    let info = std::fs::read_to_string("/proc/meminfo")?;
+    let rss_kb = find_kb(&status, "VmRSS:").ok_or_else(|| io::Error::other("không thấy VmRSS"))?;
+    let avail_kb = find_kb(&info, "MemAvailable:")
+        .or_else(|| find_kb(&info, "MemFree:"))
+        .ok_or_else(|| io::Error::other("không thấy MemAvailable"))?;
+    Ok(MemoryStatus {
+        rss_bytes: rss_kb * 1024,
+        available_bytes: avail_kb * 1024,
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn find_kb(text: &str, key: &str) -> Option<u64> {
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix(key) {
+            let num = rest.split_whitespace().next()?;
+            return num.parse().ok();
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "windows")]
+fn windows_memory() -> io::Result<MemoryStatus> {
+    use std::ffi::c_void;
+    #[repr(C)]
+    struct ProcessMemoryCounters {
+        cb: u32,
+        page_fault_count: u32,
+        peak_working_set_size: usize,
+        working_set_size: usize,
+        quota_peak_paged_pool_usage: usize,
+        quota_paged_pool_usage: usize,
+        quota_peak_non_paged_pool_usage: usize,
+        quota_non_paged_pool_usage: usize,
+        pagefile_usage: usize,
+        peak_pagefile_usage: usize,
+    }
+    #[repr(C)]
+    struct MemoryStatusEx {
+        length: u32,
+        memory_load: u32,
+        total_phys: u64,
+        avail_phys: u64,
+        total_page: u64,
+        avail_page: u64,
+        total_virtual: u64,
+        avail_virtual: u64,
+        avail_extended: u64,
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentProcess() -> *mut c_void;
+        fn GlobalMemoryStatusEx(status: *mut MemoryStatusEx) -> i32;
+    }
+    #[link(name = "psapi")]
+    unsafe extern "system" {
+        fn GetProcessMemoryInfo(
+            process: *mut c_void,
+            counters: *mut ProcessMemoryCounters,
+            cb: u32,
+        ) -> i32;
+    }
+    let mut counters = ProcessMemoryCounters {
+        cb: std::mem::size_of::<ProcessMemoryCounters>() as u32,
+        page_fault_count: 0,
+        peak_working_set_size: 0,
+        working_set_size: 0,
+        quota_peak_paged_pool_usage: 0,
+        quota_paged_pool_usage: 0,
+        quota_peak_non_paged_pool_usage: 0,
+        quota_non_paged_pool_usage: 0,
+        pagefile_usage: 0,
+        peak_pagefile_usage: 0,
+    };
+    let mut status = MemoryStatusEx {
+        length: std::mem::size_of::<MemoryStatusEx>() as u32,
+        memory_load: 0,
+        total_phys: 0,
+        avail_phys: 0,
+        total_page: 0,
+        avail_page: 0,
+        total_virtual: 0,
+        avail_virtual: 0,
+        avail_extended: 0,
+    };
+    let process_ok =
+        unsafe { GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, counters.cb) };
+    let status_ok = unsafe { GlobalMemoryStatusEx(&mut status) };
+    if process_ok == 0 || status_ok == 0 {
+        return Err(io::Error::other("không đọc được bộ nhớ Windows"));
+    }
+    Ok(MemoryStatus {
+        rss_bytes: counters.working_set_size as u64,
+        available_bytes: status.avail_phys,
+    })
+}

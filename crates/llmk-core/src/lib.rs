@@ -1,0 +1,42 @@
+//! Index GGUF, ngân sách RAM và cache expert của runtime `llmk`.
+//!
+//! Bảng n-gram không được nạp cả khối. Expert nạp hết khi còn RAM, hết chỗ thì LRU.
+
+mod cache;
+mod gguf;
+mod hot_pool;
+mod io;
+mod plan;
+mod probe;
+mod session;
+mod transfer;
+
+pub use cache::{
+    CacheError, ExpertCache, ExpertKey, RandomRead, RowCache, RowKey, gather_rows_cached,
+    sum_in_id_order,
+};
+pub use gguf::{
+    GgmlType, GgufError, GgufIndex, MetaValue, OutValue, TensorClass, TensorInfo, TensorOut,
+    classify, open, write_gguf,
+};
+pub use io::FileReader;
+pub use plan::{
+    Bandwidths, Decision, ExpertMode, ExpertUnit, FilePlan, HierarchyTransfer, MemoryNeed,
+    PinLayout, PlanError, PreloadRank, RoutedLoad, TokenTraffic, bandwidth_bound,
+    PlanTokenEstimate, bandwidths_from_probe, blocks_to_guarantee, compare_slot_to_ngram, decide,
+    expert_ram_matching_preload, plan_token_estimate,
+    feasible_misses, feasible_misses_hierarchy, finishes_within, gathered_bytes,
+    guaranteed_blocks, hierarchy_lower_nanos, hierarchy_overlap_gain_nanos,
+    hierarchy_sequential_nanos, hierarchy_transfer, hits_to_beat_ngram,
+    misses_matching_preload, moe_expert_bytes, one_reader_covers, optimal_spare_split,
+    parse_bytes, pinned_traffic, plan_file, preload_rank, quant_speed_ratio, ram_bytes_to_hide,
+    ssd_fully_hidden, support_bytes, token_nanos, token_traffic, wasted_prefetch_bytes,
+    worst_case_read_bytes, SpareSplit,
+};
+pub use probe::{
+    CpuFeatures, MemoryStatus, ProbeReport, cpu_features, direct_read_bytes_per_sec, memory_status,
+    probe_report,
+};
+pub use hot_pool::HotPool;
+pub use session::{ExpertCatalog, Session, SessionError, SessionPlan};
+pub use transfer::gather_rows;

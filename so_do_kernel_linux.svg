@@ -1,0 +1,98 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1220" height="908" viewBox="0 0 1220 908" role="img" aria-labelledby="title desc" lang="vi">
+  <title id="title">Kiến trúc kernel suy luận MoE trên Linux</title>
+  <desc id="desc">Chương trình ELF C17 đọc gói model trên SSD, chọn chạy CPU hoặc đặt các lớp đầu trên GPU Vulkan. CPU đọc hàng embedding từ gói. Trong các lớp CPU, router Qwen3 chọn tám expert, cache RAM nạp expert thiếu từ SSD. CPU dùng trọng số đã sẵn sàng để tính, cộng kết quả và đi tiếp đến lớp sau.</desc>
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M1 1 L9 5 L1 9" fill="none" stroke="#375469" stroke-width="1.5" stroke-linejoin="round"/>
+    </marker>
+    <style>
+      text { font-family: "Segoe UI", Arial, sans-serif; fill: #172c3b; }
+      .title { font-size: 39px; font-weight: 700; }
+      .subtitle { font-size: 20px; fill: #3f5667; }
+      .section { font-size: 23px; font-weight: 700; }
+      .heading { font-size: 20px; font-weight: 650; }
+      .copy { font-size: 17px; }
+      .label { font-size: 15px; fill: #355069; }
+      .box { stroke-width: 1.6; rx: 10px; }
+      .neutral { fill: #f5f8fa; stroke: #9baeba; }
+      .ram { fill: #e9f5f0; stroke: #4d8a77; }
+      .gpu { fill: #ecf0fd; stroke: #778dc1; }
+      .ssd { fill: #fcf2e4; stroke: #b39669; }
+      .line { fill: none; stroke: #375469; stroke-width: 2; marker-end: url(#arrow); }
+      .rule { stroke: #d0dce2; stroke-width: 1; }
+    </style>
+  </defs>
+  <rect width="1220" height="908" fill="#ffffff"/>
+  <g id="header">
+    <text x="48" y="59" class="title">Kernel suy luận MoE trên Linux</text>
+    <text x="50" y="92" class="subtitle">Tiến trình ELF viết bằng C17 · Một phiên sinh token · Qwen3-30B-A3B</text>
+  </g>
+  <g id="startup">
+    <text x="48" y="151" class="section">Chuẩn bị model và lập kế hoạch</text>
+    <rect x="48" y="170" width="310" height="98" class="box neutral"/>
+    <text x="69" y="200" class="heading">Đóng gói ngoại tuyến</text>
+    <text x="69" y="227" class="copy">Chuyển trọng số sang Q4/Q8 một lần</text>
+    <text x="69" y="251" class="copy">hoặc dùng gói đã chuyển sẵn.</text>
+    <path d="M359 219 H416" class="line"/>
+    <rect x="420" y="170" width="320" height="98" class="box ssd"/>
+    <text x="441" y="200" class="heading">Gói model trên SSD</text>
+    <text x="441" y="227" class="copy">Trọng số và chỉ mục vị trí, độ dài</text>
+    <text x="441" y="251" class="copy">của từng khối expert theo lớp.</text>
+    <path d="M741 219 H798" class="line"/>
+    <rect x="802" y="170" width="370" height="98" class="box neutral"/>
+    <text x="823" y="200" class="heading">Bộ lập kế hoạch</text>
+    <text x="823" y="227" class="copy">Đọc chỉ mục, dò CPU, RAM, GPU, SSD.</text>
+    <text x="823" y="251" class="copy">Chọn vị trí lớp, cỡ cache và số luồng.</text>
+  </g>
+  <line x1="48" y1="290" x2="1172" y2="290" class="rule"/>
+  <g id="placement">
+    <text x="48" y="330" class="section">Đường đi của một token theo cấu hình máy</text>
+    <rect x="48" y="354" width="541" height="74" class="box gpu"/>
+    <text x="69" y="383" class="heading">Có nhóm lớp đầu trên GPU Vulkan</text>
+    <text x="69" y="410" class="copy">GPU chạy trọn các lớp đầu và giữ KV của chúng.</text>
+    <rect x="48" y="452" width="541" height="74" class="box ram"/>
+    <text x="69" y="481" class="heading">Chỉ dùng CPU</text>
+    <text x="69" y="508" class="copy">CPU đọc hàng embedding rồi bắt đầu từ lớp đầu tiên.</text>
+    <path d="M590 391 H775" class="line"/>
+    <text x="683" y="380" text-anchor="middle" class="label">Vector từ GPU</text>
+    <path d="M590 489 H775" class="line"/>
+    <text x="683" y="478" text-anchor="middle" class="label">Vector từ RAM</text>
+    <rect x="780" y="360" width="392" height="159" class="box ram"/>
+    <text x="802" y="393" class="heading">CPU xử lý các lớp còn lại</text>
+    <text x="802" y="423" class="copy">KV của các lớp này nằm trong RAM.</text>
+    <text x="802" y="451" class="copy">Sau lớp cuối, CPU chuẩn hóa và dùng</text>
+    <text x="802" y="475" class="copy">đầu ra model (LM head) để tính logits,</text>
+    <text x="802" y="499" class="copy">sau đó chọn token tiếp theo.</text>
+  </g>
+  <line x1="48" y1="550" x2="1172" y2="550" class="rule"/>
+  <g id="cpu-layer">
+    <text x="48" y="590" class="section">Bên trong một lớp MoE chạy trên CPU</text>
+    <rect x="48" y="615" width="251" height="97" class="box neutral"/>
+    <text x="68" y="646" class="heading">Attention và router</text>
+    <text x="68" y="674" class="copy">Cập nhật KV. Router chọn</text>
+    <text x="68" y="697" class="copy">8 expert và trọng số trộn.</text>
+    <path d="M300 663 H334" class="line"/>
+    <rect x="338" y="615" width="255" height="97" class="box ram"/>
+    <text x="357" y="646" class="heading">Cache expert (RAM)</text>
+    <text x="357" y="674" class="copy">Tra theo lớp và ID expert.</text>
+    <text x="357" y="697" class="copy">Số ô cache có giới hạn.</text>
+    <path d="M594 663 H628" class="line"/>
+    <rect x="632" y="615" width="264" height="97" class="box neutral"/>
+    <text x="652" y="646" class="heading">CPU tính các expert</text>
+    <text x="652" y="674" class="copy">Dùng trọng số đã nạp, cộng</text>
+    <text x="652" y="697" class="copy">kết quả theo trọng số trộn.</text>
+    <path d="M897 663 H931" class="line"/>
+    <rect x="935" y="615" width="237" height="97" class="box neutral"/>
+    <text x="955" y="646" class="heading">Đầu ra của lớp</text>
+    <text x="955" y="674" class="copy">Cộng nhánh dư rồi sang</text>
+    <text x="955" y="697" class="copy">lớp sau hoặc LM head.</text>
+    <path d="M407 713 V777" class="line"/>
+    <text x="394" y="750" text-anchor="end" class="label">Yêu cầu khối còn thiếu</text>
+    <path d="M531 780 V717" class="line"/>
+    <text x="548" y="750" class="label">Trọng số Q4</text>
+    <rect x="338" y="782" width="255" height="51" class="box ssd"/>
+    <text x="465.5" y="815" text-anchor="middle" class="heading">Khối expert trên SSD</text>
+  </g>
+  <line x1="48" y1="853" x2="1172" y2="853" class="rule"/>
+  <text x="48" y="884" class="copy">Intel UHD 730 dùng chung DRAM với CPU. Bộ lập kế hoạch tính cả hai trong cùng một ngân sách RAM.</text>
+</svg>

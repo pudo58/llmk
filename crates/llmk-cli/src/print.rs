@@ -1,0 +1,213 @@
+use llmk_core::{
+    ExpertMode, ExpertUnit, FilePlan, GgufIndex, PreloadRank, ProbeReport, TensorClass,
+    bandwidths_from_probe, plan_token_estimate,
+};
+
+const GIB: f64 = (1u64 << 30) as f64;
+const MIB: f64 = (1u64 << 20) as f64;
+
+pub(crate) fn print_probe(report: &ProbeReport) {
+    let features = &report.features;
+    println!("avx2: {}", yes(features.avx2));
+    println!("fma: {}", yes(features.fma));
+    println!("f16c: {}", yes(features.f16c));
+    println!("avx_vnni: {}", yes(features.avx_vnni));
+    println!("rss_mib: {:.1}", report.memory.rss_bytes as f64 / MIB);
+    println!(
+        "available_mib: {:.1}",
+        report.memory.available_bytes as f64 / MIB
+    );
+    println!("ram_read_gib_s: {:.2}", report.ram_read_bytes_per_sec / GIB);
+    match &report.direct_read {
+        Ok(rate) => println!("direct_read_mib_s: {:.1}", rate / MIB),
+        Err(err) => println!("direct_read_error: {err}"),
+    }
+}
+
+pub(crate) fn print_tensors(index: &GgufIndex) {
+    println!("path: {}", index.path.display());
+    println!("version: {}", index.version);
+    println!("alignment: {}", index.alignment);
+    println!("file_mib: {:.2}", index.file_len as f64 / MIB);
+    println!("data_start: {}", index.data_start);
+    for class in [
+        TensorClass::Resident,
+        TensorClass::Expert,
+        TensorClass::Gather,
+        TensorClass::Ngram,
+        TensorClass::Mtp,
+        TensorClass::Vision,
+    ] {
+        let (count, bytes) = index
+            .tensors
+            .iter()
+            .filter(|t| t.class == class)
+            .fold((0u64, 0u64), |(n, b), t| (n + 1, b + t.nbytes));
+        println!("{}: {count} tensor, {}", class.name(), fmt_bytes(bytes));
+    }
+    println!("name\tclass\ttype\tdims\tbytes\toffset");
+    let mut tensors = index.tensors.iter().collect::<Vec<_>>();
+    tensors.sort_by_key(|tensor| tensor.offset);
+    for tensor in tensors {
+        let dims = tensor
+            .dims
+            .iter()
+            .map(|d| d.to_string())
+            .collect::<Vec<_>>()
+            .join("x");
+        println!(
+            "{}\t{}\t{}\t{dims}\t{}\t{}",
+            tensor.name,
+            tensor.class.name(),
+            tensor.ty.name(),
+            tensor.nbytes,
+            tensor.offset
+        );
+    }
+}
+
+pub(crate) fn print_plan(
+    index: &GgufIndex,
+    ram: u64,
+    state: u64,
+    plan: &FilePlan,
+    probe: Option<&ProbeReport>,
+) {
+    println!("path: {}", index.path.display());
+    println!("ram_budget: {}", fmt_bytes(ram));
+    println!("state_bytes: {}", fmt_bytes(state));
+    println!("ngram: {}", fmt_bytes(plan.decision.ngram_bytes));
+    println!(
+        "ngram_cache: {}",
+        fmt_bytes(plan.decision.ngram_cache_bytes)
+    );
+    println!("shortfall: {}", fmt_bytes(plan.decision.shortfall_bytes));
+    println!(
+        "expert_shortfall: {}",
+        fmt_bytes(plan.decision.expert_shortfall_bytes)
+    );
+    match plan.decision.mode {
+        ExpertMode::Preload => println!("expert_mode: preload"),
+        ExpertMode::Lru => println!("expert_mode: lru"),
+    }
+    println!("expert_slots: {}", plan.decision.slots);
+    println!("row_bytes_per_token: {}", plan.row_bytes_per_token);
+    match plan.support_bytes_per_token {
+        Some(bytes) => println!("support_bytes_per_token: {}", fmt_bytes(bytes)),
+        None => println!("support_bytes_per_token: thiếu metadata expert để biết phần giá"),
+    }
+    println!(
+        "expert_unit: {}",
+        match plan.unit {
+            ExpertUnit::PerExpert => "metadata",
+            ExpertUnit::PerTensor => "tensor",
+        }
+    );
+    match plan.expert_read_if_all_miss {
+        Some(bytes) => println!("expert_read_if_all_miss: {}", fmt_bytes(bytes)),
+        None => println!(
+            "expert_read_if_all_miss: thiếu metadata block_count, expert_count hoặc expert_used_count"
+        ),
+    }
+    println!("can_run: {}", yes(plan.decision.can_run()));
+    print_plan_token_estimate(index, plan, ram, probe);
+}
+
+fn print_plan_token_estimate(
+    index: &GgufIndex,
+    plan: &FilePlan,
+    ram: u64,
+    probe: Option<&ProbeReport>,
+) {
+    let Some(report) = probe else {
+        println!("token_time_estimate: chạy kèm probe (mặc định trên `llmk plan`)");
+        return;
+    };
+    let direct = report.direct_read.as_ref().map_err(|e| e.as_str()).copied();
+    let Some(bw) = bandwidths_from_probe(report.ram_read_bytes_per_sec / GIB, direct) else {
+        println!("token_time_estimate: băng thông RAM không hợp lệ");
+        return;
+    };
+    println!(
+        "bandwidth_ram_gib_s: {:.2}",
+        bw.ram_bytes_per_sec as f64 / GIB
+    );
+    println!(
+        "bandwidth_ssd_mib_s: {:.1}",
+        bw.ssd_bytes_per_sec as f64 / MIB
+    );
+    let Some(est) = plan_token_estimate(index, plan, ram, bw) else {
+        println!(
+            "token_time_estimate: cần metadata MoE PerExpert (block_count, expert_count, expert_used_count)"
+        );
+        return;
+    };
+    if let Some(tps) = est.tokens_per_sec_lower_all_hit {
+        println!("tokens_per_sec_lower_all_hit: {tps}");
+    }
+    if let Some(tps) = est.tokens_per_sec_lower_all_miss {
+        println!("tokens_per_sec_lower_all_miss: {tps}");
+    }
+    if let (Some(lo), Some(hi)) = (
+        est.feasible_misses_at_1s,
+        est.feasible_misses_swap_at_1s,
+    ) {
+        println!(
+            "feasible_misses_at_1s_hierarchy: {}..={}",
+            lo.0, lo.1
+        );
+        println!(
+            "feasible_misses_at_1s_device_swap: {}..={}",
+            hi.0, hi.1
+        );
+    }
+    if let Some(gain) = est.overlap_gain_all_miss_nanos {
+        println!("overlap_gain_all_miss_ms: {:.3}", gain as f64 / 1_000_000.0);
+    }
+    if let Some(rank) = est.preload_rank {
+        let label = match rank {
+            PreloadRank::UniqueMinimum => "preload_unique_minimum",
+            PreloadRank::Tied => "preload_tied",
+            PreloadRank::DoesNotFit => "preload_does_not_fit",
+            PreloadRank::SsdFaster => "ssd_faster_than_ram",
+        };
+        println!("preload_rank: {label}");
+    }
+}
+
+fn fmt_bytes(bytes: u64) -> String {
+    format!("{bytes} ({:.2} GiB)", bytes as f64 / GIB)
+}
+
+fn yes(value: bool) -> &'static str {
+    if value { "yes" } else { "no" }
+}
+
+pub(crate) fn print_help() {
+    println!(
+        "\
+llmk 0.1.0
+Runtime suy luận Qwen4 MoE (GGUF). Planner, cache expert, greedy decode (mốc 7 đang hoàn thiện).
+
+  llmk probe
+  llmk tensors --model MODEL
+  llmk plan --model MODEL --ram 24GiB [--state 256MiB]
+  llmk run --model MODEL --ids-file IDS --ctx 4096 --max-new 128 --ram 24GiB [--state 256MiB]
+  llmk bench --model MODEL --ids-file IDS --ctx 4096 --max-new 128 --ram 24GiB [--state 256MiB] [--json]"
+    );
+}
+
+pub(crate) fn eprint_help() {
+    eprintln!("chạy `llmk` để xem các lệnh");
+}
+
+pub(crate) fn print_token_ids(ids: &[u32], json: bool) {
+    if json {
+        let body: Vec<String> = ids.iter().map(|id| id.to_string()).collect();
+        println!("{{\"token_ids\":[{}]}}", body.join(","));
+    } else {
+        for id in ids {
+            println!("{id}");
+        }
+    }
+}

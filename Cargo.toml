@@ -1,0 +1,8 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/llmk-core",
+    "crates/llmk-cpu",
+    "crates/llmk-qwen4",
+    "crates/llmk-cli",
+]

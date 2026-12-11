@@ -1,0 +1,120 @@
+//! Nạp một lần mọi tensor `Resident` từ GGUF vào RAM (mốc 7a, dùng sớm từ mốc 5).
+
+use std::collections::HashMap;
+use std::ops::Range;
+
+use crate::cache::RandomRead;
+use crate::gguf::{GgufIndex, TensorClass};
+use crate::plan::PlanError;
+
+use crate::session::SessionError;
+
+#[derive(Clone, Debug, Default)]
+pub struct HotPool {
+    storage: Vec<u8>,
+    index: HashMap<String, Range<usize>>,
+}
+
+impl HotPool {
+    /// Đọc toàn bộ tensor resident theo offset file; không gồm expert/gather/n-gram.
+    pub fn load<R: RandomRead>(
+        reader: &mut R,
+        index: &GgufIndex,
+    ) -> Result<Self, SessionError> {
+        let mut residents: Vec<_> = index
+            .tensors
+            .iter()
+            .filter(|t| t.class == TensorClass::Resident)
+            .collect();
+        residents.sort_by_key(|t| t.offset);
+
+        let total: usize = residents
+            .iter()
+            .try_fold(0usize, |sum, t| {
+                sum.checked_add(t.nbytes as usize)
+                    .ok_or(PlanError::Overflow)
+            })
+            .map_err(SessionError::from)?;
+
+        let mut storage = vec![0u8; total];
+        let mut at = 0usize;
+        let mut map = HashMap::with_capacity(residents.len());
+        for tensor in residents {
+            let nbytes = tensor.nbytes as usize;
+            let file_off = index
+                .data_start
+                .checked_add(tensor.offset)
+                .ok_or(PlanError::Overflow)?;
+            reader.read_at(file_off, &mut storage[at..at + nbytes])?;
+            map.insert(tensor.name.clone(), at..at + nbytes);
+            at += nbytes;
+        }
+        Ok(Self {
+            storage,
+            index: map,
+        })
+    }
+
+    pub fn len(&self) -> usize {
+        self.storage.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.storage.is_empty()
+    }
+
+    pub fn tensor_names(&self) -> impl Iterator<Item = &str> {
+        self.index.keys().map(String::as_str)
+    }
+
+    pub fn tensor(&self, name: &str) -> Option<&[u8]> {
+        self.index
+            .get(name)
+            .map(|range| &self.storage[range.start..range.end])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gguf::{GgmlType, TensorOut, write_gguf};
+    use crate::io::FileReader;
+
+    #[test]
+    fn loads_only_resident_tensors() {
+        let tensors = vec![
+            TensorOut {
+                name: "output.weight".into(),
+                dims: vec![4],
+                ty: GgmlType::F32,
+                data: vec![1, 0, 0, 0, 2, 0, 0, 0, 3, 0, 0, 0, 4, 0, 0, 0],
+            },
+            TensorOut {
+                name: "blk.0.ffn_gate_exps.weight".into(),
+                dims: vec![8],
+                ty: GgmlType::F32,
+                data: vec![9; 32],
+            },
+        ];
+        let bytes = write_gguf(&[], &tensors).unwrap();
+        let path =
+            std::env::temp_dir().join(format!("llmk-hotpool-{}.gguf", std::process::id()));
+        std::fs::write(&path, bytes).unwrap();
+        let index = crate::gguf::open(&path).unwrap();
+        let mut reader = FileReader::open(&path).unwrap();
+        let pool = HotPool::load(&mut reader, &index).unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(pool.len(), 16);
+        assert!(pool.tensor("blk.0.ffn_gate_exps.weight").is_none());
+        let out = pool.tensor("output.weight").unwrap();
+        assert_eq!(out[0], 1);
+        assert_eq!(out[4], 2);
+    }
+
+    #[test]
+    fn missing_name_returns_none() {
+        let pool = HotPool::default();
+        assert!(pool.tensor("nope").is_none());
+    }
+
+}

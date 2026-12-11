@@ -1,0 +1,8 @@
+[package]
+name = "llmk-core"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "GGUF index, RAM planner, and expert cache for llmk"
+
+[dependencies]

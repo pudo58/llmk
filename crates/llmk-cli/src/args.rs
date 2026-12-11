@@ -1,0 +1,207 @@
+use std::path::PathBuf;
+
+use llmk_core::parse_bytes;
+
+use crate::error::Stop;
+
+pub(crate) enum Cmd {
+    Help,
+    Probe,
+    Tensors {
+        model: PathBuf,
+    },
+    Plan {
+        model: PathBuf,
+        ram: u64,
+        state: u64,
+    },
+    Run(Job),
+    Bench(Job),
+}
+
+pub(crate) struct Job {
+    pub model: PathBuf,
+    pub ids: PathBuf,
+    pub ctx: u32,
+    pub max_new: u32,
+    pub ram: u64,
+    pub state: u64,
+}
+
+pub(crate) fn parse(args: &[String]) -> Result<Cmd, Stop> {
+    let Some(cmd) = args.first() else {
+        return Ok(Cmd::Help);
+    };
+    match cmd.as_str() {
+        "-h" | "--help" | "help" => Ok(Cmd::Help),
+        "probe" => {
+            if args.len() != 1 {
+                return Err(Stop::Usage("probe không nhận thêm đối số".into()));
+            }
+            Ok(Cmd::Probe)
+        }
+        "tensors" => {
+            reject_unknown(args)?;
+            Ok(Cmd::Tensors {
+                model: required(args, "--model")?,
+            })
+        }
+        "plan" => {
+            reject_unknown(args)?;
+            Ok(Cmd::Plan {
+                model: required(args, "--model")?,
+                ram: parse_bytes(&required_raw(args, "--ram")?)
+                    .map_err(|err| Stop::Usage(err.to_string()))?,
+                state: match optional_raw(args, "--state")? {
+                    Some(text) => parse_bytes(&text).map_err(|err| Stop::Usage(err.to_string()))?,
+                    None => 0,
+                },
+            })
+        }
+        "run" => {
+            reject_unknown(args)?;
+            Ok(Cmd::Run(parse_job(args)?))
+        }
+        "bench" => {
+            reject_unknown(args)?;
+            Ok(Cmd::Bench(parse_job(args)?))
+        }
+        other => Err(Stop::Usage(format!("lệnh không rõ: {other}"))),
+    }
+}
+
+fn parse_job(args: &[String]) -> Result<Job, Stop> {
+    Ok(Job {
+        model: required(args, "--model")?,
+        ids: required(args, "--ids-file")?,
+        ctx: required_raw(args, "--ctx")?
+            .parse()
+            .map_err(|_| Stop::Usage("ctx không phải số".into()))?,
+        max_new: required_raw(args, "--max-new")?
+            .parse()
+            .map_err(|_| Stop::Usage("max-new không phải số".into()))?,
+        ram: parse_bytes(&required_raw(args, "--ram")?)
+            .map_err(|err| Stop::Usage(err.to_string()))?,
+        state: match optional_raw(args, "--state")? {
+            Some(text) => parse_bytes(&text).map_err(|err| Stop::Usage(err.to_string()))?,
+            None => 0,
+        },
+    })
+}
+
+fn required(args: &[String], flag: &str) -> Result<PathBuf, Stop> {
+    Ok(PathBuf::from(required_raw(args, flag)?))
+}
+
+fn required_raw(args: &[String], flag: &str) -> Result<String, Stop> {
+    optional_raw(args, flag)?.ok_or_else(|| Stop::Usage(format!("thiếu {flag}")))
+}
+
+fn optional_raw(args: &[String], flag: &str) -> Result<Option<String>, Stop> {
+    let mut found = None;
+    let mut i = 1;
+    while i < args.len() {
+        if args[i] == flag {
+            let value = args
+                .get(i + 1)
+                .ok_or_else(|| Stop::Usage(format!("thiếu giá trị {flag}")))?;
+            if value.starts_with("--") {
+                return Err(Stop::Usage(format!("thiếu giá trị {flag}")));
+            }
+            if found.is_some() {
+                return Err(Stop::Usage(format!("{flag} lặp lại")));
+            }
+            found = Some(value.clone());
+            i += 2;
+            continue;
+        }
+        if args[i] == "--json" {
+            i += 1;
+            continue;
+        }
+        if args[i].starts_with("--") {
+            i += 1;
+            if i < args.len() && !args[i].starts_with("--") {
+                i += 1;
+            }
+            continue;
+        }
+        return Err(Stop::Usage(format!("đối số không rõ: {}", args[i])));
+    }
+    Ok(found)
+}
+
+fn reject_unknown(args: &[String]) -> Result<(), Stop> {
+    const KNOWN: &[&str] = &[
+        "--model",
+        "--ram",
+        "--state",
+        "--ids-file",
+        "--ctx",
+        "--max-new",
+        "--json",
+    ];
+    let mut i = 1;
+    while i < args.len() {
+        let arg = &args[i];
+        if !arg.starts_with("--") {
+            return Err(Stop::Usage(format!("đối số không rõ: {arg}")));
+        }
+        if !KNOWN.contains(&arg.as_str()) {
+            return Err(Stop::Usage(format!("cờ không rõ: {arg}")));
+        }
+        if arg == "--json" {
+            i += 1;
+            continue;
+        }
+        let value = args
+            .get(i + 1)
+            .ok_or_else(|| Stop::Usage(format!("thiếu giá trị {arg}")))?;
+        if value.starts_with("--") {
+            return Err(Stop::Usage(format!("thiếu giá trị {arg}")));
+        }
+        i += 2;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(text: &str) -> Vec<String> {
+        text.split_whitespace().map(str::to_string).collect()
+    }
+
+    #[test]
+    fn parses_plan_flags() {
+        let cmd = parse(&args("plan --ram 24GiB --model m.gguf")).unwrap();
+        match cmd {
+            Cmd::Plan { model, ram, state } => {
+                assert_eq!(model, PathBuf::from("m.gguf"));
+                assert_eq!(ram, 24 * (1 << 30));
+                assert_eq!(state, 0);
+            }
+            _ => panic!("không phải plan"),
+        }
+    }
+
+    #[test]
+    fn run_requires_ram_like_plan() {
+        let cmd = parse(&args(
+            "run --model m.gguf --ids-file p.ids --ctx 128 --max-new 4 --ram 16GiB",
+        ))
+        .unwrap();
+        match cmd {
+            Cmd::Run(job) => {
+                assert_eq!(job.ram, 16 * (1 << 30));
+                assert_eq!(job.state, 0);
+            }
+            _ => panic!("không phải run"),
+        }
+        let err = parse(&args(
+            "run --model m.gguf --ids-file p.ids --ctx 128 --max-new 4",
+        ));
+        assert!(err.is_err());
+    }
+}

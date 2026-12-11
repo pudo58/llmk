@@ -1,0 +1,14 @@
+[package]
+name = "llmk-cli"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "llmk command line"
+
+[[bin]]
+name = "llmk"
+path = "src/main.rs"
+
+[dependencies]
+llmk-core = { path = "../llmk-core" }
+llmk-qwen4 = { path = "../llmk-qwen4" }

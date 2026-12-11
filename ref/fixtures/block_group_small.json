@@ -1,0 +1,20 @@
+{
+  "hidden": 4,
+  "vocab": 4,
+  "ngram_layer": 1,
+  "ngram_table_rows": 64,
+  "tokens": [1, 2],
+  "ngram_row_indices_token2": [52, 54, 58, 2, 18, 52, 54, 58, 2, 18, 52, 54, 58, 2, 18, 52],
+  "steps": [
+    {
+      "hidden_checksum": 8670641915751678143,
+      "deltanet_checksums": [12275328404986673818, 12285850731266571613, 12291590181964697683],
+      "qsa_selected": []
+    },
+    {
+      "hidden_checksum": 10086155947032955088,
+      "deltanet_checksums": [12702723466187729307, 16276697951405910812, 8644236853649930174],
+      "qsa_selected": [0]
+    }
+  ]
+}

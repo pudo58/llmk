@@ -1,0 +1,4 @@
+# Transformers / Qwen4 modeling (chưa ghim commit thật)
+
+Mốc 6 dùng config thu nhỏ trong `fixtures/block_group_small.json`.
+Khi có file GGUF Qwen4-35B trên máy, cập nhật dòng này bằng commit `transformers` đã đối chiếu logits.
