@@ -1,1 +1,6 @@
 /target/
+
+# Ghi chú phiên trên máy local. Không commit (có thể chứa đường dẫn máy).
+agents.md
+AGENTS.md
+
