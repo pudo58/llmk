@@ -154,7 +154,7 @@ impl Api {
                 return Err(err);
             }
         };
-        let mut kernels = [0usize; 27];
+        let mut kernels = [0usize; KERNEL_NAMES.len()];
         for (slot, name) in KERNEL_NAMES.iter().enumerate() {
             match kernel(&self, module, name) {
                 Ok(func) => kernels[slot] = func as usize,

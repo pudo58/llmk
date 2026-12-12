@@ -95,10 +95,17 @@ const K_ATTN_MERGE: usize = 25;
 
 const K_MOE_ROUTE: usize = 26;
 
+const K_Q4M: usize = 27;
+
+const K_Q6M: usize = 28;
+
+/// Số vector mỗi khối của `q4gemm8`/`q6gemm8` (`gen_gemv2.py`).
+const MULTI_TILE: u32 = 8;
+
 /// `hc_combine` treo: `(src, extra, gain, hidden, total)` (con trỏ device + kích thước).
 type PendingComb = (u64, u64, u64, u32, u32);
 
-const KERNEL_NAMES: [&CStr; 27] = [
+const KERNEL_NAMES: [&CStr; 29] = [
     c"gemv",
     c"dequant",
     c"q4gemv",
@@ -126,6 +133,8 @@ const KERNEL_NAMES: [&CStr; 27] = [
     c"attn_part",
     c"attn_merge",
     c"moe_route",
+    c"q4gemm8",
+    c"q6gemm8",
 ];
 
 #[derive(Clone, Copy)]
@@ -149,7 +158,7 @@ pub(crate) struct Device {
     ctx: usize,
     device: i32,
     module: usize,
-    kernels: [usize; 27],
+    kernels: [usize; KERNEL_NAMES.len()],
     /// `LLMK_GPU_KERNEL_PROFILE=1`: đo thời gian GPU từng kernel bằng cặp cuEvent.
     kprof: Option<std::cell::RefCell<KernelProfile>>,
     /// Hình dạng GEMV của lần launch kế (rows, cols, số ma trận, byte trọng số) cho profiler.

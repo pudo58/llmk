@@ -419,6 +419,61 @@ pub(crate) fn res_write(data: &[f32]) -> Result<bool, GemvError> {
     }
 }
 
+/// Prefill theo lô (M2): GEMM nhiều vector cho expert trên card (`rt::multi_*`).
+pub(crate) fn multi_begin(
+    x: &[f32],
+    hidden: usize,
+    inter: usize,
+) -> Result<Option<u64>, GemvError> {
+    #[cfg(windows)]
+    {
+        rt::multi_begin(x, hidden, inter)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (x, hidden, inter);
+        Ok(None)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn multi_expert(
+    base: u64,
+    rows: usize,
+    key: ExpertKey,
+    at: usize,
+    k: usize,
+    hidden: usize,
+    inter: usize,
+) -> Result<bool, GemvError> {
+    #[cfg(windows)]
+    {
+        rt::multi_expert(base, rows, key, at, k, hidden, inter)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (base, rows, key, at, k, hidden, inter);
+        Ok(false)
+    }
+}
+
+pub(crate) fn multi_finish(
+    base: u64,
+    hidden: usize,
+    inter: usize,
+    out: &mut [f32],
+) -> Result<(), GemvError> {
+    #[cfg(windows)]
+    {
+        rt::multi_finish(base, hidden, inter, out)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (base, hidden, inter, out);
+        Err(GemvError::Device("GPU cần Windows".into()))
+    }
+}
+
 /// Prefill theo lô: buffer device, đổi residual đang dùng, chép device → device.
 pub(crate) fn dev_alloc(bytes: usize) -> Result<u64, GemvError> {
     #[cfg(windows)]

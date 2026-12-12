@@ -530,8 +530,44 @@ pub(crate) fn chunk_cpu(
         // Đường card cho expert trượt: chép mọi expert của lớp lên card một lần, giữ chúng tới khi
         // mọi token tính xong, rồi tính phần "trượt" của từng token trên card (cùng kernel với
         // expert trúng). Token nào có expert không lên được card thì tính trên CPU như cũ.
+        // M2: hàng x của lô xếp theo expert (expert i dùng hàng seg_at[i] .. + users[i].len()),
+        // để mỗi expert chạy một lần GEMM nhiều vector ngay khi vừa lên card; CPU chép expert kế
+        // trong lúc card tính expert trước.
+        let gemm = gpu_miss && chunk_gemm_on();
+        let mut users: Vec<Vec<(usize, usize)>> = vec![Vec::new(); unique.len()];
+        let mut row_of: Vec<Vec<usize>> = plans
+            .iter()
+            .map(|plan| plan.as_ref().map_or(Vec::new(), |p| vec![0; p.0.len()]))
+            .collect();
+        let mut seg_at = vec![0usize; unique.len()];
+        let mut xs = Vec::new();
+        let mut rows = 0usize;
+        if gemm {
+            for (t, plan) in plans.iter().enumerate() {
+                if let Some((at, _, _)) = plan {
+                    for (pos, &index) in at.iter().enumerate() {
+                        users[index].push((t, pos));
+                    }
+                }
+            }
+            for (index, list) in users.iter().enumerate() {
+                seg_at[index] = rows;
+                for &(t, pos) in list {
+                    xs.extend_from_slice(&toks[t].x);
+                    row_of[t][pos] = rows;
+                    rows += 1;
+                }
+            }
+        }
+        let gbase = if gemm && rows > 0 {
+            crate::gpu::multi_begin(&xs, hidden, intermediate)
+                .map_err(|err| SessionError::ExpertLayout(err.to_string()))?
+        } else {
+            None
+        };
         let mut holds = Vec::new();
         let mut on_card = vec![false; unique.len()];
+        let mut gemm_done = vec![false; unique.len()];
         if gpu_miss {
             for (index, &k) in unique.iter().enumerate() {
                 let hold = crate::gpu::hold_expert(crate::gpu::ExpertJob {
@@ -546,15 +582,57 @@ pub(crate) fn chunk_cpu(
                 if let Some(hold) = hold {
                     holds.push(hold);
                     on_card[index] = true;
+                    if let Some(base) = gbase
+                        && !users[index].is_empty()
+                    {
+                        gemm_done[index] = crate::gpu::multi_expert(
+                            base,
+                            rows,
+                            k,
+                            seg_at[index],
+                            users[index].len(),
+                            hidden,
+                            intermediate,
+                        )
+                        .map_err(|err| SessionError::ExpertLayout(err.to_string()))?;
+                    }
                 }
             }
         }
+        let mut gemm_out: Vec<Option<Vec<f32>>> = vec![None; toks.len()];
+        if let Some(base) = gbase {
+            let mut ys = vec![0f32; rows * hidden];
+            crate::gpu::multi_finish(base, hidden, intermediate, &mut ys)
+                .map_err(|err| SessionError::ExpertLayout(err.to_string()))?;
+            for (t, plan) in plans.iter().enumerate() {
+                let Some((at, ids, weights)) = plan else {
+                    continue;
+                };
+                if !at.iter().all(|&index| gemm_done[index]) {
+                    continue;
+                }
+                let mut out = vec![0f32; hidden];
+                for (pos, &id) in ids.iter().enumerate() {
+                    let w = weights[id as usize];
+                    let row = row_of[t][pos];
+                    for (o, v) in out.iter_mut().zip(&ys[row * hidden..(row + 1) * hidden]) {
+                        *o += w * *v;
+                    }
+                }
+                gemm_out[t] = Some(out);
+            }
+        }
+        drop(xs);
         let mut on_dev = vec![false; toks.len()];
         for (t, (tok, plan)) in toks.iter().zip(&plans).enumerate() {
             let Some((at, ids, weights)) = plan else {
                 outs.push(None);
                 continue;
             };
+            if let Some(out) = gemm_out[t].take() {
+                outs.push(Some(out));
+                continue;
+            }
             if gpu_miss && at.iter().all(|&index| on_card[index]) {
                 let keys: Vec<ExpertKey> = at.iter().map(|&index| unique[index]).collect();
                 let scales: Vec<f32> = ids.iter().map(|&id| weights[id as usize]).collect();
@@ -652,6 +730,15 @@ pub(crate) fn chunk_cpu(
         crate::gpu::dev_free(gbuf);
     }
     Ok(out?)
+}
+
+/// `LLMK_PREFILL_GEMM=1` (mặc định tắt): expert trượt của lô chạy GEMM nhiều vector theo expert.
+/// Đo trên RTX 4060 (PCIe x8): chậm hơn 2-5% so với đường từng token vì thời gian prefill nằm ở
+/// việc chép expert lên card, không ở phép nhân; giữ làm tuỳ chọn.
+fn chunk_gemm_on() -> bool {
+    use std::sync::OnceLock;
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LLMK_PREFILL_GEMM").is_ok_and(|v| v.trim() == "1"))
 }
 
 /// `LLMK_PREFILL_GPU` (mặc định bật): prefill theo lô tính expert trượt trên card.

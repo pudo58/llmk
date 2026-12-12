@@ -714,3 +714,70 @@ fn hc_inject_stays_linear_while_rank_is_silu() {
     assert!((mixed[0] - want0).abs() < 1e-2, "mix0 {}", mixed[0]);
     assert!((mixed[1] - want1).abs() < 1e-2, "mix1 {}", mixed[1]);
 }
+
+#[test]
+fn multi_vector_q4_q6_match_single_gemv_bits() {
+    let Some(mut dev) = open_or_skip() else {
+        return;
+    };
+    let mut seed = 0x9e37_79b9u32;
+    let mut next = move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 17;
+        seed ^= seed << 5;
+        seed
+    };
+    for (kind, bb) in [(DevKind::Q4, 144usize), (DevKind::Q6, 210)] {
+        let rows = 37;
+        let cols = 1024;
+        let mut w = vec![0u8; rows * (cols / 256) * bb];
+        for b in &mut w {
+            *b = next() as u8;
+        }
+        for blk in w.chunks_mut(bb) {
+            if bb == 144 {
+                blk[..4].copy_from_slice(&[0x00, 0x2c, 0x00, 0x28]);
+            } else {
+                blk[208] = 0x00;
+                blk[209] = 0x2c;
+            }
+        }
+        let pw = dev.alloc(w.len()).unwrap();
+        dev.upload(pw, &w).unwrap();
+        let mat = DevMat {
+            ptr: pw,
+            rows,
+            cols,
+            kind,
+        };
+        for m in [1usize, 3, 8, 11, 17] {
+            let x: Vec<f32> = (0..m * cols)
+                .map(|_| (next() % 2001) as f32 / 1000.0 - 1.0)
+                .collect();
+            let px = dev.alloc(x.len() * 4).unwrap();
+            dev.upload(px, f32_bytes(&x)).unwrap();
+            let py = dev.alloc(m * rows * 4).unwrap();
+            let py1 = dev.alloc(rows * 4).unwrap();
+            dev.launch_q2_multi(mat, px, py, m).unwrap();
+            dev.stream_sync().unwrap();
+            let mut got = vec![0u8; m * rows * 4];
+            dev.read_device(py, &mut got).unwrap();
+            for v in 0..m {
+                dev.launch_q2(mat, px + (v * cols * 4) as u64, py1, split_for(cols))
+                    .unwrap();
+                dev.stream_sync().unwrap();
+                let mut one = vec![0u8; rows * 4];
+                dev.read_device(py1, &mut one).unwrap();
+                assert_eq!(
+                    &got[v * rows * 4..(v + 1) * rows * 4],
+                    &one[..],
+                    "block {bb} m={m} v={v}"
+                );
+            }
+            dev.free_ptr(px);
+            dev.free_ptr(py);
+            dev.free_ptr(py1);
+        }
+        dev.free_ptr(pw);
+    }
+}

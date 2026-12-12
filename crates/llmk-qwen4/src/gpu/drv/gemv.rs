@@ -401,6 +401,57 @@ impl Device {
         self.enqueue(func, rows.div_ceil(rows_per_block), 128, &mut args)
     }
 
+    /// Q4_K/Q6_K nhân `m` vector một lần (`q4gemm8`/`q6gemm8`): x `[m, cols]`, y `[m, rows]`.
+    /// Mỗi khối lượng tử đọc một lần cho 8 vector; từng vector trùng từng bit với `launch_q2`.
+    pub(super) fn launch_q2_multi(
+        &self,
+        mat: DevMat,
+        x: u64,
+        y: u64,
+        m: usize,
+    ) -> Result<(), GpuError> {
+        let split = split_for(mat.cols);
+        if !mat.cols.is_multiple_of(256) || !x.is_multiple_of(16) {
+            return Err(GpuError::msg("GEMM v2: cột hoặc căn x không hợp lệ"));
+        }
+        let (Ok(rows), Ok(cols), Ok(count)) = (
+            u32::try_from(mat.rows),
+            u32::try_from(mat.cols),
+            u32::try_from(m),
+        ) else {
+            return Err(GpuError::msg("GEMM v2 quá lớn"));
+        };
+        let func = match mat.kind {
+            DevKind::Q4 => self.kernels[K_Q4M],
+            DevKind::Q6 => self.kernels[K_Q6M],
+            _ => return Err(GpuError::msg("GEMM v2 chỉ nhận Q4_K/Q6_K")),
+        };
+        let mut pw = mat.ptr;
+        let mut px = x;
+        let mut py = y;
+        let mut pcols = cols;
+        let mut prows = rows;
+        let mut psplit = split;
+        let mut pm = count;
+        let mut args = [
+            std::ptr::addr_of_mut!(pw).cast::<c_void>(),
+            std::ptr::addr_of_mut!(px).cast::<c_void>(),
+            std::ptr::addr_of_mut!(py).cast::<c_void>(),
+            std::ptr::addr_of_mut!(pcols).cast::<c_void>(),
+            std::ptr::addr_of_mut!(prows).cast::<c_void>(),
+            std::ptr::addr_of_mut!(psplit).cast::<c_void>(),
+            std::ptr::addr_of_mut!(pm).cast::<c_void>(),
+        ];
+        let rows_per_block = 4 / split;
+        self.enqueue_2d(
+            func,
+            rows.div_ceil(rows_per_block),
+            count.div_ceil(MULTI_TILE),
+            128,
+            &mut args,
+        )
+    }
+
     pub(super) fn launch_q2(
         &self,
         mat: DevMat,
