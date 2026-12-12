@@ -67,6 +67,9 @@ def table(batched):
     mul.wide.u32 %addr, %u0, 8;
     add.u64 %r64, %w, %addr;
     ld.global.nc.u64 %w, [%r64];
+    // L16: empty slot (null weight pointer) from moe_route: the whole block exits.
+    setp.eq.u64 %p0, %w, 0;
+    @%p0 ret;
     add.u64 %r64, %x, %addr;
     ld.global.nc.u64 %x, [%r64];
     add.u64 %r64, %y, %addr;

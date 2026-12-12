@@ -115,6 +115,12 @@ pub(crate) struct Runtime {
     conv_bytes: usize,
     /// Vector f32 nhỏ (trọng số RMS của HC) ghim theo con trỏ host, chép lên một lần.
     vecs: HashMap<HostKey, u64>,
+    /// L16: bảng expert trên card, `ETAB_LAYERS` × `ETAB_EXPERTS` ô 32 byte (gate, up, down, 0).
+    /// 0 khi chưa cấp; cấp và dựng lại toàn bộ ở lần `moe_gpu_dev` đầu.
+    etab: u64,
+    /// Ô bảng đổi từ lần ghi trước (chỉ số ô, nội dung). Ghi trước `moe_route` kế, sau khi
+    /// stream tính đợi copy expert.
+    etab_pending: Vec<(usize, [u64; 4])>,
 }
 
 pub(crate) fn attach(session: &Session) -> Result<(), GpuError> {
@@ -145,6 +151,8 @@ pub(crate) fn attach(session: &Session) -> Result<(), GpuError> {
         conv: 0,
         conv_bytes: 0,
         vecs: HashMap::new(),
+        etab: 0,
+        etab_pending: Vec::new(),
     };
     rt.pin(session, &mats)?;
     let (free, _) = rt.dev.mem_info()?;
@@ -799,6 +807,7 @@ fn insert_expert(job: &ExpertJob<'_>, parts: [Part; 3]) -> Result<Option<ExpertH
             users: 1,
         },
     );
+    rt.etab_note(key, Some((ptr, parts)));
     rt.bind_hosts(key, hosts);
     Ok(Some(ExpertHold { key }))
 }
@@ -975,6 +984,7 @@ impl Runtime {
             .min_by_key(|(_, slot)| slot.last)
             .map(|(key, _)| *key)?;
         let slot = self.experts.remove(&key)?;
+        self.etab_note(key, None);
         for host in slot.host {
             if host.len != 0 && self.by_host.get(&host).is_some_and(|loc| loc.key == key) {
                 self.by_host.remove(&host);
@@ -1003,6 +1013,7 @@ impl Runtime {
         let Some(slot) = self.experts.remove(&key) else {
             return;
         };
+        self.etab_note(key, None);
         for host in slot.host {
             if host.len == 0 {
                 continue;
@@ -1172,6 +1183,45 @@ impl Runtime {
         Ok(Some(y))
     }
 
+    /// L16: ghi nhận ô bảng expert đổi (chèn: con trỏ 3 phần; đuổi: 0).
+    fn etab_note(&mut self, key: ExpertKey, slot: Option<(u64, [Part; 3])>) {
+        let (layer, expert) = (key.layer as usize, key.expert as usize);
+        if self.etab == 0 || layer >= ETAB_LAYERS || expert >= ETAB_EXPERTS {
+            return;
+        }
+        let entry = etab_entry(slot);
+        self.etab_pending
+            .push((layer * ETAB_EXPERTS + expert, entry));
+    }
+
+    /// L16: cấp bảng expert (nếu chưa) và dựng lại từ `experts`.
+    fn ensure_etab(&mut self) -> Result<(), GpuError> {
+        if self.etab != 0 {
+            return Ok(());
+        }
+        let cells = ETAB_LAYERS * ETAB_EXPERTS;
+        let mut table = vec![0u64; cells * 4];
+        for (key, slot) in &self.experts {
+            let (layer, expert) = (key.layer as usize, key.expert as usize);
+            if layer < ETAB_LAYERS && expert < ETAB_EXPERTS {
+                let at = (layer * ETAB_EXPERTS + expert) * 4;
+                table[at..at + 4].copy_from_slice(&etab_entry(Some((slot.ptr, slot.parts))));
+            }
+        }
+        let bytes: Vec<u8> = table.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let ptr = self.dev.alloc(bytes.len())?;
+        // Copy expert đang treo phải xong trước khi bảng trỏ vào chúng.
+        self.dev.sync_copies()?;
+        if let Err(err) = self.dev.upload(ptr, &bytes) {
+            self.dev.free_ptr(ptr);
+            return Err(err);
+        }
+        self.etab = ptr;
+        self.etab_pending.clear();
+        self.vecs.insert(HostKey::of(&ETAB_KEY[..]), ptr);
+        Ok(())
+    }
+
     /// Con trỏ device của vector `bytes`; chép lên ở lần đầu thấy con trỏ host này.
     fn pinned_vec(&mut self, bytes: &[u8]) -> Result<u64, GpuError> {
         let key = HostKey::of(bytes);
@@ -1254,6 +1304,109 @@ fn parts_of(job: &ExpertJob<'_>) -> Result<Option<[Part; 3]>, GpuError> {
         return Err(GpuError::msg("expert ngắn hơn catalog"));
     }
     Ok(Some(parts))
+}
+
+/// L16: kích thước bảng expert trên card.
+const ETAB_LAYERS: usize = 64;
+const ETAB_EXPERTS: usize = 256;
+/// Khoá host cố định để `Drop` giải phóng bảng expert cùng các vector ghim.
+static ETAB_KEY: [u8; 1] = [0];
+
+fn etab_entry(slot: Option<(u64, [Part; 3])>) -> [u64; 4] {
+    match slot {
+        Some((ptr, parts)) => [
+            ptr + parts[0].offset as u64,
+            ptr + parts[1].offset as u64,
+            ptr + parts[2].offset as u64,
+            0,
+        ],
+        None => [0; 4],
+    }
+}
+
+/// L16: MoE chọn expert trên card (`Device::moe_gpu`). `None` khi không áp dụng được (caller
+/// dùng đường host). `Some((y, rb))`: rb = ID[8], trọng số[8] (bit f32), cờ trúng[8], số trúng.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn moe_gpu_dev(
+    router: &[u8],
+    layer: usize,
+    x_dev: u64,
+    hidden: usize,
+    shared: SharedMats,
+    sgate: &[f32],
+    types: [GemvDType; 3],
+    inject: &mut [f32],
+    mixed: &mut [f32],
+) -> Result<Option<(u64, [u32; 25])>, GemvError> {
+    let mut slot = lock();
+    let Some(rt) = slot.as_mut() else {
+        return Ok(None);
+    };
+    let kind = |ty| match quant_of(ty) {
+        Some((0, _)) => Some(DevKind::Q4),
+        Some((1, _)) => Some(DevKind::Q6),
+        _ => None,
+    };
+    let (Some(kg), Some(ku), Some(kd)) = (kind(types[0]), kind(types[1]), kind(types[2])) else {
+        return Ok(None);
+    };
+    if kg as u32 != ku as u32 || layer >= ETAB_LAYERS || sgate.len() != hidden {
+        return Ok(None);
+    }
+    let Some(mat) = rt.resident_mat(router, 256, hidden) else {
+        return Ok(None);
+    };
+    let err = |e: GpuError| GemvError::Device(e.msg);
+    rt.ensure_etab().map_err(err)?;
+    // SAFETY: đọc lại vùng nhớ của `sgate` dưới dạng byte; f32 không có padding.
+    let sg_bytes = unsafe {
+        std::slice::from_raw_parts(sgate.as_ptr().cast::<u8>(), std::mem::size_of_val(sgate))
+    };
+    let sg = rt.pinned_vec(sg_bytes).map_err(err)?;
+    let base = rt.etab;
+    let pending: Vec<(u64, [u64; 4])> = rt
+        .etab_pending
+        .drain(..)
+        .map(|(cell, entry)| (base + (cell * 32) as u64, entry))
+        .collect();
+    let tab_row = base + (layer * ETAB_EXPERTS * 32) as u64;
+    let mut rb = [0u32; 25];
+    let started = std::time::Instant::now();
+    let y = rt
+        .dev
+        .moe_gpu(
+            mat,
+            x_dev,
+            tab_row,
+            sg,
+            [kg, kd],
+            shared,
+            shared.0.rows,
+            &pending,
+            inject,
+            mixed,
+            &mut rb,
+        )
+        .map_err(err)?;
+    WAIT_US.fetch_add(started.elapsed().as_micros() as u64, Relaxed);
+    Ok(Some((y, rb)))
+}
+
+/// L16: cập nhật LRU cho expert trúng mà card đã chọn (như `rebind_hit`, không giữ).
+pub(crate) fn touch_experts(keys: &[ExpertKey]) {
+    let mut slot = lock();
+    let Some(rt) = slot.as_mut() else {
+        return;
+    };
+    for key in keys {
+        if rt.experts.contains_key(key) {
+            let last = rt.tick();
+            if let Some(expert) = rt.experts.get_mut(key) {
+                expert.last = last;
+            }
+            HITS.fetch_add(1, Relaxed);
+        }
+    }
 }
 
 fn quant_of(ty: GemvDType) -> Option<(u32, usize)> {

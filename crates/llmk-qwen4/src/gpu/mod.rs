@@ -285,6 +285,42 @@ pub(crate) fn moe_routed_begin(
     }
 }
 
+/// L16: MoE chọn expert trên card. Xem `rt::moe_gpu_dev`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn moe_gpu_dev(
+    router: &[u8],
+    layer: usize,
+    x_dev: u64,
+    hidden: usize,
+    shared: SharedMats,
+    sgate: &[f32],
+    types: [llmk_cpu::GemvDType; 3],
+    inject: &mut [f32],
+    mixed: &mut [f32],
+) -> Result<Option<(u64, [u32; 25])>, GemvError> {
+    #[cfg(windows)]
+    {
+        rt::moe_gpu_dev(
+            router, layer, x_dev, hidden, shared, sgate, types, inject, mixed,
+        )
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (
+            router, layer, x_dev, hidden, shared, sgate, types, inject, mixed,
+        );
+        Ok(None)
+    }
+}
+
+/// L16: cập nhật LRU cho expert trúng do card chọn.
+pub(crate) fn touch_experts(keys: &[ExpertKey]) {
+    #[cfg(windows)]
+    rt::touch_experts(keys);
+    #[cfg(not(windows))]
+    let _ = keys;
+}
+
 pub(crate) fn moe_routed_finish(src: u64, y: &mut [f32]) -> Result<(), GemvError> {
     #[cfg(windows)]
     {

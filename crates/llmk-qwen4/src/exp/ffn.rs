@@ -301,6 +301,103 @@ pub fn moe_note() -> String {
     )
 }
 
+/// L16: `LLMK_GPU_ROUTE=0` tắt chọn expert trên card (về đường host của L12).
+fn gpu_route_on() -> bool {
+    use std::sync::OnceLock;
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LLMK_GPU_ROUTE").map_or(true, |v| v != "0"))
+}
+
+/// L16: phần host sau `moe_gpu_dev`: cập nhật LRU cho expert trúng, tính expert trượt trên CPU
+/// (trọng số do card tính), rồi chép expert trượt lên card như đường cũ.
+fn gpu_route_rest(
+    session: &mut Session,
+    cfg: &ExpConfig,
+    layer: usize,
+    w: &FfnWeights,
+    x: &[f32],
+    rb: &[u32; 25],
+    since: &mut std::time::Instant,
+) -> Result<Option<Vec<f32>>, ExpError> {
+    let hidden = cfg.hidden;
+    let intermediate = cfg.ffn;
+    let key = |id: u32| ExpertKey {
+        layer: layer as u32,
+        expert: id,
+    };
+    let hits: Vec<ExpertKey> = (0..8)
+        .filter(|&i| rb[16 + i] != 0)
+        .map(|i| key(rb[i]))
+        .collect();
+    crate::gpu::touch_experts(&hits);
+    let miss: Vec<usize> = (0..8).filter(|&i| rb[16 + i] == 0).collect();
+    moe_tick(1, since);
+    moe_tick(2, since);
+    if miss.is_empty() {
+        moe_tick(3, since);
+        moe_tick(4, since);
+        return Ok(None);
+    }
+    let keys: Vec<ExpertKey> = miss.iter().map(|&i| key(rb[i])).collect();
+    let ids: Vec<u32> = miss.iter().map(|&i| rb[i]).collect();
+    let mut weights = vec![0f32; cfg.experts];
+    for &i in &miss {
+        let id = rb[i] as usize;
+        if id >= cfg.experts {
+            return Err(ExpError::Layout("moe_route trả ID expert lệch".into()));
+        }
+        weights[id] = f32::from_bits(rb[8 + i]);
+    }
+    let part_lens = w.part_lens.as_slice();
+    let types = w.types;
+    let budget = insert_budget();
+    let cpu = session.with_experts(&keys, |blobs| {
+        let mut out = vec![0f32; hidden];
+        routed_batched(
+            blobs,
+            &ids,
+            &weights,
+            part_lens,
+            types,
+            hidden,
+            intermediate,
+            x,
+            &mut out,
+        )
+        .map_err(|err| SessionError::ExpertLayout(err.to_string()))?;
+        moe_tick(3, since);
+        MOE_N[0].fetch_add(keys.len() as u64, std::sync::atomic::Ordering::Relaxed);
+        let window = admit_window();
+        let now = ADMIT_CLOCK.load(std::sync::atomic::Ordering::Relaxed);
+        let mut inserted = 0usize;
+        for (index, &k) in keys.iter().enumerate() {
+            if window > 0 {
+                let room = inserted < budget;
+                if !ghost(k, now, window, room) {
+                    continue;
+                }
+            } else if inserted == budget {
+                break;
+            }
+            inserted += 1;
+            let hold = crate::gpu::hold_expert(crate::gpu::ExpertJob {
+                key: k,
+                blob: blobs[index],
+                part_lens,
+                types,
+                hidden,
+                intermediate,
+            })
+            .map_err(|err| SessionError::ExpertLayout(err.to_string()))?;
+            drop(hold);
+        }
+        MOE_N[1].fetch_add(inserted as u64, std::sync::atomic::Ordering::Relaxed);
+        moe_tick(4, since);
+        Ok(out)
+    })?;
+    Ok(Some(cpu))
+}
+
 pub fn step_dev(
     session: &mut Session,
     cfg: &ExpConfig,
@@ -316,6 +413,32 @@ pub fn step_dev(
     let mut since = std::time::Instant::now();
     if layer == 0 {
         ADMIT_CLOCK.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+    // L16: chọn expert trên card, expert trúng + shared xếp ngay không đợi host.
+    if gpu_route_on() && cfg.experts == 256 && cfg.top_k == 8 {
+        let shared = {
+            let [gate, up, down] = w.shared.map(|id| session.resident(id));
+            crate::gpu::lookup_shared(gate, up, down, intermediate, hidden)
+        };
+        if let Some(shared) = shared {
+            let router = session.resident(w.router);
+            let routed = crate::gpu::moe_gpu_dev(
+                router,
+                layer,
+                x_dev,
+                hidden,
+                shared,
+                &w.shared_gate,
+                w.types,
+                inject,
+                &mut x,
+            )?;
+            if let Some((y, rb)) = routed {
+                moe_tick(0, &mut since);
+                let cpu = gpu_route_rest(session, cfg, layer, w, &x, &rb, &mut since)?;
+                return Ok(DevFfn::Queued { y, cpu });
+            }
+        }
     }
     let routed = {
         let router = session.resident(w.router);
