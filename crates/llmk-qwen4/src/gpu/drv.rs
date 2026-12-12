@@ -1045,6 +1045,7 @@ impl Device {
         x: &[f32],
         x_dev: u64,
         conv_w: &[f32],
+        conv_dev: u64,
         hist: u64,
         channels: usize,
         k: usize,
@@ -1076,8 +1077,14 @@ impl Device {
             self.htod_bytes(self.x, f32_bytes(x))?;
             self.x
         };
-        let conv_ptr = self.scratch + (beta.rows.saturating_mul(4) as u64);
-        self.htod_bytes(conv_ptr, f32_bytes(conv_w))?;
+        // `conv_dev` khác 0: trọng số conv đã ghim trên card, khỏi chép 128 KB mỗi lớp.
+        let conv_ptr = if conv_dev != 0 {
+            conv_dev
+        } else {
+            let ptr = self.scratch + (beta.rows.saturating_mul(4) as u64);
+            self.htod_bytes(ptr, f32_bytes(conv_w))?;
+            ptr
+        };
         self.launch_kind(qkv, xp, self.y)?;
         self.launch_kind(beta, xp, self.scratch)?;
         self.launch_dwconv(self.y, hist, conv_ptr, self.y, channels, k)?;

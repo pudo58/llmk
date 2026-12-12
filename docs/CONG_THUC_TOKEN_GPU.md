@@ -124,3 +124,26 @@ Ms/token: 42.4 → 38.4 (**−4.0 ms**). Token sinh ra trùng bit với `bd67236
 3. **L2:** sigmoid/softplus của `beta/g` trên card → DeltaNet 0 lần đợi; cần exp chính xác (kiểm `gpu_matches_cpu`).
 4. **L6:** CUDA Graph cho chuỗi HC + DeltaNet (khi đã 0 lần đợi).
 5. Expert trượt: chồng CPU với card bằng cách xếp lớp kế trước khi CPU xong (cần router lớp kế, khó vì phụ thuộc dữ liệu).
+
+## 8. L5 — cache trọng số theo lớp (đã làm, đo)
+
+**Thay đổi:** `exp/weights.rs` (mới) tra tên tensor **một lần** ở token GPU đầu tiên, giữ `ResidentId` (khoảng byte trong `HotPool`) cho HC (attn/ffn/đầu ra), DeltaNet (qkv/beta/proj/conv/norm/ssm_a/dt, các vector f32 đã giải mã sẵn), attention (4 proj + out), FFN (router, 3 shared, `shared_gate` f32, dtype, độ dài phần). Đường token chỉ còn `session.resident(id)` (cắt slice, không `format!`, không tra map). Trọng số conv DeltaNet (128 KB/lớp) được ghim trên card qua `pinned_vec` khi địa chỉ ổn định (`DeltaJob.stable`), bỏ HtoD 128 KB mỗi lớp mỗi token. Model thiếu tensor nào → `Weights::load` lỗi → `step_dev` trả `None` → đường CPU/host cũ (giữ fallback). Bất biến `hc_combine` ngay sau block vẫn giữ.
+
+**A/B xen kẽ** (L1 `9ac4e58` ↔ L5, mỗi bản 2 lần, ms/token trung bình theo profile):
+
+| | generate tok/s | prefill tok/s | hc | linear | attn | moe | lm | ple | gpu_miss |
+|---|---|---|---:|---:|---:|---:|---:|---:|---:|
+| L1 | 25.52 / 26.15 | 22.69 / 23.34 | 3.00 | 9.74 | 6.51 | 16.22 | 2.02 | 1.37 | 19.9 |
+| L5 | 27.80 / 27.97 (**+8.0%**) | 24.99 / 21.28 (nhiễu) | 2.84 | 7.25 | 6.20 | 16.19 | 2.00 | 1.36 | 19.9 |
+
+Ms/token: 38.7 → 35.9 (**−2.9 ms**). Token trùng bit với L1; `gpu_matches_cpu` top-1 44/44, max |Δlogit| 0.00011; fmt/clippy (-D warnings)/test đạt.
+
+**So với dự đoán 3–5 ms:** đo 2.9 ms, sát cận dưới. Gần hết lợi đến từ DeltaNet (linear −2.5 ms: bỏ giải mã `f32_named` 32K float conv + HtoD 128 KB × 30 lớp). hc_ms chỉ giảm 0.16 ms → giả thuyết "hc_ms là `format!`/tra tên" **sai phần lớn**: 38 µs mỗi lần HC chủ yếu là 5 launch + khoá Mutex runtime, không phải tra tên.
+
+**Nút cổ chai #1 mới:** `moe_ms` ≈ 16.2 ms (45% token). Trong đó ≈ 19.9 expert trượt/token chạy CPU (≈ 35 MB) + launch GEMV theo từng expert. Tiếp theo là linear 7.3 ms và attn 6.2 ms (lõi CPU + 1 lần đợi mỗi block), rồi launch overhead của HC (≈ 2.8 ms).
+
+**Đòn bẩy cập nhật:**
+1. **L6 (fusion/CUDA Graph):** gộp 5 kernel HC thành 1 và gộp GEMV expert trúng thành 1 launch batched (grouped GEMV) → nhắm hc 2.8 → < 1 ms và một phần moe.
+2. **L3b:** router softmax/top-k + gain shared trên card → MoE bỏ tải `x` khi không có expert trượt.
+3. **Expert trượt:** tăng tỉ lệ trúng cache GPU (chính sách evict theo tần suất lớp) — mỗi miss bớt ≈ 1.77 MB qua CPU.
+4. **L2:** beta/g trên card → DeltaNet 0 lần đợi.

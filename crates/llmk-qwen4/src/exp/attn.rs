@@ -5,6 +5,7 @@ use super::config::ExpConfig;
 use super::rope::imrope;
 use super::state::ExpState;
 use super::tensor::{f32_named, gemv_named, gemv_named_many};
+use super::weights::AttnWeights;
 use crate::norm::rms_norm;
 
 /// Chọn khối điểm cao và phần đuôi chưa đủ khối. `n_pos <= top_tokens` thì giữ mọi vị trí.
@@ -84,6 +85,7 @@ pub fn step_dev(
     cfg: &ExpConfig,
     state: &mut ExpState,
     layer: usize,
+    w: &AttnWeights,
     x_dev: u64,
     inject: &mut [f32],
 ) -> Result<Option<u64>, ExpError> {
@@ -97,18 +99,10 @@ pub fn step_dev(
     if compress > 1 && n_pos > cfg.indexer_topk {
         return Ok(None);
     }
-    let names = [
-        format!("blk.{layer}.attn_q.weight"),
-        format!("blk.{layer}.attn_k.weight"),
-        format!("blk.{layer}.attn_v.weight"),
-        format!("blk.{layer}.indexer.k_proj.weight"),
-    ];
     let rows = [q_dim, kv_dim, kv_dim, cfg.indexer_dim];
-    let mut weights = Vec::with_capacity(names.len());
-    for (name, rows) in names.iter().zip(rows) {
-        weights.push((session.resident_tensor(name)?, rows));
-    }
-    let out_w = session.resident_tensor(&format!("blk.{layer}.attn_output.weight"))?;
+    let weights: [(&[u8], usize); 4] =
+        std::array::from_fn(|i| (session.resident(w.proj[i]), rows[i]));
+    let out_w = session.resident(w.out);
     let mut qg = vec![0f32; q_dim];
     let mut k = vec![0f32; kv_dim];
     let mut v = vec![0f32; kv_dim];

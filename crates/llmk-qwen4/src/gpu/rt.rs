@@ -416,6 +416,12 @@ fn delta_impl(job: &mut DeltaJob<'_>) -> Result<Option<u64>, GemvError> {
         return Err(GemvError::Device("state DeltaNet lệch slot".into()));
     }
     let state = rt.ssm + off as u64;
+    let conv_dev = if job.stable {
+        rt.pinned_vec(f32_slice_bytes(job.conv))
+            .map_err(|err| GemvError::Device(err.msg))?
+    } else {
+        0
+    };
     let mut ba = vec![0f32; job.beta_rows];
     let started = std::time::Instant::now();
     rt.dev
@@ -425,6 +431,7 @@ fn delta_impl(job: &mut DeltaJob<'_>) -> Result<Option<u64>, GemvError> {
             job.x,
             job.x_dev,
             job.conv,
+            conv_dev,
             hist,
             job.channels,
             job.conv_k,
@@ -1216,6 +1223,11 @@ fn split3<'a>(blob: &'a [u8], lens: &[usize]) -> Result<[&'a [u8]; 3], String> {
         at = end;
     }
     Ok(out)
+}
+
+fn f32_slice_bytes(src: &[f32]) -> &[u8] {
+    // SAFETY: slice f32 đã khởi tạo; đọc nguyên byte little-endian, cùng thời gian sống.
+    unsafe { std::slice::from_raw_parts(src.as_ptr().cast(), std::mem::size_of_val(src)) }
 }
 
 fn u16_bytes(src: &[u16]) -> &[u8] {

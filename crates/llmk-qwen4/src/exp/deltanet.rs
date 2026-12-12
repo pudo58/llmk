@@ -5,6 +5,7 @@ use super::config::ExpConfig;
 use super::math::{l2_norm, sigmoid, softplus};
 use super::state::ExpState;
 use super::tensor::{f32_named, gemv_named};
+use super::weights::DeltaWeights;
 use crate::norm::rms_norm;
 
 pub fn step(
@@ -55,6 +56,7 @@ pub fn step(
                 y: &mut out,
                 x_dev: 0,
                 inject: None,
+                stable: false,
             })?
         {
             return Ok(out);
@@ -166,11 +168,13 @@ pub fn step(
 
 /// DeltaNet với `x` đã nằm trên card (mixed của HC, L1). Đọc kèm `inject` ở lần đợi
 /// phase 1; đầu ra ở lại card và trả con trỏ device. `None` khi card không nhận lớp này.
+/// `w` sống suốt model nên runtime ghim được trọng số conv lên card (L5).
 pub fn step_dev(
     session: &Session,
     cfg: &ExpConfig,
     state: &ExpState,
     layer: usize,
+    w: &DeltaWeights,
     x_dev: u64,
     inject: &mut [f32],
 ) -> Result<Option<u64>, ExpError> {
@@ -179,30 +183,23 @@ pub fn step_dev(
     let d = cfg.ssm_d;
     let qkv_dim = cfg.qkv_dim();
     let z_dim = cfg.z_dim();
-    let qkv_w = session.resident_tensor(&format!("blk.{layer}.attn_qkv_gate.weight"))?;
-    let beta_w = session.resident_tensor(&format!("blk.{layer}.ssm_beta_alpha.weight"))?;
-    let proj_w = session.resident_tensor(&format!("blk.{layer}.ssm_out.weight"))?;
-    let conv = f32_named(session, &format!("blk.{layer}.ssm_conv1d.weight"))?;
-    let norm_w = f32_named(session, &format!("blk.{layer}.ssm_norm.weight"))?;
-    let ssm_a = f32_named(session, &format!("blk.{layer}.ssm_a"))?;
-    let dt = f32_named(session, &format!("blk.{layer}.ssm_dt.bias"))?;
-    if norm_w.len() != d || ssm_a.len() != cfg.n_v || dt.len() != cfg.n_v || cfg.n_qk == 0 {
+    if w.norm.len() != d || w.ssm_a.len() != cfg.n_v || w.dt.len() != cfg.n_v || cfg.n_qk == 0 {
         return Ok(None);
     }
     crate::gpu::try_delta_dev(&mut crate::gpu::DeltaJob {
-        qkv: qkv_w,
+        qkv: session.resident(w.qkv),
         qkv_rows: qkv_dim + z_dim,
-        beta: beta_w,
+        beta: session.resident(w.beta),
         beta_rows: cfg.n_v * 2,
-        proj: proj_w,
+        proj: session.resident(w.proj),
         proj_rows: cfg.hidden,
         x: &[],
-        conv: &conv,
+        conv: &w.conv,
         conv_k: cfg.ssm_k,
         channels: qkv_dim,
-        norm: &norm_w,
-        dt: &dt,
-        ssm_a: &ssm_a,
+        norm: &w.norm,
+        dt: &w.dt,
+        ssm_a: &w.ssm_a,
         n_qk: cfg.n_qk,
         n_v: cfg.n_v,
         d,
@@ -212,6 +209,7 @@ pub fn step_dev(
         y: &mut [],
         x_dev,
         inject: Some(inject),
+        stable: true,
     })
     .map_err(ExpError::from)
 }

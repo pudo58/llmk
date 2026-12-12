@@ -7,6 +7,7 @@ use super::ExpError;
 use super::config::ExpConfig;
 use super::math::sigmoid;
 use super::tensor::{dtype_named, f32_named, gemv_named};
+use super::weights::FfnWeights;
 use crate::moe::{add_routed, expert_weights_from_packed, swiglu_parts, top_k_indices};
 
 pub fn step(
@@ -232,6 +233,7 @@ pub fn step_dev(
     session: &mut Session,
     cfg: &ExpConfig,
     layer: usize,
+    w: &FfnWeights,
     x_dev: u64,
     inject: &mut [f32],
 ) -> Result<DevFfn, ExpError> {
@@ -240,7 +242,7 @@ pub fn step_dev(
     let mut logits = vec![0f32; cfg.experts];
     let mut x = vec![0f32; hidden];
     let routed = {
-        let router = session.resident_tensor(&format!("blk.{layer}.ffn_gate_inp.weight"))?;
+        let router = session.resident(w.router);
         crate::gpu::try_gemv_many_dev(&[(router, cfg.experts)], x_dev, hidden, &mut [&mut logits])?
     };
     crate::gpu::mix_read(inject, Some(&mut x))?;
@@ -248,20 +250,15 @@ pub fn step_dev(
         return Ok(DevFfn::Host { x });
     }
     let shared = {
-        let gate = session.resident_tensor(&format!("blk.{layer}.ffn_gate_shexp.weight"))?;
-        let up = session.resident_tensor(&format!("blk.{layer}.ffn_up_shexp.weight"))?;
-        let down = session.resident_tensor(&format!("blk.{layer}.ffn_down_shexp.weight"))?;
+        let [gate, up, down] = w.shared.map(|id| session.resident(id));
         crate::gpu::lookup_shared(gate, up, down, intermediate, hidden)
     };
     let Some(shared) = shared else {
         return Ok(DevFfn::Host { x });
     };
     let picked = route(cfg, &mut logits)?;
-    let gate_ty = dtype_named(session, &format!("blk.{layer}.ffn_gate_exps.weight"))?;
-    let up_ty = dtype_named(session, &format!("blk.{layer}.ffn_up_exps.weight"))?;
-    let down_ty = dtype_named(session, &format!("blk.{layer}.ffn_down_exps.weight"))?;
-    let part_lens = session.catalog()?.part_byte_lens(layer as u32)?;
-    let gain = shared_gain(session, layer, &x)?;
+    let part_lens = w.part_lens.as_slice();
+    let gain = gate_dot(&w.shared_gate, &x);
     let keys: Vec<ExpertKey> = picked
         .iter()
         .map(|&id| ExpertKey {
@@ -270,7 +267,7 @@ pub fn step_dev(
         })
         .collect();
     let budget = insert_budget();
-    let types = [gate_ty, up_ty, down_ty];
+    let types = w.types;
     let queued = session.with_experts(&keys, |blobs| {
         let mut holds = Vec::with_capacity(keys.len());
         let mut gpu_keys = Vec::with_capacity(keys.len());
@@ -281,7 +278,7 @@ pub fn step_dev(
                 crate::gpu::hold_expert(crate::gpu::ExpertJob {
                     key,
                     blob: blobs[index],
-                    part_lens: &part_lens,
+                    part_lens,
                     types,
                     hidden,
                     intermediate,
@@ -321,7 +318,7 @@ pub fn step_dev(
                 &cpu_blobs,
                 &cpu_picked,
                 &logits,
-                &part_lens,
+                part_lens,
                 types,
                 hidden,
                 intermediate,
@@ -338,7 +335,7 @@ pub fn step_dev(
             let hold = crate::gpu::hold_expert(crate::gpu::ExpertJob {
                 key: keys[index],
                 blob: blobs[index],
-                part_lens: &part_lens,
+                part_lens,
                 types,
                 hidden,
                 intermediate,
@@ -356,11 +353,16 @@ pub fn step_dev(
 
 fn shared_gain(session: &Session, layer: usize, x: &[f32]) -> Result<f32, ExpError> {
     let gate_vec = f32_named(session, &format!("blk.{layer}.ffn_gate_inp_shexp.weight"))?;
+    Ok(gate_dot(&gate_vec, x))
+}
+
+/// `sigmoid(w · x)`, cộng tuần tự như trước để giữ nguyên bit.
+fn gate_dot(gate_vec: &[f32], x: &[f32]) -> f32 {
     let mut dot = 0.0f32;
     for (w, v) in gate_vec.iter().zip(x) {
         dot += w * v;
     }
-    Ok(sigmoid(dot))
+    sigmoid(dot)
 }
 
 #[allow(clippy::too_many_arguments)]

@@ -19,7 +19,7 @@ pub use gguf::{
     GgmlType, GgufError, GgufIndex, MetaValue, OutValue, TensorClass, TensorInfo, TensorOut,
     block_layer, classify, open, write_gguf,
 };
-pub use hot_pool::HotPool;
+pub use hot_pool::{HotPool, ResidentId};
 pub use io::FileReader;
 pub use plan::{
     Bandwidths, Decision, ExpertMode, ExpertUnit, FilePlan, HierarchyTransfer, MemoryNeed,

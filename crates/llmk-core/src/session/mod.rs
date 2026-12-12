@@ -95,6 +95,17 @@ impl Session {
     }
 
     /// Byte tensor resident đã nạp lúc mở phiên.
+    /// Tra tên một lần; đọc lại bằng `resident` không cần băm tên.
+    pub fn resident_id(&self, name: &str) -> Result<crate::ResidentId, SessionError> {
+        self.hot_pool.id(name).ok_or_else(|| {
+            SessionError::ExpertLayout(format!("tensor resident không có trong HotPool: {name}"))
+        })
+    }
+
+    pub fn resident(&self, id: crate::ResidentId) -> &[u8] {
+        self.hot_pool.get(id)
+    }
+
     pub fn resident_tensor(&self, name: &str) -> Result<&[u8], SessionError> {
         self.hot_pool.tensor(name).ok_or_else(|| {
             SessionError::ExpertLayout(format!("tensor resident không có trong HotPool: {name}"))

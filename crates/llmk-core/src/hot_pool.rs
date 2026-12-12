@@ -9,6 +9,14 @@ use crate::plan::PlanError;
 
 use crate::session::SessionError;
 
+/// Vị trí của một tensor resident trong `HotPool`. Tra tên một lần lúc nạp model, sau đó
+/// đọc lại bằng `HotPool::get` mà không băm tên. Chỉ dùng với pool đã trả nó.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ResidentId {
+    start: usize,
+    end: usize,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct HotPool {
     storage: Vec<u8>,
@@ -62,6 +70,18 @@ impl HotPool {
 
     pub fn tensor_names(&self) -> impl Iterator<Item = &str> {
         self.index.keys().map(String::as_str)
+    }
+
+    pub fn id(&self, name: &str) -> Option<ResidentId> {
+        self.index.get(name).map(|range| ResidentId {
+            start: range.start,
+            end: range.end,
+        })
+    }
+
+    /// Byte của tensor `id`. Panic nếu `id` không phải của pool này.
+    pub fn get(&self, id: ResidentId) -> &[u8] {
+        &self.storage[id.start..id.end]
     }
 
     pub fn tensor(&self, name: &str) -> Option<&[u8]> {

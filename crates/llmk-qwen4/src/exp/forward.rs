@@ -3,10 +3,13 @@ use llmk_core::Session;
 use super::ExpError;
 use super::config::ExpConfig;
 use super::state::ExpState;
+use super::weights::{BlockWeights, HcWeights, Weights};
 
 pub struct ExpModel {
     cfg: ExpConfig,
     state: ExpState,
+    /// Trọng số theo lớp cho đường GPU, tra tên ở token đầu (L5).
+    weights: Option<Weights>,
 }
 
 impl ExpModel {
@@ -17,7 +20,11 @@ impl ExpModel {
     pub fn load(index: &llmk_core::GgufIndex) -> Result<Self, ExpError> {
         let cfg = ExpConfig::load(index).map_err(ExpError::Layout)?;
         let state = ExpState::new(&cfg);
-        Ok(Self { cfg, state })
+        Ok(Self {
+            cfg,
+            state,
+            weights: None,
+        })
     }
 
     pub fn step(
@@ -158,6 +165,16 @@ impl ExpModel {
         token: u32,
         ple: Option<&[f32]>,
     ) -> Result<Option<Vec<f32>>, ExpError> {
+        if self.weights.is_none() {
+            // L5: tra tên tensor một lần. Model thiếu tensor nào thì để đường host lo.
+            match Weights::load(session, &self.cfg) {
+                Ok(weights) => self.weights = Some(weights),
+                Err(_) => return Ok(None),
+            }
+        }
+        let Some(weights) = self.weights.as_ref() else {
+            return Ok(None);
+        };
         let cfg = &self.cfg;
         let hidden = cfg.hidden;
         let hc = cfg.hc;
@@ -184,7 +201,8 @@ impl ExpModel {
                 }
             }
             let tick = profile.then(std::time::Instant::now);
-            let Some(x_dev) = hc_dev(session, cfg, layer, "attn")? else {
+            let lw = &weights.layers[layer];
+            let Some(x_dev) = hc_dev(session, cfg, &lw.hc_attn, true)? else {
                 if layer == 0 {
                     return Ok(None);
                 }
@@ -194,10 +212,25 @@ impl ExpModel {
                 hc_t += tick.elapsed();
             }
             let tick = profile.then(std::time::Instant::now);
-            let queued = if cfg.recurrent[layer] {
-                super::deltanet::step_dev(session, cfg, &self.state, layer, x_dev, &mut inject)?
-            } else {
-                super::attn::step_dev(session, cfg, &mut self.state, layer, x_dev, &mut inject)?
+            let queued = match &lw.block {
+                BlockWeights::Delta(w) => super::deltanet::step_dev(
+                    session,
+                    cfg,
+                    &self.state,
+                    layer,
+                    w,
+                    x_dev,
+                    &mut inject,
+                )?,
+                BlockWeights::Attn(w) => super::attn::step_dev(
+                    session,
+                    cfg,
+                    &mut self.state,
+                    layer,
+                    w,
+                    x_dev,
+                    &mut inject,
+                )?,
             };
             match queued {
                 Some(y) => {
@@ -224,13 +257,13 @@ impl ExpModel {
                 }
             }
             let tick = profile.then(std::time::Instant::now);
-            let x_dev = hc_dev(session, cfg, layer, "ffn")?
+            let x_dev = hc_dev(session, cfg, &lw.hc_ffn, true)?
                 .ok_or_else(|| ExpError::Layout(format!("HC ffn lớp {layer} rời card")))?;
             if let Some(tick) = tick {
                 hc_t += tick.elapsed();
             }
             let tick = profile.then(std::time::Instant::now);
-            match super::ffn::step_dev(session, cfg, layer, x_dev, &mut inject)? {
+            match super::ffn::step_dev(session, cfg, layer, &lw.ffn, x_dev, &mut inject)? {
                 super::ffn::DevFfn::Queued { y, cpu } => {
                     gains_of(&inject, &mut gains);
                     crate::gpu::combine(y, None, cpu.as_deref(), &gains, hidden)?;
@@ -247,17 +280,8 @@ impl ExpModel {
         }
         self.state.tokens.push(token);
         let tick = profile.then(std::time::Instant::now);
-        crate::gpu::hc_res(&crate::gpu::HcResJob {
-            norm_raw: session.resident_tensor("output_hc_norm.weight")?,
-            down: session.resident_tensor("output_hc_down.weight")?,
-            up: session.resident_tensor("output_hc_up.weight")?,
-            hc,
-            hidden,
-            rank: cfg.rank,
-            with_inject: false,
-            eps: cfg.eps,
-        })?
-        .ok_or_else(|| ExpError::Layout("HC đầu ra rời card".into()))?;
+        hc_dev(session, cfg, &weights.head, false)?
+            .ok_or_else(|| ExpError::Layout("HC đầu ra rời card".into()))?;
         let mut mixed = vec![0f32; hidden];
         crate::gpu::mix_read(&mut [], Some(&mut mixed))?;
         if let Some(tick) = tick {
@@ -276,21 +300,21 @@ impl ExpModel {
     }
 }
 
-/// Xếp `HC_MIX` của lớp `layer` (`kind` là "attn" hoặc "ffn") lên card, không đợi.
+/// Xếp `HC_MIX` với trọng số `w` lên card, không đợi. `Some(con trỏ mixed)` khi đã xếp.
 fn hc_dev(
     session: &Session,
     cfg: &ExpConfig,
-    layer: usize,
-    kind: &str,
+    w: &HcWeights,
+    with_inject: bool,
 ) -> Result<Option<u64>, ExpError> {
     Ok(crate::gpu::hc_res(&crate::gpu::HcResJob {
-        norm_raw: session.resident_tensor(&format!("blk.{layer}.hc_{kind}_norm.weight"))?,
-        down: session.resident_tensor(&format!("blk.{layer}.hc_{kind}_down_inject.weight"))?,
-        up: session.resident_tensor(&format!("blk.{layer}.hc_{kind}_up.weight"))?,
+        norm_raw: session.resident(w.norm),
+        down: session.resident(w.down),
+        up: session.resident(w.up),
         hc: cfg.hc,
         hidden: cfg.hidden,
         rank: cfg.rank,
-        with_inject: true,
+        with_inject,
         eps: cfg.eps,
     })?)
 }

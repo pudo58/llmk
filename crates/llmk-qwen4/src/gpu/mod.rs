@@ -113,6 +113,9 @@ pub(crate) struct DeltaJob<'a> {
     pub x_dev: u64,
     /// Đọc kèm `inject` của HC ở lần đợi phase 1.
     pub inject: Option<&'a mut [f32]>,
+    /// `conv` sống suốt model (địa chỉ không đổi): runtime ghim nó lên card một lần
+    /// thay vì chép 128 KB mỗi lớp mỗi token. Slice tạm phải đặt `false`.
+    pub stable: bool,
 }
 
 pub(crate) struct GdnJob<'a> {

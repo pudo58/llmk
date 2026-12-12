@@ -12,6 +12,7 @@ mod ple;
 mod rope;
 mod state;
 mod tensor;
+mod weights;
 
 pub use config::runtime_state_bytes;
 #[cfg(test)]
