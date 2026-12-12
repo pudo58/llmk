@@ -1,5 +1,7 @@
 # Kế hoạch và kiến trúc kernel MoE 80B trên Linux
 
+> **Lưu trữ / Archived.** Đây là kế hoạch ban đầu (runtime C17 cho Linux, nhắm Qwen3-Next-80B), không còn khớp với mã. Mã hiện tại là runtime Rust cho Qwen4-35B-A3B (CPU + CUDA trên Windows); xem [README](../README.md), [CONG_THUC_TOKEN_GPU.md](CONG_THUC_TOKEN_GPU.md) và [KE_HOACH_KERNEL_RUST.md](KE_HOACH_KERNEL_RUST.md). Giữ lại làm lịch sử thiết kế.
+
 **Mục tiêu.** Chạy Qwen3-Next-80B-A3B-Instruct Q4 trên i5-13400F, RAM 32 GB, RTX 4060 8 GB và SSD NVMe. Kiến trúc đề xuất dùng một lõi suy luận có hai chế độ. Chế độ cơ sở sinh từng token. Chế độ tối ưu xác minh nhiều token nháp và quyết định dừng phần đuôi tại router của từng lớp theo dữ liệu cần đọc từ SSD. Bản demo đầu dùng một phiên chat, context 4.096 token tính cả prompt và đầu ra. Đây là kế hoạch triển khai. Hiện có phép thử một expert, mô phỏng cache và phép thử truy hồi DeltaNet trên dữ liệu tổng hợp. [Kiến trúc bản tối ưu](#6-kiến-trúc-đề-xuất-cho-bản-tối-ưu) · [Thiết kế lõi Linux](THIET_KE_KERNEL_LINUX.md)
 
 ## 1. Quyết định kiến trúc

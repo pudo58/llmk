@@ -6,3 +6,6 @@ members = [
     "crates/llmk-qwen4",
     "crates/llmk-cli",
 ]
+
+[workspace.package]
+license = "MIT"

@@ -17,6 +17,11 @@ jobs:
         with:
           toolchain: 1.98.1
           components: clippy
+      - name: gemv.ptx khớp gen_gemv2.py
+        if: runner.os == 'Linux'
+        run: |
+          python3 crates/llmk-qwen4/src/gpu/gen_gemv2.py
+          git diff --exit-code crates/llmk-qwen4/src/gpu/gemv.ptx
       - name: test
         run: cargo test --workspace
       - name: clippy

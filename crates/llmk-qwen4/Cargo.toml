@@ -2,6 +2,7 @@
 name = "llmk-qwen4"
 version = "0.1.0"
 edition = "2024"
+license.workspace = true
 publish = false
 description = "Qwen4 decode graph for llmk"
 

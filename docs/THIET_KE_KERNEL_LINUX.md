@@ -1,5 +1,7 @@
 # Thiết kế kernel suy luận LLM cho Linux
 
+> **Lưu trữ / Archived.** Đây là thiết kế ban đầu (chương trình C17 cho Linux, nhắm Qwen3), không còn khớp với mã. Mã hiện tại là runtime Rust cho Qwen4-35B-A3B (CPU + CUDA trên Windows); xem [README](../README.md), [CONG_THUC_TOKEN_GPU.md](CONG_THUC_TOKEN_GPU.md) và [KE_HOACH_KERNEL_RUST.md](KE_HOACH_KERNEL_RUST.md). Giữ lại làm lịch sử thiết kế.
+
 Đọc [kế hoạch kernel MoE 80B](KE_HOACH_KERNEL_MOE_80B.md) để xem cách chia expert giữa RAM và NVMe trên máy 32 GB với RTX 4060.
 
 **Quyết định kiến trúc.** Xây một chương trình Linux x86-64 bằng C17, với lõi suy luận, phép toán tensor và bộ quản lý expert do dự án tự viết. CPU có thể sinh token từ model lớn hơn RAM bằng cách đọc đúng các expert cần dùng từ SSD. Máy có GPU rời có thể giao một phần model cho GPU. Đơn vị phân phối là một executable ELF cài vào thư mục người dùng. Linux tiếp tục quản lý thiết bị, bộ nhớ ảo và luồng. Đây cũng là cách chạy của phần suy luận Linux trong dự án gợi cảm hứng. [Bản ý tưởng ban đầu](llm_kernel_ides.md) · [Phần Linux của llm.asm](https://github.com/alesha-pro/llm.asm/tree/main/01-qwen3-inference)

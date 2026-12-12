@@ -1,5 +1,7 @@
 # Ý tưởng: Kernel chuyên dụng cho LLM
 
+> **Lưu trữ / Archived.** Đây là ghi chú ý tưởng ban đầu (Qwen3, assembly/C), không mô tả mã hiện tại. Mã hiện tại là runtime Rust cho Qwen4-35B-A3B (CPU + CUDA trên Windows); xem [README](../README.md), [CONG_THUC_TOKEN_GPU.md](CONG_THUC_TOKEN_GPU.md) và [KE_HOACH_KERNEL_RUST.md](KE_HOACH_KERNEL_RUST.md). Giữ lại làm lịch sử thiết kế.
+
 > Lấy cảm hứng từ dự án [alesha-pro/llm.asm](https://github.com/alesha-pro/llm.asm). Dự án này chạy Qwen3-0.6B bằng 100% assembly x86-64, có cả một hệ điều hành bare-metal tự boot được.
 
 ---
