@@ -77,6 +77,32 @@ pub fn step(
     Ok(out)
 }
 
+/// Thời gian các pha attention trên đường GPU (µs, cộng dồn tới `attn_note`):
+/// đợi card + đọc q/k/v, đọc inject, lõi CPU, xếp GEMV output.
+static ATTN_US: [std::sync::atomic::AtomicU64; 4] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+fn attn_tick(phase: usize, since: &mut std::time::Instant) {
+    let now = std::time::Instant::now();
+    ATTN_US[phase].fetch_add(
+        now.duration_since(*since).as_micros() as u64,
+        std::sync::atomic::Ordering::Relaxed,
+    );
+    *since = now;
+}
+
+/// `attn_wait_ms=.. attn_inj_ms=.. attn_core_ms=.. attn_out_ms=..`, rồi đặt lại.
+pub fn attn_note() -> String {
+    let take = |i: usize| ATTN_US[i].swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / 1000.0;
+    format!(
+        "attn_wait_ms={:.2} attn_inj_ms={:.2} attn_core_ms={:.2} attn_out_ms={:.2}",
+        take(0),
+        take(1),
+        take(2),
+        take(3)
+    )
+}
+
 /// Attention với `x` đã nằm trên card (mixed của HC, L1): q/k/v/indexer-k trong một lần
 /// đợi (đọc kèm `inject`), lõi trên CPU, GEMV output ở lại card. Trả con trỏ device của
 /// đầu ra; `None` khi lớp cần `x` trên host (indexer q) hoặc trọng số không ở card.
@@ -107,6 +133,7 @@ pub fn step_dev(
     let mut k = vec![0f32; kv_dim];
     let mut v = vec![0f32; kv_dim];
     let mut idx_raw = vec![0f32; cfg.indexer_dim];
+    let mut since = std::time::Instant::now();
     if !crate::gpu::try_gemv_many_dev(
         &weights,
         x_dev,
@@ -115,12 +142,16 @@ pub fn step_dev(
     )? {
         return Ok(None);
     }
+    attn_tick(0, &mut since);
     crate::gpu::mix_read(inject, None)?;
+    attn_tick(1, &mut since);
     // Đã loại trường hợp indexer cần q, nên lõi không đọc `x`.
     let attn = core(session, cfg, state, layer, slot, &[], &qg, k, v, &idx_raw)?;
-    crate::gpu::gemv_enqueue(out_w, cfg.hidden, &attn)?
-        .map(Some)
-        .ok_or_else(|| ExpError::Layout(format!("attn_output lớp {layer} rời card")))
+    attn_tick(2, &mut since);
+    let y = crate::gpu::gemv_enqueue(out_w, cfg.hidden, &attn)?
+        .ok_or_else(|| ExpError::Layout(format!("attn_output lớp {layer} rời card")))?;
+    attn_tick(3, &mut since);
+    Ok(Some(y))
 }
 
 /// RMS/RoPE q k, ghi KV cache, chọn vị trí, softmax từng head. Trả `attn` trước GEMV output.
@@ -176,6 +207,8 @@ fn core(
         );
     }
     state.k_cache[slot].extend_from_slice(&k);
+    let p_new = state.k_cache[slot].len() / kv_dim - 1;
+    push_lanes(&mut state.k_lanes[slot], &k, p_new, head);
     state.v_cache[slot].extend_from_slice(&v);
     state.idx_k[slot].extend_from_slice(idx_raw);
     let n_pos = state.k_cache[slot].len() / kv_dim;
@@ -185,32 +218,91 @@ fn core(
     let mut attn = vec![0f32; cfg.n_q * head];
     let k_cache = &state.k_cache[slot];
     let v_cache = &state.v_cache[slot];
+    let k_lanes = &state.k_lanes[slot];
+    // Mọi vị trí theo thứ tự (ngữ cảnh ngắn): dùng bản xếp làn, 8 vị trí một vector.
+    let dense =
+        selected.len() == n_pos && k_lanes.len() >= n_pos.div_ceil(DOT_LANES) * kv_dim * DOT_LANES;
     let attn_ptr = super::ffn::OutPtr(attn.as_mut_ptr());
-    // Mỗi head độc lập; chia head cho pool. Thứ tự cộng trong head giữ nguyên.
+    // Chia head cho pool; trong một phần, các head cùng kv chạy chung (L9) để mỗi khối K/V
+    // chỉ đọc một lần. Thứ tự cộng của từng head giữ nguyên như bản một-head-một-lượt.
     llmk_cpu::parallel_for(cfg.n_q, &|start, end| {
-        let mut scores = Vec::with_capacity(selected.len());
-        for h in start..end {
-            // SAFETY: head `h` chỉ ghi `attn[h*head..(h+1)*head]`; các khoảng không chồng nhau.
-            let out = unsafe { std::slice::from_raw_parts_mut(attn_ptr.get().add(h * head), head) };
-            let kv = h / group;
-            let qh = &q[h * head..(h + 1) * head];
+        let ns = selected.len();
+        let mut scores: Vec<f32> = Vec::new();
+        let mut h0 = start;
+        while h0 < end {
+            let kv = h0 / group;
+            let h1 = end.min((kv + 1) * group);
+            let nh = h1 - h0;
             scores.clear();
-            for &p in &selected {
-                let at = p * kv_dim + kv * head;
-                scores.push(dot(qh, &k_cache[at..at + head]) * scale);
-            }
-            softmax(&mut scores);
-            for (w, &p) in scores.iter().zip(selected.iter()) {
-                let at = p * kv_dim + kv * head;
-                for (o, v) in out.iter_mut().zip(&v_cache[at..at + head]) {
-                    *o += w * v;
+            scores.resize(nh * ns, 0.0);
+            let qs: Vec<&[f32]> = (h0..h1).map(|h| &q[h * head..(h + 1) * head]).collect();
+            if dense {
+                let blk_len = kv_dim * DOT_LANES;
+                let full = n_pos / DOT_LANES;
+                for b in 0..full {
+                    let at = b * blk_len + kv * head * DOT_LANES;
+                    let blk = &k_lanes[at..at + head * DOT_LANES];
+                    for (r, qh) in qs.iter().enumerate() {
+                        let d = dot_block(qh, blk);
+                        let row = &mut scores[r * ns + b * DOT_LANES..r * ns + (b + 1) * DOT_LANES];
+                        for (s, d) in row.iter_mut().zip(d) {
+                            *s = d * scale;
+                        }
+                    }
+                }
+                for p in full * DOT_LANES..n_pos {
+                    let at = p * kv_dim + kv * head;
+                    for (r, qh) in qs.iter().enumerate() {
+                        scores[r * ns + p] = dot(qh, &k_cache[at..at + head]) * scale;
+                    }
+                }
+            } else {
+                for (r, qh) in qs.iter().enumerate() {
+                    let row = &mut scores[r * ns..(r + 1) * ns];
+                    let (groups, rest) = selected.as_chunks::<DOT_LANES>();
+                    let mut idx = 0;
+                    for c in groups {
+                        let rows: [&[f32]; DOT_LANES] = std::array::from_fn(|j| {
+                            let at = c[j] * kv_dim + kv * head;
+                            &k_cache[at..at + head]
+                        });
+                        for d in dot_lanes(qh, &rows) {
+                            row[idx] = d * scale;
+                            idx += 1;
+                        }
+                    }
+                    for &p in rest {
+                        let at = p * kv_dim + kv * head;
+                        row[idx] = dot(qh, &k_cache[at..at + head]) * scale;
+                        idx += 1;
+                    }
                 }
             }
-            let mut g = gate[h * head..(h + 1) * head].to_vec();
-            llmk_cpu::sigmoid_inplace(&mut g);
-            for (a, g) in out.iter_mut().zip(&g) {
-                *a *= g;
+            for r in 0..nh {
+                softmax(&mut scores[r * ns..(r + 1) * ns]);
             }
+            // SAFETY: phần này chỉ ghi `attn[h0*head..h1*head]`; các phần không chồng nhau.
+            let outs =
+                unsafe { std::slice::from_raw_parts_mut(attn_ptr.get().add(h0 * head), nh * head) };
+            for (idx, &p) in selected.iter().enumerate() {
+                let at = p * kv_dim + kv * head;
+                let vrow = &v_cache[at..at + head];
+                for (r, out) in outs.chunks_exact_mut(head).enumerate() {
+                    let w = scores[r * ns + idx];
+                    for (o, v) in out.iter_mut().zip(vrow) {
+                        *o += w * v;
+                    }
+                }
+            }
+            for (r, out) in outs.chunks_exact_mut(head).enumerate() {
+                let h = h0 + r;
+                let mut g = gate[h * head..(h + 1) * head].to_vec();
+                llmk_cpu::sigmoid_inplace(&mut g);
+                for (a, g) in out.iter_mut().zip(&g) {
+                    *a *= g;
+                }
+            }
+            h0 = h1;
         }
     });
     Ok(attn)
@@ -291,6 +383,48 @@ fn dot(a: &[f32], b: &[f32]) -> f32 {
     a.iter().zip(b).map(|(u, v)| u * v).sum()
 }
 
+const DOT_LANES: usize = 8;
+
+/// Ghi K của vị trí `p` (mọi kv head, `k.len() = n_kv * head`) vào bản xếp làn.
+fn push_lanes(lanes: &mut Vec<f32>, k: &[f32], p: usize, head: usize) {
+    let blk_len = k.len() * DOT_LANES;
+    let (blk, lane) = (p / DOT_LANES, p % DOT_LANES);
+    if lanes.len() < (blk + 1) * blk_len {
+        lanes.resize((blk + 1) * blk_len, 0.0);
+    }
+    for (c, &val) in k.iter().enumerate() {
+        let (kv, i) = (c / head, c % head);
+        lanes[blk * blk_len + kv * head * DOT_LANES + i * DOT_LANES + lane] = val;
+    }
+}
+
+/// Như `dot_lanes` nhưng 8 hàng K đã xếp làn: `blk[i * 8 + j] = row_j[i]` (vector hoá được).
+fn dot_block(a: &[f32], blk: &[f32]) -> [f32; DOT_LANES] {
+    let start: f32 = std::iter::empty::<f32>().sum();
+    let mut acc = [start; DOT_LANES];
+    for (&u, col) in a.iter().zip(blk.as_chunks::<DOT_LANES>().0) {
+        for j in 0..DOT_LANES {
+            acc[j] += u * col[j];
+        }
+    }
+    acc
+}
+
+/// `DOT_LANES` tích vô hướng cùng lúc; mỗi làn cộng theo đúng thứ tự (và giá trị khởi đầu)
+/// của `dot` nên kết quả trùng bit, chỉ khác là các chuỗi cộng chạy song song (ILP).
+fn dot_lanes(a: &[f32], rows: &[&[f32]; DOT_LANES]) -> [f32; DOT_LANES] {
+    let start: f32 = std::iter::empty::<f32>().sum();
+    let mut acc = [start; DOT_LANES];
+    let n = a.len();
+    let rows: [&[f32]; DOT_LANES] = std::array::from_fn(|j| &rows[j][..n]);
+    for (i, &u) in a.iter().enumerate() {
+        for j in 0..DOT_LANES {
+            acc[j] += u * rows[j][i];
+        }
+    }
+    acc
+}
+
 fn softmax(scores: &mut [f32]) {
     let max = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
     let mut sum = 0.0f32;
@@ -308,6 +442,45 @@ fn softmax(scores: &mut [f32]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dot_lanes_matches_dot_bitwise() {
+        let n = 256;
+        let a: Vec<f32> = (0..n)
+            .map(|i| ((i * 37 % 101) as f32 - 50.0) * 0.013)
+            .collect();
+        let rows: Vec<Vec<f32>> = (0..DOT_LANES)
+            .map(|j| {
+                (0..n)
+                    .map(|i| (((i * 53 + j * 17) % 97) as f32 - 48.0) * 0.021)
+                    .collect()
+            })
+            .collect();
+        let refs: [&[f32]; DOT_LANES] = std::array::from_fn(|j| rows[j].as_slice());
+        let got = dot_lanes(&a, &refs);
+        for (g, row) in got.iter().zip(&rows) {
+            assert_eq!(g.to_bits(), dot(&a, row).to_bits());
+        }
+        let mut blk = vec![0f32; n * DOT_LANES];
+        for (j, row) in rows.iter().enumerate() {
+            for (i, &val) in row.iter().enumerate() {
+                blk[i * DOT_LANES + j] = val;
+            }
+        }
+        assert_eq!(dot_block(&a, &blk).map(f32::to_bits), got.map(f32::to_bits));
+        let mut lanes = Vec::new();
+        for (j, row) in rows.iter().enumerate() {
+            push_lanes(&mut lanes, row, j, n);
+        }
+        assert_eq!(lanes, blk);
+        let zeros = vec![0f32; n];
+        let neg: Vec<f32> = vec![-0.0; n];
+        let zr: [&[f32]; DOT_LANES] = std::array::from_fn(|_| neg.as_slice());
+        assert_eq!(
+            dot_lanes(&zeros, &zr)[0].to_bits(),
+            dot(&zeros, &neg).to_bits()
+        );
+    }
 
     #[test]
     fn short_context_keeps_every_position() {

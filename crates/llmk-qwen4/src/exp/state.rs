@@ -11,6 +11,8 @@ pub struct ExpState {
     pub k_cache: Vec<Vec<f32>>,
     pub v_cache: Vec<Vec<f32>>,
     pub idx_k: Vec<Vec<f32>>,
+    /// Bản sao K xếp làn cho attention CPU (L9): khối 8 vị trí, `[khối][kv][i][làn]`.
+    pub k_lanes: Vec<Vec<f32>>,
     pub ple_hist: Vec<Vec<f32>>,
 }
 
@@ -23,6 +25,7 @@ impl ExpState {
         let mut k_cache = Vec::new();
         let mut v_cache = Vec::new();
         let mut idx_k = Vec::new();
+        let mut k_lanes = Vec::new();
         let qkv = cfg.qkv_dim();
         let hist = cfg.ssm_k.saturating_sub(1) * qkv;
         let s_len = cfg.n_v * cfg.ssm_d * cfg.ssm_d;
@@ -36,6 +39,7 @@ impl ExpState {
                 k_cache.push(Vec::new());
                 v_cache.push(Vec::new());
                 idx_k.push(Vec::new());
+                k_lanes.push(Vec::new());
             }
         }
         let ple_steps = cfg
@@ -58,6 +62,7 @@ impl ExpState {
             k_cache,
             v_cache,
             idx_k,
+            k_lanes,
             ple_hist,
         }
     }

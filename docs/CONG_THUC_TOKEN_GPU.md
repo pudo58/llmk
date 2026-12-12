@@ -349,3 +349,41 @@ Profile TB/token (256 token cuối): hc 2.37 → 1.97 ms, linear 4.18 → 3.96, 
 **Nhận xét:** GPU bớt 2.35 ms nhưng wall chỉ bớt 0.83 ms: token giờ bị chặn bởi `moe_wait` ≈ 5.4 ms (≈19.5 expert trượt/token chạy CPU) song song với GPU.
 
 **Đòn bẩy #1 tiếp theo:** đường MoE trượt CPU (`moe_wait` 5.4 ms ≈ 20% token): giảm số expert trượt (cache/admission thông minh hơn, prefetch expert theo router lớp trước) hoặc tăng tốc GEMV CPU cho expert trượt. Rẻ làm kèm: gộp `mix_sig` vào epilogue GEMV up (−81 launch, ~0.8 ms GPU); lm_head đã 89% đỉnh.
+
+
+## 14. L9 — attention CPU: đo pha + xếp làn K + gộp head cùng kv
+
+**Đo (`LLMK_PROFILE=1`, thêm `attn_wait/inj/core/out_ms` vào dòng profile, TB 256 token cuối, 10 lớp attention):**
+
+| Pha | L8 | L9 |
+|---|---:|---:|
+| đợi card + đọc q/k/v/indexer-k (`gemv_many` sync + DtoH) | 1.46 | 1.45 |
+| đọc `inject` | 0.13 | 0.13 |
+| **lõi CPU** (`core`) | **3.83** | **2.56** |
+| xếp GEMV output (HtoD attn + launch) | 0.34 | 0.34 |
+| **attn_ms** | **5.90** | **4.6** |
+
+Lõi CPU L8 tách ra: chuẩn bị (f32_named norm, rms, RoPE) 0.38, chọn vị trí 0.05, vòng head ≈ 3.4 ms. Tổng thời gian luồng của vòng head (đo tạm): QK 6.2, softmax 4.7, PV 7.7 ms/token. Nút chính là `dot` cộng nối tiếp (chuỗi phụ thuộc, không vector hoá được) và mỗi head tự đọc lại K/V. Kernel GPU của attention chỉ khoảng 0.8 ms, nên phần "đợi" là chờ việc GPU xếp trước đó (MoE + HC), không phải thời gian chép.
+
+**Thay đổi (`exp/attn.rs`, `exp/state.rs`), trùng bit:**
+1. `dot_lanes`: 8 tích vô hướng một lượt (8 chuỗi cộng độc lập, mỗi chuỗi đúng thứ tự và giá trị khởi đầu của `dot`, kể cả -0.0 của `Sum`).
+2. `ExpState::k_lanes`: bản sao K xếp làn `[khối 8 vị trí][kv][i][làn]` ghi kèm KV cache (`push_lanes`). Khi lấy mọi vị trí (ngữ cảnh ≤ indexer top-k), `dot_block` đọc 8 vị trí liền nhau và vector hoá thành một mul+add AVX mỗi `i` (Rust không gộp FMA nên bit giữ nguyên).
+3. Trong mỗi phần của `parallel_for`, các head cùng kv chạy chung: một khối K đọc một lần cho mọi head; PV đọc mỗi hàng V một lần rồi cộng vào từng head theo đúng thứ tự vị trí.
+4. Test `dot_lanes_matches_dot_bitwise` so bit `dot_lanes`/`dot_block`/`push_lanes` với `dot`.
+
+**Kiểm tra:** fmt --check, clippy `-D warnings`, `cargo test --workspace --release` (gồm `hc_mix_matches_rms_silu_on_one_stream`) đạt; `gpu_matches_cpu` 44/44, max |Δlogit| 0.00016. Token 656/656 trùng bit (`BB-48-08-02-5A-F8`) cả 6 lần.
+
+**A/B (3 cặp xen kẽ, env sạch):**
+
+| Cặp | L8 tok/s | L9 tok/s |
+|---|---:|---:|
+| 1 (L8 trước) | 37.45 | 39.28 |
+| 2 (L9 trước) | 37.29 | 37.92 |
+| 3 (L8 trước) | 38.08 | 39.03 |
+| **TB** | **37.61** | **38.74 (+3.0%, 26.59 → 25.81 ms)** |
+
+Profile TB/token L8 → L9: hc 1.96 → 2.04, linear 3.95 → 3.98, **attn 5.78 → 4.63**, moe 10.89 → 11.11, moe_wait 5.31 → 5.28, trượt CPU 19.4.
+
+**Còn lại trong attn (4.6 ms):** đợi card 1.45 (việc GPU thật), softmax `exp` CRT ≈ 0.5 ms tường (giữ để trùng bit), chuẩn bị 0.38 (tra norm bằng `format!` + RoPE, có thể cache), HtoD/launch 0.34.
+
+**Đòn bẩy #1 tiếp theo:** vẫn là `moe_wait` ≈ 5.3 ms (≈19.4 expert trượt/token chạy CPU). Rẻ trong attention: cache norm/bảng RoPE (≈0.3 ms). Đưa lõi attention lên GPU chỉ đáng làm nếu chấp nhận lệch bit nhỏ (exp/RoPE trên GPU khác CRT).
