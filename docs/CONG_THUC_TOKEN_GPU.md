@@ -221,3 +221,37 @@ Trung bình: generate 31.45 → **34.77 tok/s (+10.6%, −3.0 ms/token)**, prefi
 2. **L3b — router top-k trên card (moe_wait 3.0 ms):** đọc 8 chỉ số thay vì logits+x.
 3. **Expert trượt còn ~19/token (moe_cpu 2.0 ms):** tăng dung lượng cache (VRAM còn trống?) hoặc ưu tiên giữ expert theo tần suất lớp.
 4. attn 6.0 ms: lõi attention trên CPU → đưa lên card.
+
+## 11. L2 — DeltaNet đọc sớm `ba`, chồng host với card (đã làm, đo)
+
+**Kiểm kê một lớp DeltaNet (trước L2):** phase 1 xếp GEMV qkv → GEMV beta → dwconv → silu → l2(q) → l2(k), rồi `stream_sync` (đợi **tất cả**) + DtoH `ba` + `mix_read` (DtoH `inject`). Host tính `beta = sigmoid`, `g = softplus(a+dt)·ssm_a` (32 head), rồi phase 2: 3 HtoD (g, beta, norm) + `gdn2` + GEMV proj, kết quả ở lại card cho `hc_combine`. Card đứng không trong lúc host đọc/tính/xếp.
+
+**Vì sao không đưa sigmoid/softplus lên card:** host dùng `f32::exp/ln` của CRT; `ex2.approx`/`lg2.approx` trên card khác bit → token có thể lệch. Thay vào đó giữ toán trên host nhưng **bỏ lần đợi chặn card**:
+
+**Thay đổi (`gpu/drv.rs`, `gpu/rt.rs`):**
+1. Phase 1 xếp GEMV **beta trước**, rồi `cuMemcpyDtoHAsync` `ba` + `inject` (từ `hcb`) vào buffer ghim `rb_host`, ghi event `rb_event`, **rồi mới** xếp GEMV qkv/dwconv/silu/l2. Host chỉ `cuEventSynchronize(rb_event)` → nhận `ba`/`inject` sớm trong khi card còn chạy GEMV qkv (lớn nhất lớp). Kernel độc lập nên trùng bit với thứ tự cũ.
+2. `rt::delta_impl` bỏ `mix_read` (inject đã đọc cùng `ba`).
+3. `gdn_ptrs`: g, beta, norm gói một HtoD thay vì ba.
+4. API mới: `cuEventSynchronize`, `cuMemcpyDtoHAsync_v2`; trường `rb_host/rb_cap/rb_event` (giải phóng trong `Drop`).
+
+**A/B xen kẽ** (L7 `d17af79` ↔ L2, 3 cặp, env sạch, ms trung bình 256 token sinh):
+
+| cặp | bản | gen tok/s | prefill | ms/token | hc | linear | attn | moe | moe_wait | trượt thật |
+|---|---|---|---|---:|---:|---:|---:|---:|---:|---:|
+| 1 | L7 | 35.50 | 32.73 | 28.17 | 2.8 | 6.79 | 5.86 | 8.74 | 2.84 | 19.06 |
+| 1 | L2 | 36.28 | 33.40 | 27.56 | 2.43 | 4.12 | 5.8 | 11.21 | 5.3 | 18.95 |
+| 2 | L7 | 34.11 | 32.41 | 29.32 | 2.89 | 6.89 | 6.18 | 9.3 | 2.87 | 18.95 |
+| 2 | L2 | 36.34 | 32.63 | 27.52 | 2.41 | 4.19 | 5.79 | 11.14 | 5.36 | 18.95 |
+| 3 | L7 | 35.08 | 33.03 | 28.51 | 2.85 | 6.83 | 6.01 | 8.79 | 2.75 | 18.95 |
+| 3 | L2 | 36.20 | 32.27 | 27.62 | 2.43 | 4.14 | 5.85 | 11.18 | 5.21 | 19.1 |
+
+Trung bình: generate 34.90 → **36.27 tok/s (+3.9%, −1.08 ms/token)**; prefill 32.7 → 32.8 (không đổi). linear 6.84 → **4.15 ms (−2.7)**, hc 2.85 → 2.42, nhưng moe_wait 2.82 → **5.29 (+2.5)**: phần việc GPU của DeltaNet giờ chạy chồng với host, và lần đợi kế tiếp (router MoE) gánh phần GPU còn lại. Token trùng 2847/2847 (656 token prompt+sinh) với L7 ở cả 3 lần; `gpu_matches_cpu` 44/44, max |Δlogit| 0.00016 (không đổi so với L7).
+
+**Ý nghĩa cho công thức:** lợi thực (1.1 ms) < giảm linear (2.7 ms) ⇒ token bắt đầu **bị giới hạn bởi thời gian GPU**, không còn chỉ bởi host. Hạng tử \(N_{sync} t_{rt}\) còn lại nhỏ; hạng tử \(W/B_{vram}\) và hiệu suất kernel thành chủ đạo.
+
+**Ngân sách token sau L2** (≈ 27.6 ms): moe 11.2 (wait 5.3, cpu 1.95, enq 1.6, route 1.0, ins 0.5) · attn 5.8 · linear 4.15 · hc 2.4 · lm 2.0 · ple 1.3.
+
+**Đòn bẩy tiếp:**
+1. **Đo thời gian GPU theo kernel** (cuEvent quanh GEMV qkv, gdn2, GEMV expert batched, HC): xem GEMV Q4/Q6 đạt bao nhiêu % của 272 GB/s — moe_wait 5.3 ms giờ chủ yếu là GPU.
+2. **attn 5.8 ms** (10 lớp, lõi attention trên CPU + 1 lần đợi): áp cùng mẹo "đọc sớm" (xếp q/k/v rồi đọc, chồng phần còn lại) hoặc đưa lõi attention lên card.
+3. **L3b** router top-k trên card (bớt DtoH logits + x).

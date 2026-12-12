@@ -442,14 +442,10 @@ fn delta_impl(job: &mut DeltaJob<'_>) -> Result<Option<u64>, GemvError> {
             job.d,
             job.eps,
             &mut ba,
+            // Phase 1 đọc sớm `inject` của HC cùng `ba`, một event.
+            job.inject.as_deref_mut(),
         )
         .map_err(|err| GemvError::Device(err.msg))?;
-    if let Some(inject) = job.inject.as_deref_mut() {
-        // Stream vừa đợi ở phase 1: đọc inject của HC kèm theo, không thêm lần đợi.
-        rt.dev
-            .mix_read(inject, None)
-            .map_err(|err| GemvError::Device(err.msg))?;
-    }
     let mut beta_h = vec![0f32; job.n_v];
     let mut g_h = vec![0f32; job.n_v];
     for h in 0..job.n_v {

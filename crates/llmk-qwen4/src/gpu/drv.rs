@@ -178,6 +178,10 @@ pub(crate) struct Device {
     /// Ghi trên `stream` trước mỗi copy: copy đè slot cũ chỉ chạy sau kernel đã xếp.
     compute_done: usize,
     copies_pending: Cell<bool>,
+    /// Buffer ghim + event cho lần đọc sớm `ba`/`inject` của DeltaNet phase 1 (L2).
+    rb_host: usize,
+    rb_cap: usize,
+    rb_event: usize,
     /// Residual HC sống trên card qua mọi lớp của một token (`hc * hidden` f32).
     res: u64,
     res_cap: usize,
@@ -232,6 +236,8 @@ struct Api {
     event_destroy: unsafe extern "system" fn(*mut c_void) -> i32,
     event_record: unsafe extern "system" fn(*mut c_void, *mut c_void) -> i32,
     event_query: unsafe extern "system" fn(*mut c_void) -> i32,
+    event_sync: unsafe extern "system" fn(*mut c_void) -> i32,
+    dtoh_async: unsafe extern "system" fn(*mut c_void, u64, usize, *mut c_void) -> i32,
     stream_wait_event: unsafe extern "system" fn(*mut c_void, *mut c_void, u32) -> i32,
 }
 
@@ -1061,6 +1067,7 @@ impl Device {
         d: usize,
         eps: f32,
         ba: &mut [f32],
+        inject: Option<&mut [f32]>,
     ) -> Result<(), GpuError> {
         let x_len = if x_dev != 0 { qkv.cols } else { x.len() };
         if k == 0
@@ -1093,16 +1100,75 @@ impl Device {
             self.htod_bytes(ptr, f32_bytes(conv_w))?;
             ptr
         };
-        self.launch_kind(qkv, xp, self.y)?;
+        // L2: `beta` trước, rồi đọc sớm `ba` (+ `inject` của HC) qua buffer ghim và một
+        // event; GEMV qkv/conv/silu/l2 vẫn chạy trên card trong lúc host tính beta/g và
+        // xếp phase 2. Các kernel độc lập nên kết quả trùng bit với thứ tự cũ.
         self.launch_kind(beta, xp, self.scratch)?;
+        let (_, rank, hc, _) = self.hc_shape;
+        let inj_len = inject.as_ref().map_or(0, |i| i.len());
+        if inject.is_some() && (self.hcb == 0 || inj_len != hc) {
+            return Err(GpuError::msg("đọc HC lệch kích thước"));
+        }
+        let ba_bytes = ba.len().saturating_mul(4);
+        self.ensure_readback(ba_bytes.saturating_add(inj_len.saturating_mul(4)))?;
+        let stream = self.stream as *mut c_void;
+        // SAFETY: rb_host ghim, đủ chỗ; nguồn là bộ nhớ device của context; cùng stream.
+        self.check(unsafe {
+            (self.api.dtoh_async)(self.rb_host as *mut c_void, self.scratch, ba_bytes, stream)
+        })?;
+        if inj_len != 0 {
+            self.check(unsafe {
+                (self.api.dtoh_async)(
+                    (self.rb_host + ba_bytes) as *mut c_void,
+                    self.hcb + (rank.saturating_mul(4) as u64),
+                    inj_len.saturating_mul(4),
+                    stream,
+                )
+            })?;
+        }
+        // SAFETY: event do ensure_readback tạo.
+        self.check(unsafe { (self.api.event_record)(self.rb_event as *mut c_void, stream) })?;
+        self.launch_kind(qkv, xp, self.y)?;
         self.launch_dwconv(self.y, hist, conv_ptr, self.y, channels, k)?;
         self.launch_silu(self.y, channels)?;
         let q_ptr = self.y;
         let k_ptr = self.y + ((n_qk.saturating_mul(d).saturating_mul(4)) as u64);
         self.launch_l2(q_ptr, n_qk, eps)?;
         self.launch_l2(k_ptr, n_qk, eps)?;
-        self.stream_sync()?;
-        self.dtoh_bytes(f32_bytes_mut(ba), self.scratch)
+        // SAFETY: event vừa ghi trên stream này.
+        self.check(unsafe { (self.api.event_sync)(self.rb_event as *mut c_void) })?;
+        // SAFETY: DtoH trước event đã xong; rb_host đủ `ba_bytes + inj_len * 4` byte.
+        let host =
+            unsafe { std::slice::from_raw_parts(self.rb_host as *const f32, ba.len() + inj_len) };
+        ba.copy_from_slice(&host[..ba.len()]);
+        if let Some(inject) = inject {
+            inject.copy_from_slice(&host[ba.len()..]);
+        }
+        Ok(())
+    }
+
+    /// Buffer ghim `bytes` byte và event cho lần đọc sớm của DeltaNet.
+    fn ensure_readback(&mut self, bytes: usize) -> Result<(), GpuError> {
+        if self.rb_event == 0 {
+            let mut event: *mut c_void = std::ptr::null_mut();
+            // SAFETY: context current; 2 = CU_EVENT_DISABLE_TIMING.
+            self.check(unsafe { (self.api.event_create)(&mut event, 2) })?;
+            self.rb_event = event as usize;
+        }
+        if bytes <= self.rb_cap {
+            return Ok(());
+        }
+        let mut ptr: *mut c_void = std::ptr::null_mut();
+        // SAFETY: context current; bytes > 0.
+        self.check(unsafe { (self.api.host_alloc)(&mut ptr, bytes.max(4096)) })?;
+        if self.rb_host != 0 {
+            // Lần đọc trước đã xong (event_sync) trước khi tới đây.
+            // SAFETY: buffer cũ do lần gọi trước cấp.
+            unsafe { (self.api.host_free)(self.rb_host as *mut c_void) };
+        }
+        self.rb_host = ptr as usize;
+        self.rb_cap = bytes.max(4096);
+        Ok(())
     }
 
     /// GDN đọc qkv đang ở trên card, rồi nhân `proj`. Một lần đợi.
@@ -1175,9 +1241,12 @@ impl Device {
         let off_n = n_v.saturating_mul(2);
         let need = off_n.saturating_add(d);
         self.grow_scratch(need.saturating_mul(4))?;
-        self.htod_bytes(self.at(off_g), f32_bytes(g))?;
-        self.htod_bytes(self.at(off_b), f32_bytes(beta))?;
-        self.htod_bytes(self.at(off_n), f32_bytes(norm))?;
+        // g, beta, norm liền nhau trong scratch: một HtoD thay vì ba.
+        let mut packed = Vec::with_capacity(need);
+        packed.extend_from_slice(g);
+        packed.extend_from_slice(beta);
+        packed.extend_from_slice(norm);
+        self.htod_bytes(self.at(off_g), f32_bytes(&packed))?;
         let mut ps = state;
         let mut pq = q;
         let mut pk = k;
@@ -1799,7 +1868,11 @@ impl Drop for Device {
                 (self.api.stream_destroy)(self.cstream as *mut c_void);
             }
         }
-        for event in [self.copy_done, self.compute_done] {
+        if self.rb_host != 0 {
+            // SAFETY: buffer ghim do ensure_readback cấp; stream đã sync phía trên.
+            unsafe { (self.api.host_free)(self.rb_host as *mut c_void) };
+        }
+        for event in [self.copy_done, self.compute_done, self.rb_event] {
             if event != 0 {
                 // SAFETY: event do ensure_copy_stream tạo.
                 unsafe { (self.api.event_destroy)(event as *mut c_void) };
@@ -1872,6 +1945,8 @@ impl Api {
             event_destroy: sym(lib, "cuEventDestroy_v2")?,
             event_record: sym(lib, "cuEventRecord")?,
             event_query: sym(lib, "cuEventQuery")?,
+            event_sync: sym(lib, "cuEventSynchronize")?,
+            dtoh_async: sym(lib, "cuMemcpyDtoHAsync_v2")?,
             stream_wait_event: sym(lib, "cuStreamWaitEvent")?,
         })
     }
@@ -1975,6 +2050,9 @@ impl Api {
             copy_done: 0,
             compute_done: 0,
             copies_pending: Cell::new(false),
+            rb_host: 0,
+            rb_cap: 0,
+            rb_event: 0,
             res: 0,
             res_cap: 0,
             hcb: 0,
