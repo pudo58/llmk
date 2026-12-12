@@ -31,7 +31,7 @@ const BLOCK: u32 = 128;
 
 const WARP: u32 = 32;
 
-const COPY_SLOTS: usize = 8;
+const COPY_SLOTS: usize = 16;
 
 #[cfg(test)]
 const DEQUANT_BLOCK: u32 = 256;
@@ -184,6 +184,13 @@ pub(crate) struct Device {
     cstream: usize,
     /// Ghi trên `cstream` sau mỗi copy expert; `stream` đợi nó trước MoE kế.
     copy_done: usize,
+    /// M3: event riêng mỗi buffer ghim: chỉ đợi DMA của slot sắp dùng lại, không xả cả cụm.
+    slot_done: [usize; COPY_SLOTS],
+    /// M3: copy expert đợi một mốc tính cố định (đặt bởi `copy_fence`) thay vì mốc mới mỗi lần.
+    fence_frozen: Cell<bool>,
+    /// M3: khác 0 thì `moe_gpu` chép kết quả router + HC (`route_slot_bytes`) vào địa chỉ device
+    /// này thay vì đọc về host và đợi; prefill theo lô đọc cả lớp một lần.
+    route_defer: Cell<u64>,
     /// Ghi trên `stream` trước mỗi copy: copy đè slot cũ chỉ chạy sau kernel đã xếp.
     compute_done: usize,
     copies_pending: Cell<bool>,
@@ -233,7 +240,10 @@ impl Drop for Device {
                 }
             }
         }
-        for event in [self.copy_done, self.compute_done, self.rb_event] {
+        for event in [self.copy_done, self.compute_done, self.rb_event]
+            .into_iter()
+            .chain(self.slot_done)
+        {
             if event != 0 {
                 // SAFETY: event do ensure_copy_stream tạo.
                 unsafe { (self.api.event_destroy)(event as *mut c_void) };

@@ -282,6 +282,9 @@ impl ExpModel {
         let mut inject = vec![0f32; hc];
         let mut gains = vec![0f32; hc];
         let mut tok_gains = vec![0f32; n * hc];
+        // M3: ô device cho kết quả router hoãn của từng token (cấp ở lần route đầu).
+        let mut rslots = 0u64;
+        let mut rslot_bytes = 0usize;
         for layer in 0..cfg.n_layers {
             let lw = &weights.layers[layer];
             let mut routed = Vec::with_capacity(n);
@@ -359,17 +362,48 @@ impl ExpModel {
                     hc_t += tick.elapsed();
                 }
                 let tick = profile.then(std::time::Instant::now);
-                let tok =
-                    super::ffn::chunk_route(session, cfg, layer, &lw.ffn, x_dev, &mut inject)?;
+                if rslots == 0 && super::ffn::chunk_defer_on() {
+                    // Kích thước ô router chỉ biết sau HC đầu tiên trên card.
+                    rslot_bytes = crate::gpu::route_slot_bytes();
+                    if rslot_bytes > 128 {
+                        rslots = crate::gpu::dev_alloc(n * rslot_bytes)?;
+                    }
+                }
+                let defer = if rslots != 0 {
+                    rslots + (t * rslot_bytes) as u64
+                } else {
+                    0
+                };
+                let tok = super::ffn::chunk_route(
+                    session,
+                    cfg,
+                    layer,
+                    &lw.ffn,
+                    x_dev,
+                    &mut inject,
+                    defer,
+                )?;
                 // Scratch đầu ra MoE bị token kế ghi đè: giữ bản sao của token này.
                 crate::gpu::dev_copy(ys + (t * hidden * 4) as u64, tok.y, hidden * 4)?;
-                gains_of(&inject, &mut tok_gains[t * hc..(t + 1) * hc]);
+                if defer == 0 {
+                    gains_of(&inject, &mut tok_gains[t * hc..(t + 1) * hc]);
+                }
                 routed.push(tok);
                 if let Some(tick) = tick {
                     moe_t += tick.elapsed();
                 }
             }
             let tick = profile.then(std::time::Instant::now);
+            if rslots != 0 {
+                let mut injects = vec![0f32; n * hc];
+                super::ffn::chunk_collect(cfg, layer, &mut routed, rslots, &mut injects)?;
+                for t in 0..n {
+                    gains_of(
+                        &injects[t * hc..(t + 1) * hc],
+                        &mut tok_gains[t * hc..(t + 1) * hc],
+                    );
+                }
+            }
             let cpu = super::ffn::chunk_cpu(session, cfg, layer, &lw.ffn, &routed)?;
             for (t, extra) in cpu.iter().enumerate() {
                 crate::gpu::res_swap(slots[t], bytes)?;
@@ -387,6 +421,9 @@ impl ExpModel {
         }
         // Chạy combine cuối trước khi trả buffer; host giữ `starts` tới đây.
         crate::gpu::res_read(&mut self.state.residual)?;
+        if rslots != 0 {
+            crate::gpu::dev_free(rslots);
+        }
         drop(starts);
         self.state.tokens.truncate(base);
         self.state.tokens.extend_from_slice(tokens);

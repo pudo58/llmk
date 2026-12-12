@@ -74,6 +74,7 @@ Mặc định là cấu hình nhanh nhất đã đo; các biến dưới đây d
 | `LLMK_PREFILL_TAIL` | `128` | Số token cuối prompt vẫn nạp từng token khi prefill theo lô, để cache RAM/VRAM về lại thứ tự theo token trước decode (lô lớn để cache lệch về các lớp cuối, decode chậm đi) |
 | `LLMK_PREFILL_GPU` | bật | Prefill theo lô: chép expert trượt của lớp lên VRAM và tính trên card thay vì CPU. `0`: tính trên CPU |
 | `LLMK_PREFILL_GEMM` | tắt | `1`: prefill theo lô gom các token dùng cùng một expert trượt rồi chạy kernel nhiều vector `q4gemm8`/`q6gemm8` (mỗi khối lượng tử đọc một lần cho 8 token, từng vector trùng từng bit với `q4gemv2`/`q6gemv2`) một lần mỗi expert. Trên RTX 4060 chậm hơn 2–5% vì prefill bị giới hạn bởi việc chép expert lên card qua PCIe, nên mặc định tắt |
+| `LLMK_PREFILL_DEFER` | bật | Prefill theo lô: router MoE của từng token không đợi card; kết quả router + HC chép sang ô trên card và đọc một lần mỗi lớp. `0`: đợi từng token như trước. Token sinh ra giống hệt |
 | `LLMK_GPU_KERNEL_PROFILE` | tắt | `1`: đo thời gian GPU từng kernel bằng cặp cuEvent (thêm đồng bộ, không dùng khi đo tốc độ) |
 | `LLMK_GGUF` | — | Đường dẫn GGUF cho các test `#[ignore]` (`gpu_matches_cpu`, `llamacpp_greedy_128`) |
 | `LLMK_QWEN4_GGUF` | — | Như `LLMK_GGUF`, được ưu tiên trong `llamacpp_greedy_128` và test cấu hình `exp` |

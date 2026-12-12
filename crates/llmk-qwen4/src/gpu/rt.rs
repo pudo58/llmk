@@ -385,6 +385,47 @@ pub(crate) fn multi_expert(
     Ok(true)
 }
 
+/// M3: kết quả router hoãn (xem `Device::route_slots_read`).
+pub(crate) fn route_slot_bytes() -> usize {
+    lock().as_ref().map_or(0, |rt| rt.dev.route_slot_bytes())
+}
+
+pub(crate) fn set_route_defer(ptr: u64) {
+    if let Some(rt) = lock().as_ref() {
+        rt.dev.set_route_defer(ptr);
+    }
+}
+
+pub(crate) fn route_slots_read(
+    base: u64,
+    rbs: &mut [[u32; 25]],
+    inject: &mut [f32],
+    mixed: &mut [f32],
+) -> Result<(), GemvError> {
+    let mut slot = lock();
+    let Some(rt) = slot.as_mut() else {
+        return Err(GemvError::Device("GPU đã tắt giữa lô".into()));
+    };
+    let started = std::time::Instant::now();
+    let result = rt
+        .dev
+        .route_slots_read(base, rbs, inject, mixed)
+        .map_err(|err| GemvError::Device(err.msg));
+    WAIT_US.fetch_add(started.elapsed().as_micros() as u64, Relaxed);
+    result
+}
+
+/// Xem `Device::copy_fence`.
+pub(crate) fn copy_fence(freeze: bool) -> Result<(), GemvError> {
+    let mut slot = lock();
+    let Some(rt) = slot.as_mut() else {
+        return Ok(());
+    };
+    rt.dev
+        .copy_fence(freeze)
+        .map_err(|err| GemvError::Device(err.msg))
+}
+
 pub(crate) fn multi_finish(
     base: u64,
     hidden: usize,

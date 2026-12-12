@@ -457,6 +457,53 @@ pub(crate) fn multi_expert(
     }
 }
 
+/// M3: kết quả router hoãn cho prefill theo lô (`rt::route_slots_read`).
+pub(crate) fn route_slot_bytes() -> usize {
+    #[cfg(windows)]
+    {
+        rt::route_slot_bytes()
+    }
+    #[cfg(not(windows))]
+    0
+}
+
+pub(crate) fn set_route_defer(ptr: u64) {
+    #[cfg(windows)]
+    rt::set_route_defer(ptr);
+    #[cfg(not(windows))]
+    let _ = ptr;
+}
+
+pub(crate) fn route_slots_read(
+    base: u64,
+    rbs: &mut [[u32; 25]],
+    inject: &mut [f32],
+    mixed: &mut [f32],
+) -> Result<(), GemvError> {
+    #[cfg(windows)]
+    {
+        rt::route_slots_read(base, rbs, inject, mixed)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (base, rbs, inject, mixed);
+        Err(GemvError::Device("GPU cần Windows".into()))
+    }
+}
+
+/// M3: copy expert chỉ đợi kernel đã xếp tới lúc gọi (`rt::copy_fence`).
+pub(crate) fn copy_fence(freeze: bool) -> Result<(), GemvError> {
+    #[cfg(windows)]
+    {
+        rt::copy_fence(freeze)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = freeze;
+        Ok(())
+    }
+}
+
 pub(crate) fn multi_finish(
     base: u64,
     hidden: usize,

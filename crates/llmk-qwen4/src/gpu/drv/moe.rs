@@ -218,23 +218,34 @@ impl Device {
             self.enqueue(self.kernels[K_MOE_ROUTE], 1, 32, &mut args)?;
         }
         let hc_floats = off_mixed + hidden - rank;
-        self.ensure_readback(128 + hc_floats.saturating_mul(4))?;
-        let stream = self.stream as *mut c_void;
-        // SAFETY: rb_host ghim, đủ chỗ; nguồn là bộ nhớ device của context; cùng stream.
-        self.check(unsafe {
-            (self.api.dtoh_async)(self.rb_host as *mut c_void, rbd, 100, stream)
-        })?;
-        // SAFETY: rb_host ghim đủ chỗ từ offset 128 (ensure_readback phía trên); nguồn nằm trong hcb của context; cùng stream.
-        self.check(unsafe {
-            (self.api.dtoh_async)(
-                (self.rb_host + 128) as *mut c_void,
+        let defer = self.route_defer.get();
+        if defer != 0 {
+            // M3: kết quả router (100 byte) + HC (`hc_floats` f32) sang ô device của token, không đợi.
+            self.dtod(defer, rbd, 100)?;
+            self.dtod(
+                defer + 128,
                 self.hcb + (rank.saturating_mul(4) as u64),
                 hc_floats.saturating_mul(4),
-                stream,
-            )
-        })?;
-        // SAFETY: event do ensure_readback tạo.
-        self.check(unsafe { (self.api.event_record)(self.rb_event as *mut c_void, stream) })?;
+            )?;
+        } else {
+            self.ensure_readback(128 + hc_floats.saturating_mul(4))?;
+            let stream = self.stream as *mut c_void;
+            // SAFETY: rb_host ghim, đủ chỗ; nguồn là bộ nhớ device của context; cùng stream.
+            self.check(unsafe {
+                (self.api.dtoh_async)(self.rb_host as *mut c_void, rbd, 100, stream)
+            })?;
+            // SAFETY: rb_host ghim đủ chỗ từ offset 128 (ensure_readback phía trên); nguồn nằm trong hcb của context; cùng stream.
+            self.check(unsafe {
+                (self.api.dtoh_async)(
+                    (self.rb_host + 128) as *mut c_void,
+                    self.hcb + (rank.saturating_mul(4) as u64),
+                    hc_floats.saturating_mul(4),
+                    stream,
+                )
+            })?;
+            // SAFETY: event do ensure_readback tạo.
+            self.check(unsafe { (self.api.event_record)(self.rb_event as *mut c_void, stream) })?;
+        }
         let gu = DevMat {
             ptr: 0,
             rows: inter,
@@ -262,6 +273,9 @@ impl Device {
             self.launch_kind(sd, h + (8 * inter * 4) as u64, d + (8 * hidden * 4) as u64)?;
         }
         self.launch_mix_experts(d, a, y, hidden, 9)?;
+        if defer != 0 {
+            return Ok(y);
+        }
         // SAFETY: event vừa ghi trên stream này.
         self.check(unsafe { (self.api.event_sync)(self.rb_event as *mut c_void) })?;
         // SAFETY: DtoH trước event đã xong; rb_host đủ 128 byte + `hc_floats` f32.
@@ -273,6 +287,58 @@ impl Device {
         inject.copy_from_slice(&hcv[..hc]);
         mixed.copy_from_slice(&hcv[off_mixed - rank..off_mixed - rank + hidden]);
         Ok(y)
+    }
+
+    /// M3: số byte một ô kết quả router hoãn (`route_defer`): 128 byte router + HC.
+    pub(crate) fn route_slot_bytes(&self) -> usize {
+        let (off_mixed, rank, _, hidden) = self.hc_shape;
+        128 + (off_mixed + hidden - rank) * 4
+    }
+
+    /// M3: đặt (khác 0) hoặc bỏ (0) ô device cho kết quả router của lần `moe_gpu` kế.
+    pub(crate) fn set_route_defer(&self, ptr: u64) {
+        self.route_defer.set(ptr);
+    }
+
+    /// M3: đợi stream, đọc `n` ô router hoãn liền nhau từ `base` rồi tách rb, inject, mixed.
+    pub(crate) fn route_slots_read(
+        &mut self,
+        base: u64,
+        rbs: &mut [[u32; 25]],
+        inject: &mut [f32],
+        mixed: &mut [f32],
+    ) -> Result<(), GpuError> {
+        let (off_mixed, rank, hc, hidden) = self.hc_shape;
+        let n = rbs.len();
+        let slot = self.route_slot_bytes();
+        if inject.len() != n * hc || mixed.len() != n * hidden {
+            return Err(GpuError::msg("ô router lệch kích thước"));
+        }
+        let mut host = vec![0u8; n * slot];
+        self.download_staged(base, &mut host)?;
+        for t in 0..n {
+            let bytes = &host[t * slot..(t + 1) * slot];
+            let word = |i: usize| {
+                u32::from_le_bytes([
+                    bytes[4 * i],
+                    bytes[4 * i + 1],
+                    bytes[4 * i + 2],
+                    bytes[4 * i + 3],
+                ])
+            };
+            for (i, w) in rbs[t].iter_mut().enumerate() {
+                *w = word(i);
+            }
+            let f = |i: usize| f32::from_bits(word(32 + i));
+            for s in 0..hc {
+                inject[t * hc + s] = f(s);
+            }
+            let m0 = off_mixed - rank;
+            for j in 0..hidden {
+                mixed[t * hidden + j] = f(m0 + j);
+            }
+        }
+        Ok(())
     }
 
     /// Prefill theo lô (M2): cấp buffer cho `rows` hàng và chép `x` (`[rows, hidden]`) lên card.
@@ -289,7 +355,8 @@ impl Device {
         let rows = x.len() / hidden;
         self.bind()?;
         let base = self.alloc(rows * (2 * hidden + 3 * inter) * 4)?;
-        if let Err(err) = self.htod_bytes(base, f32_bytes(x)) {
+        // Qua buffer ghim: bản pageable ~17 MB mỗi lớp trên WDDM chỉ ~1 GB/s.
+        if let Err(err) = self.upload_staged(base, f32_bytes(x)) {
             self.free_ptr(base);
             return Err(err);
         }
@@ -346,7 +413,7 @@ impl Device {
     ) -> Result<(), GpuError> {
         let rows = out.len() / hidden.max(1);
         let by = base + (rows * (hidden + 3 * inter) * 4) as u64;
-        let result = self.finish_into(by, out);
+        let result = self.download_staged(by, f32_bytes_mut(out));
         // cuMemFree đồng bộ cả card; stream đã đợi ở trên.
         self.free_ptr(base);
         result

@@ -72,16 +72,13 @@ impl Device {
             return Ok(());
         }
         self.ensure_copy_stream()?;
-        if self.copy_inflight.get() == COPY_SLOTS {
-            // SAFETY: event do ensure_copy_stream tạo.
-            let done = unsafe { (self.api.event_query)(self.copy_done as *mut c_void) } == 0;
-            if done {
-                self.copy_inflight.set(0);
-            } else {
-                self.copy_sync()?;
-            }
-        }
         let index = self.copy_at.get() % COPY_SLOTS;
+        if self.copy_at.get() >= COPY_SLOTS {
+            // M3: chỉ đợi DMA lần trước của chính slot này; các slot khác vẫn chạy, nên memcpy
+            // vào buffer ghim gối lên DMA thay vì xả cả cụm 8 slot một lần.
+            // SAFETY: event do ensure_copy_stream tạo và đã ghi trên cstream ở lần dùng slot trước.
+            self.check(unsafe { (self.api.event_sync)(self.slot_done[index] as *mut c_void) })?;
+        }
         self.grow_copy_slot(index, src.len())?;
         let stage = StagePtr(self.copy_buf[index] as *mut u8);
         // Chép vào buffer ghim bằng cả pool: một luồng chỉ ~10 GB/s.
@@ -102,20 +99,29 @@ impl Device {
         // SAFETY: buffer vừa ghi xong, sống đến khi slot được dùng lại sau copy_sync/event.
         let stage_bytes = unsafe { std::slice::from_raw_parts(stage.get(), src.len()) };
         let cstream = self.cstream as *mut c_void;
-        // SAFETY: event và stream do context này tạo.
-        self.check(unsafe {
-            (self.api.event_record)(self.compute_done as *mut c_void, self.stream as *mut c_void)
-        })?;
-        // SAFETY: cstream và event compute_done do ensure_copy_stream tạo trong context hiện tại.
-        self.check(unsafe {
-            (self.api.stream_wait_event)(cstream, self.compute_done as *mut c_void, 0)
-        })?;
+        if !self.fence_frozen.get() {
+            // SAFETY: event và stream do context này tạo.
+            self.check(unsafe {
+                (self.api.event_record)(
+                    self.compute_done as *mut c_void,
+                    self.stream as *mut c_void,
+                )
+            })?;
+            // SAFETY: cstream và event compute_done do ensure_copy_stream tạo trong context hiện tại.
+            self.check(unsafe {
+                (self.api.stream_wait_event)(cstream, self.compute_done as *mut c_void, 0)
+            })?;
+        }
         // SAFETY: stage ghim; dst thuộc context hiện tại.
         self.check(unsafe {
             (self.api.htod_async)(dst, stage_bytes.as_ptr().cast(), stage_bytes.len(), cstream)
         })?;
         // SAFETY: event copy_done và cstream do ensure_copy_stream tạo trong context hiện tại.
         self.check(unsafe { (self.api.event_record)(self.copy_done as *mut c_void, cstream) })?;
+        // SAFETY: event của slot do ensure_copy_stream tạo; cstream thuộc context hiện tại.
+        self.check(unsafe {
+            (self.api.event_record)(self.slot_done[index] as *mut c_void, cstream)
+        })?;
         self.copies_pending.set(true);
         self.copy_at.set(self.copy_at.get() + 1);
         self.copy_inflight.set(self.copy_inflight.get() + 1);
@@ -130,7 +136,11 @@ impl Device {
         // SAFETY: context current; 1 = CU_STREAM_NON_BLOCKING.
         self.check(unsafe { (self.api.stream_create)(&mut stream, 1) })?;
         self.cstream = stream as usize;
-        for slot in [&mut self.copy_done, &mut self.compute_done] {
+        let [copy_done, compute_done] = [&mut self.copy_done, &mut self.compute_done];
+        for slot in [copy_done, compute_done]
+            .into_iter()
+            .chain(self.slot_done.iter_mut())
+        {
             let mut event: *mut c_void = std::ptr::null_mut();
             // SAFETY: context current; 2 = CU_EVENT_DISABLE_TIMING.
             let code = unsafe { (self.api.event_create)(&mut event, 2) };
@@ -139,6 +149,33 @@ impl Device {
             }
             *slot = event as usize;
         }
+        Ok(())
+    }
+
+    /// M3: `freeze == true`: copy expert từ giờ chỉ đợi các kernel đã xếp tới lúc này, không đợi
+    /// kernel xếp sau. Chỉ đúng khi kernel xếp sau chỉ đọc expert đang được giữ (không bị
+    /// thay slot), như GEMM theo expert của prefill theo lô. `false`: về lại mốc mỗi lần copy.
+    pub(crate) fn copy_fence(&mut self, freeze: bool) -> Result<(), GpuError> {
+        self.bind()?;
+        if freeze {
+            self.ensure_copy_stream()?;
+            // SAFETY: event và hai stream do context này tạo.
+            self.check(unsafe {
+                (self.api.event_record)(
+                    self.compute_done as *mut c_void,
+                    self.stream as *mut c_void,
+                )
+            })?;
+            // SAFETY: cstream và event compute_done do ensure_copy_stream tạo.
+            self.check(unsafe {
+                (self.api.stream_wait_event)(
+                    self.cstream as *mut c_void,
+                    self.compute_done as *mut c_void,
+                    0,
+                )
+            })?;
+        }
+        self.fence_frozen.set(freeze);
         Ok(())
     }
 
@@ -203,6 +240,36 @@ impl Device {
             self.htod_async(dst + off as u64, stage_bytes)?;
             // Cùng một buffer ghim. Đợi bản copy này xong rồi mới ghi đè.
             self.stream_sync()?;
+            off += n;
+        }
+        Ok(())
+    }
+
+    /// Đợi stream rồi đọc `dst.len()` byte từ `src` qua buffer ghim (bản pageable trên WDDM chậm).
+    pub(super) fn download_staged(&mut self, src: u64, dst: &mut [u8]) -> Result<(), GpuError> {
+        const CHUNK: usize = 8 * 1024 * 1024;
+        self.bind()?;
+        self.stream_sync()?;
+        if dst.is_empty() {
+            return Ok(());
+        }
+        self.grow_stage(dst.len().min(CHUNK))?;
+        let mut off = 0;
+        while off < dst.len() {
+            let n = (dst.len() - off).min(self.stage_cap);
+            let stage = self.stage as *mut u8;
+            // SAFETY: stage ghim đủ `n` byte; src + off .. + n nằm trong vùng device của caller.
+            self.check(unsafe {
+                (self.api.dtoh_async)(
+                    stage.cast(),
+                    src + off as u64,
+                    n,
+                    self.stream as *mut c_void,
+                )
+            })?;
+            self.stream_sync()?;
+            // SAFETY: bản copy vào stage đã xong (stream_sync); dst đủ chỗ cho `off + n`.
+            unsafe { std::ptr::copy_nonoverlapping(stage, dst.as_mut_ptr().add(off), n) };
             off += n;
         }
         Ok(())
