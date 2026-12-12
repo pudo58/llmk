@@ -586,3 +586,24 @@ Kể cả làm đủ 1 + 3 (≈ 5 ms) cũng mới quanh 55–57 tok/s. 60 tok/s 
 1. Các GEMV lớn đạt 175–195 GB/s. 241 GB/s chỉ có ở lm_head (280 MB, chạy ổn định lâu). Ma trận 1–15 MB tốn thêm vài µs khởi động/đuôi mỗi lần, nên trần thực tế ≈ 200–210 GB/s. Phần còn lấy được ≤ 0.3 ms/token.
 2. Các kernel nhỏ (HC up/down, mix_sig, comb_rms, ≈ 1 MB hoặc từng phần tử) đều ≈ 10–14 µs/lần trong kprof. Đó là sàn launch + event chứ không phải băng thông, nên làm kernel nhanh hơn không ăn thua. Chỉ **gộp kernel** (ít launch hơn) hoặc **CUDA Graph** mới bớt được.
 3. Ước tính cũ ở mục 19 ("GEMV nhanh hơn được 2–3 ms") là **quá lạc quan**. Con số thật ≤ 0.3–0.5 ms.
+
+
+## 21. L16: chọn expert trên card (thiết kế, CHƯA làm)
+
+**Mục tiêu:** xoá khe card rỗi route + enq ≈ 2.35 ms/token (mục 19). Đây là nút thắt còn lại lớn nhất mà phần mềm sửa được.
+
+**Thiết kế:**
+1. **Bảng expert trên card** `tab[layer][expert] = (ptr gate, up, down, kind)` (40×256×32 B ≈ 320 KB), ptr = 0 nếu expert không trên card. Chỉ ghi khi chèn/đuổi (≈ 3.9 lần/token), bằng một HtoD nhỏ trên **stream tính**, xếp sau mọi kernel đã dùng slot cũ. Thứ tự stream bảo đảm kernel cũ đọc xong trước khi bảng đổi, và copy expert mới (stream copy) phải chờ event trước khi bảng trỏ vào slot.
+2. **Kernel `moe_route`** (1 khối, 256 luồng) chạy ngay sau router GEMV:
+   - softmax + top-k (k = 8, tie-break theo chỉ số nhỏ như `top_k_indices` trên CPU), chuẩn hoá trọng số, sigmoid(shared_gate·x);
+   - tra bảng, chia trúng/trượt;
+   - ghi bảng con trỏ batched (gate/up/down) + hệ số `moe_mix` cho expert trúng (thứ tự như host: theo thứ tự top-k, shared cuối) và ID + trọng số expert trượt vào vùng đọc sớm.
+3. **Kernel expert cố định lưới:** `q4gemv2b`/`q6gemv2b`/`swiglu`/`moe_mix` launch với `gridDim.y = 9` (8 + shared) và đọc số expert thật từ device. Ô thừa thoát ngay. Kiểu Q4/Q6 của từng expert khác nhau nên cần bảng riêng theo kiểu, hoặc kernel nhận kiểu theo từng phần tử.
+4. **Host** chỉ đợi event đọc sớm (ID trượt, `x`, `inject`), tính expert trượt trên CPU, rồi `hc_combine` thêm phần CPU. Card không còn đợi host giữa router và expert.
+5. **Toggle** `LLMK_GPU_ROUTE=0` về đường hiện tại. `gpu_matches_cpu` phải giữ 44/44.
+
+**Rủi ro và công việc (ước tính nhiều buổi, không vừa một lượt):**
+- Thứ tự cộng trong `moe_mix` phải trùng host. Top-k hoà điểm phải chọn như CPU.
+- Đồng bộ bảng với chèn/đuổi expert. Logic `ghost`/admit trên host cần ID trượt, nên chèn chạy sau lần đọc sớm như hiện nay.
+- Bảng con trỏ batched hiện dựng trên host theo nhóm (kind, rows, cols). Phải chuyển sang dựng trên card.
+- Lợi ích tối đa ≈ 2.35 ms, cộng một lần đợi router (≈ 0.1 ms/lớp chồng lấp), tức từ 44 lên ≈ 49 tok/s. **Một mình L16 không đủ 60 tok/s.** Cần thêm CUDA Graph hoặc gộp kernel nhỏ (mục 20: mỗi kernel nhỏ ≈ 10 µs, ≈ 25–30 kernel/lớp).
