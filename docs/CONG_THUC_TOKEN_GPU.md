@@ -507,3 +507,26 @@ Cặp 3 lần đầu bị nhiễu máy (L10 33.54, `moe_cpu` 4.1 ms gấp đôi)
 **Phân bổ/token L12:** hc 1.91, linear 3.94, attn 1.84 (đợi 1.61), moe 11.21 (moe_wait 5.68 so với 6.11 ở L11; route 0.91, enq 1.45, cpu 2.09, ins 0.48), ple 1.29, trượt 19.1.
 
 **kprof L12** (cận trên): GEMV router f32 `gemv:256:2048` 0.96 ms/40 lần (≈ 87 GB/s); HC up `q4gemv2:8192:256` 1.0 ms/81 lần (≈ 96 GB/s); `mix_sig` 0.91 ms/81 lần; `comb_rms` 0.82 ms/79 lần.
+
+
+## 18. L13: băng thông kernel GPU và chi phí launch (thử, KHÔNG giữ thay đổi code)
+
+**Mục tiêu (từ kp12_1):** router f32 `gemv:256:2048` 0.96 ms/40 lần (≈ 87 GB/s), HC up `q4gemv2:8192:256` 1.0 ms, `mix_sig` 0.91 ms, `comb_rms` 0.82 ms, beta `q4gemv2:64:2048` 0.51 ms.
+
+**Đã thử: `gemv32u`**: bản sao của `gemv` generic, chỉ cho f32 với `cols % 512 == 0`, vòng trải 4 (4 load w + 4 load x rồi 4 fma đúng thứ tự cột cũ), bỏ nhánh F16/biên. Kết quả trùng bit với `gemv`.
+- kprof (`kp13_1.txt`, chính là `kp13a`): router 0.96 → **0.65 ms**/40 lần (≈ 130 GB/s); tổng kernel 17.08 → 17.25 ms (nhiễu).
+- `gpu_matches_cpu` 44/44, max |Δlogit| 0.00017; token 656/656 trùng, hash `BB-48-08-02-5A-F8`; fmt, clippy, test đều qua.
+- **A/B 3 cặp xen kẽ (gen tok/s, env sạch):**
+
+| Cặp | L12 tok/s | L13 (gemv32u) tok/s |
+|---|---:|---:|
+| 1 (L12 trước) | 43.87 | 43.52 |
+| 2 | 43.52 | 43.82 |
+| 3 | 43.86 | 43.86 |
+| **TB** | **43.75** | **43.73 (±0%)** |
+
+**Kết luận: bỏ.** GEMV router chạy chồng lên phần CPU/đợi MoE nên không nằm trên đường găng; nhanh hơn 0.3 ms ở kernel không thành tok/s. Code giữ nguyên như L12 (`9180ba6`).
+
+**Không làm (lý do):** gộp `mix_sig` + `comb_rms` và viết lại v2 cho cols=256 (split=1 hiện kém hiệu quả) cần kernel mới lớn. Theo bài học ở trên, chỉ đáng làm nếu chúng nằm trên đường găng. Phân bổ/token cho thấy đường găng vẫn là **moe_wait 5.7 ms + MoE CPU 2.1 ms (trượt ≈ 19 expert/token)**, sau đó tới linear 3.9 ms.
+
+**Còn lại / hướng tiếp:** giảm trượt expert (dự đoán/prefetch expert, cache tốt hơn, thêm slot), chồng CPU-MoE với GPU tốt hơn; sau đó mới tới tối ưu kernel HC/linear (`mix_sig`+`comb_rms`, Q4 cols=256).
