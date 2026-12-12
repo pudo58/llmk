@@ -38,11 +38,17 @@ const K_Q6V2SS: usize = 20;
 const K_COMB_RMS: usize = 21;
 const K_ATTN_PREP: usize = 22;
 const K_ATTN_DEC: usize = 23;
+const K_ATTN_PART: usize = 24;
+const K_ATTN_MERGE: usize = 25;
+/// L12: số vị trí mỗi phần split-K của attention decode (mục tiêu).
+const ATTN_SPLIT_POS: usize = 64;
+/// L12: số phần split-K tối đa.
+const ATTN_SPLIT_MAX: usize = 8;
 
 /// `hc_combine` treo: `(src, extra, gain, hidden, total)` (con trỏ device + kích thước).
 type PendingComb = (u64, u64, u64, u32, u32);
 
-const KERNEL_NAMES: [&CStr; 24] = [
+const KERNEL_NAMES: [&CStr; 26] = [
     c"gemv",
     c"dequant",
     c"q4gemv",
@@ -67,6 +73,8 @@ const KERNEL_NAMES: [&CStr; 24] = [
     c"comb_rms",
     c"attn_prep",
     c"attn_dec",
+    c"attn_part",
+    c"attn_merge",
 ];
 
 /// Số warp chia một hàng Q4_K/Q6_K của kernel v2; đo trên RTX 4060 (`gpu_timing`).
@@ -213,7 +221,7 @@ pub(crate) struct Device {
     ctx: usize,
     device: i32,
     module: usize,
-    kernels: [usize; 24],
+    kernels: [usize; 26],
     /// `LLMK_GPU_KERNEL_PROFILE=1`: đo thời gian GPU từng kernel bằng cặp cuEvent.
     kprof: Option<std::cell::RefCell<KernelProfile>>,
     /// Hình dạng GEMV của lần launch kế (rows, cols, số ma trận, byte trọng số) cho profiler.
@@ -1327,7 +1335,10 @@ impl Device {
         let off_qn = off_i + r4(mi.rows);
         let off_att = off_qn + j.n_q * head;
         let off_tab = off_att + j.n_q * head;
-        let total = off_tab + r4(j.table.len().max(4));
+        // L12: split-K khi đủ vị trí; mỗi (head, phần) ghi (max, sum, pad, pad, acc[256]).
+        let splits = n_pos.div_ceil(ATTN_SPLIT_POS).clamp(1, ATTN_SPLIT_MAX);
+        let off_part = off_tab + r4(j.table.len().max(4));
+        let total = off_part + j.n_q * splits * 260;
         self.grow_scratch(total.saturating_mul(4))?;
         self.grow_y(j.out.rows.saturating_mul(4))?;
         if !j.table.is_empty() {
@@ -1420,7 +1431,49 @@ impl Device {
                 std::ptr::addr_of_mut!(pgroup).cast::<c_void>(),
                 std::ptr::addr_of_mut!(pscale).cast::<c_void>(),
             ];
-            self.enqueue(self.kernels[K_ATTN_DEC], j.n_q as u32, 256, &mut args)?;
+            if splits == 1 {
+                self.enqueue(self.kernels[K_ATTN_DEC], j.n_q as u32, 256, &mut args)?;
+            }
+        }
+        if splits > 1 {
+            let mut pq = self.at(off_qn);
+            let mut pk = kc;
+            let mut pv = vc;
+            let mut ppart = self.at(off_part);
+            let mut pnpos = n_pos as u32;
+            let mut pkvd = kv_dim as u32;
+            let mut pgroup = (j.n_q / j.n_kv) as u32;
+            let mut pscale = 1.0 / (head as f32).sqrt();
+            let mut pchunk = n_pos.div_ceil(splits) as u32;
+            let mut args = [
+                std::ptr::addr_of_mut!(pq).cast::<c_void>(),
+                std::ptr::addr_of_mut!(pk).cast::<c_void>(),
+                std::ptr::addr_of_mut!(pv).cast::<c_void>(),
+                std::ptr::addr_of_mut!(ppart).cast::<c_void>(),
+                std::ptr::addr_of_mut!(pnpos).cast::<c_void>(),
+                std::ptr::addr_of_mut!(pkvd).cast::<c_void>(),
+                std::ptr::addr_of_mut!(pgroup).cast::<c_void>(),
+                std::ptr::addr_of_mut!(pscale).cast::<c_void>(),
+                std::ptr::addr_of_mut!(pchunk).cast::<c_void>(),
+            ];
+            self.enqueue_2d(
+                self.kernels[K_ATTN_PART],
+                j.n_q as u32,
+                splits as u32,
+                256,
+                &mut args,
+            )?;
+            let mut ppart = self.at(off_part);
+            let mut pg = self.at(off_qg);
+            let mut po = self.at(off_att);
+            let mut pns = splits as u32;
+            let mut args = [
+                std::ptr::addr_of_mut!(ppart).cast::<c_void>(),
+                std::ptr::addr_of_mut!(pg).cast::<c_void>(),
+                std::ptr::addr_of_mut!(po).cast::<c_void>(),
+                std::ptr::addr_of_mut!(pns).cast::<c_void>(),
+            ];
+            self.enqueue(self.kernels[K_ATTN_MERGE], j.n_q as u32, 256, &mut args)?;
         }
         self.launch_kind(j.out, self.at(off_att), self.y)?;
         self.attn_kv[j.slot].2 = n_pos;
@@ -2534,7 +2587,7 @@ impl Api {
                 return Err(err);
             }
         };
-        let mut kernels = [0usize; 24];
+        let mut kernels = [0usize; 26];
         for (slot, name) in KERNEL_NAMES.iter().enumerate() {
             match kernel(&self, module, name) {
                 Ok(func) => kernels[slot] = func as usize,

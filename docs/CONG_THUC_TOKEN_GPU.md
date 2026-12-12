@@ -478,3 +478,32 @@ Cặp 3 lần đầu bị nhiễu máy (L10 33.54, `moe_cpu` 4.1 ms gấp đôi)
 - `attn_dec` chỉ có 16 block (1 block/head) nên card dùng rất ít. Chia vị trí ra nhiều block (flash-decoding/split-K, gộp bằng kernel thứ hai) có thể 0.84 → ~0.2 ms.
 - Lớn hơn: khoảng CPU của MoE (route 0.9 + enq 1.5 + cpu 2.0 ms/token) và `moe_wait` 6.1 ms.
 - Đưa router softmax/top-k lên card sẽ bỏ được một lần quay vòng host mỗi lớp.
+
+
+## 17. L12: split-K (flash-decoding) cho `attn_dec`; router GPU chưa làm
+
+**Thay đổi (`gpu/gemv.ptx`, `gpu/drv.rs`):**
+- Kernel `attn_part`: grid (n_q, S); block (h, s) xử lý các vị trí `[s·chunk, (s+1)·chunk)`, ghi `(max, sum, pad, pad, acc[256])` chưa chuẩn hoá.
+- Kernel `attn_merge`: 16 block; gộp S phần theo `exp(m_s − M)`, chia tổng, nhân sigmoid(gate).
+- Số phần: S = ⌈n_pos/64⌉ kẹp trong [1, 8] (`ATTN_SPLIT_POS`, `ATTN_SPLIT_MAX`). Ở 656 vị trí là 8 phần = 128 block. S = 1 thì dùng `attn_dec` cũ.
+- kprof: `attn_dec` 0.84 ms → `attn_part` 0.41 + `attn_merge` 0.05 = **0.46 ms/token**. Tổng kernel 17.33 → 17.08 ms.
+
+**Router MoE trên GPU: chưa làm.** Pha route 0.9 ms gồm softmax/top-k/gate shared ≈ 0.65 ms CPU. Một kernel một block chạy giữa GEMV router và lần đọc về sẽ nằm trên đường găng (≈ 10 µs × 40 lớp). Host vẫn phải đọc `x` (2048 f32) cho expert trượt và vẫn cần id expert để biết trúng/trượt. Lời ước tính chỉ ≈ 0.3 ms mà dễ lật top-k khi hoà điểm, nên để sau.
+
+**Kiểm tra:**
+- fmt --check, clippy `-D warnings` và `cargo test --workspace --release` đều đạt.
+- `gpu_matches_cpu` 44/44, max |Δlogit| 0.00017.
+- Token 656/656 trùng (`BB-48-08-02-5A-F8`).
+
+**A/B (3 cặp, env sạch):**
+
+| Cặp | L11 tok/s | L12 tok/s |
+|---|---:|---:|
+| 1 (L11 trước) | 43.01 | 43.87 |
+| 2 (L12 trước) | 43.02 | 43.76 |
+| 3 (L11 trước) | 42.73 | 43.27 |
+| **TB** | **42.92** (23.30 ms) | **43.63 (+1.7%, 22.92 ms)** |
+
+**Phân bổ/token L12:** hc 1.91, linear 3.94, attn 1.84 (đợi 1.61), moe 11.21 (moe_wait 5.68 so với 6.11 ở L11; route 0.91, enq 1.45, cpu 2.09, ins 0.48), ple 1.29, trượt 19.1.
+
+**kprof L12** (cận trên): GEMV router f32 `gemv:256:2048` 0.96 ms/40 lần (≈ 87 GB/s); HC up `q4gemv2:8192:256` 1.0 ms/81 lần (≈ 96 GB/s); `mix_sig` 0.91 ms/81 lần; `comb_rms` 0.82 ms/79 lần.
