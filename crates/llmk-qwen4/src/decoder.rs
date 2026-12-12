@@ -380,6 +380,7 @@ impl GreedyDecoder {
     pub fn generate_next(&mut self, token_id: u32) -> Result<u32, DecoderError> {
         let hidden = self.forward_hidden(token_id)?;
         let logits = self.lm_head(&hidden)?;
+        dump_logits(&logits);
         let best = argmax_greedy(&logits);
         if profile_enabled() {
             let top = logits[best as usize];
@@ -609,6 +610,22 @@ fn read_f32_tensor(session: &Session, name: &str) -> Result<Vec<f32>, DecoderErr
         .iter()
         .map(|c| f32::from_le_bytes(*c))
         .collect())
+}
+
+/// Bước 6: `LLMK_LOGITS_DUMP=<file>` ghi logits f32 (little-endian) của mỗi bước sinh nối tiếp
+/// vào file, để so prefill tối ưu với prefill chính xác theo sai số (`ref/prefill_check.ps1`).
+fn dump_logits(logits: &[f32]) {
+    let Some(path) = std::env::var_os("LLMK_LOGITS_DUMP") else {
+        return;
+    };
+    let bytes: Vec<u8> = logits.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path);
+    if let Ok(mut file) = file {
+        let _ = std::io::Write::write_all(&mut file, &bytes);
+    }
 }
 
 #[cfg(test)]

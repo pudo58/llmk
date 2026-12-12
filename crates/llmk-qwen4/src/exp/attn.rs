@@ -252,7 +252,45 @@ fn core(
     state.v_cache[slot].extend_from_slice(&v);
     state.idx_k[slot].extend_from_slice(idx_raw);
     let n_pos = state.k_cache[slot].len() / kv_dim;
+    let tick = std::time::Instant::now();
     let selected = positions(session, cfg, state, layer, slot, x, pos, n_pos)?;
+    IDX_US.fetch_add(
+        tick.elapsed().as_micros() as u64,
+        std::sync::atomic::Ordering::Relaxed,
+    );
+    let tick = std::time::Instant::now();
+    let attn = core_attend(cfg, state, slot, &q, &gate, &selected, n_pos);
+    CORE_US.fetch_add(
+        tick.elapsed().as_micros() as u64,
+        std::sync::atomic::Ordering::Relaxed,
+    );
+    Ok(attn)
+}
+
+/// Thời gian (µs) chọn vị trí bằng indexer và lõi softmax CPU của `core` (cộng dồn).
+static IDX_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static CORE_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// `(attn_idx_ms, attn_cpu_ms)` từ lần gọi trước, rồi đặt lại.
+pub fn take_core_ms() -> (f64, f64) {
+    let take = |a: &std::sync::atomic::AtomicU64| {
+        a.swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / 1000.0
+    };
+    (take(&IDX_US), take(&CORE_US))
+}
+
+/// Softmax từng head trên các vị trí `selected`, nhân cổng sigmoid. Trả `attn`.
+fn core_attend(
+    cfg: &ExpConfig,
+    state: &ExpState,
+    slot: usize,
+    q: &[f32],
+    gate: &[f32],
+    selected: &[usize],
+    n_pos: usize,
+) -> Vec<f32> {
+    let head = cfg.head_dim;
+    let kv_dim = cfg.n_kv * head;
     let scale = 1.0 / (head as f32).sqrt();
     let group = cfg.n_q / cfg.n_kv;
     let mut attn = vec![0f32; cfg.n_q * head];
@@ -345,14 +383,14 @@ fn core(
             h0 = h1;
         }
     });
-    Ok(attn)
+    attn
 }
 
 #[allow(clippy::too_many_arguments)]
 fn positions(
     session: &Session,
     cfg: &ExpConfig,
-    state: &ExpState,
+    state: &mut ExpState,
     layer: usize,
     slot: usize,
     x: &[f32],
@@ -386,10 +424,10 @@ fn positions(
             cfg.rope_sections,
         );
     }
-    let raw = &state.idx_k[slot];
-    let mut scores = vec![0f32; n_blocks];
-    let inv = 1.0 / (dim as f32).sqrt();
-    for (b, score) in scores.iter_mut().enumerate() {
+    // Khoá khối đã đủ được tính một lần và giữ trong `idx_blk` (cùng phép tính, trùng bit).
+    let have = state.idx_blk[slot].len() / dim;
+    for b in have..n_blocks {
+        let raw = &state.idx_k[slot];
         let mut mean = vec![0f32; dim];
         for m in 0..compress {
             let at = (b * compress + m) * dim;
@@ -409,13 +447,28 @@ fn positions(
             cfg.rope_base,
             cfg.rope_sections,
         );
-        let mut sum = 0.0f32;
-        for h in 0..cfg.indexer_heads {
-            let d = dot(&q[h * dim..(h + 1) * dim], &normed);
-            sum += d.max(0.0);
-        }
-        *score = sum * inv;
+        state.idx_blk[slot].extend_from_slice(&normed);
     }
+    let blk = &state.idx_blk[slot];
+    let mut scores = vec![0f32; n_blocks];
+    let inv = 1.0 / (dim as f32).sqrt();
+    let heads = cfg.indexer_heads;
+    let score_ptr = super::ffn::OutPtr(scores.as_mut_ptr());
+    // Điểm từng khối độc lập nhau: chia khối cho pool, mỗi điểm cộng đúng thứ tự cũ.
+    llmk_cpu::parallel_for(n_blocks, &|start, end| {
+        // SAFETY: phần này chỉ ghi `scores[start..end]`; các phần không chồng nhau.
+        let out =
+            unsafe { std::slice::from_raw_parts_mut(score_ptr.get().add(start), end - start) };
+        for (score, b) in out.iter_mut().zip(start..end) {
+            let normed = &blk[b * dim..(b + 1) * dim];
+            let mut sum = 0.0f32;
+            for h in 0..heads {
+                let d = dot(&q[h * dim..(h + 1) * dim], normed);
+                sum += d.max(0.0);
+            }
+            *score = sum * inv;
+        }
+    });
     Ok(select_blocks(&scores, n_pos, compress, cfg.indexer_topk))
 }
 

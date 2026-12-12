@@ -74,6 +74,7 @@ Mặc định là cấu hình nhanh nhất đã đo; các biến dưới đây d
 | `LLMK_PREFILL_TAIL` | tự chọn | Số token cuối prompt vẫn nạp từng token khi prefill theo lô. Không đặt: `0` khi cache RAM giữ được ít nhất nửa số expert (24/20/16 GiB, cache card được làm nóng bằng `LLMK_PREFILL_WARM`), `128` khi RAM nhỏ hơn (vd. 8 GiB: đuôi để lại thứ tự LRU RAM tốt hơn cho decode) |
 | `LLMK_PREFILL_WARM` | `128` | Khi không có đuôi: đếm tần suất (lớp, expert) router chọn trong N token cuối của lô prefill, rồi chép số slot card expert nóng nhất lên VRAM (nguội trước, nóng nhất vào sau cùng = đầu MRU) từ cache RAM, không đọc SSD. `0`: tắt |
 | `LLMK_PREFILL_WARM_RAM` | `1` | Trước khi làm nóng card, đưa expert của cửa sổ về đầu LRU cache RAM theo lần dùng gần nhất (đọc SSD phần còn thiếu), sau đó đẩy expert đã lên card xuống cuối LRU RAM. `0`: tắt |
+| `LLMK_LOGITS_DUMP` | — | Đường dẫn file: ghi logits f32 (LE) của mỗi bước sinh nối tiếp vào file. Dùng cho `ref/prefill_check.ps1` (Bước 6): so prefill mặc định với prefill chính xác từng token (`LLMK_PREFILL_BATCH=1`) theo top-1, max \|Δlogit\|, KL và chuỗi greedy |
 | `LLMK_PREFILL_GPU` | bật | Prefill theo lô: chép expert trượt của lớp lên VRAM và tính trên card thay vì CPU. `0`: tính trên CPU |
 | `LLMK_PREFILL_GEMM` | tắt | `1`: prefill theo lô gom các token dùng cùng một expert trượt rồi chạy kernel nhiều vector `q4gemm8`/`q6gemm8` (mỗi khối lượng tử đọc một lần cho 8 token, từng vector trùng từng bit với `q4gemv2`/`q6gemv2`) một lần mỗi expert. Trên RTX 4060 chậm hơn 2–5% vì prefill bị giới hạn bởi việc chép expert lên card qua PCIe, nên mặc định tắt |
 | `LLMK_PREFILL_DEFER` | bật | Prefill theo lô: router MoE của từng token không đợi card; kết quả router + HC chép sang ô trên card và đọc một lần mỗi lớp. `0`: đợi từng token như trước. Token sinh ra giống hệt |
@@ -131,6 +132,11 @@ llama.cpp bản dựng sẵn **b13171** (commit `88405c1af`, CUDA 12.4) vì bả
 - **Prefill LRU vẫn chậm hơn Preload nhiều** (18,9–24,8 so với 39,6 tok/s): lô đầu phải đọc ~11,35 GB expert từ SSD (khoảng 7,1–7,5 s đọc ở 16/8 GiB), cộng phần chép lên card chưa chồng hết với đọc.
 - **Decode LRU chậm hơn Preload**: 41,3–41,4 tok/s ở 16/20 GiB (1,22 expert trượt RAM/token) và 34,83 ở 8 GiB (3,21 expert/token), so với 45,87 ở Preload.
 - Không có Direct I/O, page cache Windows làm RAM dùng thật lớn hơn `--ram` (xem dòng 20 GiB `LLMK_DIRECT_IO=0`); vì vậy Direct I/O mặc định bật ở chế độ LRU. Linux chưa hỗ trợ Direct I/O.
+
+
+### Prefill dài (Bước 3A, attention có indexer)
+
+Ngữ cảnh quá 2048 vị trí (`indexer.top_k`), lớp attention có nén chạy lõi CPU với indexer chọn khối. Khoá indexer của từng khối nén đã đủ (trung bình, RMS, RoPE) giờ được tính một lần và giữ trong `ExpState::idx_blk`, điểm các khối chấm song song trên pool; phép tính giữ nguyên nên token sinh ra trùng từng byte. Đo 24 GiB, `--ctx 4352 --max-new 16`, prompt lặp từ prompt 399 token: 4.000 token prefill 140,4 s → 99,8 s (`attn_ms` 69,2 s → 31,6 s), 2.000 và 400 token không đổi (≤ 2048 vị trí đi lõi card). `LLMK_PROFILE=1` in thêm `attn_idx_ms` / `attn_cpu_ms` trên dòng `prefill_batch`.
 
 ## Tài liệu
 

@@ -366,6 +366,7 @@ impl ExpModel {
         let mut heat: std::collections::HashMap<llmk_core::ExpertKey, (u32, usize)> =
             std::collections::HashMap::new();
         let _ = super::ffn::take_pcie_ms();
+        let _ = super::attn::take_core_ms();
         for layer in 0..cfg.n_layers {
             let lw = &weights.layers[layer];
             let mut routed = Vec::with_capacity(n);
@@ -625,10 +626,11 @@ impl ExpModel {
         // Cache RAM: theo lần dùng gần nhất (đúng thứ tự LRU mà đuôi từng token để lại).
         hot.sort_unstable_by_key(|&(_, (_, last))| last);
         self.warm_all = hot.into_iter().map(|(k, _)| k).collect();
+        let attn_core = super::attn::take_core_ms();
         if profile {
             let ms = |d: std::time::Duration| d.as_secs_f64() * 1000.0;
             eprintln!(
-                "LLMK_PROFILE prefill_batch={n} ple_ms={:.1} hc_ms={:.1} linear_ms={:.1} attn_ms={:.1} moe_ms={:.1} {} {} {} dense_ms={:.1} seq_ms={:.1} pcie_upload_ms={:.1}",
+                "LLMK_PROFILE prefill_batch={n} ple_ms={:.1} hc_ms={:.1} linear_ms={:.1} attn_ms={:.1} moe_ms={:.1} {} {} {} dense_ms={:.1} seq_ms={:.1} pcie_upload_ms={:.1} attn_idx_ms={:.1} attn_cpu_ms={:.1}",
                 ms(ple_t),
                 ms(hc_t),
                 ms(linear_t),
@@ -640,6 +642,8 @@ impl ExpModel {
                 ms(ple_t + hc_t),
                 ms(linear_t + attn_t),
                 super::ffn::take_pcie_ms(),
+                attn_core.0,
+                attn_core.1,
             );
         }
         Ok(true)
