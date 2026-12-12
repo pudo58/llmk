@@ -70,6 +70,9 @@ Mặc định là cấu hình nhanh nhất đã đo; các biến dưới đây d
 | `LLMK_GPU_ATTN` | bật | `0`: tắt attention decode trên card (L11), quay về lõi CPU trùng bit |
 | `LLMK_GPU_INSERT` | `2` | Số expert miss mỗi lớp được chép lên VRAM mỗi token |
 | `LLMK_GPU_ADMIT` | `16` | Cửa sổ (token) của bộ lọc nhận expert: expert miss chỉ được chép lên card nếu đã miss trong N token gần nhất; `0` nhận mọi expert miss |
+| `LLMK_PREFILL_BATCH` | `512` | Prefill theo lớp: mỗi lô tối đa N token prompt đi qua từng lớp (HC, DeltaNet/attention vẫn theo thứ tự token), expert trượt của cả lô gom theo expert, mỗi expert đọc từ cache RAM một lần mỗi lớp. `0`/`1`: nạp từng token như trước. Token sinh ra giống hệt (hash 656 token không đổi) |
+| `LLMK_PREFILL_TAIL` | `128` | Số token cuối prompt vẫn nạp từng token khi prefill theo lô, để cache RAM/VRAM về lại thứ tự theo token trước decode (lô lớn để cache lệch về các lớp cuối, decode chậm đi) |
+| `LLMK_PREFILL_GPU` | bật | Prefill theo lô: chép expert trượt của lớp lên VRAM và tính trên card thay vì CPU. `0`: tính trên CPU |
 | `LLMK_GPU_KERNEL_PROFILE` | tắt | `1`: đo thời gian GPU từng kernel bằng cặp cuEvent (thêm đồng bộ, không dùng khi đo tốc độ) |
 | `LLMK_GGUF` | — | Đường dẫn GGUF cho các test `#[ignore]` (`gpu_matches_cpu`, `llamacpp_greedy_128`) |
 | `LLMK_QWEN4_GGUF` | — | Như `LLMK_GGUF`, được ưu tiên trong `llamacpp_greedy_128` và test cấu hình `exp` |

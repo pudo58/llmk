@@ -419,6 +419,50 @@ pub(crate) fn res_write(data: &[f32]) -> Result<bool, GemvError> {
     }
 }
 
+/// Prefill theo lô: buffer device, đổi residual đang dùng, chép device → device.
+pub(crate) fn dev_alloc(bytes: usize) -> Result<u64, GemvError> {
+    #[cfg(windows)]
+    {
+        rt::dev_alloc(bytes)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = bytes;
+        Err(GemvError::Device("GPU cần Windows".into()))
+    }
+}
+
+pub(crate) fn dev_free(ptr: u64) {
+    #[cfg(windows)]
+    rt::dev_free(ptr);
+    #[cfg(not(windows))]
+    let _ = ptr;
+}
+
+pub(crate) fn res_swap(ptr: u64, cap: usize) -> Result<(u64, usize), GemvError> {
+    #[cfg(windows)]
+    {
+        rt::res_swap(ptr, cap)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (ptr, cap);
+        Err(GemvError::Device("GPU cần Windows".into()))
+    }
+}
+
+pub(crate) fn dev_copy(dst: u64, src: u64, bytes: usize) -> Result<(), GemvError> {
+    #[cfg(windows)]
+    {
+        rt::dev_copy(dst, src, bytes)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (dst, src, bytes);
+        Err(GemvError::Device("GPU cần Windows".into()))
+    }
+}
+
 pub(crate) fn res_read(out: &mut [f32]) -> Result<(), GemvError> {
     #[cfg(windows)]
     {

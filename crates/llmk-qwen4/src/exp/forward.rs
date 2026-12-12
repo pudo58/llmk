@@ -157,6 +157,255 @@ impl ExpModel {
 }
 
 impl ExpModel {
+    /// Prefill theo lô (`LLMK_PREFILL_BATCH`): đưa cả `tokens` qua từng lớp rồi mới sang lớp kế.
+    /// Trong một lớp, HC và DeltaNet/attention vẫn đi đúng thứ tự token (KV và trạng thái
+    /// DeltaNet nhận token như chạy từng token); phần expert trượt trên CPU của cả lô gom theo
+    /// expert ở cuối lớp, mỗi expert lấy từ cache RAM một lần. Residual mỗi token ở một buffer
+    /// riêng trên card. Không tính đầu ra (prompt không cần logits). `false` khi đường card
+    /// không dùng được: chưa đổi trạng thái nào, caller chạy từng token.
+    pub fn prefill_chunk(
+        &mut self,
+        session: &mut Session,
+        embeds: &[Vec<f32>],
+        tokens: &[u32],
+    ) -> Result<bool, ExpError> {
+        let n = tokens.len();
+        if n < 2
+            || embeds.len() != n
+            || !crate::gpu::gpu_on()
+            || !super::ffn::chunk_ready(&self.cfg)
+        {
+            return Ok(false);
+        }
+        if embeds.iter().any(|e| e.len() != self.cfg.hidden) {
+            return Err(ExpError::Layout("embedding không khớp hidden".into()));
+        }
+        if self.weights.is_none() {
+            match Weights::load(session, &self.cfg) {
+                Ok(weights) => self.weights = Some(weights),
+                Err(_) => return Ok(false),
+            }
+        }
+        let Some(weights) = self.weights.take() else {
+            return Ok(false);
+        };
+        let hidden = self.cfg.hidden;
+        let bytes = self.cfg.hc * hidden * 4;
+        let mut bufs: Vec<u64> = Vec::with_capacity(n);
+        let mut result = Ok(true);
+        for _ in 0..n {
+            match crate::gpu::dev_alloc(bytes) {
+                Ok(ptr) => bufs.push(ptr),
+                Err(err) => {
+                    result = Err(err.into());
+                    break;
+                }
+            }
+        }
+        let mut orig = None;
+        if result.is_ok() {
+            // Đầu ra MoE của cả lô: `hidden` f32 mỗi token.
+            result = match crate::gpu::dev_alloc(n * hidden * 4) {
+                Ok(ys) => {
+                    let swapped = crate::gpu::res_swap(bufs[0], bytes);
+                    let run = match swapped {
+                        Ok(old) => {
+                            orig = Some(old);
+                            self.chunk_dev(session, &weights, embeds, tokens, &bufs, ys, bytes)
+                        }
+                        Err(err) => Err(err.into()),
+                    };
+                    if let Some((ptr, cap)) = orig {
+                        let back = crate::gpu::res_swap(ptr, cap);
+                        crate::gpu::dev_free(ys);
+                        run.and_then(|ok| back.map(|_| ok).map_err(Into::into))
+                    } else {
+                        crate::gpu::dev_free(ys);
+                        run
+                    }
+                }
+                Err(err) => Err(err.into()),
+            };
+        }
+        for ptr in bufs {
+            crate::gpu::dev_free(ptr);
+        }
+        self.weights = Some(weights);
+        result
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn chunk_dev(
+        &mut self,
+        session: &mut Session,
+        weights: &Weights,
+        embeds: &[Vec<f32>],
+        tokens: &[u32],
+        slots: &[u64],
+        ys: u64,
+        bytes: usize,
+    ) -> Result<bool, ExpError> {
+        let cfg = &self.cfg;
+        let n = tokens.len();
+        let hidden = cfg.hidden;
+        let hc = cfg.hc;
+        let base = self.state.tokens.len();
+        let profile = profile_enabled();
+        let tick = profile.then(std::time::Instant::now);
+        let has_ple = cfg.ple_layers.iter().any(|layer| *layer < cfg.n_layers);
+        let mut ples: Vec<Option<Vec<f32>>> = Vec::with_capacity(n);
+        let mut prefix = self.state.tokens.clone();
+        for &token in tokens {
+            ples.push(if has_ple {
+                Some(super::ple::gather(session, cfg, &prefix, token)?)
+            } else {
+                None
+            });
+            prefix.push(token);
+        }
+        // Residual đầu của từng token: embedding lặp cho mọi luồng HC.
+        let mut starts: Vec<Vec<f32>> = Vec::with_capacity(n);
+        for (t, embed) in embeds.iter().enumerate() {
+            let mut start = vec![0f32; hc * hidden];
+            for s in 0..hc {
+                start[s * hidden..(s + 1) * hidden].copy_from_slice(embed);
+            }
+            crate::gpu::res_swap(slots[t], bytes)?;
+            crate::gpu::res_write(&start)?;
+            starts.push(start);
+        }
+        let mut ple_t = tick.map(|tick| tick.elapsed()).unwrap_or_default();
+        let mut hc_t = std::time::Duration::ZERO;
+        let mut linear_t = std::time::Duration::ZERO;
+        let mut attn_t = std::time::Duration::ZERO;
+        let mut moe_t = std::time::Duration::ZERO;
+        let mut inject = vec![0f32; hc];
+        let mut gains = vec![0f32; hc];
+        let mut tok_gains = vec![0f32; n * hc];
+        for layer in 0..cfg.n_layers {
+            let lw = &weights.layers[layer];
+            let mut routed = Vec::with_capacity(n);
+            for t in 0..n {
+                self.state.tokens.truncate(base);
+                self.state.tokens.extend_from_slice(&tokens[..t]);
+                crate::gpu::res_swap(slots[t], bytes)?;
+                if cfg.ple_layers.contains(&layer) {
+                    let ple = ples[t]
+                        .as_deref()
+                        .ok_or_else(|| ExpError::Layout("thiếu PLE".into()))?;
+                    let tick = profile.then(std::time::Instant::now);
+                    crate::gpu::res_read(&mut self.state.residual)?;
+                    super::ple::apply(session, cfg, &mut self.state, layer, ple)?;
+                    crate::gpu::res_write(&self.state.residual)?;
+                    if let Some(tick) = tick {
+                        ple_t += tick.elapsed();
+                    }
+                }
+                let tick = profile.then(std::time::Instant::now);
+                let x_dev = hc_dev(session, cfg, &lw.hc_attn, true)?
+                    .ok_or_else(|| ExpError::Layout(format!("HC lớp {layer} rời card")))?;
+                if let Some(tick) = tick {
+                    hc_t += tick.elapsed();
+                }
+                let tick = profile.then(std::time::Instant::now);
+                let queued = match &lw.block {
+                    BlockWeights::Delta(w) => super::deltanet::step_dev(
+                        session,
+                        cfg,
+                        &self.state,
+                        layer,
+                        w,
+                        x_dev,
+                        &mut inject,
+                    )?,
+                    BlockWeights::Attn(w) => super::attn::step_dev(
+                        session,
+                        cfg,
+                        &mut self.state,
+                        layer,
+                        w,
+                        x_dev,
+                        &mut inject,
+                    )?,
+                };
+                match queued {
+                    Some(y) => {
+                        gains_of(&inject, &mut gains);
+                        crate::gpu::combine(y, None, None, &gains, hidden)?;
+                    }
+                    None => {
+                        let mut x = vec![0f32; hidden];
+                        crate::gpu::mix_read(&mut inject, Some(&mut x))?;
+                        let block = if cfg.recurrent[layer] {
+                            super::deltanet::step(session, cfg, &mut self.state, layer, &x)?
+                        } else {
+                            super::attn::step(session, cfg, &mut self.state, layer, &x)?
+                        };
+                        gains_of(&inject, &mut gains);
+                        crate::gpu::combine(0, Some(&block), None, &gains, hidden)?;
+                    }
+                }
+                if let Some(tick) = tick {
+                    if cfg.recurrent[layer] {
+                        linear_t += tick.elapsed();
+                    } else {
+                        attn_t += tick.elapsed();
+                    }
+                }
+                let tick = profile.then(std::time::Instant::now);
+                let x_dev = hc_dev(session, cfg, &lw.hc_ffn, true)?
+                    .ok_or_else(|| ExpError::Layout(format!("HC ffn lớp {layer} rời card")))?;
+                if let Some(tick) = tick {
+                    hc_t += tick.elapsed();
+                }
+                let tick = profile.then(std::time::Instant::now);
+                let tok =
+                    super::ffn::chunk_route(session, cfg, layer, &lw.ffn, x_dev, &mut inject)?;
+                // Scratch đầu ra MoE bị token kế ghi đè: giữ bản sao của token này.
+                crate::gpu::dev_copy(ys + (t * hidden * 4) as u64, tok.y, hidden * 4)?;
+                gains_of(&inject, &mut tok_gains[t * hc..(t + 1) * hc]);
+                routed.push(tok);
+                if let Some(tick) = tick {
+                    moe_t += tick.elapsed();
+                }
+            }
+            let tick = profile.then(std::time::Instant::now);
+            let cpu = super::ffn::chunk_cpu(session, cfg, layer, &lw.ffn, &routed)?;
+            for (t, extra) in cpu.iter().enumerate() {
+                crate::gpu::res_swap(slots[t], bytes)?;
+                crate::gpu::combine(
+                    ys + (t * hidden * 4) as u64,
+                    None,
+                    extra.as_deref(),
+                    &tok_gains[t * hc..(t + 1) * hc],
+                    hidden,
+                )?;
+            }
+            if let Some(tick) = tick {
+                moe_t += tick.elapsed();
+            }
+        }
+        // Chạy combine cuối trước khi trả buffer; host giữ `starts` tới đây.
+        crate::gpu::res_read(&mut self.state.residual)?;
+        drop(starts);
+        self.state.tokens.truncate(base);
+        self.state.tokens.extend_from_slice(tokens);
+        if profile {
+            eprintln!(
+                "LLMK_PROFILE prefill_batch={n} ple_ms={:.1} hc_ms={:.1} linear_ms={:.1} attn_ms={:.1} moe_ms={:.1} {} {} {}",
+                ple_t.as_secs_f64() * 1000.0,
+                hc_t.as_secs_f64() * 1000.0,
+                linear_t.as_secs_f64() * 1000.0,
+                attn_t.as_secs_f64() * 1000.0,
+                moe_t.as_secs_f64() * 1000.0,
+                crate::gpu::profile_note(),
+                super::ffn::moe_note(),
+                session.expert_cache_mut().take_stats().note(),
+            );
+        }
+        Ok(true)
+    }
+
     /// L1: residual HC nằm trên card suốt token. HC mix và phép cộng residual chạy trên
     /// card; host chỉ đợi card ở lần đọc mà phần CPU thật sự cần (`ba` của DeltaNet, q/k/v
     /// của attention, logits router + `x` cho expert trượt, PLE, đầu ra). `None` khi HC

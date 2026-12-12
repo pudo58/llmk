@@ -398,6 +398,269 @@ fn gpu_route_rest(
     Ok(Some(cpu))
 }
 
+/// Prefill theo lô chỉ chạy khi router nằm trên card (L16).
+pub(crate) fn chunk_ready(cfg: &ExpConfig) -> bool {
+    gpu_route_on() && cfg.experts == 256 && cfg.top_k == 8
+}
+
+/// Một token của lô sau pha router: đầu ra trên card (chưa có expert trượt), kết quả router
+/// (`[id; 8] [trọng số; 8] [trúng; 8]`) và `x` cho expert trượt.
+pub(crate) struct ChunkTok {
+    pub y: u64,
+    rb: [u32; 25],
+    x: Vec<f32>,
+}
+
+/// Pha 1 của MoE theo lô: router + expert trúng + shared xếp lên card như `step_dev` (L16),
+/// expert trượt để dành cho `chunk_cpu` gom cả lô.
+pub(crate) fn chunk_route(
+    session: &mut Session,
+    cfg: &ExpConfig,
+    layer: usize,
+    w: &FfnWeights,
+    x_dev: u64,
+    inject: &mut [f32],
+) -> Result<ChunkTok, ExpError> {
+    let hidden = cfg.hidden;
+    let intermediate = cfg.ffn;
+    let mut since = std::time::Instant::now();
+    if layer == 0 {
+        ADMIT_CLOCK.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+    let shared = {
+        let [gate, up, down] = w.shared.map(|id| session.resident(id));
+        crate::gpu::lookup_shared(gate, up, down, intermediate, hidden)
+    }
+    .ok_or_else(|| ExpError::Layout(format!("shared expert lớp {layer} không ở card")))?;
+    let router = session.resident(w.router);
+    let mut x = vec![0f32; hidden];
+    let (y, rb) = crate::gpu::moe_gpu_dev(
+        router,
+        layer,
+        x_dev,
+        hidden,
+        shared,
+        &w.shared_gate,
+        w.types,
+        inject,
+        &mut x,
+    )?
+    .ok_or_else(|| ExpError::Layout(format!("router lớp {layer} rời card")))?;
+    moe_tick(0, &mut since);
+    let hits: Vec<ExpertKey> = (0..8)
+        .filter(|&i| rb[16 + i] != 0)
+        .map(|i| ExpertKey {
+            layer: layer as u32,
+            expert: rb[i],
+        })
+        .collect();
+    crate::gpu::touch_experts(&hits);
+    moe_tick(1, &mut since);
+    moe_tick(2, &mut since);
+    Ok(ChunkTok { y, rb, x })
+}
+
+/// Expert trượt của một token: (chỉ số trong `unique`, ID theo thứ tự trượt, trọng số theo ID).
+type MissPlan = (Vec<usize>, Vec<u32>, Vec<f32>);
+
+/// Pha 2 của MoE theo lô: gom expert trượt của mọi token theo expert, lấy mỗi expert từ cache
+/// RAM một lần, rồi tính phần CPU của từng token đúng như `gpu_route_rest` (cùng thứ tự cộng,
+/// nên bit-identical). Chép expert mới lên card theo thứ tự token, mỗi expert nhiều nhất một lần.
+pub(crate) fn chunk_cpu(
+    session: &mut Session,
+    cfg: &ExpConfig,
+    layer: usize,
+    w: &FfnWeights,
+    toks: &[ChunkTok],
+) -> Result<Vec<Option<Vec<f32>>>, ExpError> {
+    let hidden = cfg.hidden;
+    let intermediate = cfg.ffn;
+    let mut since = std::time::Instant::now();
+    let mut unique: Vec<ExpertKey> = Vec::new();
+    // Mỗi token: (chỉ số trong `unique`, ID theo thứ tự trượt, trọng số theo ID).
+    let mut plans: Vec<Option<MissPlan>> = Vec::with_capacity(toks.len());
+    for tok in toks {
+        let miss: Vec<usize> = (0..8).filter(|&i| tok.rb[16 + i] == 0).collect();
+        if miss.is_empty() {
+            plans.push(None);
+            continue;
+        }
+        let mut weights = vec![0f32; cfg.experts];
+        let mut at = Vec::with_capacity(miss.len());
+        let mut ids = Vec::with_capacity(miss.len());
+        for &i in &miss {
+            let id = tok.rb[i];
+            if id as usize >= cfg.experts {
+                return Err(ExpError::Layout("moe_route trả ID expert lệch".into()));
+            }
+            weights[id as usize] = f32::from_bits(tok.rb[8 + i]);
+            let k = ExpertKey {
+                layer: layer as u32,
+                expert: id,
+            };
+            let index = match unique.iter().position(|u| *u == k) {
+                Some(index) => index,
+                None => {
+                    unique.push(k);
+                    unique.len() - 1
+                }
+            };
+            at.push(index);
+            ids.push(id);
+        }
+        plans.push(Some((at, ids, weights)));
+    }
+    if unique.is_empty() {
+        moe_tick(3, &mut since);
+        moe_tick(4, &mut since);
+        return Ok(vec![None; toks.len()]);
+    }
+    let part_lens = w.part_lens.as_slice();
+    let types = w.types;
+    let budget = insert_budget();
+    let gpu_miss = chunk_gpu_on();
+    let gbuf = if gpu_miss {
+        crate::gpu::dev_alloc(toks.len() * hidden * 4)?
+    } else {
+        0
+    };
+    let out = session.with_experts(&unique, |blobs| {
+        let mut outs = Vec::with_capacity(toks.len());
+        let mut computed = 0u64;
+        // Đường card cho expert trượt: chép mọi expert của lớp lên card một lần, giữ chúng tới khi
+        // mọi token tính xong, rồi tính phần "trượt" của từng token trên card (cùng kernel với
+        // expert trúng). Token nào có expert không lên được card thì tính trên CPU như cũ.
+        let mut holds = Vec::new();
+        let mut on_card = vec![false; unique.len()];
+        if gpu_miss {
+            for (index, &k) in unique.iter().enumerate() {
+                let hold = crate::gpu::hold_expert(crate::gpu::ExpertJob {
+                    key: k,
+                    blob: blobs[index],
+                    part_lens,
+                    types,
+                    hidden,
+                    intermediate,
+                })
+                .map_err(|err| SessionError::ExpertLayout(err.to_string()))?;
+                if let Some(hold) = hold {
+                    holds.push(hold);
+                    on_card[index] = true;
+                }
+            }
+        }
+        let mut on_dev = vec![false; toks.len()];
+        for (t, (tok, plan)) in toks.iter().zip(&plans).enumerate() {
+            let Some((at, ids, weights)) = plan else {
+                outs.push(None);
+                continue;
+            };
+            if gpu_miss && at.iter().all(|&index| on_card[index]) {
+                let keys: Vec<ExpertKey> = at.iter().map(|&index| unique[index]).collect();
+                let scales: Vec<f32> = ids.iter().map(|&id| weights[id as usize]).collect();
+                let queued = crate::gpu::moe_routed_begin(
+                    &keys,
+                    &scales,
+                    &tok.x,
+                    0,
+                    hidden,
+                    intermediate,
+                    None,
+                )
+                .map_err(|err| SessionError::ExpertLayout(err.to_string()))?;
+                if let Some(ptr) = queued {
+                    crate::gpu::dev_copy(gbuf + (t * hidden * 4) as u64, ptr, hidden * 4)
+                        .map_err(|err| SessionError::ExpertLayout(err.to_string()))?;
+                    on_dev[t] = true;
+                    outs.push(Some(Vec::new()));
+                    continue;
+                }
+            }
+            let mine: Vec<&[u8]> = at.iter().map(|&index| blobs[index]).collect();
+            let mut out = vec![0f32; hidden];
+            routed_batched(
+                &mine,
+                ids,
+                weights,
+                part_lens,
+                types,
+                hidden,
+                intermediate,
+                &tok.x,
+                &mut out,
+            )
+            .map_err(|err| SessionError::ExpertLayout(err.to_string()))?;
+            computed += ids.len() as u64;
+            outs.push(Some(out));
+        }
+        if on_dev.iter().any(|&d| d) {
+            let mut all = vec![0f32; toks.len() * hidden];
+            crate::gpu::moe_routed_finish(gbuf, &mut all)
+                .map_err(|err| SessionError::ExpertLayout(err.to_string()))?;
+            for (t, out) in outs.iter_mut().enumerate() {
+                if on_dev[t] {
+                    *out = Some(all[t * hidden..(t + 1) * hidden].to_vec());
+                }
+            }
+        }
+        drop(holds);
+        moe_tick(3, &mut since);
+        MOE_N[0].fetch_add(computed, std::sync::atomic::Ordering::Relaxed);
+        if gpu_miss {
+            moe_tick(4, &mut since);
+            return Ok(outs);
+        }
+        let window = admit_window();
+        let now = ADMIT_CLOCK.load(std::sync::atomic::Ordering::Relaxed);
+        let mut held = vec![false; unique.len()];
+        let mut total = 0u64;
+        for plan in plans.iter().flatten() {
+            let mut inserted = 0usize;
+            for &index in &plan.0 {
+                if held[index] {
+                    continue;
+                }
+                let k = unique[index];
+                if window > 0 {
+                    let room = inserted < budget;
+                    if !ghost(k, now, window, room) {
+                        continue;
+                    }
+                } else if inserted == budget {
+                    break;
+                }
+                inserted += 1;
+                held[index] = true;
+                let hold = crate::gpu::hold_expert(crate::gpu::ExpertJob {
+                    key: k,
+                    blob: blobs[index],
+                    part_lens,
+                    types,
+                    hidden,
+                    intermediate,
+                })
+                .map_err(|err| SessionError::ExpertLayout(err.to_string()))?;
+                drop(hold);
+            }
+            total += inserted as u64;
+        }
+        MOE_N[1].fetch_add(total, std::sync::atomic::Ordering::Relaxed);
+        moe_tick(4, &mut since);
+        Ok(outs)
+    });
+    if gbuf != 0 {
+        crate::gpu::dev_free(gbuf);
+    }
+    Ok(out?)
+}
+
+/// `LLMK_PREFILL_GPU` (mặc định bật): prefill theo lô tính expert trượt trên card.
+fn chunk_gpu_on() -> bool {
+    use std::sync::OnceLock;
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LLMK_PREFILL_GPU").map_or(true, |v| v != "0"))
+}
+
 pub fn step_dev(
     session: &mut Session,
     cfg: &ExpConfig,

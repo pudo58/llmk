@@ -254,6 +254,27 @@ impl Device {
         self.htod_bytes(self.res, f32_bytes(data))
     }
 
+    /// Prefill theo lô: đổi buffer residual đang dùng sang `ptr` (`cap` byte), trả buffer cũ.
+    /// Combine đang treo chạy trên buffer cũ trước khi đổi.
+    pub(crate) fn res_swap(&mut self, ptr: u64, cap: usize) -> Result<(u64, usize), GpuError> {
+        self.bind()?;
+        let old = (self.res, self.res_cap);
+        self.res = ptr;
+        self.res_cap = cap;
+        Ok(old)
+    }
+
+    /// Chép `bytes` byte giữa hai vùng device trên stream tính. Không đợi.
+    pub(crate) fn dtod(&mut self, dst: u64, src: u64, bytes: usize) -> Result<(), GpuError> {
+        self.bind()?;
+        if bytes == 0 {
+            return Ok(());
+        }
+        // SAFETY: dst và src là bộ nhớ device của context này, mỗi vùng dài ít nhất `bytes`;
+        // lệnh xếp sau kernel ghi src trên cùng stream nên đọc đúng giá trị đã tính.
+        self.check(unsafe { (self.api.dtod_async)(dst, src, bytes, self.stream as *mut c_void) })
+    }
+
     /// Đợi stream rồi đọc residual HC về host.
     pub(crate) fn res_read(&mut self, out: &mut [f32]) -> Result<(), GpuError> {
         if out.len().saturating_mul(4) > self.res_cap {

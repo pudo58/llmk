@@ -54,6 +54,45 @@ pub fn decode(request: DecodeRequest<'_>) -> Result<Vec<u32>, DecodeError> {
     decode_timed(request).map(|(ids, _)| ids)
 }
 
+/// Số token prompt mỗi lô prefill theo lớp (`LLMK_PREFILL_BATCH`, mặc định
+/// `PREFILL_BATCH_DEFAULT`). `0` hoặc `1`: nạp từng token như trước.
+pub const PREFILL_BATCH_DEFAULT: usize = 512;
+
+/// Số token cuối prompt luôn nạp từng token khi prefill theo lô (`LLMK_PREFILL_TAIL`).
+pub const PREFILL_TAIL_DEFAULT: usize = 128;
+
+fn prefill_tail() -> usize {
+    std::env::var("LLMK_PREFILL_TAIL")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .unwrap_or(PREFILL_TAIL_DEFAULT)
+}
+
+fn prefill_batch() -> usize {
+    parse_prefill_batch(std::env::var("LLMK_PREFILL_BATCH").ok().as_deref())
+}
+
+fn parse_prefill_batch(value: Option<&str>) -> usize {
+    value
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .unwrap_or(PREFILL_BATCH_DEFAULT)
+        .max(1)
+}
+
+#[cfg(test)]
+mod prefill_batch_tests {
+    use super::*;
+
+    #[test]
+    fn prefill_batch_knob_parses_and_clamps() {
+        assert_eq!(parse_prefill_batch(None), PREFILL_BATCH_DEFAULT.max(1));
+        assert_eq!(parse_prefill_batch(Some("0")), 1);
+        assert_eq!(parse_prefill_batch(Some("1")), 1);
+        assert_eq!(parse_prefill_batch(Some(" 64 ")), 64);
+        assert_eq!(parse_prefill_batch(Some("x")), PREFILL_BATCH_DEFAULT.max(1));
+    }
+}
+
 /// Như `decode`, kèm thời gian prefill và sinh token.
 pub fn decode_timed(request: DecodeRequest<'_>) -> Result<(Vec<u32>, DecodeTiming), DecodeError> {
     let ctx = usize::try_from(request.ctx).unwrap_or(usize::MAX);
@@ -76,12 +115,36 @@ pub fn decode_timed(request: DecodeRequest<'_>) -> Result<(Vec<u32>, DecodeTimin
     let mut out = request.ids.to_vec();
     let tick = std::time::Instant::now();
     if out.len() > 1 {
-        for &tid in &out[..out.len() - 1] {
-            if dec.tokens_seen() as usize >= ctx {
+        let prompt = &out[..out.len() - 1];
+        let mut batch = prefill_batch();
+        // Đuôi prompt nạp từng token: cache RAM/VRAM về lại thứ tự "theo token" trước decode.
+        let batched_end = if batch > 1 {
+            prompt.len().saturating_sub(prefill_tail())
+        } else {
+            0
+        };
+        let mut at = 0;
+        while at < prompt.len() {
+            if at >= batched_end {
+                batch = 1;
+            }
+            let room = ctx.saturating_sub(dec.tokens_seen() as usize);
+            if room == 0 {
                 break;
             }
-            dec.step_token(tid, false)?;
+            let take = batch.min(batched_end.saturating_sub(at)).min(room);
+            if take > 1 {
+                if dec.prefill_batch(&prompt[at..at + take])? {
+                    timing.prefill_tokens += take as u32;
+                    at += take;
+                    continue;
+                }
+                // Đường lô không chạy được (CPU, model khác): từng token như cũ.
+                batch = 1;
+            }
+            dec.step_token(prompt[at], false)?;
             timing.prefill_tokens += 1;
+            at += 1;
         }
     }
     timing.prefill_secs = tick.elapsed().as_secs_f64();

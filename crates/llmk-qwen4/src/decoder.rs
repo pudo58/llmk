@@ -319,6 +319,45 @@ impl GreedyDecoder {
         })
     }
 
+    /// Prefill cả lô `token_ids` theo lớp (`ExpModel::prefill_chunk`). `false` khi model hoặc
+    /// đường card không hỗ trợ: chưa nạp token nào, caller chạy từng token.
+    pub fn prefill_batch(&mut self, token_ids: &[u32]) -> Result<bool, DecoderError> {
+        if token_ids.len() < 2 || self.exp.is_none() {
+            return Ok(false);
+        }
+        if let Some(&bad) = token_ids.iter().find(|&&t| t as usize >= self.cfg.vocab) {
+            return Err(DecoderError::Layout(format!(
+                "token {bad} vượt vocab {}",
+                self.cfg.vocab
+            )));
+        }
+        let pool = Arc::clone(&self.pool);
+        pool.install(|| {
+            let mut embeds = Vec::with_capacity(token_ids.len());
+            for &token_id in token_ids {
+                let mut embed = vec![0f32; self.cfg.hidden];
+                gather_embedding_f32(
+                    &mut self.session,
+                    &self.cfg.embed_tensor,
+                    token_id,
+                    self.cfg.hidden,
+                    &mut embed,
+                )?;
+                embeds.push(embed);
+            }
+            let mut exp = self.exp.take().expect("qwen4exp");
+            let result = exp
+                .prefill_chunk(&mut self.session, &embeds, token_ids)
+                .map_err(|err| DecoderError::Layout(err.to_string()));
+            self.exp = Some(exp);
+            let done = result?;
+            if done {
+                self.tokens_seen += token_ids.len() as u32;
+            }
+            Ok(done)
+        })
+    }
+
     pub fn prefill(&mut self, token_id: u32) -> Result<(), DecoderError> {
         let _ = self.forward_hidden(token_id)?;
         Ok(())

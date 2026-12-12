@@ -579,6 +579,44 @@ pub(crate) fn res_write(data: &[f32]) -> Result<bool, GemvError> {
     Ok(true)
 }
 
+/// Buffer device `bytes` byte cho residual/đầu ra MoE của prefill theo lô.
+pub(crate) fn dev_alloc(bytes: usize) -> Result<u64, GemvError> {
+    let mut slot = lock();
+    let Some(rt) = slot.as_mut() else {
+        return Err(GemvError::Device("GPU đã tắt".into()));
+    };
+    rt.dev
+        .alloc(bytes)
+        .map_err(|err| GemvError::Device(err.msg))
+}
+
+pub(crate) fn dev_free(ptr: u64) {
+    let mut slot = lock();
+    if let Some(rt) = slot.as_mut() {
+        rt.dev.free_ptr(ptr);
+    }
+}
+
+pub(crate) fn res_swap(ptr: u64, cap: usize) -> Result<(u64, usize), GemvError> {
+    let mut slot = lock();
+    let Some(rt) = slot.as_mut() else {
+        return Err(GemvError::Device("GPU đã tắt giữa lô".into()));
+    };
+    rt.dev
+        .res_swap(ptr, cap)
+        .map_err(|err| GemvError::Device(err.msg))
+}
+
+pub(crate) fn dev_copy(dst: u64, src: u64, bytes: usize) -> Result<(), GemvError> {
+    let mut slot = lock();
+    let Some(rt) = slot.as_mut() else {
+        return Err(GemvError::Device("GPU đã tắt giữa lô".into()));
+    };
+    rt.dev
+        .dtod(dst, src, bytes)
+        .map_err(|err| GemvError::Device(err.msg))
+}
+
 pub(crate) fn res_read(out: &mut [f32]) -> Result<(), GemvError> {
     let mut slot = lock();
     let Some(rt) = slot.as_mut() else {
