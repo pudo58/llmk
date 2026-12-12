@@ -214,9 +214,11 @@ pub fn step_dev(
     .map_err(ExpError::from)
 }
 
-/// M4: đường DeltaNet hai lượt cho prefill theo lô (mặc định tắt, `LLMK_GPU_DELTANET=1` bật: trùng bit nhưng prefill chưa nhanh rõ).
+/// M4: đường DeltaNet hai lượt cho prefill theo lô. Bước 3: mặc định bật từ khi cả prompt đi
+/// một lô (`linear_ms` 2,85 s → 1,02 s ở 400 token, 28,6 s → 10,3 s ở 4.000 token; token sinh ra
+/// không đổi). `LLMK_GPU_DELTANET=0` tắt.
 pub fn chunk_on() -> bool {
-    matches!(std::env::var("LLMK_GPU_DELTANET").as_deref(), Ok("1"))
+    std::env::var("LLMK_GPU_DELTANET").map_or(true, |v| v.trim() != "0")
 }
 
 fn chunk_job<'a>(
