@@ -51,6 +51,18 @@ impl FileReader {
         })
     }
 
+    /// M6: lấy `n` reader phụ ra ngoài (để đọc trong lúc cache vẫn được mượn); trả bằng
+    /// `put_workers`.
+    pub(crate) fn take_workers(&mut self, n: usize) -> io::Result<Vec<FileReader>> {
+        self.workers(n)?;
+        Ok(self.pool.drain(..n).collect())
+    }
+
+    pub(crate) fn put_workers(&mut self, mut readers: Vec<FileReader>) {
+        readers.append(&mut self.pool);
+        self.pool = readers;
+    }
+
     /// `n` reader phụ cùng chế độ (đệm / không đệm), mở dần và dùng lại.
     pub(crate) fn workers(&mut self, n: usize) -> io::Result<&mut [FileReader]> {
         while self.pool.len() < n {

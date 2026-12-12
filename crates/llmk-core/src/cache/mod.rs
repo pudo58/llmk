@@ -79,6 +79,18 @@ fn elapsed_ns(start: Option<Instant>) -> u64 {
     })
 }
 
+/// M6: lô đã giữ chỗ bởi `ExpertCache::reserve_batch`, chưa đọc.
+pub struct BatchReserve {
+    /// Slot theo thứ tự khóa.
+    pub slots: Vec<usize>,
+    /// Vị trí trong khóa của từng expert trượt (cùng thứ tự `bufs`).
+    pub miss_at: Vec<usize>,
+    /// Buffer (có thể rỗng) của từng expert trượt.
+    pub bufs: Vec<(ExpertKey, Vec<u8>)>,
+    hits: Vec<usize>,
+    pend: Vec<(usize, u64)>,
+}
+
 struct Slot {
     key: ExpertKey,
     data: Vec<u8>,
@@ -204,21 +216,45 @@ impl<R: RandomRead> ExpertCache<R> {
         len: usize,
         fill: impl FnOnce(&mut R, &mut [(ExpertKey, Vec<u8>)]) -> Result<(), CacheError>,
     ) -> Result<Vec<usize>, CacheError> {
-        let mut slots = Vec::with_capacity(keys.len());
-        let mut hits = Vec::new();
-        let mut pend: Vec<(usize, u64)> = Vec::new();
-        let mut bufs: Vec<(ExpertKey, Vec<u8>)> = Vec::new();
-        let mut failed = None;
-        for &key in keys {
+        let mut batch = self.reserve_batch(keys, len)?;
+        let mut bufs = std::mem::take(&mut batch.bufs);
+        if !bufs.is_empty() {
+            let t = self.profile.then(Instant::now);
+            let filled = fill(&mut self.reader, &mut bufs);
+            self.stats.io_ns += elapsed_ns(t);
+            if let Err(err) = filled {
+                self.abort_batch(batch);
+                return Err(err);
+            }
+        }
+        self.commit_batch(batch, bufs, len)
+    }
+
+    /// M6: phần đầu của `acquire_batch`: giữ slot (trúng) hoặc lấy slot trống (trượt) cho
+    /// cả lô, đúng thứ tự LRU, nhưng chưa đọc. Buffer trượt nằm trong `bufs` (thứ tự trượt,
+    /// `miss_at` là vị trí trong `keys`). Phải gọi `commit_batch` hoặc `abort_batch`.
+    pub fn reserve_batch(
+        &mut self,
+        keys: &[ExpertKey],
+        len: usize,
+    ) -> Result<BatchReserve, CacheError> {
+        let mut batch = BatchReserve {
+            slots: Vec::with_capacity(keys.len()),
+            miss_at: Vec::new(),
+            bufs: Vec::new(),
+            hits: Vec::new(),
+            pend: Vec::new(),
+        };
+        for (pos, &key) in keys.iter().enumerate() {
             if self.index.contains_key(&key) {
                 match self.acquire_fill(key, len, |_, _| Err(CacheError::BadSlot)) {
                     Ok(slot) => {
-                        hits.push(slot);
-                        slots.push(slot);
+                        batch.hits.push(slot);
+                        batch.slots.push(slot);
                     }
                     Err(err) => {
-                        failed = Some(err);
-                        break;
+                        self.abort_batch(batch);
+                        return Err(err);
                     }
                 }
                 continue;
@@ -227,8 +263,8 @@ impl<R: RandomRead> ExpertCache<R> {
             let (slot, recycled) = match self.take_slot() {
                 Ok(taken) => taken,
                 Err(err) => {
-                    failed = Some(err);
-                    break;
+                    self.abort_batch(batch);
+                    return Err(err);
                 }
             };
             self.stats.evict_ns += elapsed_ns(t);
@@ -236,30 +272,27 @@ impl<R: RandomRead> ExpertCache<R> {
             self.stats.misses += 1;
             self.stats.read_bytes += len as u64;
             let last_used = self.tick();
-            slots.push(slot);
-            pend.push((slot, last_used));
-            bufs.push((key, recycled.unwrap_or_default()));
+            batch.slots.push(slot);
+            batch.pend.push((slot, last_used));
+            batch.miss_at.push(pos);
+            batch.bufs.push((key, recycled.unwrap_or_default()));
         }
-        if failed.is_none() && !bufs.is_empty() {
-            let t = self.profile.then(Instant::now);
-            if let Err(err) = fill(&mut self.reader, &mut bufs) {
-                failed = Some(err);
-            }
-            self.stats.io_ns += elapsed_ns(t);
+        Ok(batch)
+    }
+
+    /// M6: đưa buffer đã đọc (đúng thứ tự `bufs` của `reserve_batch`) vào slot; trả slot theo
+    /// thứ tự khóa. Thiếu hay sai cỡ: huỷ cả lô.
+    pub fn commit_batch(
+        &mut self,
+        batch: BatchReserve,
+        bufs: Vec<(ExpertKey, Vec<u8>)>,
+        len: usize,
+    ) -> Result<Vec<usize>, CacheError> {
+        if bufs.len() != batch.pend.len() || bufs.iter().any(|(_, data)| data.len() != len) {
+            self.abort_batch(batch);
+            return Err(CacheError::Io("buffer expert thiếu byte".into()));
         }
-        if failed.is_none() && bufs.iter().any(|(_, data)| data.len() != len) {
-            failed = Some(CacheError::Io("buffer expert thiếu byte".into()));
-        }
-        if let Some(err) = failed {
-            for (slot, _) in pend {
-                self.free.push(slot);
-            }
-            for slot in hits {
-                let _ = self.release(slot);
-            }
-            return Err(err);
-        }
-        for ((slot, last_used), (key, data)) in pend.into_iter().zip(bufs) {
+        for (&(slot, last_used), (key, data)) in batch.pend.iter().zip(bufs) {
             self.slots[slot] = Some(Slot {
                 key,
                 data,
@@ -268,7 +301,24 @@ impl<R: RandomRead> ExpertCache<R> {
             });
             self.index.insert(key, slot);
         }
-        Ok(slots)
+        Ok(batch.slots)
+    }
+
+    /// M6: huỷ lô đã giữ: trả slot trượt, nhả slot trúng.
+    pub fn abort_batch(&mut self, batch: BatchReserve) {
+        for (slot, _) in batch.pend {
+            self.free.push(slot);
+        }
+        for slot in batch.hits {
+            let _ = self.release(slot);
+        }
+    }
+
+    /// M6: cộng thời gian đọc đo bên ngoài (đọc song song chồng với tính toán).
+    pub fn add_io_ns(&mut self, ns: u64) {
+        if self.profile {
+            self.stats.io_ns += ns;
+        }
     }
 
     /// Giữ expert đến khi `release`. Hai lần giữ cùng khóa chỉ đọc đĩa một lần.
@@ -404,6 +454,30 @@ mod tests {
         let keys: Vec<ExpertKey> = (0..4).map(key).collect();
         assert!(bat.acquire_batch(&keys, 16, |_, _| Ok(())).is_err());
         assert_eq!(bat.idle.len() + bat.free.len(), 3);
+    }
+
+    #[test]
+    fn reserve_abort_then_commit_out_of_order_reads() {
+        let mut cache = ExpertCache::new(reader(), 2);
+        let key = |expert| ExpertKey { layer: 0, expert };
+        let batch = cache.reserve_batch(&[key(3), key(4)], 16).unwrap();
+        assert_eq!(batch.miss_at, vec![0, 1]);
+        cache.abort_batch(batch);
+        assert_eq!(cache.free.len(), 2);
+        let mut batch = cache.reserve_batch(&[key(3), key(4)], 16).unwrap();
+        let mut bufs = std::mem::take(&mut batch.bufs);
+        // Đọc ngược thứ tự, như luồng đọc song song.
+        for (k, buf) in bufs.iter_mut().rev() {
+            buf.resize(16, 0);
+            cache.reader.read_at(k.expert as u64 * 16, buf).unwrap();
+        }
+        let slots = cache.commit_batch(batch, bufs, 16).unwrap();
+        assert_eq!(cache.bytes(slots[0]).unwrap()[0], 3);
+        assert_eq!(cache.bytes(slots[1]).unwrap()[0], 4);
+        for slot in slots {
+            cache.release(slot).unwrap();
+        }
+        assert_eq!(cache.idle.len(), 2);
     }
 
     fn reader() -> MemReader {

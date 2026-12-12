@@ -78,6 +78,7 @@ Mặc định là cấu hình nhanh nhất đã đo; các biến dưới đây d
 | `LLMK_GPU_DELTANET` | tắt | Prefill theo lô: DeltaNet hai lượt trên card. Lượt 1 tính HC + `ba` cho cả lô, đọc `ba`/`inject` một lần mỗi lớp; lượt 2 chạy qkv/conv/L2/GDN/proj từng token không readback. `1`: bật. Token sinh ra giống hệt; `linear_ms` giảm ~1.94 s → ~0.73 s/chunk nhưng phần chờ chuyển sang MoE (card đã bận), nên prefill chưa nhanh hơn rõ |
 | `LLMK_PAR_READ` | 4 | Số luồng (mỗi luồng một handle) đọc song song các expert trượt RAM của một lô (`with_experts`). `1`: đọc tuần tự như cũ. Cùng byte, cùng slot LRU, token sinh ra giống hệt |
 | `LLMK_READ_GAP` / `LLMK_READ_RUN` | 1 / 16 | Khi đọc lô: xếp expert theo (lớp, ID), gộp expert có ID liền nhau (cách tối đa `GAP`, tối đa `RUN` expert) thành một lần đọc mỗi phần gate/up/down |
+| `LLMK_PREFILL_STREAM` | bật | Prefill theo lô: expert trượt RAM của một lớp đọc song song ở nền (theo thứ tự lớp, ID) trong lúc expert đã đọc xong được chép lên card ngay; cùng slot LRU, cùng byte, token sinh ra giống hệt. `0`: đọc xong cả lớp rồi mới chép |
 | `LLMK_GPU_KERNEL_PROFILE` | tắt | `1`: đo thời gian GPU từng kernel bằng cặp cuEvent (thêm đồng bộ, không dùng khi đo tốc độ) |
 | `LLMK_GGUF` | — | Đường dẫn GGUF cho các test `#[ignore]` (`gpu_matches_cpu`, `llamacpp_greedy_128`) |
 | `LLMK_QWEN4_GGUF` | — | Như `LLMK_GGUF`, được ưu tiên trong `llamacpp_greedy_128` và test cấu hình `exp` |
@@ -101,6 +102,7 @@ Máy đo: i5-13400F, RAM 32 GB (31,8 GiB dùng được), RTX 4060 8 GB (PCIe Ge
 - VRAM cache expert là LRU (2.817 slot theo planner, thực tế 2.719), ghim 1,52 GiB; profile GPU gần như không đổi theo `--ram`: khoảng 19 expert miss VRAM mỗi token chạy trên CPU, `moe_wait` khoảng 5,9 ms. Chỉ `moe_cpu_ms` đổi: 2,2 ms ở Preload, 4,9–6,3 ms ở LRU.
 - Phần lớn lượt đọc SSD nằm ở prefill: khoảng 10,7–13 GiB trong 399 token prompt khi cache LRU được lấp dần, nên prefill giảm từ ~36 xuống 15–21 tok/s.
 - Đọc song song + gộp expert liền nhau (`LLMK_PAR_READ`, 2026-12-12, Direct I/O, prefill theo lô): 16 GiB 18,23 → **22,41** tok/s, 8 GiB 15,87 → **17,50** tok/s; 24 GiB (Preload) không đổi (~38,3). `ram_io_ms` mỗi chunk 271 token 8,9 s → 7,0–7,5 s, bỏ hẳn ~1,3–2,3 s cấp buffer tuần tự.
+- Chép lên card chồng với đọc SSD (`LLMK_PREFILL_STREAM`, 2026-12-12, Direct I/O): 16 GiB 21,43 → **24,75** tok/s, 8 GiB 17,47 → **18,91** tok/s; 24 GiB không đổi (~39); MoE mỗi chunk 271 token 10,9–11,4 s → 8,8–9,3 s.
 
 ### So với llama.cpp
 

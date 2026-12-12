@@ -602,7 +602,8 @@ pub(crate) fn chunk_cpu(
     } else {
         0
     };
-    let out = session.with_experts(&unique, |blobs| {
+    // M6: expert trượt RAM đọc song song trong lúc expert đã có được chép lên card.
+    let out = session.with_experts_stream(&unique, |stream| {
         let mut outs = Vec::with_capacity(toks.len());
         let mut computed = 0u64;
         // Đường card cho expert trượt: chép mọi expert của lớp lên card một lần, giữ chúng tới khi
@@ -653,10 +654,12 @@ pub(crate) fn chunk_cpu(
                 .map_err(|err| SessionError::ExpertLayout(err.to_string()))?;
         }
         if gpu_miss {
-            for (index, &k) in unique.iter().enumerate() {
+            for &index in stream.order() {
+                let k = unique[index];
+                let blob = stream.get(index)?;
                 let hold = crate::gpu::hold_expert(crate::gpu::ExpertJob {
                     key: k,
-                    blob: blobs[index],
+                    blob,
                     part_lens,
                     types,
                     hidden,
@@ -683,6 +686,9 @@ pub(crate) fn chunk_cpu(
                 }
             }
         }
+        let blobs: Vec<&[u8]> = (0..unique.len())
+            .map(|i| stream.get(i))
+            .collect::<Result<_, _>>()?;
         if fenced {
             crate::gpu::copy_fence(false)
                 .map_err(|err| SessionError::ExpertLayout(err.to_string()))?;

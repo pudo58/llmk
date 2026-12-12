@@ -6,7 +6,10 @@ mod error;
 use std::path::Path;
 
 pub use catalog::ExpertCatalog;
+
 pub use error::SessionError;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Condvar, Mutex, OnceLock};
 
 use crate::cache::{ExpertCache, ExpertKey, RowCache, gather_rows_cached};
 use crate::gguf::{GgufIndex, TensorClass, TensorInfo, open};
@@ -24,6 +27,105 @@ pub struct SessionPlan {
 /// `LLMK_DIRECT_IO=0` tắt đọc không đệm cho cache expert LRU (mặc định bật).
 fn direct_io_wanted() -> bool {
     std::env::var("LLMK_DIRECT_IO").map_or(true, |v| v != "0")
+}
+
+/// `LLMK_PREFILL_STREAM` (mặc định bật): `with_experts_stream` tính trong lúc còn đọc.
+fn stream_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LLMK_PREFILL_STREAM").map_or(true, |v| v.trim() != "0"))
+}
+
+/// Một lần đọc của `with_experts_stream`: (chỉ số trượt, khóa, buffer) mỗi expert.
+type RunJob = Vec<(usize, ExpertKey, Vec<u8>)>;
+
+/// Báo hiệu giữa luồng đọc và luồng tính của `ExpertStream`.
+struct StreamSync {
+    failed: Mutex<bool>,
+    cv: Condvar,
+}
+
+impl StreamSync {
+    const fn new() -> Self {
+        Self {
+            failed: Mutex::new(false),
+            cv: Condvar::new(),
+        }
+    }
+
+    fn failed(&self) -> bool {
+        *self.failed.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn notify(&self, failed: bool) {
+        let mut guard = self.failed.lock().unwrap_or_else(|e| e.into_inner());
+        if failed {
+            *guard = true;
+        }
+        self.cv.notify_all();
+    }
+}
+
+static READY: StreamSync = StreamSync::new();
+
+/// M6: byte của một lô expert, có thể còn đang đọc. `get` đợi tới khi expert sẵn sàng.
+pub struct ExpertStream<'a> {
+    direct: Vec<Option<&'a [u8]>>,
+    miss: Vec<Option<usize>>,
+    cells: &'a [OnceLock<Vec<u8>>],
+    order: Vec<usize>,
+    sync: &'a StreamSync,
+}
+
+impl<'a> ExpertStream<'a> {
+    fn ready(blobs: &[&'a [u8]]) -> Self {
+        Self {
+            direct: blobs.iter().map(|b| Some(*b)).collect(),
+            miss: vec![None; blobs.len()],
+            cells: &[],
+            order: (0..blobs.len()).collect(),
+            sync: &READY,
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.direct.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.direct.is_empty()
+    }
+
+    /// Thứ tự nên lấy: expert đã có trước, rồi expert trượt theo thứ tự đọc.
+    pub fn order(&self) -> &[usize] {
+        &self.order
+    }
+
+    /// Byte của expert thứ `i` (theo thứ tự khóa), đợi nếu còn đang đọc.
+    pub fn get(&self, i: usize) -> Result<&'a [u8], SessionError> {
+        if let Some(bytes) = self.direct.get(i).copied().flatten() {
+            return Ok(bytes);
+        }
+        let m = self
+            .miss
+            .get(i)
+            .copied()
+            .flatten()
+            .ok_or_else(|| SessionError::ExpertLayout("chỉ số expert lệch".into()))?;
+        let cell = &self.cells[m];
+        if let Some(data) = cell.get() {
+            return Ok(data);
+        }
+        let mut failed = self.sync.failed.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if let Some(data) = cell.get() {
+                return Ok(data);
+            }
+            if *failed {
+                return Err(SessionError::ExpertLayout("đọc expert lỗi".into()));
+            }
+            failed = self.sync.cv.wait(failed).unwrap_or_else(|e| e.into_inner());
+        }
+    }
 }
 
 /// `LLMK_READ_GAP` (mặc định 1) và `LLMK_READ_RUN` (mặc định 16): gộp expert cách nhau tối đa
@@ -284,6 +386,165 @@ impl Session {
             }
         };
         // Nhả mọi slot đã giữ, kể cả khi `f` hay một lần đọc lỗi.
+        let mut release_err = None;
+        for slot in held {
+            if let Err(err) = self.expert_cache.release(slot) {
+                release_err.get_or_insert(SessionError::from(err));
+            }
+        }
+        match (result, release_err) {
+            (Ok(_), Some(err)) => Err(err),
+            (result, _) => result,
+        }
+    }
+
+    /// M6: như `with_experts`, nhưng gọi `f` ngay sau khi giữ chỗ, trong lúc các luồng đọc
+    /// (`LLMK_PAR_READ`) còn đọc expert trượt theo thứ tự (lớp, ID). `ExpertStream::get` đợi
+    /// đúng expert cần; `order` là thứ tự nên dùng (trúng trước, rồi trượt theo thứ tự đọc).
+    /// Slot, thứ tự LRU và byte giống hệt `with_experts`. `LLMK_PREFILL_STREAM=0` tắt.
+    pub fn with_experts_stream<R>(
+        &mut self,
+        keys: &[ExpertKey],
+        f: impl FnOnce(&ExpertStream<'_>) -> Result<R, SessionError>,
+    ) -> Result<R, SessionError> {
+        let par = FileReader::par_reads();
+        let distinct = {
+            let mut seen = std::collections::HashSet::with_capacity(keys.len());
+            keys.iter().all(|k| seen.insert(*k))
+        };
+        if par < 2 || keys.len() < 2 || !distinct || !stream_on() {
+            return self.with_experts(keys, |blobs| f(&ExpertStream::ready(blobs)));
+        }
+        let catalog = self.catalog.as_ref().ok_or_else(|| {
+            SessionError::ExpertLayout("model không có expert routed để cache".into())
+        })?;
+        let len = catalog.per_expert_bytes;
+        let mut pool = self
+            .expert_cache
+            .reader_mut()
+            .take_workers(par)
+            .map_err(|err| SessionError::ExpertLayout(err.to_string()))?;
+        let mut batch = match self.expert_cache.reserve_batch(keys, len) {
+            Ok(batch) => batch,
+            Err(err) => {
+                self.expert_cache.reader_mut().put_workers(pool);
+                return Err(err.into());
+            }
+        };
+        let bufs = std::mem::take(&mut batch.bufs);
+        let n_miss = bufs.len();
+        let mut miss_of = vec![None; keys.len()];
+        for (m, &pos) in batch.miss_at.iter().enumerate() {
+            miss_of[pos] = Some(m);
+        }
+        // Lần đọc: expert trượt xếp (lớp, ID), gộp như `read_sorted`; luồng lấy lần đọc theo thứ tự.
+        let (gap, run) = read_gap_run();
+        let mut ord: Vec<usize> = (0..n_miss).collect();
+        ord.sort_by_key(|&m| bufs[m].0);
+        let mut runs: Vec<Vec<usize>> = Vec::new();
+        for &m in &ord {
+            let key = bufs[m].0;
+            let join = runs.last().is_some_and(|r: &Vec<usize>| {
+                let first = bufs[r[0]].0;
+                let prev = bufs[r[r.len() - 1]].0;
+                prev.layer == key.layer
+                    && key.expert > prev.expert
+                    && key.expert - prev.expert <= gap.max(1)
+                    && key.expert - first.expert < run.max(1)
+            });
+            match runs.last_mut() {
+                Some(r) if join => r.push(m),
+                _ => runs.push(vec![m]),
+            }
+        }
+        let mut owned: Vec<Option<(ExpertKey, Vec<u8>)>> = bufs.into_iter().map(Some).collect();
+        let jobs: Vec<Mutex<RunJob>> = runs
+            .iter()
+            .map(|r| {
+                Mutex::new(
+                    r.iter()
+                        .filter_map(|&m| owned[m].take().map(|(k, v)| (m, k, v)))
+                        .collect(),
+                )
+            })
+            .collect();
+        let cells: Vec<OnceLock<Vec<u8>>> = (0..n_miss).map(|_| OnceLock::new()).collect();
+        let sync = StreamSync::new();
+        let next = AtomicUsize::new(0);
+        let io_ns = AtomicU64::new(0);
+        let mut order: Vec<usize> = (0..keys.len()).filter(|&i| miss_of[i].is_none()).collect();
+        order.extend(ord.iter().map(|&m| batch.miss_at[m]));
+        let direct: Vec<Option<&[u8]>> = batch
+            .slots
+            .iter()
+            .enumerate()
+            .map(|(i, &slot)| {
+                if miss_of[i].is_none() {
+                    self.expert_cache.bytes(slot).ok()
+                } else {
+                    None
+                }
+            })
+            .collect();
+        let threads = par.min(runs.len());
+        let start = std::time::Instant::now();
+        let result = {
+            let (jobs, cells, sync, next, io_ns) = (&jobs, &cells, &sync, &next, &io_ns);
+            std::thread::scope(|scope| {
+                for reader in pool.iter_mut().take(threads) {
+                    scope.spawn(move || {
+                        loop {
+                            let i = next.fetch_add(1, Ordering::Relaxed);
+                            if i >= jobs.len() || sync.failed() {
+                                break;
+                            }
+                            let mut items = std::mem::take(
+                                &mut *jobs[i].lock().unwrap_or_else(|e| e.into_inner()),
+                            );
+                            let mut pairs: Vec<(ExpertKey, Vec<u8>)> = items
+                                .iter_mut()
+                                .map(|(_, k, v)| (*k, std::mem::take(v)))
+                                .collect();
+                            let mut refs: Vec<&mut (ExpertKey, Vec<u8>)> =
+                                pairs.iter_mut().collect();
+                            let read = catalog.read_sorted(reader, &mut refs, gap, run);
+                            drop(refs);
+                            match read {
+                                Ok(()) => {
+                                    for ((m, _, _), (_, data)) in items.iter().zip(pairs) {
+                                        let _ = cells[*m].set(data);
+                                    }
+                                    sync.notify(false);
+                                }
+                                Err(_) => sync.notify(true),
+                            }
+                            let ns = u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX);
+                            io_ns.fetch_max(ns, Ordering::Relaxed);
+                        }
+                    });
+                }
+                let stream = ExpertStream {
+                    direct,
+                    miss: miss_of,
+                    cells,
+                    order,
+                    sync,
+                };
+                f(&stream)
+            })
+        };
+        self.expert_cache.reader_mut().put_workers(pool);
+        self.expert_cache.add_io_ns(io_ns.load(Ordering::Relaxed));
+        let mut filled = Vec::with_capacity(n_miss);
+        for (m, cell) in cells.into_iter().enumerate() {
+            if let Some(data) = cell.into_inner() {
+                filled.push((keys[batch.miss_at[m]], data));
+            }
+        }
+        let held = match self.expert_cache.commit_batch(batch, filled, len) {
+            Ok(held) => held,
+            Err(err) => return result.and(Err(err.into())),
+        };
         let mut release_err = None;
         for slot in held {
             if let Err(err) = self.expert_cache.release(slot) {

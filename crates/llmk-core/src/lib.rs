@@ -37,5 +37,5 @@ pub use probe::{
     CpuFeatures, DiskRates, MemoryStatus, ProbeConfig, ProbeReport, cpu_features, disk_probe,
     memory_status, probe_report, probe_with, ram_read_bytes_per_sec, ram_read_mt,
 };
-pub use session::{ExpertCatalog, Session, SessionError, SessionPlan};
+pub use session::{ExpertCatalog, ExpertStream, Session, SessionError, SessionPlan};
 pub use transfer::gather_rows;
