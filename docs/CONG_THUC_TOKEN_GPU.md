@@ -147,3 +147,41 @@ Ms/token: 38.7 → 35.9 (**−2.9 ms**). Token trùng bit với L1; `gpu_matches
 2. **L3b:** router softmax/top-k + gain shared trên card → MoE bỏ tải `x` khi không có expert trượt.
 3. **Expert trượt:** tăng tỉ lệ trúng cache GPU (chính sách evict theo tần suất lớp) — mỗi miss bớt ≈ 1.77 MB qua CPU.
 4. **L2:** beta/g trên card → DeltaNet 0 lần đợi.
+
+## 9. L6 — gộp HC / MoE (đã làm, đo)
+
+**Phần A (gộp kernel HC) — không áp dụng được cho model này, đã bỏ.** Đã viết kernel `gemv_ss` (gộp `scale_silu` vào GEMV `up` f16/f32, bớt 1/5 launch), nhưng `llmk tensors` cho thấy `hc_*_up` là **Q4_K 256×8192** (down là Q4_K/Q6_K 8192×260) nên nhánh gộp không bao giờ chạy; bỏ khỏi commit để không giữ code chưa được `gpu_matches_cpu` phủ. Đo A/B với bản có `gemv_ss` (run 1–2): hc_ms không đổi → bớt launch không phải là đòn bẩy của hc. Thêm nữa: `hc_ms` trong profile **gồm cả lần đợi cuối token** (`mix_read` của HC đầu ra đợi toàn bộ MoE lớp cuối trên card), nên một phần hc_ms là thời gian GPU, không phải host.
+
+**Phần B (MoE):**
+- `moe_enqueue` nhận `x_dev`: `x` của MoE chính là `mixed` của HC ffn đã nằm trên card (căn 16 byte) → dùng thẳng, bỏ 1 HtoD/lớp (40/token). Cùng dữ liệu nên trùng bit. Đường host (`gpu_routed`) vẫn chép `x` (`x_dev = 0`).
+- Thêm profile pha MoE (`moe_wait/route/enq/cpu/ins_ms`) vào dòng `LLMK_PROFILE`.
+
+**A/B xen kẽ** (L5 `b83b117` ↔ L6, 3 cặp; ms/token trung bình 256 token sinh; cặp 3 cả máy nhanh hơn ~10% nên chỉ so trong cặp):
+
+| cặp | bản | generate tok/s | prefill tok/s | hc | linear | attn | moe | ple | gpu_miss |
+|---|---|---|---|---:|---:|---:|---:|---:|---:|
+| 1 | L5 | 27.74 | 25.08 | 2.81 | 7.25 | 6.07 | 15.86 | 1.32 | 18.98 |
+| 1 | L6 | 28.39 | 25.40 | 2.74 | 7.11 | 6.15 | 15.15 | 1.32 | 18.97 |
+| 2 | L5 | 27.47 | 24.73 | 2.83 | 7.27 | 6.19 | 16.03 | 1.35 | 18.97 |
+| 2 | L6 | 27.77 | 24.77 | 2.84 | 7.29 | 6.30 | 15.49 | 1.35 | 18.98 |
+| 3 | L6 | 31.35 | 29.99 | 2.82 | 7.30 | 6.19 | 11.50 | 1.34 | 19.00 |
+| 3 | L5 | 30.75 | 30.33 | 2.81 | 7.30 | 6.29 | 12.07 | 1.32 | 18.50 |
+
+lm ≈ 2.0, evict ≈ 19/token cả hai. L6 thắng cả 3 cặp: trung bình 28.65 → 29.17 tok/s (**+1.8%**, −0.6 ms/token, gần hết ở moe). Token trùng bit với L5; `gpu_matches_cpu` 44/44, 0.00011. (Cặp 1–2 đo bản còn `gemv_ss` chưa dùng; cặp 3 là bản commit.)
+
+**Phân rã moe_ms** (cặp 3, L6, 11.5 ms/token, 40 lớp):
+
+| pha | ms/token | µs/lớp | là gì |
+|---|---:|---:|---|
+| moe_wait | 3.0 | 75 | router GEMV + `mix_read` đợi card (HC ffn + router chạy xong) |
+| moe_route | 1.0 | 25 | `route` top-k + `with_experts` + `expert_cached/hold_expert` (mỗi expert 1–2 lần khoá) |
+| moe_enq | 1.9 | 48 | `moe_enqueue`: HtoD weights + bảng con trỏ, ~6 launch |
+| moe_cpu | 2.3 | 57 | ~0.5 expert trượt/lớp chạy CPU (chồng với card) |
+| moe_ins | 2.4 | 60 | chép expert trượt lên cache card (≈ 19 × 1.77 MB ≈ 34 MB/token) |
+
+**Đòn bẩy cập nhật (thứ tự):**
+1. **moe_ins 2.4 ms:** chép expert mới đang chặn host (memcpy vào buffer ghim + HtoD). Đẩy sang luồng nền / chép sau khi xếp lớp kế, hoặc giảm `LLMK_GPU_INSERT` khi tỉ lệ trúng không tăng (gpu_miss vẫn ≈ 19 dù chép 19/token → cache đang "xoay vòng").
+2. **moe_enq 1.9 ms:** gộp HtoD weights + bảng con trỏ thành 1 copy, giữ bảng con trỏ cố định theo slot cache (chỉ chép chỉ số).
+3. **L3b moe_wait 3.0 ms:** softmax/top-k router trên card + đọc 8 chỉ số thay vì logits+x → bớt DtoH, cho phép xếp MoE không cần host giữa chừng.
+4. **moe_route 1.0 ms:** một lần khoá cho cả 8 expert (`hold_experts` theo lô).
+5. hc: gộp kernel chỉ đáng khi viết Q4_K GEMV có prologue scale+silu; lợi nhỏ.

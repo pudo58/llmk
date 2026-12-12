@@ -229,6 +229,33 @@ pub enum DevFfn {
 /// MoE với `x` đã nằm trên card: router trên card, một lần đợi đọc logits, `x` và
 /// `inject`; expert trúng cache cùng shared xếp lên card, expert trượt tính trên CPU
 /// cùng lúc. Không đợi kết quả: caller cộng thẳng vào residual trên card.
+/// Thời gian các pha MoE trên đường GPU (µs, cộng dồn tới lần `moe_note` kế):
+/// router+đợi, chọn+giữ expert, xếp kernel, expert CPU, chép expert mới.
+static MOE_US: [std::sync::atomic::AtomicU64; 5] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+
+fn moe_tick(phase: usize, since: &mut std::time::Instant) {
+    let now = std::time::Instant::now();
+    MOE_US[phase].fetch_add(
+        now.duration_since(*since).as_micros() as u64,
+        std::sync::atomic::Ordering::Relaxed,
+    );
+    *since = now;
+}
+
+/// `moe_wait_ms=.. moe_route_ms=.. moe_enq_ms=.. moe_cpu_ms=.. moe_ins_ms=..`, rồi đặt lại.
+pub fn moe_note() -> String {
+    let take = |i: usize| MOE_US[i].swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / 1000.0;
+    format!(
+        "moe_wait_ms={:.1} moe_route_ms={:.1} moe_enq_ms={:.1} moe_cpu_ms={:.1} moe_ins_ms={:.1}",
+        take(0),
+        take(1),
+        take(2),
+        take(3),
+        take(4)
+    )
+}
+
 pub fn step_dev(
     session: &mut Session,
     cfg: &ExpConfig,
@@ -241,11 +268,13 @@ pub fn step_dev(
     let intermediate = cfg.ffn;
     let mut logits = vec![0f32; cfg.experts];
     let mut x = vec![0f32; hidden];
+    let mut since = std::time::Instant::now();
     let routed = {
         let router = session.resident(w.router);
         crate::gpu::try_gemv_many_dev(&[(router, cfg.experts)], x_dev, hidden, &mut [&mut logits])?
     };
     crate::gpu::mix_read(inject, Some(&mut x))?;
+    moe_tick(0, &mut since);
     if !routed {
         return Ok(DevFfn::Host { x });
     }
@@ -296,10 +325,12 @@ pub fn step_dev(
                 None => cpu_index.push(index),
             }
         }
+        moe_tick(1, &mut since);
         let Some(y) = crate::gpu::moe_routed_begin(
             &gpu_keys,
             &gpu_scales,
             &x,
+            x_dev,
             hidden,
             intermediate,
             Some((shared, gain)),
@@ -308,6 +339,7 @@ pub fn step_dev(
         else {
             return Ok(None);
         };
+        moe_tick(2, &mut since);
         let cpu = if cpu_index.is_empty() {
             None
         } else {
@@ -328,6 +360,7 @@ pub fn step_dev(
             .map_err(|err| SessionError::ExpertLayout(err.to_string()))?;
             Some(cpu_out)
         };
+        moe_tick(3, &mut since);
         // Kernel MoE còn xếp trên stream khi bỏ hold: copy expert mới vào slot cũ chỉ chạy
         // sau mọi kernel đã xếp (`Device::upload_queued` ghi `compute_done` trước copy).
         drop(holds);
@@ -343,6 +376,7 @@ pub fn step_dev(
             .map_err(|err| SessionError::ExpertLayout(err.to_string()))?;
             drop(hold);
         }
+        moe_tick(4, &mut since);
         Ok(Some((y, cpu)))
     })?;
     Ok(match queued {
@@ -428,6 +462,7 @@ fn gpu_routed(
                 &gpu_keys,
                 &gpu_scales,
                 x,
+                0,
                 hidden,
                 intermediate,
                 shared.map(|mats| (mats, gain)),

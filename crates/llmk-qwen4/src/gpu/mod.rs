@@ -240,21 +240,23 @@ pub(crate) fn expert_cached(key: ExpertKey) -> bool {
 }
 
 /// Xếp MoE trên card, không đợi; `Some(con trỏ y)` khi đã xếp. Xem `rt::moe_routed_begin`.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn moe_routed_begin(
     keys: &[ExpertKey],
     weights: &[f32],
     x: &[f32],
+    x_dev: u64,
     hidden: usize,
     intermediate: usize,
     shared: Option<(SharedMats, f32)>,
 ) -> Result<Option<u64>, GemvError> {
     #[cfg(windows)]
     {
-        rt::moe_routed_begin(keys, weights, x, hidden, intermediate, shared)
+        rt::moe_routed_begin(keys, weights, x, x_dev, hidden, intermediate, shared)
     }
     #[cfg(not(windows))]
     {
-        let _ = (keys, weights, x, hidden, intermediate, shared);
+        let _ = (keys, weights, x, x_dev, hidden, intermediate, shared);
         Ok(None)
     }
 }

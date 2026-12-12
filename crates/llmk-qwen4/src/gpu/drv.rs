@@ -111,6 +111,8 @@ pub(crate) struct MoeLaunch<'a> {
     pub shared: Option<(DevMat, DevMat, DevMat)>,
     pub shared_gain: f32,
     pub x: &'a [f32],
+    /// `x` đã nằm trên card (căn 16 byte) thì khỏi chép lên; 0 là chép `x`.
+    pub x_dev: u64,
     pub hidden: usize,
     pub intermediate: usize,
 }
@@ -607,9 +609,15 @@ impl Device {
         let off_tab = (off_a + n).next_multiple_of(2);
         let need = off_tab + 2 * 3 * 3 * n;
         self.bind()?;
-        self.grow_x(hid.saturating_mul(4))?;
         self.grow_scratch(need.saturating_mul(4))?;
-        self.htod_bytes(self.x, f32_bytes(job.x))?;
+        // L6: `x` của MoE chính là `mixed` HC đã nằm trên card; dùng thẳng, bỏ một HtoD.
+        let x_ptr = if job.x_dev != 0 && job.x_dev.is_multiple_of(16) {
+            job.x_dev
+        } else {
+            self.grow_x(hid.saturating_mul(4))?;
+            self.htod_bytes(self.x, f32_bytes(job.x))?;
+            self.x
+        };
         self.htod_bytes(self.at(off_a), f32_bytes(&weights))?;
         let mut first = Vec::with_capacity(2 * n);
         for i in 0..n {
@@ -618,8 +626,8 @@ impl Device {
             if gate.rows != inter || gate.cols != hid || up.rows != inter || up.cols != hid {
                 return Err(GpuError::msg("gate/up lệch hidden"));
             }
-            first.push((gate, self.x, self.at(off_gate + i * inter)));
-            first.push((up, self.x, self.at(off_up + i * inter)));
+            first.push((gate, x_ptr, self.at(off_gate + i * inter)));
+            first.push((up, x_ptr, self.at(off_up + i * inter)));
         }
         let mut second = Vec::with_capacity(n);
         for (i, down) in downs.iter().copied().enumerate() {
@@ -2483,6 +2491,7 @@ mod tests {
                 shared: None,
                 shared_gain: 0.0,
                 x: &x,
+                x_dev: 0,
                 hidden,
                 intermediate: hidden,
             },
@@ -2578,6 +2587,7 @@ mod tests {
                 shared: Some((gates[routed], ups[routed], downs[routed])),
                 shared_gain: gain,
                 x: &x,
+                x_dev: 0,
                 hidden,
                 intermediate: inter,
             },

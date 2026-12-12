@@ -141,13 +141,14 @@ impl ExpModel {
         if let Some(tick) = tick {
             hc_t += tick.elapsed();
             eprintln!(
-                "LLMK_PROFILE ple_ms={:.1} hc_ms={:.1} linear_ms={:.1} attn_ms={:.1} moe_ms={:.1} {}",
+                "LLMK_PROFILE ple_ms={:.1} hc_ms={:.1} linear_ms={:.1} attn_ms={:.1} moe_ms={:.1} {} {}",
                 ple_t.as_secs_f64() * 1000.0,
                 hc_t.as_secs_f64() * 1000.0,
                 linear_t.as_secs_f64() * 1000.0,
                 attn_t.as_secs_f64() * 1000.0,
                 moe_t.as_secs_f64() * 1000.0,
                 crate::gpu::profile_note(),
+                super::ffn::moe_note(),
             );
         }
         Ok(head.mixed)
@@ -287,13 +288,14 @@ impl ExpModel {
         if let Some(tick) = tick {
             hc_t += tick.elapsed();
             eprintln!(
-                "LLMK_PROFILE ple_ms={:.1} hc_ms={:.1} linear_ms={:.1} attn_ms={:.1} moe_ms={:.1} {}",
+                "LLMK_PROFILE ple_ms={:.1} hc_ms={:.1} linear_ms={:.1} attn_ms={:.1} moe_ms={:.1} {} {}",
                 ple_t.as_secs_f64() * 1000.0,
                 hc_t.as_secs_f64() * 1000.0,
                 linear_t.as_secs_f64() * 1000.0,
                 attn_t.as_secs_f64() * 1000.0,
                 moe_t.as_secs_f64() * 1000.0,
                 crate::gpu::profile_note(),
+                super::ffn::moe_note(),
             );
         }
         Ok(Some(mixed))

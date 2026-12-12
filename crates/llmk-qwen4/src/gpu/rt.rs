@@ -238,10 +238,12 @@ pub(crate) fn expert_cached(key: ExpertKey) -> bool {
 
 /// Xếp MoE của các expert đã trên card (`keys`, có thể rỗng) và shared lên stream, không đợi.
 /// `None` khi card không nhận. Caller giữ `ExpertHold` của `keys` đến `moe_routed_finish`.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn moe_routed_begin(
     keys: &[ExpertKey],
     weights: &[f32],
     x: &[f32],
+    x_dev: u64,
     hidden: usize,
     intermediate: usize,
     shared: Option<(SharedMats, f32)>,
@@ -292,6 +294,7 @@ pub(crate) fn moe_routed_begin(
             shared,
             shared_gain: gain,
             x,
+            x_dev,
             hidden,
             intermediate,
         })
