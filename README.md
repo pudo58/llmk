@@ -1,6 +1,6 @@
 # llmk
 
-Hybrid CPU + GPU (CUDA) inference runtime for Qwen4 MoE, written in Rust with no external crates. The planner decides what stays in RAM/VRAM before the decode graph runs. Current target: **Qwen4-35B-A3B Q4_K_M**, about **46.3 tok/s** greedy decode on an RTX 4060 8 GB + i5-13400F + 32 GB DDR4 (`--gpu`, 656 tokens bit-identical to the CPU path). This is not a llama.cpp clone; llama.cpp is only the external reference.
+Hybrid CPU + GPU (CUDA) inference runtime for Qwen4 MoE, written in Rust with no external crates. The planner decides what stays in RAM/VRAM before the decode graph runs. Current target: **Qwen4-35B-A3B Q4_K_M**, about **45.9 tok/s** greedy decode on an RTX 4060 8 GB + i5-13400F + 32 GB DDR4 (`--gpu`, 656 tokens bit-identical to the CPU path). This is not a llama.cpp clone; llama.cpp is only the external reference.
 
 Runtime suy luận lai CPU + GPU (CUDA) cho Qwen4 MoE, viết bằng Rust, không dùng crate ngoài. Planner quyết định phần nào nằm trên RAM/VRAM trước khi chạy đồ thị decode. Forward thật nằm ở `llmk-qwen4` (`exp/` là đường Qwen4-35B-A3B thật, `block_group` là đường cấu hình thu nhỏ của mốc 6). `Session::step_token` trong `llmk-core` cố ý trả `ForwardPending`.
 
@@ -76,8 +76,8 @@ Mặc định là cấu hình nhanh nhất đã đo; các biến dưới đây d
 | `LLMK_PREFILL_GEMM` | tắt | `1`: prefill theo lô gom các token dùng cùng một expert trượt rồi chạy kernel nhiều vector `q4gemm8`/`q6gemm8` (mỗi khối lượng tử đọc một lần cho 8 token, từng vector trùng từng bit với `q4gemv2`/`q6gemv2`) một lần mỗi expert. Trên RTX 4060 chậm hơn 2–5% vì prefill bị giới hạn bởi việc chép expert lên card qua PCIe, nên mặc định tắt |
 | `LLMK_PREFILL_DEFER` | bật | Prefill theo lô: router MoE của từng token không đợi card; kết quả router + HC chép sang ô trên card và đọc một lần mỗi lớp. `0`: đợi từng token như trước. Token sinh ra giống hệt |
 | `LLMK_GPU_DELTANET` | tắt | Prefill theo lô: DeltaNet hai lượt trên card. Lượt 1 tính HC + `ba` cho cả lô, đọc `ba`/`inject` một lần mỗi lớp; lượt 2 chạy qkv/conv/L2/GDN/proj từng token không readback. `1`: bật. Token sinh ra giống hệt; `linear_ms` giảm ~1.94 s → ~0.73 s/chunk nhưng phần chờ chuyển sang MoE (card đã bận), nên prefill chưa nhanh hơn rõ |
-| `LLMK_PAR_READ` | 4 | Số luồng (mỗi luồng một handle) đọc song song các expert trượt RAM của một lô (`with_experts`). `1`: đọc tuần tự như cũ. Cùng byte, cùng slot LRU, token sinh ra giống hệt |
-| `LLMK_READ_GAP` / `LLMK_READ_RUN` | 1 / 16 | Khi đọc lô: xếp expert theo (lớp, ID), gộp expert có ID liền nhau (cách tối đa `GAP`, tối đa `RUN` expert) thành một lần đọc mỗi phần gate/up/down |
+| `LLMK_PAR_READ` | 4 | Số luồng (mỗi luồng một handle, giới hạn 1–16) đọc song song các expert trượt RAM của một lô (`with_experts`, `with_experts_stream`), khi lô có từ 2 expert trở lên (kể cả decode). `1`: đọc tuần tự như cũ. Cùng byte, cùng slot LRU, token sinh ra giống hệt |
+| `LLMK_READ_GAP` / `LLMK_READ_RUN` | 1 / 16 | Khi đọc lô: xếp expert trượt theo (lớp, ID), gộp các expert cùng lớp có ID cách nhau không quá `GAP` (và cả đoạn trải không quá `RUN` ID) thành một lần đọc mỗi phần gate/up/down. Giá trị giới hạn 1–256 |
 | `LLMK_PREFILL_STREAM` | bật | Prefill theo lô: expert trượt RAM của một lớp đọc song song ở nền (theo thứ tự lớp, ID) trong lúc expert đã đọc xong được chép lên card ngay; cùng slot LRU, cùng byte, token sinh ra giống hệt. `0`: đọc xong cả lớp rồi mới chép |
 | `LLMK_GPU_KERNEL_PROFILE` | tắt | `1`: đo thời gian GPU từng kernel bằng cặp cuEvent (thêm đồng bộ, không dùng khi đo tốc độ) |
 | `LLMK_GGUF` | — | Đường dẫn GGUF cho các test `#[ignore]` (`gpu_matches_cpu`, `llamacpp_greedy_128`) |
@@ -86,23 +86,24 @@ Mặc định là cấu hình nhanh nhất đã đo; các biến dưới đây d
 
 ## Hiệu năng
 
-Máy đo: i5-13400F, RAM 32 GB (31,8 GiB dùng được), RTX 4060 8 GB (PCIe Gen4 x8), Windows 11 Pro. Model `Qwen4-35B-A3B-Q4_K_M.gguf` nặng 36.078.191.840 byte (33,60 GiB), **lớn hơn RAM vật lý**. Lệnh `llmk`: `bench --ctx 4096 --max-new 256 --gpu`, prompt 399 token + sinh 256 token, xoá mọi biến `LLMK_*` rồi đặt `LLMK_PROFILE=1`. Mọi lần chạy `llmk` đều ra 656 token trùng từng byte (hash `BB-48-08-02-5A-F8`). Đo ngày 2026-12-12.
+Máy đo: i5-13400F, RAM 32 GB (31,8 GiB dùng được), RTX 4060 8 GB (PCIe Gen4 x8), Windows 11 Pro. Model `Qwen4-35B-A3B-Q4_K_M.gguf` nặng 36.078.191.840 byte (33,60 GiB), **lớn hơn RAM vật lý**. Lệnh `llmk`: `bench --ctx 4096 --max-new 256 --gpu`, prompt 399 token + sinh 256 token, xoá mọi biến `LLMK_*` rồi đặt `LLMK_PROFILE=1`. Prefill mặc định theo lô (`LLMK_PREFILL_BATCH=512`, đuôi 128 token nạp từng token), nên 399 token prompt đi thành một lô 271 token + 128 token đuôi. Mọi lần chạy `llmk` đều ra 656 token trùng từng byte (hash `BB-48-08-02-5A-F8`). Số đo bản `6bf40dd`, ngày 2026-12-12/13.
 
 ### `llmk` với ngân sách RAM nhỏ hơn model
 
-| `--ram` | Chế độ planner (slot expert RAM) | Prefill tok/s | Decode tok/s | Đọc decode: logic / SSD thật (MiB/tok) | Trạng thái page cache lúc bắt đầu |
+| `--ram` | Chế độ planner (slot expert RAM) | Prefill tok/s | Decode tok/s | Đọc RAM khi decode (MiB/tok) | Standby List trước → sau (đỉnh), GiB |
 | --- | --- | ---: | ---: | ---: | --- |
-| 24 GiB | Preload, 10.240 expert = 19,45 GiB | 35,55 / 36,63 | **45,40 / 46,05** | 0 / 0 | lạnh |
-| 16 GiB | LRU, 7.493 | 15,24 | **38,89** | 2,50 / 2,59 | lạnh, đọc SSD thật |
-| 12 GiB | LRU, 5.387 | 16,75 | **39,11** | 3,26 / 2,88 | ấm một phần |
-| 8 GiB | LRU, 3.282 | 20,98 | **40,31** | 4,98 / **0,21** | ấm, gần như toàn bộ từ page cache |
-| 8 GiB | LRU, 3.282 | 14,98 | **38,36** | 4,97 / 2,46 | lạnh (chạy ngay sau lần preload 24 GiB), đọc 13,0 GiB SSD thật |
+| 24 GiB | Preload, 10.240 expert = 19,45 GiB | **39,59** | **45,87** | 0 | 1,09 → 1,07 (10,93) |
+| 20 GiB | LRU, 9.598 | 24,32 | **41,27** | 2,38 | 1,72 → 1,73 (3,20) |
+| 20 GiB, `LLMK_DIRECT_IO=0` | LRU, 9.598 | 25,49 | 39,74 | 2,38 | 1,73 → **8,03** (11,19) |
+| 16 GiB | LRU, 7.493 | **24,75** | **41,43** | 2,38 | 0,32 → 0,33 (1,80) |
+| 8 GiB | LRU, 3.282 | 18,91 | **34,83** | 6,24 | 0,33 → 0,35 (1,83) |
 
-- "Logic" là byte tiến trình `llmk` đọc (`ReadTransferCount`), "SSD thật" là byte đọc của đĩa vật lý (`Win32_PerfRawData_PerfDisk_PhysicalDisk`). Chênh lệch là phần được phục vụ từ page cache của Windows.
-- VRAM cache expert là LRU (2.817 slot theo planner, thực tế 2.719), ghim 1,52 GiB; profile GPU gần như không đổi theo `--ram`: khoảng 19 expert miss VRAM mỗi token chạy trên CPU, `moe_wait` khoảng 5,9 ms. Chỉ `moe_cpu_ms` đổi: 2,2 ms ở Preload, 4,9–6,3 ms ở LRU.
-- Phần lớn lượt đọc SSD nằm ở prefill: khoảng 10,7–13 GiB trong 399 token prompt khi cache LRU được lấp dần, nên prefill giảm từ ~36 xuống 15–21 tok/s.
-- Đọc song song + gộp expert liền nhau (`LLMK_PAR_READ`, 2026-12-12, Direct I/O, prefill theo lô): 16 GiB 18,23 → **22,41** tok/s, 8 GiB 15,87 → **17,50** tok/s; 24 GiB (Preload) không đổi (~38,3). `ram_io_ms` mỗi chunk 271 token 8,9 s → 7,0–7,5 s, bỏ hẳn ~1,3–2,3 s cấp buffer tuần tự.
-- Chép lên card chồng với đọc SSD (`LLMK_PREFILL_STREAM`, 2026-12-12, Direct I/O): 16 GiB 21,43 → **24,75** tok/s, 8 GiB 17,47 → **18,91** tok/s; 24 GiB không đổi (~39); MoE mỗi chunk 271 token 10,9–11,4 s → 8,8–9,3 s.
+Các dòng LRU dùng Direct I/O mặc định trừ dòng ghi rõ `LLMK_DIRECT_IO=0`. Standby List (page cache của Windows) lấy từ `Win32_PerfRawData_PerfOS_Memory`; "Đọc RAM khi decode" là `ram_read_mib` trung bình trên 256 token sinh.
+
+- 20 GiB vẫn ở chế độ LRU (9.598/10.240 expert), nên gần như ngang 16 GiB: lô đầu 271 token trượt cả 5.834 expert vì cache lạnh. Ngưỡng planner chuyển sang Preload nằm giữa 20 và 24 GiB.
+- Direct I/O giữ Standby List gần như không đổi ở LRU (20/16/8 GiB). Tắt Direct I/O ở 20 GiB giúp prefill nhích 24,32 → 25,49 tok/s nhờ page cache, nhưng Standby List tăng lên 8,03 GiB (đỉnh 11,19) và decode giảm 41,27 → 39,74 tok/s.
+- VRAM cache expert là LRU (2.817 slot theo planner, thực tế 2.719), ghim 1,52 GiB; khoảng 20 expert miss VRAM mỗi token chạy trên CPU, `moe_wait` khoảng 5,9 ms.
+- Các bước tối ưu prefill LRU (Direct I/O, cùng phiên đo): đọc song song + gộp expert liền nhau (`LLMK_PAR_READ`) đưa 16 GiB 18,23 → 22,41 tok/s, 8 GiB 15,87 → 17,50; chép lên card chồng với đọc SSD (`LLMK_PREFILL_STREAM`) đưa tiếp 16 GiB 21,43 → **24,75**, 8 GiB 17,47 → **18,91**. 24 GiB (Preload) gần như không đổi.
 
 ### So với llama.cpp
 
@@ -119,15 +120,15 @@ llama.cpp bản dựng sẵn **b13171** (commit `88405c1af`, CUDA 12.4) vì bả
 | `-ncmoe 27` / `26` / `25` / `22` / `20`, `-t 6` | 42–58 | 16,62 / 19,56 / 17,35 / 13,70 / 11,52 |
 
 - Với `-ncmoe <= 27`, VRAM 8 GB tràn sang RAM hệ thống và tốc độ sụt mạnh. Ở `-ncmoe 28`, prefill dao động 106–305 tok/s vì nằm sát trần VRAM; decode ở 28–30 ổn định.
-- So decode sau prompt: `llmk` 45,4–46,1 tok/s ở 24 GiB (**+57%**) và 38,36 tok/s ở 8 GiB lạnh (**+32%**), so với llama.cpp 29,14 tok/s. So với llama.cpp decode từ context rỗng (35,91 tok/s), `llmk` ở 24 GiB nhanh hơn khoảng 27%.
-- **llama.cpp thắng rõ ở prefill** (106–305 tok/s theo batch, so với 15–36 tok/s của `llmk` vì prefill từng token một).
+- So decode sau prompt: `llmk` 45,87 tok/s ở 24 GiB (**+57%**), 41,43 ở 16 GiB (**+42%**) và 34,83 ở 8 GiB (**+20%**), so với llama.cpp 29,14 tok/s. So với llama.cpp decode từ context rỗng (35,91 tok/s), `llmk` ở 24 GiB nhanh hơn khoảng 28%.
+- **llama.cpp vẫn thắng rõ ở prefill** (106–305 tok/s theo batch, so với 18,9–39,6 tok/s của `llmk`). Prefill của `llmk` đã theo lô nhưng vẫn tính từng token bằng kernel GEMV (kernel nhiều vector `LLMK_PREFILL_GEMM` mặc định tắt), và ở LRU còn bị giới hạn bởi đọc SSD + chép expert lên card qua PCIe.
 - Lưu ý khi so: `llama-bench` đặt context bằng độ dài bài test chứ không phải 4096; llama.cpp không có trần RAM, dùng mmap dựa vào page cache; định dạng lượng tử activation khác nhau.
 
 ### Giới hạn hiện tại của nhánh thiếu RAM
 
-- Từ bản có `LLMK_DIRECT_IO` (mặc định bật), lần chạy `--ram 8GiB` lạnh giữ Standby List gần như không đổi (0,56 → 0,47 GiB, đỉnh 2,03 GiB), đổi lại decode 36,55 tok/s vì không còn page cache đỡ. Các bảng ở trên là số đo trước thay đổi đó.
-- **Page cache Windows làm RAM dùng thật lớn hơn `--ram`.** Ở lần chạy 8 GiB lạnh, tiến trình `llmk` giữ tối đa 7,98 GiB, nhưng Standby List tăng từ 0,78 lên **13,73 GiB**, tức tổng khoảng 21 GiB. Khoảng một nửa số lần đọc decode (4,97 logic so với 2,46 SSD thật MiB/tok) được phục vụ từ cache đó. Muốn `--ram` là trần thật trên máy 16 GB cần `FILE_FLAG_NO_BUFFERING`, dự kiến làm cùng đọc bất đồng bộ (IOCP).
-- **Decode LRU chậm hơn Preload khoảng 4 ms/tok, phần lớn không phải do chờ SSD.** Lần 8 GiB ấm gần như không đọc SSD (0,21 MiB/tok) vẫn chỉ đạt 40,31 tok/s, so với 38,36 lạnh và 45,4–46,1 ở Preload. Ước tính khoảng 1,3 ms là do SSD thật, còn khoảng 3 ms là overhead của đường LRU (`ReadFile` đồng bộ, sao chép, tra bảng).
+- **Prefill LRU vẫn chậm hơn Preload nhiều** (18,9–24,8 so với 39,6 tok/s): lô đầu phải đọc ~11,35 GB expert từ SSD (khoảng 7,1–7,5 s đọc ở 16/8 GiB), cộng phần chép lên card chưa chồng hết với đọc.
+- **Decode LRU chậm hơn Preload**: 41,3–41,4 tok/s ở 16/20 GiB (1,22 expert trượt RAM/token) và 34,83 ở 8 GiB (3,21 expert/token), so với 45,87 ở Preload.
+- Không có Direct I/O, page cache Windows làm RAM dùng thật lớn hơn `--ram` (xem dòng 20 GiB `LLMK_DIRECT_IO=0`); vì vậy Direct I/O mặc định bật ở chế độ LRU. Linux chưa hỗ trợ Direct I/O.
 
 ## Tài liệu
 
