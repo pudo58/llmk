@@ -33,8 +33,14 @@ const K_Q4V2B: usize = 15;
 const K_Q6V2B: usize = 16;
 const K_GDN2: usize = 17;
 const K_COMBINE: usize = 18;
+const K_Q4V2SS: usize = 19;
+const K_Q6V2SS: usize = 20;
+const K_COMB_RMS: usize = 21;
 
-const KERNEL_NAMES: [&CStr; 19] = [
+/// `hc_combine` treo: `(src, extra, gain, hidden, total)` (con trỏ device + kích thước).
+type PendingComb = (u64, u64, u64, u32, u32);
+
+const KERNEL_NAMES: [&CStr; 22] = [
     c"gemv",
     c"dequant",
     c"q4gemv",
@@ -54,6 +60,9 @@ const KERNEL_NAMES: [&CStr; 19] = [
     c"q6gemv2b",
     c"gdn2",
     c"hc_combine",
+    c"q4gemv2ss",
+    c"q6gemv2ss",
+    c"comb_rms",
 ];
 
 /// Số warp chia một hàng Q4_K/Q6_K của kernel v2; đo trên RTX 4060 (`gpu_timing`).
@@ -180,7 +189,7 @@ pub(crate) struct Device {
     ctx: usize,
     device: i32,
     module: usize,
-    kernels: [usize; 19],
+    kernels: [usize; 22],
     /// `LLMK_GPU_KERNEL_PROFILE=1`: đo thời gian GPU từng kernel bằng cặp cuEvent.
     kprof: Option<std::cell::RefCell<KernelProfile>>,
     /// Hình dạng GEMV của lần launch kế (rows, cols, số ma trận, byte trọng số) cho profiler.
@@ -224,6 +233,9 @@ pub(crate) struct Device {
     /// Buffer cho khối và gain do host đẩy lên trước `hc_combine`.
     comb: u64,
     comb_cap: usize,
+    /// L8: `hc_combine` đã chép gain/extra nhưng chưa launch: `(src, extra, gain, hidden, total)`.
+    /// `hc_res` kế tiếp gộp vào `comb_rms`; mọi lệnh khác (qua `bind`) launch nó trước.
+    comb_pending: Cell<Option<PendingComb>>,
 }
 
 struct Api {
@@ -868,6 +880,22 @@ impl Device {
             return Err(GpuError::msg("HC trên card lệch kích thước"));
         }
         let off_mixed = down_rows.next_multiple_of(4);
+        // L8: combine đang treo gộp vào rms nếu khớp hình dạng, src không chồng `xn` và
+        // scratch không phải cấp lại; không thì `bind` launch nó như cũ.
+        let scratch_need = width.saturating_mul(2).saturating_mul(4);
+        let xn_end = self.scratch + (width.saturating_mul(4) as u64);
+        let fused = match self.comb_pending.get() {
+            Some((src, _, _, h, total))
+                if h as usize == hidden
+                    && total as usize == width
+                    && scratch_need <= self.scratch_cap
+                    && (src.saturating_add((hidden * 4) as u64) <= self.scratch
+                        || src >= xn_end) =>
+            {
+                self.comb_pending.take()
+            }
+            _ => None,
+        };
         self.bind()?;
         let need = (off_mixed + hidden).saturating_mul(4);
         if need > self.hcb_cap {
@@ -884,10 +912,23 @@ impl Device {
         let gate = self.at(width);
         let y = self.hcb;
         let mixed = self.hcb + (off_mixed.saturating_mul(4) as u64);
-        self.launch_rms(self.res, norm_dev, xn, hidden, hc, eps)?;
-        self.launch_kind(down, xn, y)?;
+        match fused {
+            Some((src, extra, gain, _, _)) => {
+                self.launch_comb_rms(src, extra, gain, norm_dev, xn, hidden, hc, eps)?
+            }
+            None => self.launch_rms(self.res, norm_dev, xn, hidden, hc, eps)?,
+        }
         let scale = 1.0 / hc as f32;
-        self.launch_scale_silu(y, down_rows, rank, scale)?;
+        // L8: GEMV down Q4_K/Q6_K mang luôn epilogue scale+silu (bớt 1 launch mỗi HC).
+        if matches!(down.kind, DevKind::Q4 | DevKind::Q6)
+            && xn.is_multiple_of(16)
+            && down.cols.is_multiple_of(256)
+        {
+            self.launch_q2_ss(down, xn, y, split_for(down.cols), rank, scale)?;
+        } else {
+            self.launch_kind(down, xn, y)?;
+            self.launch_scale_silu(y, down_rows, rank, scale)?;
+        }
         self.launch_kind(up, y, gate)?;
         self.launch_mix_sig(xn, gate, mixed, hidden, hc, scale)?;
         self.hc_shape = (off_mixed, rank, if with_inject { hc } else { 0 }, hidden);
@@ -962,7 +1003,7 @@ impl Device {
         let gain_ptr = self.comb;
         let v_ptr = self.comb + (off_v.saturating_mul(4) as u64);
         self.htod_bytes(gain_ptr, f32_bytes(gains))?;
-        let (mut psrc, mut pextra) = match (host, extra) {
+        let (psrc, pextra) = match (host, extra) {
             (Some(h), _) => {
                 self.htod_bytes(v_ptr, f32_bytes(h))?;
                 (v_ptr, 0u64)
@@ -976,24 +1017,11 @@ impl Device {
         let Some(ptotal) = u32::try_from(total).ok() else {
             return Err(GpuError::msg("residual quá dài"));
         };
-        let mut pres = self.res;
-        let mut pgain = gain_ptr;
-        let mut phidden = u32::try_from(hidden).unwrap_or(0);
-        let mut ptot = ptotal;
-        let mut args = [
-            std::ptr::addr_of_mut!(pres).cast::<c_void>(),
-            std::ptr::addr_of_mut!(psrc).cast::<c_void>(),
-            std::ptr::addr_of_mut!(pextra).cast::<c_void>(),
-            std::ptr::addr_of_mut!(pgain).cast::<c_void>(),
-            std::ptr::addr_of_mut!(phidden).cast::<c_void>(),
-            std::ptr::addr_of_mut!(ptot).cast::<c_void>(),
-        ];
-        self.enqueue(
-            self.kernels[K_COMBINE],
-            ptotal.div_ceil(BLOCK),
-            BLOCK,
-            &mut args,
-        )
+        let phidden = u32::try_from(hidden).unwrap_or(0);
+        // L8: treo lại; `hc_res` kế gộp vào `comb_rms`, lệnh khác launch qua `bind`.
+        self.comb_pending
+            .set(Some((psrc, pextra, gain_ptr, phidden, ptotal)));
+        Ok(())
     }
 
     /// GEMV với `x` từ host, kết quả ở lại card (`self.y`). Không đợi.
@@ -1165,8 +1193,10 @@ impl Device {
         self.launch_silu(self.y, channels)?;
         let q_ptr = self.y;
         let k_ptr = self.y + ((n_qk.saturating_mul(d).saturating_mul(4)) as u64);
-        self.launch_l2(q_ptr, n_qk, eps)?;
-        self.launch_l2(k_ptr, n_qk, eps)?;
+        // L8: q và k liền nhau (k = q + n_qk·d), mỗi head một block độc lập → một launch.
+        debug_assert_eq!(k_ptr, q_ptr + (n_qk * d * 4) as u64);
+        let _ = k_ptr;
+        self.launch_l2(q_ptr, n_qk.saturating_mul(2), eps)?;
         // SAFETY: event vừa ghi trên stream này.
         self.check(unsafe { (self.api.event_sync)(self.rb_event as *mut c_void) })?;
         // SAFETY: DtoH trước event đã xong; rb_host đủ `ba_bytes + inj_len * 4` byte.
@@ -1756,6 +1786,56 @@ impl Device {
         self.enqueue_2d(func, rows.div_ceil(rows_per_block), n, 128, &mut args)
     }
 
+    /// Như `launch_q2` nhưng `y[r] = acc·scale`, rồi `silu` khi `r < rank` (`scale_silu` gộp).
+    fn launch_q2_ss(
+        &self,
+        mat: DevMat,
+        x: u64,
+        y: u64,
+        split: u32,
+        rank: usize,
+        scale: f32,
+    ) -> Result<(), GpuError> {
+        if !matches!(split, 1 | 2 | 4) || !mat.cols.is_multiple_of(256) || !x.is_multiple_of(16) {
+            return Err(GpuError::msg("GEMV v2: split, cột hoặc căn x không hợp lệ"));
+        }
+        let (Ok(rows), Ok(cols), Ok(rank)) = (
+            u32::try_from(mat.rows),
+            u32::try_from(mat.cols),
+            u32::try_from(rank),
+        ) else {
+            return Err(GpuError::msg("GEMV v2 quá lớn"));
+        };
+        let func = match mat.kind {
+            DevKind::Q4 => self.kernels[K_Q4V2SS],
+            DevKind::Q6 => self.kernels[K_Q6V2SS],
+            _ => return Err(GpuError::msg("GEMV v2 chỉ nhận Q4_K/Q6_K")),
+        };
+        if self.kprof.is_some() {
+            self.kshape.set((rows, cols, 1, mat_bytes(&mat)));
+        }
+        let mut pw = mat.ptr;
+        let mut px = x;
+        let mut py = y;
+        let mut pcols = cols;
+        let mut prows = rows;
+        let mut psplit = split;
+        let mut prank = rank;
+        let mut pscale = scale;
+        let mut args = [
+            std::ptr::addr_of_mut!(pw).cast::<c_void>(),
+            std::ptr::addr_of_mut!(px).cast::<c_void>(),
+            std::ptr::addr_of_mut!(py).cast::<c_void>(),
+            std::ptr::addr_of_mut!(pcols).cast::<c_void>(),
+            std::ptr::addr_of_mut!(prows).cast::<c_void>(),
+            std::ptr::addr_of_mut!(psplit).cast::<c_void>(),
+            std::ptr::addr_of_mut!(prank).cast::<c_void>(),
+            std::ptr::addr_of_mut!(pscale).cast::<c_void>(),
+        ];
+        let rows_per_block = 4 / split;
+        self.enqueue(func, rows.div_ceil(rows_per_block), 128, &mut args)
+    }
+
     fn launch_q2(&self, mat: DevMat, x: u64, y: u64, split: u32) -> Result<(), GpuError> {
         if !matches!(split, 1 | 2 | 4) || !mat.cols.is_multiple_of(256) || !x.is_multiple_of(16) {
             return Err(GpuError::msg("GEMV v2: split, cột hoặc căn x không hợp lệ"));
@@ -1866,6 +1946,42 @@ impl Device {
         self.enqueue(self.kernels[K_RMS], grid, VEC, &mut args)
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn launch_comb_rms(
+        &self,
+        src: u64,
+        extra: u64,
+        gain: u64,
+        weight: u64,
+        out: u64,
+        hidden: usize,
+        rows: usize,
+        eps: f32,
+    ) -> Result<(), GpuError> {
+        let (Ok(len), Ok(grid)) = (u32::try_from(hidden), u32::try_from(rows)) else {
+            return Err(GpuError::msg("RMS quá dài"));
+        };
+        let mut psrc = src;
+        let mut pextra = extra;
+        let mut pgain = gain;
+        let mut pin = self.res;
+        let mut pw = weight;
+        let mut pout = out;
+        let mut plen = len;
+        let mut peps = eps;
+        let mut args = [
+            std::ptr::addr_of_mut!(psrc).cast::<c_void>(),
+            std::ptr::addr_of_mut!(pextra).cast::<c_void>(),
+            std::ptr::addr_of_mut!(pgain).cast::<c_void>(),
+            std::ptr::addr_of_mut!(pin).cast::<c_void>(),
+            std::ptr::addr_of_mut!(pw).cast::<c_void>(),
+            std::ptr::addr_of_mut!(pout).cast::<c_void>(),
+            std::ptr::addr_of_mut!(plen).cast::<c_void>(),
+            std::ptr::addr_of_mut!(peps).cast::<c_void>(),
+        ];
+        self.enqueue(self.kernels[K_COMB_RMS], grid, VEC, &mut args)
+    }
+
     fn launch_scale_silu(&self, y: u64, n: usize, rank: usize, scale: f32) -> Result<(), GpuError> {
         let Some(count) = u32::try_from(n).ok() else {
             return Err(GpuError::msg("silu quá dài"));
@@ -1973,7 +2089,36 @@ impl Device {
 
     fn bind(&self) -> Result<(), GpuError> {
         // SAFETY: ctx là primary context đã retain.
-        self.check(unsafe { (self.api.set_current)(self.ctx as *mut c_void) })
+        self.check(unsafe { (self.api.set_current)(self.ctx as *mut c_void) })?;
+        // Combine đang treo phải chạy trước mọi lệnh khác dùng scratch/`self.y`/residual.
+        self.flush_combine()
+    }
+
+    /// Launch `hc_combine` đang treo (nếu có) như bình thường.
+    fn flush_combine(&self) -> Result<(), GpuError> {
+        let Some((src, extra, gain, hidden, total)) = self.comb_pending.take() else {
+            return Ok(());
+        };
+        let mut pres = self.res;
+        let mut psrc = src;
+        let mut pextra = extra;
+        let mut pgain = gain;
+        let mut phidden = hidden;
+        let mut ptot = total;
+        let mut args = [
+            std::ptr::addr_of_mut!(pres).cast::<c_void>(),
+            std::ptr::addr_of_mut!(psrc).cast::<c_void>(),
+            std::ptr::addr_of_mut!(pextra).cast::<c_void>(),
+            std::ptr::addr_of_mut!(pgain).cast::<c_void>(),
+            std::ptr::addr_of_mut!(phidden).cast::<c_void>(),
+            std::ptr::addr_of_mut!(ptot).cast::<c_void>(),
+        ];
+        self.enqueue(
+            self.kernels[K_COMBINE],
+            total.div_ceil(BLOCK),
+            BLOCK,
+            &mut args,
+        )
     }
 
     fn check(&self, code: i32) -> Result<(), GpuError> {
@@ -2164,7 +2309,7 @@ impl Api {
                 return Err(err);
             }
         };
-        let mut kernels = [0usize; 19];
+        let mut kernels = [0usize; 22];
         for (slot, name) in KERNEL_NAMES.iter().enumerate() {
             match kernel(&self, module, name) {
                 Ok(func) => kernels[slot] = func as usize,
@@ -2215,6 +2360,7 @@ impl Api {
             kshape: Cell::new((0, 0, 0, 0)),
             comb: 0,
             comb_cap: 0,
+            comb_pending: Cell::new(None),
         })
     }
 }

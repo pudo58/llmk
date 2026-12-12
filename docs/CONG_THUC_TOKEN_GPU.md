@@ -310,3 +310,42 @@ Trung bình: generate 34.90 → **36.27 tok/s (+3.9%, −1.08 ms/token)**; prefi
 **Đòn bẩy #1:** **gộp HC** thành 2 kernel (rms+down+inject trong một kernel nhiều block; scale_silu+up+mix_sig trong một kernel) và gộp `hc_combine` vào block kế → nhắm 6.1 → ~1.5 ms GPU và bớt ~240 launch/token. Phải giữ thứ tự cộng để trùng bit (`hc_mix_matches_rms_silu_on_one_stream`).
 **Rẻ, làm kèm:** gộp hai `l2_heads` (q, k liền nhau) thành một launch (bớt 30 launch, có thể ~0.5 ms); router F32 → giữ F32 (đổi f16 sẽ lệch bit).
 **Sau đó:** GEMV Q4 `2048x4096` (63%) và qkv (66–72%) — tinh chỉnh `split`/số warp; beta `64x2048` (2% đỉnh) gộp vào GEMV qkv cùng `x`.
+
+
+## 13. L8 — gộp chuỗi HC + gộp `l2_heads`
+
+**Thay đổi (`gpu/drv.rs`, `gpu/gemv.ptx`):**
+1. **`scale_silu` vào GEMV down:** kernel mới `q4gemv2ss` / `q6gemv2ss` (bản sao `q4gemv2`/`q6gemv2` + tham số `prank`, `pscale`): epilogue `mul.rn acc*scale`, hàng `< rank` thêm silu đúng y như `scale_silu` (`ex2.approx.ftz`, `add.rn`, `div.rn`, `mul.rn`). `hc_res` dùng `launch_q2_ss` khi down là Q4_K/Q6_K, `xn` căn 16, cols%256==0; còn lại giữ `launch_kind` + `launch_scale_silu`.
+2. **`hc_combine` gộp vào `rms_rows` của HC kế (combine treo):** `hc_combine` vẫn chép gain/extra lên card nhưng chỉ ghi `comb_pending` (`Cell<Option<PendingComb>>`). `hc_res` kế tiếp (nếu khớp `hidden`/`total`, `src` không chồng `xn`, scratch không phải cấp lại) launch `comb_rms`: mỗi block = 1 dòng s, cùng ánh xạ thread i += 256, `R[s,i] += (src[i] (+extra[i])) * gain[s]` bằng `add.rn`/`mul.rn` như `hc_combine`, ghi lại, rồi chạy nguyên văn code `rms_rows`. Mọi đường khác đi qua `bind()` → `flush_combine()` launch combine như cũ trước lệnh của nó (giữ bất biến: ai đọc residual/scratch/`self.y` cũng thấy combine đã xong). `grow_scratch`/`free_ptr` cũng qua `bind` nên được flush trước khi giải phóng.
+3. **`l2_heads` q+k một launch:** `delta_phase1` gọi `launch_l2(q_ptr, n_qk*2, eps)` (k nằm liền sau q, có `debug_assert`).
+
+**Kiểm tra:** fmt --check, clippy `--workspace --all-targets -D warnings` (0 cảnh báo), `cargo test --workspace --release` (gồm `hc_mix_matches_rms_silu_on_one_stream`) đạt; `gpu_matches_cpu` 44/44 top-1, max |Δlogit| 0.00016 (không đổi). Token 656/656 trùng bit (hash `BB-48-08-02-5A-F8`) ở cả 6 lần A/B.
+
+**A/B (3 cặp xen kẽ, sinh 256 token, `LLMK_PROFILE=1`, env sạch):**
+
+| Cặp | L2 tok/s | L8 tok/s |
+|---|---:|---:|
+| 1 (L2 trước) | 35.85 | 37.26 |
+| 2 (L8 trước) | 36.49 | 37.40 |
+| 3 (L2 trước) | 36.06 | 37.08 |
+| **TB** | **36.13** | **37.25 (+3.1%, 27.68 → 26.85 ms)** |
+
+Profile TB/token (256 token cuối): hc 2.37 → 1.97 ms, linear 4.18 → 3.96, attn 5.88 → 5.90, moe 11.26 → 11.00, moe_wait 5.38 → 5.36, trượt CPU 19.6 → 19.5.
+
+**kprof (`LLMK_GPU_KERNEL_PROFILE=1`, TB 256 token, cận trên):**
+
+| Kernel | Trước (mục 12) | L8 |
+|---|---:|---:|
+| HC rms (rms_rows → comb_rms) | 0.83 | 0.85 (đã gồm combine) |
+| HC down (+scale_silu) | 1.14 + 1.03 | 1.28 (q4/q6gemv2ss) |
+| HC up | 1.40 | 1.21 |
+| HC mix_sig | 1.03 | 1.06 |
+| hc_combine | 0.66 | 0.01 (chỉ đường dự phòng) |
+| **HC tổng** | **6.10** | **4.44 (−1.66)** |
+| l2_heads | 1.12 (60 lần) | 0.12 (30 lần) |
+| **Tổng kernel GPU** | **19.40** | **17.05 (−2.35)** |
+| Launch/token | ~958 | ~788 (−170) |
+
+**Nhận xét:** GPU bớt 2.35 ms nhưng wall chỉ bớt 0.83 ms: token giờ bị chặn bởi `moe_wait` ≈ 5.4 ms (≈19.5 expert trượt/token chạy CPU) song song với GPU.
+
+**Đòn bẩy #1 tiếp theo:** đường MoE trượt CPU (`moe_wait` 5.4 ms ≈ 20% token): giảm số expert trượt (cache/admission thông minh hơn, prefetch expert theo router lớp trước) hoặc tăng tốc GEMV CPU cho expert trượt. Rẻ làm kèm: gộp `mix_sig` vào epilogue GEMV up (−81 launch, ~0.8 ms GPU); lm_head đã 89% đỉnh.
