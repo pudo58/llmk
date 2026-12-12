@@ -358,6 +358,20 @@ impl GreedyDecoder {
         })
     }
 
+    /// Bước 1: làm nóng cache expert trên card sau lô prefill cuối (`ExpModel::prefill_warm`).
+    pub fn prefill_warm(&mut self) -> Result<(), DecoderError> {
+        let Some(mut exp) = self.exp.take() else {
+            return Ok(());
+        };
+        let pool = Arc::clone(&self.pool);
+        let result = pool.install(|| {
+            exp.prefill_warm(&mut self.session)
+                .map_err(|err| DecoderError::Layout(err.to_string()))
+        });
+        self.exp = Some(exp);
+        result
+    }
+
     pub fn prefill(&mut self, token_id: u32) -> Result<(), DecoderError> {
         let _ = self.forward_hidden(token_id)?;
         Ok(())

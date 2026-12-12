@@ -411,6 +411,92 @@ pub(crate) struct ChunkTok {
     x: Vec<f32>,
 }
 
+impl ChunkTok {
+    /// 8 ID expert router chọn cho token (có sau `chunk_route`/`chunk_collect`).
+    pub(crate) fn ids(&self) -> &[u32] {
+        &self.rb[..8]
+    }
+}
+
+/// Bước 2: thời gian (µs) vòng chép expert trượt lên card của prefill theo lô, gồm cả lúc đợi
+/// luồng đọc SSD đưa expert tới (`pcie_upload_ms`).
+static PCIE_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Lấy rồi đặt lại `PCIE_US` (ms).
+pub(crate) fn take_pcie_ms() -> f64 {
+    PCIE_US.swap(0, Ordering::Relaxed) as f64 / 1000.0
+}
+
+/// Bước 1: `LLMK_PREFILL_WARM_RAM` (mặc định bật): làm nóng cache RAM trước cache card.
+pub(crate) fn warm_ram_on() -> bool {
+    use std::sync::OnceLock;
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LLMK_PREFILL_WARM_RAM").map_or(true, |v| v.trim() != "0"))
+}
+
+/// Bước 1: đưa expert trong cửa sổ cuối prompt về đầu LRU của cache RAM theo lần dùng gần nhất
+/// (cũ tới mới), tối đa sức chứa trừ 64 slot. Expert chưa có trong RAM được đọc (song song, như đuôi cũ từng đọc), để
+/// decode ở mức RAM nhỏ (8 GiB) không trượt RAM nhiều. Trả số expert đã đọc từ SSD.
+pub(crate) fn warm_ram(session: &mut Session, keys: &[ExpertKey]) -> Result<usize, ExpError> {
+    let cap = session.expert_cache().capacity().saturating_sub(64);
+    let keys = &keys[keys.len().saturating_sub(cap)..];
+    let mut read = 0usize;
+    for chunk in keys.chunks(256) {
+        read += chunk
+            .iter()
+            .filter(|k| !session.expert_cache().contains(**k))
+            .count();
+        session.with_experts(chunk, |_| Ok(()))?;
+    }
+    Ok(read)
+}
+
+/// Bước 1: làm nóng cache expert trên card sau prefill theo lô, thay cho đuôi chạy từng token.
+/// `keys` xếp từ nguội tới nóng: expert nóng nhất chèn sau cùng nên đứng ở đầu MRU. Chỉ dùng
+/// expert đã nằm trong cache RAM: không đọc thêm SSD, Standby List không đổi. Trả
+/// (chép lên card, đã trên card, bỏ qua).
+pub(crate) fn warm(
+    session: &mut Session,
+    cfg: &ExpConfig,
+    ffns: &[&FfnWeights],
+    keys: &[ExpertKey],
+) -> Result<(usize, usize, usize), ExpError> {
+    let (mut up, mut touched, mut skipped) = (0usize, 0usize, 0usize);
+    for &k in keys {
+        if crate::gpu::expert_cached(k) {
+            crate::gpu::touch_experts(&[k]);
+            touched += 1;
+            continue;
+        }
+        let Some(w) = ffns.get(k.layer as usize) else {
+            skipped += 1;
+            continue;
+        };
+        if !session.expert_cache().contains(k) {
+            skipped += 1;
+            continue;
+        }
+        let held = session.with_expert(k, |blob| {
+            crate::gpu::hold_expert(crate::gpu::ExpertJob {
+                key: k,
+                blob,
+                part_lens: &w.part_lens,
+                types: w.types,
+                hidden: cfg.hidden,
+                intermediate: cfg.ffn,
+            })
+            .map(|hold| hold.is_some())
+            .map_err(|err| SessionError::ExpertLayout(err.to_string()))
+        })?;
+        if held {
+            up += 1;
+        } else {
+            skipped += 1;
+        }
+    }
+    Ok((up, touched, skipped))
+}
+
 /// Pha 1 của MoE theo lô: router + expert trúng + shared xếp lên card như `step_dev` (L16),
 /// expert trượt để dành cho `chunk_cpu` gom cả lô.
 pub(crate) fn chunk_route(
@@ -653,6 +739,7 @@ pub(crate) fn chunk_cpu(
             crate::gpu::copy_fence(true)
                 .map_err(|err| SessionError::ExpertLayout(err.to_string()))?;
         }
+        let pcie_tick = std::time::Instant::now();
         if gpu_miss {
             for &index in stream.order() {
                 let k = unique[index];
@@ -686,6 +773,7 @@ pub(crate) fn chunk_cpu(
                 }
             }
         }
+        PCIE_US.fetch_add(pcie_tick.elapsed().as_micros() as u64, Ordering::Relaxed);
         let blobs: Vec<&[u8]> = (0..unique.len())
             .map(|i| stream.get(i))
             .collect::<Result<_, _>>()?;

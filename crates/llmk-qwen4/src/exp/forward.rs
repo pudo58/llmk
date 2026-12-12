@@ -10,6 +10,26 @@ pub struct ExpModel {
     state: ExpState,
     /// Trọng số theo lớp cho đường GPU, tra tên ở token đầu (L5).
     weights: Option<Weights>,
+    /// Bước 1: expert (lớp, ID) router chọn trong `LLMK_PREFILL_WARM` token cuối của lô prefill
+    /// gần nhất, xếp từ nguội tới nóng, cắt còn số slot card. `prefill_warm` dùng rồi xoá.
+    warm_keys: Vec<llmk_core::ExpertKey>,
+    /// Mọi expert trong cửa sổ, nguội tới nóng: làm nóng cache RAM trước (`LLMK_PREFILL_WARM_RAM`).
+    warm_all: Vec<llmk_core::ExpertKey>,
+}
+
+/// Bước 1: số token cuối lô prefill dùng để đếm tần suất expert (`LLMK_PREFILL_WARM`, mặc định
+/// `PREFILL_WARM_DEFAULT`). `0` tắt làm nóng cache card.
+pub const PREFILL_WARM_DEFAULT: usize = 128;
+
+pub fn prefill_warm_window() -> usize {
+    use std::sync::OnceLock;
+    static W: OnceLock<usize> = OnceLock::new();
+    *W.get_or_init(|| {
+        std::env::var("LLMK_PREFILL_WARM")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(PREFILL_WARM_DEFAULT)
+    })
 }
 
 impl ExpModel {
@@ -24,6 +44,8 @@ impl ExpModel {
             cfg,
             state,
             weights: None,
+            warm_keys: Vec::new(),
+            warm_all: Vec::new(),
         })
     }
 
@@ -234,6 +256,55 @@ impl ExpModel {
         result
     }
 
+    /// Bước 1: sau lô prefill cuối (không chạy đuôi từng token), chép expert hay dùng nhất
+    /// trong `LLMK_PREFILL_WARM` token cuối lên card, nóng nhất vào sau cùng (đầu MRU). Chỉ
+    /// lấy expert đã có trong RAM. Không đổi trạng thái model, nên không đổi đầu ra.
+    pub fn prefill_warm(&mut self, session: &mut Session) -> Result<(), ExpError> {
+        let keys = std::mem::take(&mut self.warm_keys);
+        let all = std::mem::take(&mut self.warm_all);
+        if keys.is_empty() || !crate::gpu::gpu_on() {
+            return Ok(());
+        }
+        let Some(weights) = self.weights.as_ref() else {
+            return Ok(());
+        };
+        let tick = std::time::Instant::now();
+        let ffns: Vec<&super::weights::FfnWeights> =
+            weights.layers.iter().map(|l| &l.ffn).collect();
+        let ram_read = if super::ffn::warm_ram_on() {
+            super::ffn::warm_ram(session, &all)?
+        } else {
+            0
+        };
+        let ram_ms = tick.elapsed().as_secs_f64() * 1000.0;
+        let (up, touched, skipped) = super::ffn::warm(session, &self.cfg, &ffns, &keys)?;
+        if super::ffn::warm_ram_on() {
+            // Decode chỉ đọc RAM khi trượt card: expert vừa lên card xuống cuối LRU RAM, phần
+            // còn lại của cửa sổ (theo lần dùng gần nhất) về lại đầu MRU. Đều trúng, không đọc.
+            let on_card: std::collections::HashSet<llmk_core::ExpertKey> =
+                keys.iter().copied().collect();
+            let rest: Vec<llmk_core::ExpertKey> = all
+                .iter()
+                .copied()
+                .filter(|k| !on_card.contains(k) && session.expert_cache().contains(*k))
+                .collect();
+            let cap = session.expert_cache().capacity().saturating_sub(64);
+            for chunk in rest[rest.len().saturating_sub(cap)..].chunks(256) {
+                session.with_experts(chunk, |_| Ok(()))?;
+            }
+        }
+        let ram_note = session.expert_cache_mut().take_stats().note();
+        if profile_enabled() {
+            eprintln!(
+                "LLMK_PROFILE prefill_warm warm_ms={:.1} warm_ram_ms={ram_ms:.1} warm_ram_read={ram_read} warm_keys={} warm_up={up} warm_touch={touched} warm_skip={skipped} {} {ram_note}",
+                tick.elapsed().as_secs_f64() * 1000.0,
+                keys.len(),
+                crate::gpu::profile_note(),
+            );
+        }
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn chunk_dev(
         &mut self,
@@ -289,6 +360,12 @@ impl ExpModel {
         let nba = cfg.n_v * 2;
         let hcp = hc.next_multiple_of(4);
         let mut d2buf = 0u64;
+        // Bước 1: tần suất (lớp, ID) trong `warm` token cuối: (số lần, vị trí gần nhất).
+        let warm = prefill_warm_window();
+        let warm_from = n.saturating_sub(warm);
+        let mut heat: std::collections::HashMap<llmk_core::ExpertKey, (u32, usize)> =
+            std::collections::HashMap::new();
+        let _ = super::ffn::take_pcie_ms();
         for layer in 0..cfg.n_layers {
             let lw = &weights.layers[layer];
             let mut routed = Vec::with_capacity(n);
@@ -500,6 +577,19 @@ impl ExpModel {
                     );
                 }
             }
+            if warm > 0 {
+                for (t, tok) in routed.iter().enumerate().skip(warm_from) {
+                    for &id in tok.ids() {
+                        let key = llmk_core::ExpertKey {
+                            layer: layer as u32,
+                            expert: id,
+                        };
+                        let e = heat.entry(key).or_insert((0, 0));
+                        e.0 += 1;
+                        e.1 = t * cfg.n_layers + layer;
+                    }
+                }
+            }
             let cpu = super::ffn::chunk_cpu(session, cfg, layer, &lw.ffn, &routed)?;
             for (t, extra) in cpu.iter().enumerate() {
                 crate::gpu::res_swap(slots[t], bytes)?;
@@ -526,17 +616,30 @@ impl ExpModel {
         drop(starts);
         self.state.tokens.truncate(base);
         self.state.tokens.extend_from_slice(tokens);
+        let mut hot: Vec<(llmk_core::ExpertKey, (u32, usize))> = heat.into_iter().collect();
+        // Nguội trước, nóng sau; hoà thì token gần cuối sau (giống thứ tự LRU).
+        hot.sort_unstable_by_key(|&(k, (count, last))| (count, last, k.layer, k.expert));
+        let cap = crate::gpu::expert_slots();
+        let skip = hot.len().saturating_sub(cap);
+        self.warm_keys = hot[skip..].iter().map(|&(k, _)| k).collect();
+        // Cache RAM: theo lần dùng gần nhất (đúng thứ tự LRU mà đuôi từng token để lại).
+        hot.sort_unstable_by_key(|&(_, (_, last))| last);
+        self.warm_all = hot.into_iter().map(|(k, _)| k).collect();
         if profile {
+            let ms = |d: std::time::Duration| d.as_secs_f64() * 1000.0;
             eprintln!(
-                "LLMK_PROFILE prefill_batch={n} ple_ms={:.1} hc_ms={:.1} linear_ms={:.1} attn_ms={:.1} moe_ms={:.1} {} {} {}",
-                ple_t.as_secs_f64() * 1000.0,
-                hc_t.as_secs_f64() * 1000.0,
-                linear_t.as_secs_f64() * 1000.0,
-                attn_t.as_secs_f64() * 1000.0,
-                moe_t.as_secs_f64() * 1000.0,
+                "LLMK_PROFILE prefill_batch={n} ple_ms={:.1} hc_ms={:.1} linear_ms={:.1} attn_ms={:.1} moe_ms={:.1} {} {} {} dense_ms={:.1} seq_ms={:.1} pcie_upload_ms={:.1}",
+                ms(ple_t),
+                ms(hc_t),
+                ms(linear_t),
+                ms(attn_t),
+                ms(moe_t),
                 crate::gpu::profile_note(),
                 super::ffn::moe_note(),
                 session.expert_cache_mut().take_stats().note(),
+                ms(ple_t + hc_t),
+                ms(linear_t + attn_t),
+                super::ffn::take_pcie_ms(),
             );
         }
         Ok(true)

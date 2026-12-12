@@ -147,6 +147,11 @@ impl<R: RandomRead> ExpertCache<R> {
         self.slots.len()
     }
 
+    /// Expert `key` đang nằm trong cache (không đọc, không đổi LRU).
+    pub fn contains(&self, key: ExpertKey) -> bool {
+        self.index.contains_key(&key)
+    }
+
     pub(crate) fn reader_mut(&mut self) -> &mut R {
         &mut self.reader
     }

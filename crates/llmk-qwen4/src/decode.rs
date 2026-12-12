@@ -55,17 +55,36 @@ pub fn decode(request: DecodeRequest<'_>) -> Result<Vec<u32>, DecodeError> {
 }
 
 /// Số token prompt mỗi lô prefill theo lớp (`LLMK_PREFILL_BATCH`, mặc định
-/// `PREFILL_BATCH_DEFAULT`). `0` hoặc `1`: nạp từng token như trước.
-pub const PREFILL_BATCH_DEFAULT: usize = 512;
+/// `PREFILL_BATCH_DEFAULT`). `0` hoặc `1`: nạp từng token như trước. Bước 2: mặc định cả
+/// prompt (tới 4096 token) một lô, nên mỗi expert lên card nhiều nhất một lần mỗi lớp.
+pub const PREFILL_BATCH_DEFAULT: usize = 4096;
 
 /// Số token cuối prompt luôn nạp từng token khi prefill theo lô (`LLMK_PREFILL_TAIL`).
-pub const PREFILL_TAIL_DEFAULT: usize = 128;
+/// Bước 1: mặc định 0; cache card được làm nóng từ tần suất router (`LLMK_PREFILL_WARM`).
+pub const PREFILL_TAIL_DEFAULT: usize = 0;
 
-fn prefill_tail() -> usize {
-    std::env::var("LLMK_PREFILL_TAIL")
+/// Đuôi cũ khi cache RAM quá nhỏ để giữ tập expert của cửa sổ làm nóng (ít hơn nửa số
+/// expert, vd. 8 GiB): ở đó đuôi từng token để lại thứ tự LRU RAM tốt hơn cho decode.
+pub const PREFILL_TAIL_SMALL_RAM: usize = 128;
+
+fn prefill_tail_for(dec: &GreedyDecoder) -> usize {
+    if let Some(v) = std::env::var("LLMK_PREFILL_TAIL")
         .ok()
         .and_then(|v| v.trim().parse::<usize>().ok())
-        .unwrap_or(PREFILL_TAIL_DEFAULT)
+    {
+        return v;
+    }
+    let session = dec.session();
+    let total = session
+        .catalog()
+        .map(|c| c.experts_per_layer as usize * c.layer_count())
+        .unwrap_or(0);
+    let cap = session.expert_cache().capacity();
+    if total > 0 && cap.saturating_mul(2) < total {
+        PREFILL_TAIL_SMALL_RAM
+    } else {
+        PREFILL_TAIL_DEFAULT
+    }
 }
 
 fn prefill_batch() -> usize {
@@ -117,13 +136,15 @@ pub fn decode_timed(request: DecodeRequest<'_>) -> Result<(Vec<u32>, DecodeTimin
     if out.len() > 1 {
         let prompt = &out[..out.len() - 1];
         let mut batch = prefill_batch();
+        let tail = prefill_tail_for(&dec);
         // Đuôi prompt nạp từng token: cache RAM/VRAM về lại thứ tự "theo token" trước decode.
         let batched_end = if batch > 1 {
-            prompt.len().saturating_sub(prefill_tail())
+            prompt.len().saturating_sub(tail)
         } else {
             0
         };
         let mut at = 0;
+        let mut last_batched = false;
         while at < prompt.len() {
             if at >= batched_end {
                 batch = 1;
@@ -137,6 +158,7 @@ pub fn decode_timed(request: DecodeRequest<'_>) -> Result<(Vec<u32>, DecodeTimin
                 if dec.prefill_batch(&prompt[at..at + take])? {
                     timing.prefill_tokens += take as u32;
                     at += take;
+                    last_batched = true;
                     continue;
                 }
                 // Đường lô không chạy được (CPU, model khác): từng token như cũ.
@@ -145,6 +167,10 @@ pub fn decode_timed(request: DecodeRequest<'_>) -> Result<(Vec<u32>, DecodeTimin
             dec.step_token(prompt[at], false)?;
             timing.prefill_tokens += 1;
             at += 1;
+            last_batched = false;
+        }
+        if last_batched {
+            dec.prefill_warm()?;
         }
     }
     timing.prefill_secs = tick.elapsed().as_secs_f64();

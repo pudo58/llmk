@@ -70,8 +70,10 @@ Mặc định là cấu hình nhanh nhất đã đo; các biến dưới đây d
 | `LLMK_GPU_ATTN` | bật | `0`: tắt attention decode trên card (L11), quay về lõi CPU trùng bit |
 | `LLMK_GPU_INSERT` | `2` | Số expert miss mỗi lớp được chép lên VRAM mỗi token |
 | `LLMK_GPU_ADMIT` | `16` | Cửa sổ (token) của bộ lọc nhận expert: expert miss chỉ được chép lên card nếu đã miss trong N token gần nhất; `0` nhận mọi expert miss |
-| `LLMK_PREFILL_BATCH` | `512` | Prefill theo lớp: mỗi lô tối đa N token prompt đi qua từng lớp (HC, DeltaNet/attention vẫn theo thứ tự token), expert trượt của cả lô gom theo expert, mỗi expert đọc từ cache RAM một lần mỗi lớp. `0`/`1`: nạp từng token như trước. Token sinh ra giống hệt (hash 656 token không đổi) |
-| `LLMK_PREFILL_TAIL` | `128` | Số token cuối prompt vẫn nạp từng token khi prefill theo lô, để cache RAM/VRAM về lại thứ tự theo token trước decode (lô lớn để cache lệch về các lớp cuối, decode chậm đi) |
+| `LLMK_PREFILL_BATCH` | `4096` | Prefill theo lớp: mỗi lô tối đa N token prompt đi qua từng lớp (HC, DeltaNet/attention vẫn theo thứ tự token), expert trượt của cả lô gom theo expert, mỗi expert đọc từ cache RAM và chép lên card nhiều nhất một lần mỗi lớp. Mặc định cả prompt (tới 4096 token) là một lô; activation lô lớn thiếu VRAM thì tạm gỡ expert LRU trên card, trả lại sức chứa khi giải phóng. `0`/`1`: nạp từng token như trước. Token sinh ra giống hệt (hash 656 token không đổi) |
+| `LLMK_PREFILL_TAIL` | tự chọn | Số token cuối prompt vẫn nạp từng token khi prefill theo lô. Không đặt: `0` khi cache RAM giữ được ít nhất nửa số expert (24/20/16 GiB, cache card được làm nóng bằng `LLMK_PREFILL_WARM`), `128` khi RAM nhỏ hơn (vd. 8 GiB: đuôi để lại thứ tự LRU RAM tốt hơn cho decode) |
+| `LLMK_PREFILL_WARM` | `128` | Khi không có đuôi: đếm tần suất (lớp, expert) router chọn trong N token cuối của lô prefill, rồi chép số slot card expert nóng nhất lên VRAM (nguội trước, nóng nhất vào sau cùng = đầu MRU) từ cache RAM, không đọc SSD. `0`: tắt |
+| `LLMK_PREFILL_WARM_RAM` | `1` | Trước khi làm nóng card, đưa expert của cửa sổ về đầu LRU cache RAM theo lần dùng gần nhất (đọc SSD phần còn thiếu), sau đó đẩy expert đã lên card xuống cuối LRU RAM. `0`: tắt |
 | `LLMK_PREFILL_GPU` | bật | Prefill theo lô: chép expert trượt của lớp lên VRAM và tính trên card thay vì CPU. `0`: tính trên CPU |
 | `LLMK_PREFILL_GEMM` | tắt | `1`: prefill theo lô gom các token dùng cùng một expert trượt rồi chạy kernel nhiều vector `q4gemm8`/`q6gemm8` (mỗi khối lượng tử đọc một lần cho 8 token, từng vector trùng từng bit với `q4gemv2`/`q6gemv2`) một lần mỗi expert. Trên RTX 4060 chậm hơn 2–5% vì prefill bị giới hạn bởi việc chép expert lên card qua PCIe, nên mặc định tắt |
 | `LLMK_PREFILL_DEFER` | bật | Prefill theo lô: router MoE của từng token không đợi card; kết quả router + HC chép sang ô trên card và đọc một lần mỗi lớp. `0`: đợi từng token như trước. Token sinh ra giống hệt |
@@ -86,7 +88,7 @@ Mặc định là cấu hình nhanh nhất đã đo; các biến dưới đây d
 
 ## Hiệu năng
 
-Máy đo: i5-13400F, RAM 32 GB (31,8 GiB dùng được), RTX 4060 8 GB (PCIe Gen4 x8), Windows 11 Pro. Model `Qwen4-35B-A3B-Q4_K_M.gguf` nặng 36.078.191.840 byte (33,60 GiB), **lớn hơn RAM vật lý**. Lệnh `llmk`: `bench --ctx 4096 --max-new 256 --gpu`, prompt 399 token + sinh 256 token, xoá mọi biến `LLMK_*` rồi đặt `LLMK_PROFILE=1`. Prefill mặc định theo lô (`LLMK_PREFILL_BATCH=512`, đuôi 128 token nạp từng token), nên 399 token prompt đi thành một lô 271 token + 128 token đuôi. Mọi lần chạy `llmk` đều ra 656 token trùng từng byte (hash `BB-48-08-02-5A-F8`). Số đo bản `6bf40dd`, ngày 2026-12-12/13.
+Máy đo: i5-13400F, RAM 32 GB (31,8 GiB dùng được), RTX 4060 8 GB (PCIe Gen4 x8), Windows 11 Pro. Model `Qwen4-35B-A3B-Q4_K_M.gguf` nặng 36.078.191.840 byte (33,60 GiB), **lớn hơn RAM vật lý**. Lệnh `llmk`: `bench --ctx 4096 --max-new 256 --gpu`, prompt 399 token + sinh 256 token, xoá mọi biến `LLMK_*` rồi đặt `LLMK_PROFILE=1`. Prefill mặc định theo lô (`LLMK_PREFILL_BATCH=4096`): ở 24/20/16 GiB cả prompt đi một lô rồi làm nóng cache card (`LLMK_PREFILL_WARM`), ở 8 GiB vẫn một lô 271 token + 128 token đuôi (số đo bảng dưới là bản `6bf40dd`; bản Bước 1+2 xem commit kế). Mọi lần chạy `llmk` đều ra 656 token trùng từng byte (hash `BB-48-08-02-5A-F8`). Số đo bản `6bf40dd`, ngày 2026-12-12/13.
 
 ### `llmk` với ngân sách RAM nhỏ hơn model
 

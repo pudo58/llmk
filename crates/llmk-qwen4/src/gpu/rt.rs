@@ -121,6 +121,9 @@ pub(crate) struct Runtime {
     /// Ô bảng đổi từ lần ghi trước (chỉ số ô, nội dung). Ghi trước `moe_route` kế, sau khi
     /// stream tính đợi copy expert.
     etab_pending: Vec<(usize, [u64; 4])>,
+    /// Bước 2: `dev_alloc` đã gỡ expert để lấy chỗ cho activation prefill; `dev_free` kế
+    /// mở lại sức chứa (`full = false`) để cache card lớn lại khi decode.
+    shrunk: bool,
 }
 
 pub(crate) fn attach(session: &Session) -> Result<(), GpuError> {
@@ -153,6 +156,7 @@ pub(crate) fn attach(session: &Session) -> Result<(), GpuError> {
         vecs: HashMap::new(),
         etab: 0,
         etab_pending: Vec::new(),
+        shrunk: false,
     };
     rt.pin(session, &mats)?;
     let (free, _) = rt.dev.mem_info()?;
@@ -711,16 +715,37 @@ pub(crate) fn dev_alloc(bytes: usize) -> Result<u64, GemvError> {
     let Some(rt) = slot.as_mut() else {
         return Err(GemvError::Device("GPU đã tắt".into()));
     };
-    rt.dev
-        .alloc(bytes)
-        .map_err(|err| GemvError::Device(err.msg))
+    // Bước 2: lô prefill lớn (2k-4k token) cần thêm vài trăm MB activation. Khi card đã đầy
+    // expert, tạm gỡ expert LRU không ai giữ cho tới khi cấp được.
+    loop {
+        match rt.dev.alloc(bytes) {
+            Ok(ptr) => return Ok(ptr),
+            Err(err) if err.code == CUDA_OOM => {
+                if !rt.evict_one() {
+                    return Err(GemvError::Device(err.msg));
+                }
+                rt.full = true;
+                rt.shrunk = true;
+            }
+            Err(err) => return Err(GemvError::Device(err.msg)),
+        }
+    }
 }
 
 pub(crate) fn dev_free(ptr: u64) {
     let mut slot = lock();
     if let Some(rt) = slot.as_mut() {
         rt.dev.free_ptr(ptr);
+        if rt.shrunk {
+            rt.shrunk = false;
+            rt.full = false;
+        }
     }
+}
+
+/// Số slot expert tối đa trên card (0 khi card tắt).
+pub(crate) fn expert_slots() -> usize {
+    lock().as_ref().map_or(0, |rt| rt.cap)
 }
 
 pub(crate) fn res_swap(ptr: u64, cap: usize) -> Result<(u64, usize), GemvError> {

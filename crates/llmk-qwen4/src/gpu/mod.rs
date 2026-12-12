@@ -280,6 +280,18 @@ pub(crate) fn lookup_shared(
     }
 }
 
+/// Số slot expert tối đa trên card (0 khi card tắt).
+pub(crate) fn expert_slots() -> usize {
+    #[cfg(windows)]
+    {
+        rt::expert_slots()
+    }
+    #[cfg(not(windows))]
+    {
+        0
+    }
+}
+
 pub(crate) fn expert_cached(key: ExpertKey) -> bool {
     #[cfg(windows)]
     {
