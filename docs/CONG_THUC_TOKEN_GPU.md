@@ -530,3 +530,33 @@ Cặp 3 lần đầu bị nhiễu máy (L10 33.54, `moe_cpu` 4.1 ms gấp đôi)
 **Không làm (lý do):** gộp `mix_sig` + `comb_rms` và viết lại v2 cho cols=256 (split=1 hiện kém hiệu quả) cần kernel mới lớn. Theo bài học ở trên, chỉ đáng làm nếu chúng nằm trên đường găng. Phân bổ/token cho thấy đường găng vẫn là **moe_wait 5.7 ms + MoE CPU 2.1 ms (trượt ≈ 19 expert/token)**, sau đó tới linear 3.9 ms.
 
 **Còn lại / hướng tiếp:** giảm trượt expert (dự đoán/prefetch expert, cache tốt hơn, thêm slot), chồng CPU-MoE với GPU tốt hơn; sau đó mới tới tối ưu kernel HC/linear (`mix_sig`+`comb_rms`, Q4 cols=256).
+
+
+## 19. L14: tìm khe card rỗi giữa các lần đợi (hai thử nghiệm, KHÔNG giữ code)
+
+**Bối cảnh:** L12/L13 ở 43.6–44.0 tok/s (≈ 22.8 ms/token), tổng kernel kprof ≈ 17.1 ms, tức còn ≈ 5.8 ms card rỗi mỗi token. Muốn tới 60 tok/s (≤ 16.67 ms) phải bớt ≈ 6.2 ms.
+
+**Đọc code (thứ tự một lớp MoE trên đường GPU):** router GEMV, rồi `stream_sync` (`moe_wait` ≈ 5.6 ms/token: card bận HC + khối + router), rồi host chọn expert (`route` 0.9) và xếp kernel (`enq` 1.45). **Trong 2.35 ms này card không có gì để chạy.** Sau đó card chạy expert trúng (≈ 90 µs/lớp) trong lúc CPU chạy expert trượt (`cpu` ≈ 52 µs/lớp) và chép expert mới (`ins` ≈ 12 µs/lớp). Phần CPU xong trước card nên không thành đuôi chờ. Ở DeltaNet và attention, lần đợi chỉ chờ tới `beta` / q,k,v (event đọc sớm từ L2/L11) trong khi GEMV qkv lớn vẫn chạy, nên host xếp phase 2 kịp và gần như không có khe.
+
+**Thử 1: đẩy lô lệnh WDDM (`cuStreamQuery` sau mỗi nhóm lệnh, hoặc sau mỗi launch).** Giả thuyết là driver WDDM gom lệnh và chỉ gửi khi sync. Kết quả 43.47 (mỗi nhóm) / 43.73 (mỗi launch) tok/s, bằng mức nền: driver không giữ lệnh. **Bỏ.**
+
+**Thử 2: `moe_front`.** Gộp router GEMV, đọc sớm logits + `inject` + `mixed` qua buffer ghim + event (thay hai lần `stream_sync` + hai DtoH), và xếp luôn expert shared (gate/up/swiglu/down) **trước** lần đợi. Card tính shared trong lúc host chọn expert. Đầu ra `down` của routed được ghi ngay trước ô shared để `mix_experts` cộng đúng thứ tự cũ (bản đầu dùng DtoD thì `enq` tăng +0.5 ms nên đã bỏ cách đó).
+- Đúng: token 656/656 trùng, hash `BB-48-08-02-5A-F8`; `gpu_matches_cpu` 44/44, max |Δlogit| 0.00017; fmt, clippy, test đều qua.
+- **A/B 3 cặp xen kẽ (env sạch):**
+
+| Cặp | L12 tok/s | L14 (moe_front) tok/s |
+|---|---:|---:|
+| 1 (L12 trước) | 44.01 | 44.25 |
+| 2 (L14 trước) | 43.95 | 43.15 |
+| 3 (L12 trước) | 43.97 | 43.80 |
+| **TB** | **43.98** | **43.73 (−0.6%, trong nhiễu)** |
+
+- Phân bổ (TB L12 → L14): `moe_wait` 5.68 → 5.52, linear 3.89 → 3.78, nhưng `enq` 1.45 → 1.63 và `route` 0.89 → 0.97, nên tổng bằng 0. Shared chỉ ≈ 10 µs card/lớp, và các launch của nó lại cộng vào thời gian host. **Bỏ**, code giữ như L12.
+
+**Kết luận về mốc 60 tok/s:** các khe còn lại nằm ở **thời gian host giữa lần đợi router và lần launch expert** (route + enq ≈ 2.4 ms/token, ≈ 60 µs/lớp; launch trên Windows tốn vài µs mỗi lệnh) và ở **băng thông GEMV Q4/Q6** (≈ 11.4 ms kernel). Các thay đổi nhỏ quanh lần đợi không ăn thua. Muốn bớt 6 ms cần đổi kiến trúc:
+1. **Chọn expert trên card** (softmax + top-k + bảng con trỏ expert dựng trên card, gọi kernel expert gián tiếp qua bảng): bỏ hẳn khe route+enq (≈ 2.4 ms) và lần đợi router. Khó vì expert trượt vẫn cần host biết ID (đọc ID về sau, không chặn card) và phải giữ thứ tự cộng.
+2. **CUDA Graph** cho chuỗi kernel cố định mỗi lớp (HC → khối → HC): bớt chi phí launch host.
+3. **GEMV Q4/Q6 nhanh hơn** (≈ 160–190 GB/s so với 241 GB/s của lm_head): tối đa ≈ 2–3 ms.
+4. **Ít expert trượt hơn** (≈ 19/token): CPU hiện không nằm trên đường găng, nhưng mỗi expert trượt được chuyển lên card sẽ thêm việc cho card.
+
+Kể cả làm đủ 1 + 3 (≈ 5 ms) cũng mới quanh 55–57 tok/s. 60 tok/s cần thêm 2 hoặc phần cứng khác.
