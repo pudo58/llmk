@@ -560,3 +560,29 @@ Cặp 3 lần đầu bị nhiễu máy (L10 33.54, `moe_cpu` 4.1 ms gấp đôi)
 4. **Ít expert trượt hơn** (≈ 19/token): CPU hiện không nằm trên đường găng, nhưng mỗi expert trượt được chuyển lên card sẽ thêm việc cho card.
 
 Kể cả làm đủ 1 + 3 (≈ 5 ms) cũng mới quanh 55–57 tok/s. 60 tok/s cần thêm 2 hoặc phần cứng khác.
+
+
+## 20. L15: băng thông GEMV Q4_K/Q6_K (thử, KHÔNG giữ code)
+
+**Đo theo hình dạng (kp12_1, 256 token cuối, ms/token, cận trên do event kprof):**
+
+| Kernel:rows:cols | Lần/token | ms | GB/s |
+|---|---:|---:|---:|
+| q4gemv2b:512:2048 (MoE gate/up) | 40 | 2.10 | 191 |
+| q6gemv2:248320:2048 (lm_head) | 1 | 1.72 | 242 |
+| q6gemv2:12288:2048 | 14 | 1.50 | 192 |
+| q4gemv2:12288:2048 | 16 | 1.30 | 174 |
+| q4gemv2:8192:256 (HC up) | 81 | 1.15 | 83 |
+| q4gemv2:2048:4096 | 40 | 1.04 | 182 |
+| q4gemv2ss:260:8192 (HC down) | 60 | 0.88 | 81 |
+| mix_sig / comb_rms (từng phần tử) | 81 / 79 | 0.91 / 0.82 | – |
+| q6gemv2b:2048:512 (MoE down) | 20 | 0.77 | 191 |
+
+**Thử A: trải vòng ×2 trong `q4gemv2`/`q4gemv2b` (`gen_gemv2.py`).** Đọc hết load của hai siêu khối b và b+split trước, rồi cộng b rồi b+split vào cùng chuỗi `acc`, nên trùng bit (token 656/656, hash `BB-48-08-02-5A-F8`). Với cols = 2048 thì split = 1, mỗi warp đi 8 siêu khối nối tiếp, nên tưởng là thiếu load song song. kprof: **không đổi** (q4gemv2b 2.10 → 2.13 ms, 12288×2048 1.30 → 1.31 ms). Tốc độ 43.28 tok/s, bằng nền. ptxas/occupancy đã che đủ độ trễ.
+
+**Thử B: kernel `q4gemv2r` cho cols = 256 (HC up).** Lặp hàng theo bước lưới (384 khối), hai hàng mỗi vòng, `x` đọc một lần, bỏ smem/bar.sync; trùng bit. kprof: HC up 1.15 → **1.07 ms** (−0.08 ms, ≈ 1 µs/lần). Quá nhỏ để A/B phân biệt (nhiễu ±0.5%).
+
+**Kết luận: bỏ cả hai.** Lý do:
+1. Các GEMV lớn đạt 175–195 GB/s. 241 GB/s chỉ có ở lm_head (280 MB, chạy ổn định lâu). Ma trận 1–15 MB tốn thêm vài µs khởi động/đuôi mỗi lần, nên trần thực tế ≈ 200–210 GB/s. Phần còn lấy được ≤ 0.3 ms/token.
+2. Các kernel nhỏ (HC up/down, mix_sig, comb_rms, ≈ 1 MB hoặc từng phần tử) đều ≈ 10–14 µs/lần trong kprof. Đó là sàn launch + event chứ không phải băng thông, nên làm kernel nhanh hơn không ăn thua. Chỉ **gộp kernel** (ít launch hơn) hoặc **CUDA Graph** mới bớt được.
+3. Ước tính cũ ở mục 19 ("GEMV nhanh hơn được 2–3 ms") là **quá lạc quan**. Con số thật ≤ 0.3–0.5 ms.
