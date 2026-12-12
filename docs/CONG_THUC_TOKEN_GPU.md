@@ -245,7 +245,7 @@ Trung bình: generate 31.45 → **34.77 tok/s (+10.6%, −3.0 ms/token)**, prefi
 | 3 | L7 | 35.08 | 33.03 | 28.51 | 2.85 | 6.83 | 6.01 | 8.79 | 2.75 | 18.95 |
 | 3 | L2 | 36.20 | 32.27 | 27.62 | 2.43 | 4.14 | 5.85 | 11.18 | 5.21 | 19.1 |
 
-Trung bình: generate 34.90 → **36.27 tok/s (+3.9%, −1.08 ms/token)**; prefill 32.7 → 32.8 (không đổi). linear 6.84 → **4.15 ms (−2.7)**, hc 2.85 → 2.42, nhưng moe_wait 2.82 → **5.29 (+2.5)**: phần việc GPU của DeltaNet giờ chạy chồng với host, và lần đợi kế tiếp (router MoE) gánh phần GPU còn lại. Token trùng 2847/2847 (656 token prompt+sinh) với L7 ở cả 3 lần; `gpu_matches_cpu` 44/44, max |Δlogit| 0.00016 (không đổi so với L7).
+Trung bình: generate 34.90 → **36.27 tok/s (+3.9%, −1.08 ms/token)**; prefill 32.7 → 32.8 (không đổi). linear 6.84 → **4.15 ms (−2.7)**, hc 2.85 → 2.42, nhưng moe_wait 2.82 → **5.29 (+2.5)**: phần việc GPU của DeltaNet giờ chạy chồng với host, và lần đợi kế tiếp (router MoE) gánh phần GPU còn lại. Token trùng 656/656 với L7 ở cả 3 lần; `gpu_matches_cpu` 44/44, max |Δlogit| 0.00016 (không đổi so với L7).
 
 **Ý nghĩa cho công thức:** lợi thực (1.1 ms) < giảm linear (2.7 ms) ⇒ token bắt đầu **bị giới hạn bởi thời gian GPU**, không còn chỉ bởi host. Hạng tử \(N_{sync} t_{rt}\) còn lại nhỏ; hạng tử \(W/B_{vram}\) và hiệu suất kernel thành chủ đạo.
 
@@ -255,3 +255,58 @@ Trung bình: generate 34.90 → **36.27 tok/s (+3.9%, −1.08 ms/token)**; prefi
 1. **Đo thời gian GPU theo kernel** (cuEvent quanh GEMV qkv, gdn2, GEMV expert batched, HC): xem GEMV Q4/Q6 đạt bao nhiêu % của 272 GB/s — moe_wait 5.3 ms giờ chủ yếu là GPU.
 2. **attn 5.8 ms** (10 lớp, lõi attention trên CPU + 1 lần đợi): áp cùng mẹo "đọc sớm" (xếp q/k/v rồi đọc, chồng phần còn lại) hoặc đưa lõi attention lên card.
 3. **L3b** router top-k trên card (bớt DtoH logits + x).
+
+## 12. Đo thời gian GPU từng kernel (`LLMK_GPU_KERNEL_PROFILE=1`)
+
+**Công cụ:** `LLMK_GPU_KERNEL_PROFILE=1` (cùng `LLMK_PROFILE=1`) ghi một cặp cuEvent quanh **mọi** launch trong `Device::enqueue_2d`, gắn khoá (kernel, rows, cols, số ma trận batched) và byte trọng số tính chính xác từ `DevMat` (Q4_K 144 B/256, Q6_K 210 B/256, F16 2 B, F32 4 B). Cuối mỗi token `profile_note` gọi `Device::kprof_flush` (đợi card, `cuEventElapsedTime`) và in `kprof span_us=.. sum_us=.. kernel:rows:cols:n=calls,us,bytes ...`. Không đặt biến: chỉ một lần kiểm `Option` mỗi launch — A/B 2 cặp `6c19bc4` 36.11/35.84 ↔ bản có công cụ 36.23/35.88 tok/s (không hồi quy), token trùng.
+
+**Số đo** (256 token sinh của bench chuẩn, bản `6c19bc4` + công cụ):
+
+| kernel (shape) | role | ms/tok | calls/tok | µs/call | % GPU | MB/tok | GB/s | % of 272 |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| `q4gemv2b:512x2048xN` | MoE gate+up batched (Q4, expert+shared) | 2.122 | 40.0 | 53.0 | 10.9 | 402.3 | 190 | 70 |
+| `q6gemv2:248320x2048` | lm_head (Q6) | 1.725 | 1.0 | 1731.6 | 8.9 | 415.5 | 241 | 89 |
+| `q6gemv2:12288x2048` | DeltaNet qkv+z (Q6 layers) | 1.466 | 14.0 | 104.7 | 7.6 | 289.0 | 197 | 72 |
+| `q4gemv2:8192x256` | HC up (Q4, K=256) | 1.436 | 81.0 | 17.7 | 7.4 | 95.6 | 67 | 24 |
+| `q4gemv2:12288x2048` | DeltaNet qkv+z (Q4 layers) | 1.262 | 16.0 | 78.9 | 6.5 | 226.5 | 179 | 66 |
+| `l2_heads:0x0` | DeltaNet l2(q), l2(k) | 1.123 | 60.0 | 18.7 | 5.8 | 0.0 | – | – |
+| `q4gemv2:2048x4096` | out proj (30 DeltaNet + 10 attn) | 1.102 | 40.0 | 27.5 | 5.7 | 188.7 | 171 | 63 |
+| `scale_silu:0x0` | HC scale+silu | 1.032 | 81.0 | 12.7 | 5.3 | 0.0 | – | – |
+| `mix_sig:0x0` | HC mix+sigmoid | 1.031 | 81.0 | 12.7 | 5.3 | 0.0 | – | – |
+| `q4gemv2:260x8192` | HC down+inject (Q4) | 0.844 | 60.0 | 14.1 | 4.4 | 71.9 | 85 | 31 |
+| `gemv:256x2048` | MoE router (F32) | 0.837 | 40.0 | 20.9 | 4.3 | 83.9 | 100 | 37 |
+| `rms_rows:0x0` | HC rms | 0.833 | 81.0 | 10.3 | 4.3 | 0.0 | – | – |
+| `q6gemv2b:2048x512xN` | MoE down batched (Q6) | 0.776 | 20.0 | 38.8 | 4.0 | 146.2 | 188 | 69 |
+| `hc_combine:0x0` | HC combine | 0.663 | 80.0 | 8.3 | 3.4 | 0.0 | – | – |
+| `q4gemv2b:2048x512xN` | MoE down batched (Q4) | 0.628 | 20.0 | 31.4 | 3.2 | 100.9 | 161 | 59 |
+| `q4gemv2:8192x2048` | attn q (+gate) 10 + 1 | 0.543 | 11.0 | 49.4 | 2.8 | 103.8 | 191 | 70 |
+| `gdn2:0x0` | DeltaNet gdn2 recurrence | 0.429 | 30.0 | 14.3 | 2.2 | 0.0 | – | – |
+| `q4gemv2:64x2048` | DeltaNet beta/a (Q4) | 0.376 | 30.0 | 12.5 | 1.9 | 2.2 | 6 | 2 |
+| `q6gemv2:260x8192` | HC down+inject (Q6) | 0.298 | 20.0 | 14.9 | 1.5 | 34.9 | 117 | 43 |
+| `moe_mix:0x0` | MoE weighted sum | 0.174 | 40.0 | 4.3 | 0.9 | 0.0 | – | – |
+| `swiglu:0x0` | MoE swiglu | 0.166 | 40.0 | 4.2 | 0.9 | 0.0 | – | – |
+| `dwconv:0x0` | DeltaNet dwconv | 0.147 | 30.0 | 4.9 | 0.8 | 0.0 | – | – |
+| `silu_vec:0x0` | DeltaNet silu | 0.114 | 30.0 | 3.8 | 0.6 | 0.0 | – | – |
+| `q4gemv2:512x2048` | attn k/v (Q4) | 0.109 | 14.0 | 7.8 | 0.6 | 8.3 | 76 | 28 |
+| `gemv:128x2048` | attn indexer (F32) | 0.083 | 10.0 | 8.3 | 0.4 | 5.2 | 63 | 23 |
+| `q6gemv2:512x2048` | attn k/v (Q6) | 0.050 | 6.0 | 8.3 | 0.3 | 5.2 | 103 | 38 |
+| `q4gemv2:2048x2048` | PLE/other (1/token) | 0.019 | 1.0 | 19.4 | 0.1 | 2.4 | 122 | 45 |
+| `q4gemv2:256x8192` | HC output down | 0.012 | 1.0 | 12.5 | 0.1 | 1.2 | 95 | 35 |
+| `q6gemv2:2048x512` | rare (<0.1/token) | 0.000 | 0.0 | 9.3 | 0.0 | 0.0 | 92 | 34 |
+
+**Tổng:** thời gian kernel GPU **19.40 ms/token** (cận trên), đọc **2 184 MB trọng số/token** → nếu chạy ở 272 GB/s chỉ cần **8.0 ms** (khớp trần công thức 8.1 ms). Khi đo, wall = 38.1 ms/token (26.25 tok/s) và span GPU đầu→cuối token = 37.6 ms vì mỗi launch thêm 2 event; wall bình thường 27.6 ms.
+
+**Lưu ý đọc số:** cặp event đo từ lúc event start chạy trên card tới event end. Khi card chạy nhanh hơn host xếp lệnh (kernel nhỏ nối tiếp: rms/scale_silu/mix_sig/l2/hc_combine ~8–19 µs/lần), thời gian đo **gồm cả khoảng chờ host xếp kernel** → các dòng < ~20 µs/lần là cận trên. GEMV lớn (≥ 25 µs/lần) là số thật.
+
+**Theo nhóm (ms/token GPU):**
+- **HC (81 lần × 5 kernel + 80 combine): ≈ 6.1 ms** — rms 0.83 · down 1.15 (31–43% đỉnh) · scale_silu 1.03 · up 1.44 (K=256, 24% đỉnh) · mix_sig 1.03 · combine 0.66. Chỉ đọc 202 MB → lý tưởng 0.75 ms.
+- **DeltaNet (30 lớp): ≈ 5.9 ms** — qkv 2.73 (66–72%) · out proj (chung 40 lần) 1.10 · l2 1.12 · gdn2 0.43 · beta 0.38 (2% đỉnh) · dwconv+silu 0.26.
+- **MoE: ≈ 4.7 ms** — expert batched 3.53 (gate/up 70%, down 59–69%) · router F32 0.84 (37%, 84 MB/token vì F32 2 MB/lớp) · swiglu+mix 0.34.
+- **lm_head: 1.73 ms** (89% đỉnh — đã gần trần).
+- **Attention phần GPU: ≈ 0.8 ms** (q 0.54, k/v 0.16, indexer 0.08) — attn 5.8 ms wall chủ yếu là CPU + đợi.
+
+**Kết luận:** wall 27.6 ms = ~19 ms (cận trên) kernel GPU + ~8 ms host/CPU/khoảng trống. GEMV lớn đã ở 63–89% đỉnh; phần lãng phí lớn nhất là **chuỗi HC: ~6 ms GPU cho 202 MB** (5 kernel nhỏ × 81 + combine, GEMV K=256 và 260 hàng dùng card kém).
+
+**Đòn bẩy #1:** **gộp HC** thành 2 kernel (rms+down+inject trong một kernel nhiều block; scale_silu+up+mix_sig trong một kernel) và gộp `hc_combine` vào block kế → nhắm 6.1 → ~1.5 ms GPU và bớt ~240 launch/token. Phải giữ thứ tự cộng để trùng bit (`hc_mix_matches_rms_silu_on_one_stream`).
+**Rẻ, làm kèm:** gộp hai `l2_heads` (q, k liền nhau) thành một launch (bớt 30 launch, có thể ~0.5 ms); router F32 → giữ F32 (đổi f16 sẽ lệch bit).
+**Sau đó:** GEMV Q4 `2048x4096` (63%) và qkv (66–72%) — tinh chỉnh `split`/số warp; beta `64x2048` (2% đỉnh) gộp vào GEMV qkv cùng `x`.

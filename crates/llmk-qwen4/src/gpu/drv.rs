@@ -148,12 +148,43 @@ pub(crate) struct GdnLaunch<'a> {
     pub out: &'a mut [f32],
 }
 
+/// Bật bằng `LLMK_GPU_KERNEL_PROFILE=1`; tắt thì không tốn gì ngoài một lần kiểm `Option`.
+fn kernel_profile_on() -> bool {
+    std::env::var("LLMK_GPU_KERNEL_PROFILE").is_ok_and(|v| v == "1")
+}
+
+/// Khoá thống kê: (kernel, rows, cols, số ma trận).
+type KernelKey = (usize, u32, u32, u32);
+
+#[derive(Default)]
+struct KernelProfile {
+    /// Cặp event (start, end) dùng lại giữa các token.
+    events: Vec<(usize, usize)>,
+    used: usize,
+    keys: Vec<(KernelKey, u64)>,
+}
+
+/// Byte trọng số một ma trận `rows × cols` theo loại lượng tử.
+fn mat_bytes(mat: &DevMat) -> u64 {
+    let n = mat.rows as u64 * mat.cols as u64;
+    match mat.kind {
+        DevKind::Q4 => n / 256 * 144,
+        DevKind::Q6 => n / 256 * 210,
+        DevKind::F16 => n * 2,
+        DevKind::F32 => n * 4,
+    }
+}
+
 pub(crate) struct Device {
     api: Api,
     ctx: usize,
     device: i32,
     module: usize,
     kernels: [usize; 19],
+    /// `LLMK_GPU_KERNEL_PROFILE=1`: đo thời gian GPU từng kernel bằng cặp cuEvent.
+    kprof: Option<std::cell::RefCell<KernelProfile>>,
+    /// Hình dạng GEMV của lần launch kế (rows, cols, số ma trận, byte trọng số) cho profiler.
+    kshape: Cell<(u32, u32, u32, u64)>,
     stream: usize,
     x: u64,
     x_cap: usize,
@@ -236,6 +267,7 @@ struct Api {
     event_destroy: unsafe extern "system" fn(*mut c_void) -> i32,
     event_record: unsafe extern "system" fn(*mut c_void, *mut c_void) -> i32,
     event_query: unsafe extern "system" fn(*mut c_void) -> i32,
+    event_elapsed: unsafe extern "system" fn(*mut f32, *mut c_void, *mut c_void) -> i32,
     event_sync: unsafe extern "system" fn(*mut c_void) -> i32,
     dtoh_async: unsafe extern "system" fn(*mut c_void, u64, usize, *mut c_void) -> i32,
     stream_wait_event: unsafe extern "system" fn(*mut c_void, *mut c_void, u32) -> i32,
@@ -1408,9 +1440,14 @@ impl Device {
         if grid == 0 || grid_y == 0 {
             return Ok(());
         }
+        let shape = self.kshape.replace((0, 0, 0, 0));
+        let timed = match &self.kprof {
+            Some(prof) => Some(self.kprof_begin(prof, func, shape)?),
+            None => None,
+        };
         // HtoD và memset đã nằm trên stream này, nên kernel thấy bản copy đã xong.
         // SAFETY: context current; driver chép args trước khi trả; stream còn sống.
-        self.check(unsafe {
+        let launched = self.check(unsafe {
             (self.api.launch)(
                 func as *mut c_void,
                 grid,
@@ -1424,7 +1461,100 @@ impl Device {
                 args.as_mut_ptr(),
                 std::ptr::null_mut(),
             )
-        })
+        });
+        if let Some(end) = timed {
+            // SAFETY: event do kprof_begin tạo, stream còn sống.
+            self.check(unsafe {
+                (self.api.event_record)(end as *mut c_void, self.stream as *mut c_void)
+            })?;
+        }
+        launched
+    }
+
+    /// Ghi event bắt đầu cho kernel `func`, trả event kết thúc.
+    fn kprof_begin(
+        &self,
+        prof: &std::cell::RefCell<KernelProfile>,
+        func: usize,
+        shape: (u32, u32, u32, u64),
+    ) -> Result<usize, GpuError> {
+        let mut prof = prof.borrow_mut();
+        if prof.used == prof.events.len() {
+            let mut pair = [0usize; 2];
+            for slot in &mut pair {
+                let mut event: *mut c_void = std::ptr::null_mut();
+                // SAFETY: context current; 0 = event có đo thời gian.
+                self.check(unsafe { (self.api.event_create)(&mut event, 0) })?;
+                *slot = event as usize;
+            }
+            prof.events.push((pair[0], pair[1]));
+        }
+        let (start, end) = prof.events[prof.used];
+        prof.used += 1;
+        let kernel = self
+            .kernels
+            .iter()
+            .position(|&k| k == func)
+            .unwrap_or(usize::MAX);
+        prof.keys
+            .push(((kernel, shape.0, shape.1, shape.2), shape.3));
+        // SAFETY: event vừa tạo/dùng lại, stream còn sống.
+        self.check(unsafe {
+            (self.api.event_record)(start as *mut c_void, self.stream as *mut c_void)
+        })?;
+        Ok(end)
+    }
+
+    /// Đợi card, cộng thời gian mọi kernel đã đo từ lần trước theo khoá, rồi đặt lại.
+    /// `kprof span_us=.. sum_us=.. tên:rows:cols:n=calls,us,bytes;...`; rỗng khi tắt.
+    pub(crate) fn kprof_flush(&mut self) -> Result<String, GpuError> {
+        let Some(prof) = &self.kprof else {
+            return Ok(String::new());
+        };
+        self.bind()?;
+        self.stream_sync()?;
+        let mut prof = prof.borrow_mut();
+        let mut acc: std::collections::BTreeMap<KernelKey, (u64, f64, u64)> =
+            std::collections::BTreeMap::new();
+        let mut sum = 0f64;
+        let mut span = 0f32;
+        for i in 0..prof.used {
+            let (start, end) = prof.events[i];
+            let mut ms = 0f32;
+            // SAFETY: hai event đã ghi trên stream vừa sync.
+            self.check(unsafe {
+                (self.api.event_elapsed)(&mut ms, start as *mut c_void, end as *mut c_void)
+            })?;
+            let (key, bytes) = prof.keys[i];
+            let entry = acc.entry(key).or_default();
+            entry.0 += 1;
+            entry.1 += f64::from(ms) * 1000.0;
+            entry.2 += bytes;
+            sum += f64::from(ms) * 1000.0;
+        }
+        if prof.used > 0 {
+            let first = prof.events[0].0;
+            let last = prof.events[prof.used - 1].1;
+            // SAFETY: như trên.
+            self.check(unsafe {
+                (self.api.event_elapsed)(&mut span, first as *mut c_void, last as *mut c_void)
+            })?;
+        }
+        prof.used = 0;
+        prof.keys.clear();
+        let mut out = format!(
+            "kprof span_us={:.0} sum_us={sum:.0}",
+            f64::from(span) * 1000.0
+        );
+        for ((kernel, rows, cols, n), (calls, us, bytes)) in acc {
+            let name = KERNEL_NAMES
+                .get(kernel)
+                .map_or("?".into(), |c| c.to_string_lossy().into_owned());
+            out.push_str(&format!(
+                " {name}:{rows}:{cols}:{n}={calls},{us:.1},{bytes}"
+            ));
+        }
+        Ok(out)
     }
 
     pub(crate) fn sync_copies(&self) -> Result<(), GpuError> {
@@ -1439,6 +1569,10 @@ impl Device {
     }
 
     fn launch_kind(&self, mat: DevMat, x: u64, y: u64) -> Result<(), GpuError> {
+        if self.kprof.is_some() {
+            self.kshape
+                .set((mat.rows as u32, mat.cols as u32, 1, mat_bytes(&mat)));
+        }
         let Some(rows) = u32::try_from(mat.rows).ok() else {
             return Err(GpuError::msg("quá nhiều hàng cho grid CUDA"));
         };
@@ -1598,6 +1732,11 @@ impl Device {
             DevKind::Q6 => self.kernels[K_Q6V2B],
             _ => return Err(GpuError::msg("GEMV v2 chỉ nhận Q4_K/Q6_K")),
         };
+        if self.kprof.is_some() {
+            let bytes = mat_bytes(&mat) * u64::from(n);
+            self.kshape
+                .set((mat.rows as u32, mat.cols as u32, n, bytes));
+        }
         let split = split_for(mat.cols);
         let mut pw = tab_w;
         let mut px = tab_x;
@@ -1629,6 +1768,10 @@ impl Device {
             DevKind::Q6 => self.kernels[K_Q6V2],
             _ => return Err(GpuError::msg("GEMV v2 chỉ nhận Q4_K/Q6_K")),
         };
+        if self.kprof.is_some() {
+            self.kshape
+                .set((mat.rows as u32, mat.cols as u32, 1, mat_bytes(&mat)));
+        }
         let mut pw = mat.ptr;
         let mut px = x;
         let mut py = y;
@@ -1872,6 +2015,15 @@ impl Drop for Device {
             // SAFETY: buffer ghim do ensure_readback cấp; stream đã sync phía trên.
             unsafe { (self.api.host_free)(self.rb_host as *mut c_void) };
         }
+        if let Some(prof) = self.kprof.take() {
+            for (start, end) in prof.into_inner().events {
+                // SAFETY: event do kprof_begin tạo; stream đã sync phía trên.
+                unsafe {
+                    (self.api.event_destroy)(start as *mut c_void);
+                    (self.api.event_destroy)(end as *mut c_void);
+                }
+            }
+        }
         for event in [self.copy_done, self.compute_done, self.rb_event] {
             if event != 0 {
                 // SAFETY: event do ensure_copy_stream tạo.
@@ -1945,6 +2097,7 @@ impl Api {
             event_destroy: sym(lib, "cuEventDestroy_v2")?,
             event_record: sym(lib, "cuEventRecord")?,
             event_query: sym(lib, "cuEventQuery")?,
+            event_elapsed: sym(lib, "cuEventElapsedTime")?,
             event_sync: sym(lib, "cuEventSynchronize")?,
             dtoh_async: sym(lib, "cuMemcpyDtoHAsync_v2")?,
             stream_wait_event: sym(lib, "cuStreamWaitEvent")?,
@@ -2058,6 +2211,8 @@ impl Api {
             hcb: 0,
             hcb_cap: 0,
             hc_shape: (0, 0, 0, 0),
+            kprof: kernel_profile_on().then(|| std::cell::RefCell::new(KernelProfile::default())),
+            kshape: Cell::new((0, 0, 0, 0)),
             comb: 0,
             comb_cap: 0,
         })

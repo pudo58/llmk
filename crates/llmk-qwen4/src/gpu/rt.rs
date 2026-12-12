@@ -35,8 +35,15 @@ pub(crate) fn profile_note() -> String {
     let fallback = FALLBACK.swap(0, Relaxed);
     let evict = EVICT.swap(0, Relaxed);
     let wait_us = WAIT_US.swap(0, Relaxed);
+    // LLMK_GPU_KERNEL_PROFILE=1: thời gian GPU từng kernel của token vừa xong (đợi card).
+    let kprof = lock()
+        .as_mut()
+        .and_then(|rt| rt.dev.kprof_flush().ok())
+        .filter(|s| !s.is_empty())
+        .map(|s| format!(" {s}"))
+        .unwrap_or_default();
     format!(
-        "gpu_hit={hits} gpu_miss={misses} pack_ms={:.1} gemv_n={gemv_n} gemv_ms={:.1} fallback={fallback} evict={evict} wait_ms={:.1}",
+        "gpu_hit={hits} gpu_miss={misses} pack_ms={:.1} gemv_n={gemv_n} gemv_ms={:.1} fallback={fallback} evict={evict} wait_ms={:.1}{kprof}",
         pack_us as f64 / 1000.0,
         gemv_us as f64 / 1000.0,
         wait_us as f64 / 1000.0,
