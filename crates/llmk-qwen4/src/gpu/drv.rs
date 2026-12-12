@@ -1024,8 +1024,8 @@ impl Device {
         let off_y = off_d + 9 * hidden;
         let off_a = off_y + hidden;
         let off_tg = off_a + 16;
-        let off_td = off_tg + 96;
-        let off_rb = off_td + 48;
+        let off_td = off_tg + 108;
+        let off_rb = off_td + 54;
         let need = off_rb + 32;
         self.grow_scratch(need.saturating_mul(4))?;
         self.grow_y(256 * 4)?;
@@ -1044,6 +1044,18 @@ impl Device {
             self.at(off_td),
             self.at(off_rb),
         );
+        // L17: shared vào ô 8 của bảng batched khi cùng kiểu và hình dạng với routed.
+        let batched_shared = sg.kind as u32 == kinds[0] as u32
+            && su.kind as u32 == kinds[0] as u32
+            && sd.kind as u32 == kinds[1] as u32
+            && sg.cols == hidden
+            && su.cols == hidden
+            && sd.cols == inter;
+        let (mut psg, mut psu, mut psd) = if batched_shared {
+            (sg.ptr, su.ptr, sd.ptr)
+        } else {
+            (0u64, 0u64, 0u64)
+        };
         let mut p = [logits, tab_row, sgate, x_dev, g, u, h, d, tg, td, a, rbd];
         let mut phid = u32::try_from(hidden).map_err(|_| GpuError::msg("hidden quá lớn"))?;
         let mut pint = u32::try_from(inter).map_err(|_| GpuError::msg("inter quá lớn"))?;
@@ -1064,8 +1076,11 @@ impl Device {
                 std::ptr::addr_of_mut!(*p11).cast::<c_void>(),
                 std::ptr::addr_of_mut!(phid).cast::<c_void>(),
                 std::ptr::addr_of_mut!(pint).cast::<c_void>(),
+                std::ptr::addr_of_mut!(psg).cast::<c_void>(),
+                std::ptr::addr_of_mut!(psu).cast::<c_void>(),
+                std::ptr::addr_of_mut!(psd).cast::<c_void>(),
             ];
-            self.enqueue(self.kernels[K_MOE_ROUTE], 1, 256, &mut args)?;
+            self.enqueue(self.kernels[K_MOE_ROUTE], 1, 32, &mut args)?;
         }
         let hc_floats = off_mixed + hidden - rank;
         self.ensure_readback(128 + hc_floats.saturating_mul(4))?;
@@ -1096,12 +1111,20 @@ impl Device {
             cols: inter,
             kind: kinds[1],
         };
-        self.launch_q2_batch(gu, tg, tg + 128, tg + 256, 16)?;
-        self.launch_kind(sg, x_dev, g + (8 * inter * 4) as u64)?;
-        self.launch_kind(su, x_dev, u + (8 * inter * 4) as u64)?;
+        if batched_shared {
+            self.launch_q2_batch(gu, tg, tg + 144, tg + 288, 18)?;
+        } else {
+            self.launch_q2_batch(gu, tg, tg + 144, tg + 288, 16)?;
+            self.launch_kind(sg, x_dev, g + (8 * inter * 4) as u64)?;
+            self.launch_kind(su, x_dev, u + (8 * inter * 4) as u64)?;
+        }
         self.launch_swiglu(g, u, h, i9)?;
-        self.launch_q2_batch(dm, td, td + 64, td + 128, 8)?;
-        self.launch_kind(sd, h + (8 * inter * 4) as u64, d + (8 * hidden * 4) as u64)?;
+        if batched_shared {
+            self.launch_q2_batch(dm, td, td + 72, td + 144, 9)?;
+        } else {
+            self.launch_q2_batch(dm, td, td + 72, td + 144, 8)?;
+            self.launch_kind(sd, h + (8 * inter * 4) as u64, d + (8 * hidden * 4) as u64)?;
+        }
         self.launch_mix_experts(d, a, y, hidden, 9)?;
         // SAFETY: event vừa ghi trên stream này.
         self.check(unsafe { (self.api.event_sync)(self.rb_event as *mut c_void) })?;

@@ -634,3 +634,24 @@ Khe host đã mất, nhưng card làm thêm việc thừa.
 3. `moe_route` nhanh hơn: top-8 bằng một lượt bitonic thay vì 8 vòng bar.sync.
 
 Ba việc này có thể lấy lại 1.5–2.5 ms kernel. Cộng CUDA Graph, ước tính ≈ 50–52 tok/s. 60 tok/s vẫn cần giảm mạnh thời gian kernel (gộp kernel nhỏ).
+
+
+## 22. L17 — shared expert gộp vào batched + moe_route 1 warp (kết quả đo)
+
+Thay đổi (trên L16 `ee0b8f8`):
+- `moe_route` viết lại thành 1 warp (32 thread, nhãn `MW_*`): mỗi lane 8 expert (e = lane + 32j), softmax bằng ex2.approx, top-8 qua 8 vòng shfl.bfly (p giảm dần, index tăng dần, giữ đúng tie-break của CPU), gain dot 2048 + sigmoid, lane 0 làm compaction. Các slot rỗng nh..7 có w=0, a=0 và slot down bị zero hoá, nên thứ tự cộng trong `moe_mix` vẫn như cũ.
+- Khi dtype/cols của shared expert khớp kinds[0]/kinds[0]/kinds[1], kernel route ghi luôn slot 8 vào bảng nên gate/up chạy n=18 và down chạy n=9 trong cùng một launch `q4gemv2b`/`q6gemv2b`. Nếu không khớp thì fallback về n=16/8 + `launch_kind` riêng như L16.
+- Scratch: off_tg=a+16, off_td=off_tg+108, off_rb=off_td+54.
+
+Đo (RTX 4060, Q4_K_M, 256 token, LLMK_PROFILE=1, xen kẽ A/B):
+| cặp | L16 | L17 |
+|---|---|---|
+| 1 | 45.50 | 46.29 |
+| 2 | 45.85 | 46.39 |
+| 3 | 45.08 | 46.09 |
+| TB | 45.48 | 46.26 (+1.7%) |
+
+- Token 656/656, hash BB-48-08-02-5A-F8 ở mọi lần chạy; gpu_matches_cpu khớp top-1 44/44, max |Δlogit| 0.00018.
+- LLMK_GPU_ROUTE=0: 43.02 tok/s, hash giống hệt (fallback chạy được).
+- kprof kp17_1: tổng 18.40 ms (L16 20.00 ms). q4gemv2b 3.28 ms/60 (gồm cả shared; L16 3.50 + launch shared riêng), q6gemv2b 0.77 ms/20 (L16 1.24), moe_route 0.69 ms/40 (L16 0.59: bản 1 warp **không** nhanh hơn trong kprof, nhưng tổng thể vẫn thắng nên giữ lại; có thể thử lại bản 256 thread + shared slot).
+- moe_ms 9.48 → ~9.2; moe_cpu_n ~19.1 (CPU vẫn là nút cổ chai, khoảng 5.9 ms moe_wait mỗi token).
