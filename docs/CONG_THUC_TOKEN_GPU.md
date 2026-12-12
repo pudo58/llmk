@@ -1,0 +1,91 @@
+# Công thức thời gian token trên đường GPU (RTX 4060 + i5-13400F)
+
+Bổ sung cho [định lý thời gian token](DINH_LY_THOI_GIAN_TOKEN.md). Định lý đó tính theo byte/băng thông RAM–SSD. Trên đường `--gpu` hiện tại, byte không còn là khoản lớn nhất: số lần **CPU đợi card** mới là khoản lớn nhất. Tài liệu này là giả thuyết để Claude phản biện, chưa phải định lý đã chứng minh.
+
+## 1. Phần cứng DESKTOP-9BN2C6F
+
+| Thành phần | Thông số | Băng thông lý thuyết |
+|---|---|---|
+| GPU | RTX 4060 8 GiB, GDDR6 128-bit, 8501 MHz (17 Gbps) | \(B_{\mathrm{vram}} \approx 272\) GB/s |
+| PCIe | Gen4 x8 | \(B_{\mathrm{pcie}} \approx 15.8\) GB/s (thực tế ~12–13) |
+| RAM | 2×16 GB DDR4-2666, hai kênh | \(B_{\mathrm{ram}} \approx 42.7\) GB/s (thực tế ~30–35) |
+| CPU | i5-13400F, 10 nhân / 16 luồng | |
+
+## 2. Công thức
+
+\[
+T_{\text{token}} \approx \underbrace{\frac{W_{\text{hot}} + (A-M)E}{B_{\text{vram}}}}_{T_{\text{vram}}}
++ \underbrace{\max\!\Big(0,\ \frac{ME}{B_{\text{ram}}^{\text{cpu}}} - T_{\text{overlap}}\Big)}_{\text{expert trượt trên CPU}}
++ \underbrace{N_{\text{sync}}\, t_{\text{rt}}}_{\text{đợi card}}
++ T_{\text{host}}
+\]
+
+- \(W_{\text{hot}}\): byte resident đọc mỗi token. Phần ghim lên card là 1.52 GiB ≈ 1.63 GB (attention, DeltaNet, shared expert, HC, router, `output.weight` 0.39 GiB).
+- \(A = 320\) lượt expert/token (40 lớp × 8). \(E = 1\,769\,472\) byte (Q4_K, 3 × 512 × 2048).
+- \(M\): số expert trượt cache VRAM mỗi token. Đo được \(M \approx 19.7\) (hit 297.5).
+- Expert trượt được tính trên CPU **song song** với MoE trên card. \(\texttt{LLMK\_GPU\_INSERT}=2\) chép tối đa 2 expert/lớp lên card trên stream copy riêng (evict ≈ 22/token ≈ 39 MB/token qua PCIe, ≈ 3 ms, chồng được với kernel).
+- \(N_{\text{sync}}\): số lần host đợi card mỗi token (`cuStreamSynchronize` + `cuMemcpyDtoH`). \(t_{\text{rt}}\): chi phí một vòng HtoD → launch → sync → DtoH trên WDDM, không tính thời gian kernel.
+- \(T_{\text{host}}\): phần CPU chạy nối tiếp khi card rảnh: attention core, softmax/top-k router, PLE trên CPU, tra tensor theo tên (`format!` + quét tuyến tính `index.tensors`), cấp phát `Vec` trong `f32_named`.
+
+## 3. Trần phần cứng
+
+\[
+T_{\text{vram}}^{\min} = \frac{1.63\,\text{GB} + 320 \times 1.77\,\text{MB}}{272\,\text{GB/s}} = \frac{2.20\,\text{GB}}{272\,\text{GB/s}} \approx 8.1\ \text{ms} \Rightarrow \approx 124\ \text{token/s}.
+\]
+
+Với \(M = 19.7\) và hit cache \(\approx 94\%\), phần CPU (\(19.7E \approx 35\) MB ở ~30 GB/s ≈ 1.2 ms) và PCIe (≈ 3 ms) nằm dưới 8.1 ms nếu chồng hoàn toàn, nên trần thực tế vẫn **≈ 110–120 token/s**. Đo được 38–41 ms/token, tức hiệu suất băng thông VRAM chỉ ≈ 20–21%. **≈ 30 ms/token là overhead**, không phải byte.
+
+## 4. Hiệu chỉnh \(t_{\text{rt}}\) từ thí nghiệm (12/12/2026)
+
+Hai thay đổi chỉ bớt lần đợi/chép, không đổi phép tính (token sinh ra trùng bit với bản trước):
+
+| Thay đổi | Bớt mỗi token | \(\Delta\) đo được | Suy ra |
+|---|---|---|---|
+| Gộp q/k/v/indexer-k của attention thành một lần đợi | 3 sync × 10 lớp attention = 30 | attn_ms 6.98 → 6.24 (−0.74 ms) | \(t_{\text{rt}} \approx 25\ \mu s\) |
+| HC: ghim norm lên card, một DtoH thay hai | 81 HtoD 32 KB + 81 DtoH | hc_ms 9.25 → 7.8 (−1.45 ms) | ≈ 18 µs mỗi cặp copy nhỏ |
+
+Ước Đo A/B xen kẽ cùng lúc (12:58–13:03 ICT, máy chậm hơn lúc đầu: moe_ms ≈ 16.7 thay vì 12.6 ở cả hai binary):
+
+| Binary | generate token/s (2 lần) | hc_ms | attn_ms | linear_ms | moe_ms | gemv_ms |
+|---|---|---:|---:|---:|---:|---:|
+| checkpoint `b1a064c` | 22.64 / 22.38 | 8.94 / 9.13 | 6.95 / 6.95 | 8.14 / 8.21 | 16.71 / 17.08 | 16.2 / 16.5 |
+| bản mới | 23.58 / 23.68 (+5.1%) | 7.84 / 7.73 | 6.28 / 6.33 | 8.25 / 8.17 | 16.67 / 16.62 | 15.7 / 15.5 |
+
+Chênh ≈ 1.9 ms/token, đúng bằng \(\Delta\)hc + \(\Delta\)attn dự đoán từ \(t_{\text{rt}}\). Nhiễu giữa các lần chạy lớn hơn mức chênh này (moe_ms 12.6 ↔ 16.9 trên cùng binary), nên luôn so A/B xen kẽ.
+
+Ước \(N_{\text{sync}}\) hiện tại (40 lớp, ~30 DeltaNet + ~10 attention, cần Claude xác nhận từ `recurrent_layers`):
+
+| Khối | Sync/lớp | Mỗi token |
+|---|---:|---:|
+| HC mix (2 lần/lớp + đầu ra) | 2 | 81 |
+| DeltaNet (phase1 tải `ba`, phase2 tải `y`) | 2 | ~60 |
+| Attention (q/k/v/idx gộp + output) | 2 (trước: 5) | ~20 (trước: ~50) |
+| MoE (router GEMV + `moe_routed_finish`) | 2 | 80 |
+| PLE, LM head | | ~5 |
+| **Tổng** | | **≈ 245** (trước ≈ 275) |
+
+\(N_{\text{sync}} t_{\text{rt}} \approx 245 \times 25\,\mu s \approx 6\) ms chỉ riêng chờ. Khoản lớn hơn là mỗi lần đợi **tuần tự hoá** card và CPU: card rảnh trong lúc CPU làm \(T_{\text{host}}\), CPU rảnh trong lúc card chạy kernel. Tổng `gemv_ms` (thời gian trong các lệnh GPU, gồm đợi) ≈ 15.6–16.6 ms, gấp đôi \(T_{\text{vram}}^{\min}\).
+
+## 5. Đòn bẩy, theo ms/token dự kiến
+
+Đặt \(T_0 = 38.2\) ms (26.2 token/s, sau thay đổi ở mục 4).
+
+| Đòn bẩy | Cơ chế | Ước lượng tiết kiệm | Token/s nếu đạt |
+|---|---|---:|---:|
+| L1. Residual HC sống trên VRAM, `combine` trên card, block nhận/trả con trỏ device | bỏ ~81 sync HC + HtoD block | 5–7 ms | ~31–33 |
+| L2. DeltaNet: sigmoid/softplus của `beta/g` trên card | phase1 không cần tải `ba` → 1 sync/lớp | ~0.8–1.5 ms | |
+| L3. MoE: router GEMV trên `x` device, tải logits + `x` trong **một** sync; gain shared tính trên host từ `x` đã tải | 80 → 40 sync | ~1–2 ms | |
+| L4. Lớp chỉ còn **1 sync** (sau router): L1+L2+L3 | \(N_{\text{sync}}\) 245 → ~45 | 10–14 ms | ~40–45 |
+| L5. Bỏ \(T_{\text{host}}\) nóng: cache `(ty, rows, cols, &[u8])` theo lớp thay vì `format!` + quét tên mỗi lần, bỏ `f32_named` mỗi token | CPU nối tiếp | 1–3 ms (cần đo) | |
+| L6. CUDA Graph cho đoạn giữa hai sync | gom ~30 launch/lớp | 1–3 ms | |
+| L7. Attention core trên card | hiện ~10 lớp CPU, ngữ cảnh ≤ 656 | < 1 ms tới ctx 4k | |
+
+Sau L4–L6, \(T\) tiến về \(T_{\text{vram}} + \) phần lộ ra của miss ≈ 10–14 ms, tức **70–100 token/s** là mục tiêu hợp lý trên máy này trước khi băng thông VRAM thành trần.
+
+## 6. Câu hỏi mở cho Claude
+
+1. \(t_{\text{rt}} \approx 25\ \mu s\) lấy từ hai điểm đo, nhiễu giữa các lần chạy cỡ ±8% (một lần chạy cùng binary cho 23.6 token/s do moe_ms nhảy 12.6 → 16.9). Cần microbench riêng: N lần `launch rỗng + cuStreamSynchronize + DtoH 8 KB`.
+2. \(W_{\text{hot}}\) có thật sự đọc hết 1.63 GB mỗi token không (indexer q_proj chỉ chạy khi \(n_{\text{pos}} >\) top-k)? Nên đếm byte từng kernel.
+3. Expert trượt trên CPU có thật chồng hết với MoE trên card không? `wait_ms` ≈ 2.4 ms gợi ý card phải đợi CPU ở một số lớp.
+4. Có nên đo hiệu suất kernel GEMV (GB/s đạt được trên `q4gemv2`) để biết \(T_{\text{vram}}\) thật là 8 ms hay cao hơn?
+5. Thứ tự làm đề xuất: L1 → L3 → L2 (gộp thành L4), rồi L5, L6.

@@ -106,6 +106,8 @@ pub(crate) struct Runtime {
     gdn_cpu: bool,
     conv: u64,
     conv_bytes: usize,
+    /// Vector f32 nhỏ (trọng số RMS của HC) ghim theo con trỏ host, chép lên một lần.
+    vecs: HashMap<HostKey, u64>,
 }
 
 pub(crate) fn attach(session: &Session) -> Result<(), GpuError> {
@@ -135,6 +137,7 @@ pub(crate) fn attach(session: &Session) -> Result<(), GpuError> {
         gdn_cpu: false,
         conv: 0,
         conv_bytes: 0,
+        vecs: HashMap::new(),
     };
     rt.pin(session, &mats)?;
     let (free, _) = rt.dev.mem_info()?;
@@ -465,10 +468,17 @@ pub(crate) fn try_hc(job: &mut HcJob<'_>) -> Result<bool, GemvError> {
     if down.cols != width || down.rows != down_rows || up.cols != job.rank || up.rows != width {
         return Ok(false);
     }
+    if job.norm_raw.len() != width.saturating_mul(4) {
+        return Ok(false);
+    }
+    let norm_dev = rt
+        .pinned_vec(job.norm_raw)
+        .map_err(|err| GemvError::Device(err.msg))?;
     rt.dev
         .hc(&mut HcLaunch {
             residual: job.residual,
-            norm: job.norm,
+            norm: &[],
+            norm_dev,
             down,
             up,
             hc: job.hc,
@@ -480,6 +490,31 @@ pub(crate) fn try_hc(job: &mut HcJob<'_>) -> Result<bool, GemvError> {
             inject: job.inject,
         })
         .map_err(|err| GemvError::Device(err.msg))?;
+    Ok(true)
+}
+
+pub(crate) fn try_gemv_many(
+    weights: &[(&[u8], usize)],
+    x: &[f32],
+    ys: &mut [&mut [f32]],
+) -> Result<bool, GemvError> {
+    let mut slot = lock();
+    let Some(rt) = slot.as_mut() else {
+        return Ok(false);
+    };
+    let mut mats = Vec::with_capacity(weights.len());
+    for &(weight, rows) in weights {
+        let Some(mat) = rt.resident_mat(weight, rows, x.len()) else {
+            return Ok(false);
+        };
+        mats.push(mat);
+    }
+    let started = std::time::Instant::now();
+    rt.dev
+        .gemv_many(&mats, x, ys)
+        .map_err(|err| GemvError::Device(err.msg))?;
+    GEMV_US.fetch_add(started.elapsed().as_micros() as u64, Relaxed);
+    GEMV_N.fetch_add(mats.len() as u64, Relaxed);
     Ok(true)
 }
 
@@ -902,6 +937,21 @@ impl Runtime {
         })
     }
 
+    /// Con trỏ device của vector `bytes`; chép lên ở lần đầu thấy con trỏ host này.
+    fn pinned_vec(&mut self, bytes: &[u8]) -> Result<u64, GpuError> {
+        let key = HostKey::of(bytes);
+        if let Some(&ptr) = self.vecs.get(&key) {
+            return Ok(ptr);
+        }
+        let ptr = self.dev.alloc(bytes.len())?;
+        if let Err(err) = self.dev.upload(ptr, bytes) {
+            self.dev.free_ptr(ptr);
+            return Err(err);
+        }
+        self.vecs.insert(key, ptr);
+        Ok(ptr)
+    }
+
     fn tick(&mut self) -> u64 {
         self.clock = self.clock.wrapping_add(1);
         self.clock
@@ -915,6 +965,7 @@ impl Drop for Runtime {
             .values()
             .map(|mat| mat.ptr)
             .chain(self.experts.values().map(|slot| slot.ptr))
+            .chain(self.vecs.values().copied())
             .chain(std::iter::once(self.ssm))
             .chain(std::iter::once(self.conv))
             .collect();

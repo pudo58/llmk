@@ -29,14 +29,14 @@ pub fn mix(
         return Err(ExpError::Layout("residual HC không khớp".into()));
     }
     if crate::gpu::gpu_on() {
-        let norm = f32_named(session, norm_name)?;
+        let norm_raw = session.resident_tensor(norm_name)?;
         let down = session.resident_tensor(down_name)?;
         let up = session.resident_tensor(up_name)?;
         let mut mixed = vec![0f32; hidden];
         let mut inject = vec![0f32; if with_inject { hc } else { 0 }];
         if crate::gpu::try_hc(&mut crate::gpu::HcJob {
             residual,
-            norm: &norm,
+            norm_raw,
             down,
             up,
             hc,

@@ -129,7 +129,8 @@ pub(crate) struct GdnJob<'a> {
 
 pub(crate) struct HcJob<'a> {
     pub residual: &'a [f32],
-    pub norm: &'a [f32],
+    /// Byte f32 little-endian của trọng số RMS, ghim lên card một lần theo con trỏ host.
+    pub norm_raw: &'a [u8],
     pub down: &'a [u8],
     pub up: &'a [u8],
     pub hc: usize,
@@ -272,6 +273,24 @@ pub(crate) fn try_gdn(job: &mut GdnJob<'_>) -> Result<bool, GemvError> {
     #[cfg(not(windows))]
     {
         let _ = job;
+        Ok(false)
+    }
+}
+
+/// Nhiều GEMV resident cùng một `x` trong một lần đợi card. `false` khi có ma trận không
+/// nằm trên card; khi đó caller tự tính từng ma trận.
+pub(crate) fn try_gemv_many(
+    weights: &[(&[u8], usize)],
+    x: &[f32],
+    ys: &mut [&mut [f32]],
+) -> Result<bool, GemvError> {
+    #[cfg(windows)]
+    {
+        rt::try_gemv_many(weights, x, ys)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (weights, x, ys);
         Ok(false)
     }
 }

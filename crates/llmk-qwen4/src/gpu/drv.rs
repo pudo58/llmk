@@ -116,6 +116,8 @@ pub(crate) struct MoeLaunch<'a> {
 pub(crate) struct HcLaunch<'a> {
     pub residual: &'a [f32],
     pub norm: &'a [f32],
+    /// Bản ghim của `norm` trên card; 0 thì chép `norm` lên mỗi lần gọi.
+    pub norm_dev: u64,
     pub down: DevMat,
     pub up: DevMat,
     pub hc: usize,
@@ -639,7 +641,7 @@ impl Device {
             job.rank
         };
         if job.residual.len() != width
-            || job.norm.len() != width
+            || (job.norm_dev == 0 && job.norm.len() != width)
             || job.mixed.len() != job.hidden
             || job.inject.len() != if job.with_inject { job.hc } else { 0 }
             || job.down.cols != width
@@ -651,20 +653,27 @@ impl Device {
         {
             return Err(GpuError::msg("HC lệch kích thước"));
         }
+        // `mixed` nằm ngay sau `y`: `inject = y[rank..]` và `mixed` liền nhau,
+        // nên một lần DtoH đọc cả hai.
         let off_xn = 0usize;
         let off_y = width;
-        let off_gate = width + down_rows;
-        let off_mixed = off_gate + width;
-        let off_res = off_mixed + job.hidden;
+        let off_mixed = off_y + down_rows;
+        let off_gate = off_mixed + job.hidden;
+        let off_res = off_gate + width;
         let off_norm = off_res + width;
         let need = off_norm + width;
         self.bind()?;
         self.grow_scratch(need.saturating_mul(4))?;
         self.htod_bytes(self.at(off_res), f32_bytes(job.residual))?;
-        self.htod_bytes(self.at(off_norm), f32_bytes(job.norm))?;
+        let norm_ptr = if job.norm_dev != 0 {
+            job.norm_dev
+        } else {
+            self.htod_bytes(self.at(off_norm), f32_bytes(job.norm))?;
+            self.at(off_norm)
+        };
         self.launch_rms(
             self.at(off_res),
-            self.at(off_norm),
+            norm_ptr,
             self.at(off_xn),
             job.hidden,
             job.hc,
@@ -683,9 +692,54 @@ impl Device {
             scale,
         )?;
         self.stream_sync()?;
-        self.dtoh_bytes(f32_bytes_mut(job.mixed), self.at(off_mixed))?;
         if job.with_inject {
-            self.dtoh_bytes(f32_bytes_mut(job.inject), self.at(off_y + job.rank))?;
+            let mut both = vec![0f32; job.hc + job.hidden];
+            self.dtoh_bytes(f32_bytes_mut(&mut both), self.at(off_y + job.rank))?;
+            job.inject.copy_from_slice(&both[..job.hc]);
+            job.mixed.copy_from_slice(&both[job.hc..]);
+        } else {
+            self.dtoh_bytes(f32_bytes_mut(job.mixed), self.at(off_mixed))?;
+        }
+        Ok(())
+    }
+
+    /// Nhiều GEMV cùng một vector `x`: một lần HtoD, một lần đợi, một lần DtoH.
+    /// Mỗi hàng tính đúng như `gemv_kind` trên từng ma trận.
+    pub(crate) fn gemv_many(
+        &mut self,
+        mats: &[DevMat],
+        x: &[f32],
+        ys: &mut [&mut [f32]],
+    ) -> Result<(), GpuError> {
+        if mats.len() != ys.len()
+            || mats
+                .iter()
+                .zip(ys.iter())
+                .any(|(m, y)| m.cols != x.len() || m.rows != y.len())
+        {
+            return Err(GpuError::msg("GEMV gộp lệch kích thước"));
+        }
+        let total: usize = mats.iter().map(|m| m.rows).sum();
+        if total == 0 {
+            return Ok(());
+        }
+        self.bind()?;
+        self.grow_x(x.len().saturating_mul(4))?;
+        self.grow_y(total.saturating_mul(4))?;
+        self.htod_bytes(self.x, f32_bytes(x))?;
+        let mut at = 0usize;
+        for mat in mats {
+            self.launch_kind(*mat, self.x, self.y + (at.saturating_mul(4) as u64))?;
+            at += mat.rows;
+        }
+        self.stream_sync()?;
+        let mut all = vec![0f32; total];
+        self.dtoh_bytes(f32_bytes_mut(&mut all), self.y)?;
+        let mut at = 0usize;
+        for y in ys.iter_mut() {
+            let n = y.len();
+            y.copy_from_slice(&all[at..at + n]);
+            at += n;
         }
         Ok(())
     }
@@ -2410,6 +2464,7 @@ mod tests {
         dev.hc(&mut HcLaunch {
             residual: &residual,
             norm: &norm,
+            norm_dev: 0,
             down: mat,
             up: mat,
             hc: 1,
@@ -2467,6 +2522,7 @@ mod tests {
         dev.hc(&mut HcLaunch {
             residual: &residual,
             norm: &norm,
+            norm_dev: 0,
             down: DevMat {
                 ptr: down_ptr,
                 rows: down_rows,

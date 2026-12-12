@@ -4,7 +4,7 @@ use super::ExpError;
 use super::config::ExpConfig;
 use super::rope::imrope;
 use super::state::ExpState;
-use super::tensor::{f32_named, gemv_named};
+use super::tensor::{f32_named, gemv_named, gemv_named_many};
 use crate::norm::rms_norm;
 
 /// Chọn khối điểm cao và phần đuôi chưa đủ khối. `n_pos <= top_tokens` thì giữ mọi vị trí.
@@ -50,11 +50,21 @@ pub fn step(
     let q_dim = cfg.n_q * head * 2;
     let kv_dim = cfg.n_kv * head;
     let mut qg = vec![0f32; q_dim];
-    gemv_named(session, &format!("blk.{layer}.attn_q.weight"), x, &mut qg)?;
     let mut k = vec![0f32; kv_dim];
     let mut v = vec![0f32; kv_dim];
-    gemv_named(session, &format!("blk.{layer}.attn_k.weight"), x, &mut k)?;
-    gemv_named(session, &format!("blk.{layer}.attn_v.weight"), x, &mut v)?;
+    // q, k, v và khoá indexer cùng đọc `x`: gộp một lần đợi card thay vì bốn.
+    let mut idx_raw = vec![0f32; cfg.indexer_dim];
+    gemv_named_many(
+        session,
+        &[
+            &format!("blk.{layer}.attn_q.weight"),
+            &format!("blk.{layer}.attn_k.weight"),
+            &format!("blk.{layer}.attn_v.weight"),
+            &format!("blk.{layer}.indexer.k_proj.weight"),
+        ],
+        x,
+        &mut [&mut qg, &mut k, &mut v, &mut idx_raw],
+    )?;
     let q_norm = f32_named(session, &format!("blk.{layer}.attn_q_norm.weight"))?;
     let k_norm = f32_named(session, &format!("blk.{layer}.attn_k_norm.weight"))?;
     let mut q = vec![0f32; cfg.n_q * head];
@@ -93,7 +103,7 @@ pub fn step(
     }
     state.k_cache[slot].extend_from_slice(&k);
     state.v_cache[slot].extend_from_slice(&v);
-    store_indexer(session, cfg, state, layer, slot, x, pos)?;
+    state.idx_k[slot].extend_from_slice(&idx_raw);
     let n_pos = state.k_cache[slot].len() / kv_dim;
     let selected = positions(session, cfg, state, layer, slot, x, pos, n_pos)?;
     let scale = 1.0 / (head as f32).sqrt();
@@ -137,26 +147,6 @@ pub fn step(
         &mut out,
     )?;
     Ok(out)
-}
-
-fn store_indexer(
-    session: &Session,
-    cfg: &ExpConfig,
-    state: &mut ExpState,
-    layer: usize,
-    slot: usize,
-    x: &[f32],
-    _pos: u32,
-) -> Result<(), ExpError> {
-    let mut raw = vec![0f32; cfg.indexer_dim];
-    gemv_named(
-        session,
-        &format!("blk.{layer}.indexer.k_proj.weight"),
-        x,
-        &mut raw,
-    )?;
-    state.idx_k[slot].extend_from_slice(&raw);
-    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]

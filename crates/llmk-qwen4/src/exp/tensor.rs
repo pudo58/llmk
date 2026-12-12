@@ -17,6 +17,36 @@ pub fn gemv_named(session: &Session, name: &str, x: &[f32], y: &mut [f32]) -> Re
     Ok(())
 }
 
+/// Nhiều GEMV cùng `x`: một lần đợi card khi mọi ma trận resident, nếu không thì từng cái.
+pub fn gemv_named_many(
+    session: &Session,
+    names: &[&str],
+    x: &[f32],
+    ys: &mut [&mut [f32]],
+) -> Result<(), ExpError> {
+    if names.len() != ys.len() {
+        return Err(ExpError::Layout("gemv_named_many lệch số đầu ra".into()));
+    }
+    let mut weights = Vec::with_capacity(names.len());
+    for (name, y) in names.iter().zip(ys.iter()) {
+        let (_, rows, cols) = mat_shape(session, name)?;
+        if x.len() != cols || y.len() != rows {
+            return Err(ExpError::Layout(format!(
+                "{name}: vector {} không khớp {rows}×{cols}",
+                x.len()
+            )));
+        }
+        weights.push((session.resident_tensor(name)?, rows));
+    }
+    if crate::gpu::try_gemv_many(&weights, x, ys)? {
+        return Ok(());
+    }
+    for (name, y) in names.iter().zip(ys.iter_mut()) {
+        gemv_named(session, name, x, y)?;
+    }
+    Ok(())
+}
+
 pub fn f32_named(session: &Session, name: &str) -> Result<Vec<f32>, ExpError> {
     let bytes = session.resident_tensor(name)?;
     if !bytes.len().is_multiple_of(4) {
