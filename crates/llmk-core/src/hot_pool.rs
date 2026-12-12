@@ -17,10 +17,7 @@ pub struct HotPool {
 
 impl HotPool {
     /// Đọc toàn bộ tensor resident theo offset file; không gồm expert/gather/n-gram.
-    pub fn load<R: RandomRead>(
-        reader: &mut R,
-        index: &GgufIndex,
-    ) -> Result<Self, SessionError> {
+    pub fn load<R: RandomRead>(reader: &mut R, index: &GgufIndex) -> Result<Self, SessionError> {
         let mut residents: Vec<_> = index
             .tensors
             .iter()
@@ -97,8 +94,7 @@ mod tests {
             },
         ];
         let bytes = write_gguf(&[], &tensors).unwrap();
-        let path =
-            std::env::temp_dir().join(format!("llmk-hotpool-{}.gguf", std::process::id()));
+        let path = std::env::temp_dir().join(format!("llmk-hotpool-{}.gguf", std::process::id()));
         std::fs::write(&path, bytes).unwrap();
         let index = crate::gguf::open(&path).unwrap();
         let mut reader = FileReader::open(&path).unwrap();
@@ -116,5 +112,4 @@ mod tests {
         let pool = HotPool::default();
         assert!(pool.tensor("nope").is_none());
     }
-
 }

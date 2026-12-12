@@ -17,6 +17,7 @@ pub(crate) enum Cmd {
         ram: u64,
         state: u64,
         ssd_file_mib: u64,
+        gpu: bool,
     },
     Run(Job),
     Bench(Job),
@@ -29,6 +30,7 @@ pub(crate) struct Job {
     pub max_new: u32,
     pub ram: u64,
     pub state: u64,
+    pub gpu: bool,
 }
 
 pub(crate) fn parse(args: &[String]) -> Result<Cmd, Stop> {
@@ -60,6 +62,7 @@ pub(crate) fn parse(args: &[String]) -> Result<Cmd, Stop> {
                     None => 0,
                 },
                 ssd_file_mib: ssd_file_mib(args)?,
+                gpu: flag_on(args, "--gpu"),
             })
         }
         "run" => {
@@ -90,7 +93,12 @@ fn parse_job(args: &[String]) -> Result<Job, Stop> {
             Some(text) => parse_bytes(&text).map_err(|err| Stop::Usage(err.to_string()))?,
             None => 0,
         },
+        gpu: flag_on(args, "--gpu"),
     })
+}
+
+fn flag_on(args: &[String], flag: &str) -> bool {
+    args.iter().skip(1).any(|arg| arg == flag)
 }
 
 fn required(args: &[String], flag: &str) -> Result<PathBuf, Stop> {
@@ -119,7 +127,7 @@ fn optional_raw(args: &[String], flag: &str) -> Result<Option<String>, Stop> {
             i += 2;
             continue;
         }
-        if args[i] == "--json" {
+        if args[i] == "--json" || args[i] == "--gpu" {
             i += 1;
             continue;
         }
@@ -159,6 +167,7 @@ fn reject_unknown(args: &[String]) -> Result<(), Stop> {
         "--ctx",
         "--max-new",
         "--json",
+        "--gpu",
         "--ssd-file-mib",
     ];
     let mut i = 1;
@@ -170,7 +179,7 @@ fn reject_unknown(args: &[String]) -> Result<(), Stop> {
         if !KNOWN.contains(&arg.as_str()) {
             return Err(Stop::Usage(format!("cờ không rõ: {arg}")));
         }
-        if arg == "--json" {
+        if arg == "--json" || arg == "--gpu" {
             i += 1;
             continue;
         }
@@ -202,11 +211,13 @@ mod tests {
                 ram,
                 state,
                 ssd_file_mib,
+                gpu,
             } => {
                 assert_eq!(model, PathBuf::from("m.gguf"));
                 assert_eq!(ram, 24 * (1 << 30));
                 assert_eq!(state, 0);
                 assert_eq!(ssd_file_mib, 1024);
+                assert!(!gpu);
             }
             _ => panic!("không phải plan"),
         }
@@ -229,5 +240,15 @@ mod tests {
             "run --model m.gguf --ids-file p.ids --ctx 128 --max-new 4",
         ));
         assert!(err.is_err());
+    }
+
+    #[test]
+    fn gpu_flag_takes_no_value() {
+        let cmd = parse(&args("plan --model m.gguf --ram 1MiB --gpu")).unwrap();
+        match cmd {
+            Cmd::Plan { gpu, .. } => assert!(gpu),
+            _ => panic!("không phải plan"),
+        }
+        assert!(parse(&args("plan --model m.gguf --ram 1MiB --gpu 1")).is_err());
     }
 }

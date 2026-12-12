@@ -69,18 +69,30 @@ pub fn plan_file(index: &GgufIndex, ram: u64, state_bytes: u64) -> Result<FilePl
             TensorClass::Mtp | TensorClass::Vision => {}
         }
     }
-    let layers = index.meta_u64_any(&["llama.block_count", "qwen4.block_count"]);
-    let experts = index.meta_u64_any(&["llama.expert_count", "qwen4.expert_count"]);
-    let top_k = index.meta_u64_any(&["llama.expert_used_count", "qwen4.expert_used_count"]);
+    let layers = moe_layer_count(index);
+    let experts = index.meta_u64_any(&[
+        "llama.expert_count",
+        "qwen4.expert_count",
+        "qwen4exp.expert_count",
+    ]);
+    let top_k = index.meta_u64_any(&[
+        "llama.expert_used_count",
+        "qwen4.expert_used_count",
+        "qwen4exp.expert_used_count",
+    ]);
     let mut expert_count = expert_tensors;
     let mut unit = ExpertUnit::PerTensor;
+    let mut max_expert_bytes = 0u64;
+    let mut expert_read_if_all_miss = None;
     if let (Some(layers), Some(experts)) = (layers, experts)
-        && let Some(total) = layers.checked_mul(experts)
-        && total > 0
-        && expert_bytes.is_multiple_of(total)
+        && let Some(layout) = expert_layout(index, layers, experts, expert_bytes)
     {
-        expert_count = total;
+        expert_count = layout.count;
         unit = ExpertUnit::PerExpert;
+        max_expert_bytes = layout.max_one;
+        if let Some(top_k) = top_k {
+            expert_read_if_all_miss = top_k.checked_mul(layout.sum_one);
+        }
     }
     let decision = decide(
         &MemoryNeed {
@@ -88,16 +100,10 @@ pub fn plan_file(index: &GgufIndex, ram: u64, state_bytes: u64) -> Result<FilePl
             expert_bytes,
             expert_count,
             ngram_bytes,
+            max_expert_bytes,
         },
         ram,
     )?;
-    let expert_read_if_all_miss = match (layers, top_k, unit) {
-        (Some(layers), Some(top_k), ExpertUnit::PerExpert) if expert_count > 0 => {
-            let one = expert_bytes / expert_count;
-            layers.checked_mul(top_k).and_then(|n| n.checked_mul(one))
-        }
-        _ => None,
-    };
     let hot_weights = pinned.checked_sub(state_bytes).ok_or(PlanError::Overflow)?;
     let support_bytes_per_token = match expert_read_if_all_miss {
         Some(selected) => support_bytes(hot_weights, row_bytes_per_token, selected),
@@ -112,6 +118,68 @@ pub fn plan_file(index: &GgufIndex, ram: u64, state_bytes: u64) -> Result<FilePl
         support_bytes_per_token,
         pinned_bytes: pinned,
         expert_pool_bytes: expert_bytes,
+    })
+}
+
+/// Số lớp MoE. Với `qwen4exp` thì trừ các lớp MTP cuối.
+pub(crate) fn moe_layer_count(index: &GgufIndex) -> Option<u64> {
+    let layers = index.meta_u64_any(&[
+        "llama.block_count",
+        "qwen4.block_count",
+        "qwen4exp.block_count",
+    ])?;
+    let nextn = index.meta_u64("qwen4exp.nextn_predict_layers").unwrap_or(0);
+    layers.checked_sub(nextn).filter(|n| *n > 0)
+}
+
+struct ExpertLayout {
+    count: u64,
+    /// Tổng byte một expert, cộng mọi lớp.
+    sum_one: u64,
+    max_one: u64,
+}
+
+/// Mỗi lớp một kích thước expert. `down` Q4_K và Q6_K không cùng số byte.
+fn expert_layout(
+    index: &GgufIndex,
+    layers: u64,
+    experts: u64,
+    expert_bytes: u64,
+) -> Option<ExpertLayout> {
+    if layers == 0 || experts == 0 {
+        return None;
+    }
+    let mut sizes: Vec<(u32, u64)> = Vec::new();
+    for tensor in &index.tensors {
+        if tensor.class != TensorClass::Expert {
+            continue;
+        }
+        let layer = crate::gguf::block_layer(&tensor.name)?;
+        if !tensor.nbytes.is_multiple_of(experts) {
+            return None;
+        }
+        let part = tensor.nbytes / experts;
+        if let Some(slot) = sizes.iter_mut().find(|(id, _)| *id == layer) {
+            slot.1 = slot.1.checked_add(part)?;
+        } else {
+            sizes.push((layer, part));
+        }
+    }
+    if sizes.len() as u64 != layers {
+        return None;
+    }
+    let sum_one = sizes
+        .iter()
+        .try_fold(0u64, |sum, (_, n)| sum.checked_add(*n))?;
+    let max_one = sizes.iter().map(|(_, n)| *n).max()?;
+    let counted = sum_one.checked_mul(experts)?;
+    if counted != expert_bytes || max_one == 0 {
+        return None;
+    }
+    Some(ExpertLayout {
+        count: layers.checked_mul(experts)?,
+        sum_one,
+        max_one,
     })
 }
 

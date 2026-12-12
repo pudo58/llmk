@@ -16,16 +16,7 @@ fn q4k_512_cols_two_blocks_matches_double_block() {
     let mut scalar = [0f32];
     let mut simd = [0f32];
     gemv_q4_k(&weight, 1, 512, &x, &mut scalar).unwrap();
-    gemv_mode(
-        GemvDType::Q4K,
-        ActMode::F32,
-        &weight,
-        1,
-        512,
-        &x,
-        &mut simd,
-    )
-    .unwrap();
+    gemv_mode(GemvDType::Q4K, ActMode::F32, &weight, 1, 512, &x, &mut simd).unwrap();
     assert!((scalar[0] - 512.0).abs() < 0.2);
     assert!((simd[0] - scalar[0]).abs() < 0.2);
 }

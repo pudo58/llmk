@@ -40,10 +40,7 @@ impl BlockGroupHeap {
         }
     }
 
-    pub fn params_with<'s>(
-        &'s self,
-        deltanet: &'s DeltaNetParams<'s>,
-    ) -> BlockGroupParams<'s> {
+    pub fn params_with<'s>(&'s self, deltanet: &'s DeltaNetParams<'s>) -> BlockGroupParams<'s> {
         BlockGroupParams {
             hidden: self.hidden,
             ngram_layer: self.ngram_layer,
@@ -75,7 +72,12 @@ impl BlockGroupHeap {
         fallback: &Self,
     ) -> Result<Self, DecoderError> {
         let prefix = format!("llmk.bg{group_index}.");
-        if session.index().tensors.iter().any(|t| t.name == format!("{prefix}mix_gates")) {
+        if session
+            .index()
+            .tensors
+            .iter()
+            .any(|t| t.name == format!("{prefix}mix_gates"))
+        {
             Self::load_with_prefix(session, group_index, &prefix)
         } else {
             Ok(fallback.clone())
@@ -111,8 +113,8 @@ impl BlockGroupHeap {
             .and_then(|n| u32::try_from(n).ok())
             .unwrap_or(64);
         let ngram_row_dim = meta_usize(session.index(), "llmk.block_group.ngram_row_dim", hidden);
-        let ngram_kernel = load_f32_slice3(session, &format!("{prefix}ngram_kernel"))
-            .unwrap_or([0.25, 1.0, 0.25]);
+        let ngram_kernel =
+            load_f32_slice3(session, &format!("{prefix}ngram_kernel")).unwrap_or([0.25, 1.0, 0.25]);
         let ngram_branch_gates = load_f32_len(session, &format!("{prefix}ngram_branch_gates"), 4)
             .map(|v| {
                 let mut a = [0.0; 4];
@@ -151,7 +153,9 @@ pub fn block_group_enabled(index: &GgufIndex) -> bool {
 }
 
 pub fn block_group_moe_enabled(index: &GgufIndex) -> bool {
-    index.meta_u64("llmk.block_group.moe").is_some_and(|v| v == 1)
+    index
+        .meta_u64("llmk.block_group.moe")
+        .is_some_and(|v| v == 1)
         || crate::stack_map::model_has_moe_stack(index)
 }
 
@@ -167,11 +171,7 @@ fn load_f32_named(session: &Session, name: &str, len: usize) -> Result<Vec<f32>,
     Ok(v)
 }
 
-fn optional_f32_named(
-    session: &Session,
-    name: &str,
-    len: usize,
-) -> Option<Vec<f32>> {
+fn optional_f32_named(session: &Session, name: &str, len: usize) -> Option<Vec<f32>> {
     load_f32_len(session, name, len).ok()
 }
 
@@ -195,13 +195,7 @@ fn load_f32_slice3(session: &Session, name: &str) -> Result<[f32; 3], DecoderErr
 fn load_gates_4x4(session: &Session, name: &str) -> Result<[[f32; 4]; SUBLAYERS], DecoderError> {
     let v = load_f32_len(session, name, 16)?;
     let mut out = [[0.0; 4]; SUBLAYERS];
-    for (i, chunk) in v
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .take(SUBLAYERS)
-        .enumerate()
-    {
+    for (i, chunk) in v.as_chunks::<4>().0.iter().take(SUBLAYERS).enumerate() {
         out[i].copy_from_slice(chunk);
     }
     Ok(out)
@@ -219,10 +213,19 @@ fn f32_slice(bytes: &[u8]) -> Vec<f32> {
 pub fn meta_pairs_block_group(hidden: usize) -> Vec<(String, OutValue)> {
     vec![
         ("llmk.block_group.enable".into(), OutValue::U64(1)),
-        ("llmk.block_group.hidden".into(), OutValue::U64(hidden as u64)),
+        (
+            "llmk.block_group.hidden".into(),
+            OutValue::U64(hidden as u64),
+        ),
         ("llmk.block_group.ngram_layer".into(), OutValue::U64(1)),
-        ("llmk.block_group.ngram_table_rows".into(), OutValue::U64(64)),
-        ("llmk.block_group.ngram_row_dim".into(), OutValue::U64(hidden as u64)),
+        (
+            "llmk.block_group.ngram_table_rows".into(),
+            OutValue::U64(64),
+        ),
+        (
+            "llmk.block_group.ngram_row_dim".into(),
+            OutValue::U64(hidden as u64),
+        ),
         ("llmk.block_group.qsa_top_k".into(), OutValue::U64(2)),
         ("llmk.block_group.qsa_capacity".into(), OutValue::U64(8)),
     ]
@@ -292,8 +295,7 @@ mod tests {
             },
         ];
         let bytes = write_gguf(&meta, &tensors).unwrap();
-        let path =
-            std::env::temp_dir().join(format!("llmk-bg-load-{}.gguf", std::process::id()));
+        let path = std::env::temp_dir().join(format!("llmk-bg-load-{}.gguf", std::process::id()));
         std::fs::write(&path, bytes).unwrap();
         let session = Session::open(&path, 256 * 1024, 0).unwrap();
         assert!(block_group_enabled(session.index()));

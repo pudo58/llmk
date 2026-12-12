@@ -11,7 +11,7 @@ mod write;
 pub(crate) const MAGIC: u32 = 0x4655_4747;
 pub(crate) const VERSION: u32 = 3;
 
-pub use class::{TensorClass, classify};
+pub use class::{TensorClass, block_layer, classify};
 pub use dtype::GgmlType;
 pub use error::GgufError;
 pub use index::{GgufIndex, MetaValue, TensorInfo};

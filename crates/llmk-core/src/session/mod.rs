@@ -12,7 +12,7 @@ use crate::cache::{ExpertCache, ExpertKey, RowCache, gather_rows_cached};
 use crate::gguf::{GgufIndex, TensorClass, TensorInfo, open};
 use crate::hot_pool::HotPool;
 use crate::io::FileReader;
-use crate::plan::{FilePlan, plan_file};
+use crate::plan::{ExpertMode, FilePlan, plan_file};
 
 #[derive(Clone, Debug)]
 pub struct SessionPlan {
@@ -46,9 +46,8 @@ impl Session {
         } else {
             None
         };
-        let slots = usize::try_from(file.decision.slots).map_err(|_| {
-            SessionError::ExpertLayout("quá nhiều slot cache expert".into())
-        })?;
+        let slots = usize::try_from(file.decision.slots)
+            .map_err(|_| SessionError::ExpertLayout("quá nhiều slot cache expert".into()))?;
         let mut reader = FileReader::open(path)?;
         let hot_pool = HotPool::load(&mut reader, &index)?;
         let expert_cache = ExpertCache::new(reader, slots);
@@ -100,6 +99,25 @@ impl Session {
         self.hot_pool.tensor(name).ok_or_else(|| {
             SessionError::ExpertLayout(format!("tensor resident không có trong HotPool: {name}"))
         })
+    }
+
+    /// Khi planner chọn preload, đọc hết expert vào RAM trước token đầu.
+    /// Lần sau không đọc đĩa. Chế độ LRU trả 0.
+    pub fn preload_routed_experts(&mut self) -> Result<u64, SessionError> {
+        if self.plan.file.decision.mode != ExpertMode::Preload {
+            return Ok(0);
+        }
+        let Some(catalog) = self.catalog.clone() else {
+            return Ok(0);
+        };
+        let total = catalog.experts_per_layer as u64 * catalog.layer_count() as u64;
+        Ok(catalog.preload(&mut self.expert_cache, |done, _| {
+            if total < 1024 || done == 0 || !done.is_multiple_of(2048) {
+                return;
+            }
+            eprintln!("llmk: RAM expert {done}/{total}");
+            let _ = std::io::Write::flush(&mut std::io::stderr());
+        })?)
     }
 
     pub fn catalog(&self) -> Result<&ExpertCatalog, SessionError> {
@@ -155,8 +173,10 @@ impl Session {
         let result = match failure {
             Some(err) => Err(err),
             None => {
-                let views: Result<Vec<&[u8]>, _> =
-                    held.iter().map(|&slot| self.expert_cache.bytes(slot)).collect();
+                let views: Result<Vec<&[u8]>, _> = held
+                    .iter()
+                    .map(|&slot| self.expert_cache.bytes(slot))
+                    .collect();
                 match views {
                     Ok(views) => f(&views),
                     Err(err) => Err(err.into()),
@@ -291,7 +311,9 @@ mod tests {
         assert_eq!(session.expert_cache().read_count(), 1);
         let keys = [3u32, 1, 0, 1].map(|expert| ExpertKey { layer: 0, expert });
         let firsts = session
-            .with_experts(&keys, |blobs| Ok(blobs.iter().map(|b| b[0]).collect::<Vec<_>>()))
+            .with_experts(&keys, |blobs| {
+                Ok(blobs.iter().map(|b| b[0]).collect::<Vec<_>>())
+            })
             .unwrap();
         assert_eq!(firsts, vec![4, 2, 1, 2]);
         // Expert 1 đã có trong cache; 3 và 0 mới đọc. Khoá lặp không đọc lại.
@@ -299,12 +321,55 @@ mod tests {
         let err = session.with_experts(&keys, |_| Err::<(), _>(SessionError::ForwardPending));
         assert!(matches!(err, Err(SessionError::ForwardPending)));
         // Lỗi trong `f` được trả nguyên và không làm hỏng cache: lần sau vẫn trúng, không đọc thêm.
-        let again = session.with_experts(&keys[..1], |blobs| Ok(blobs[0][0])).unwrap();
+        let again = session
+            .with_experts(&keys[..1], |blobs| Ok(blobs[0][0]))
+            .unwrap();
         assert_eq!(again, 4);
         assert_eq!(session.expert_cache().read_count(), 3);
         assert!(session.resident_tensor("token_embd.weight").is_err());
         let err = session.step_token(7).unwrap_err();
         assert!(matches!(err, SessionError::ForwardPending));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn preload_reads_each_expert_once() {
+        let meta = vec![
+            ("llama.block_count".into(), OutValue::U32(1)),
+            ("llama.expert_count".into(), OutValue::U32(4)),
+            ("llama.expert_used_count".into(), OutValue::U32(1)),
+        ];
+        let mut expert_data = vec![0u8; 800];
+        for e in 0..4u8 {
+            expert_data[e as usize * 200] = e + 1;
+        }
+        let tensors = vec![TensorOut {
+            name: "blk.0.ffn_gate_exps.weight".into(),
+            dims: vec![200],
+            ty: GgmlType::F32,
+            data: expert_data,
+        }];
+        let bytes = write_gguf(&meta, &tensors).unwrap();
+        let path =
+            std::env::temp_dir().join(format!("llmk-session-preload-{}.gguf", std::process::id()));
+        std::fs::write(&path, bytes).unwrap();
+        let mut session = Session::open(&path, 10_000, 0).unwrap();
+        assert_eq!(session.plan().file.decision.mode, ExpertMode::Preload);
+        assert_eq!(session.preload_routed_experts().unwrap(), 4);
+        assert_eq!(session.expert_cache().read_count(), 4);
+        assert_eq!(session.preload_routed_experts().unwrap(), 0);
+        assert_eq!(session.expert_cache().read_count(), 4);
+        let byte = session
+            .with_expert(
+                ExpertKey {
+                    layer: 0,
+                    expert: 1,
+                },
+                |buf| Ok(buf[0]),
+            )
+            .unwrap();
+        assert_eq!(byte, 2);
+        assert_eq!(session.expert_cache().read_count(), 4);
         let _ = std::fs::remove_file(&path);
     }
 
@@ -347,7 +412,8 @@ mod tests {
             data: vec![0; 2000],
         }];
         let bytes = write_gguf(&[], &tensors).unwrap();
-        let path = std::env::temp_dir().join(format!("llmk-session-ram-{}.gguf", std::process::id()));
+        let path =
+            std::env::temp_dir().join(format!("llmk-session-ram-{}.gguf", std::process::id()));
         std::fs::write(&path, bytes).unwrap();
         let out = Session::open(&path, 1000, 0);
         let _ = std::fs::remove_file(&path);

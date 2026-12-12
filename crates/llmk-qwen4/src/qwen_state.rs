@@ -1,7 +1,7 @@
 //! Trạng thái phiên Qwen4: bọc `Session` + nhóm lớp (mốc 6).
 
-use crate::block_group::{BlockGroupParams, BlockGroupState, BlockGroupTrace};
 use crate::block_group::{BlockGroupError, block_group_step};
+use crate::block_group::{BlockGroupParams, BlockGroupState, BlockGroupTrace};
 use llmk_core::Session;
 
 #[derive(Debug)]

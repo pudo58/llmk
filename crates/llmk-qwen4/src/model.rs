@@ -47,7 +47,11 @@ pub fn stack_config_from_index(index: &GgufIndex) -> Result<QwenStackConfig, Mod
         .find(|t| t.class == TensorClass::Ngram)
         .map(|t| t.name.clone());
     let block_count = index
-        .meta_u64_any(&["llama.block_count", "qwen4.block_count"])
+        .meta_u64_any(&[
+            "llama.block_count",
+            "qwen4.block_count",
+            "qwen4exp.block_count",
+        ])
         .and_then(|n| u32::try_from(n).ok())
         .unwrap_or(0);
     let num_groups = if block_count == 0 {
@@ -73,7 +77,8 @@ fn embed_dims(dims: &[u64]) -> Result<(usize, usize), ModelError> {
             "token_embd cần ít nhất hai chiều [hidden, vocab]".into(),
         ));
     }
-    let hidden = usize::try_from(dims[0]).map_err(|_| ModelError::Layout("hidden quá lớn".into()))?;
+    let hidden =
+        usize::try_from(dims[0]).map_err(|_| ModelError::Layout("hidden quá lớn".into()))?;
     let vocab = usize::try_from(dims[1]).map_err(|_| ModelError::Layout("vocab quá lớn".into()))?;
     if hidden == 0 || vocab == 0 {
         return Err(ModelError::Layout("hidden/vocab phải > 0".into()));

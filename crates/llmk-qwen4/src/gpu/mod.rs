@@ -1,0 +1,644 @@
+//! GPU: ghim resident một lần, expert LRU sau router, bảng n-gram ở lại RAM.
+//!
+//! Ma trận f32 giữ nguyên bit. Q4_K và Q6_K giữ byte lượng tử, nhân bằng công thức
+//! rút gọn `(d·s)·Σqx − (dmin·m)·Σx` ngay trên card. Expert không giải ra f16.
+//! Không nạp lại phần đã nằm trên card. Không đoán expert trước router.
+
+mod pack;
+
+#[cfg(windows)]
+mod drv;
+#[cfg(windows)]
+mod rt;
+
+use std::sync::Mutex;
+
+use llmk_core::{
+    ExpertKey, ExpertMode, GgmlType, GgufIndex, MemoryNeed, TensorClass, block_layer, decide,
+};
+use llmk_cpu::{GemvDType, GemvError, gemv};
+
+/// Chừa chỗ cho buffer kích hoạt và allocator của driver.
+pub(crate) const RESERVE: u64 = 64 * 1024 * 1024;
+
+static GPU: Mutex<Option<Rt>> = Mutex::new(None);
+
+#[cfg(windows)]
+type Rt = rt::Runtime;
+#[cfg(not(windows))]
+struct Rt;
+
+#[derive(Debug)]
+pub(crate) struct GpuError {
+    pub code: i32,
+    pub msg: String,
+}
+
+impl GpuError {
+    fn msg(text: impl Into<String>) -> Self {
+        Self {
+            code: 0,
+            msg: text.into(),
+        }
+    }
+}
+
+impl std::fmt::Display for GpuError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.msg)
+    }
+}
+
+pub struct VramReport {
+    pub name: String,
+    pub total_bytes: u64,
+    pub free_bytes: u64,
+    pub pinned_bytes: u64,
+    pub expert_slot_bytes: u64,
+    pub mode: ExpertMode,
+    pub slots: u64,
+    pub shortfall_bytes: u64,
+    pub expert_shortfall_bytes: u64,
+    /// Bảng n-gram không lên device.
+    pub ngram_cache_bytes: u64,
+}
+
+impl VramReport {
+    pub fn pinned_fits(&self) -> bool {
+        self.shortfall_bytes == 0
+    }
+}
+
+pub fn vram_report(index: &GgufIndex) -> Result<VramReport, String> {
+    let (name, free, total) = probe_device()?;
+    let layout = vram_layout(index)?;
+    Ok(report_from(name, free, total, &layout))
+}
+
+pub(crate) struct ExpertJob<'a> {
+    pub key: ExpertKey,
+    pub blob: &'a [u8],
+    pub part_lens: &'a [usize],
+    pub types: [GemvDType; 3],
+    pub hidden: usize,
+    pub intermediate: usize,
+}
+
+pub(crate) struct ExpertHold {
+    key: ExpertKey,
+}
+
+pub(crate) struct DeltaJob<'a> {
+    pub qkv: &'a [u8],
+    pub qkv_rows: usize,
+    pub beta: &'a [u8],
+    pub beta_rows: usize,
+    pub proj: &'a [u8],
+    pub proj_rows: usize,
+    pub x: &'a [f32],
+    pub conv: &'a [f32],
+    pub conv_k: usize,
+    pub channels: usize,
+    pub norm: &'a [f32],
+    pub dt: &'a [f32],
+    pub ssm_a: &'a [f32],
+    pub n_qk: usize,
+    pub n_v: usize,
+    pub d: usize,
+    pub eps: f32,
+    pub slot: usize,
+    pub slots: usize,
+    pub y: &'a mut [f32],
+}
+
+pub(crate) struct GdnJob<'a> {
+    pub slot: usize,
+    pub slots: usize,
+    pub n_qk: usize,
+    pub d: usize,
+    pub eps: f32,
+    pub q: &'a [f32],
+    pub k: &'a [f32],
+    pub v: &'a [f32],
+    pub z: &'a [f32],
+    pub g: &'a [f32],
+    pub beta: &'a [f32],
+    pub norm: &'a [f32],
+    pub out: &'a mut [f32],
+}
+
+pub(crate) struct HcJob<'a> {
+    pub residual: &'a [f32],
+    pub norm: &'a [f32],
+    pub down: &'a [u8],
+    pub up: &'a [u8],
+    pub hc: usize,
+    pub hidden: usize,
+    pub rank: usize,
+    pub with_inject: bool,
+    pub eps: f32,
+    pub mixed: &'a mut [f32],
+    pub inject: &'a mut [f32],
+}
+
+impl Drop for ExpertHold {
+    fn drop(&mut self) {
+        release_expert(self.key);
+    }
+}
+
+pub(crate) fn gemv_or_cpu(
+    ty: GemvDType,
+    weight: &[u8],
+    rows: usize,
+    cols: usize,
+    x: &[f32],
+    y: &mut [f32],
+) -> Result<(), GemvError> {
+    if weight_on_device(weight, rows, cols, x, y)? {
+        return Ok(());
+    }
+    gemv(ty, weight, rows, cols, x, y)
+}
+
+/// Giữ expert trên card đến hết SwiGLU. `_hold` phải sống đến sau GEMV.
+pub(crate) fn hold_expert(job: ExpertJob<'_>) -> Result<Option<ExpertHold>, GemvError> {
+    #[cfg(windows)]
+    {
+        rt::hold_expert(job)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = job;
+        Ok(None)
+    }
+}
+
+pub(crate) fn gpu_on() -> bool {
+    #[cfg(windows)]
+    {
+        rt::gpu_is_on()
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+#[cfg(windows)]
+pub(crate) type SharedMats = (drv::DevMat, drv::DevMat, drv::DevMat);
+#[cfg(not(windows))]
+pub(crate) type SharedMats = ();
+
+pub(crate) fn lookup_shared(
+    gate: &[u8],
+    up: &[u8],
+    down: &[u8],
+    intermediate: usize,
+    hidden: usize,
+) -> Option<SharedMats> {
+    #[cfg(windows)]
+    {
+        rt::lookup_shared(gate, up, down, intermediate, hidden)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (gate, up, down, intermediate, hidden);
+        None
+    }
+}
+
+pub(crate) fn expert_cached(key: ExpertKey) -> bool {
+    #[cfg(windows)]
+    {
+        rt::expert_cached(key)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = key;
+        false
+    }
+}
+
+/// Xếp MoE trên card, không đợi; `Some(con trỏ y)` khi đã xếp. Xem `rt::moe_routed_begin`.
+pub(crate) fn moe_routed_begin(
+    keys: &[ExpertKey],
+    weights: &[f32],
+    x: &[f32],
+    hidden: usize,
+    intermediate: usize,
+    shared: Option<(SharedMats, f32)>,
+) -> Result<Option<u64>, GemvError> {
+    #[cfg(windows)]
+    {
+        rt::moe_routed_begin(keys, weights, x, hidden, intermediate, shared)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (keys, weights, x, hidden, intermediate, shared);
+        Ok(None)
+    }
+}
+
+pub(crate) fn moe_routed_finish(src: u64, y: &mut [f32]) -> Result<(), GemvError> {
+    #[cfg(windows)]
+    {
+        rt::moe_routed_finish(src, y)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (src, y);
+        Err(GemvError::Device("GPU cần Windows".into()))
+    }
+}
+
+pub(crate) fn try_delta(job: &mut DeltaJob<'_>) -> Result<bool, GemvError> {
+    #[cfg(windows)]
+    {
+        rt::try_delta(job)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = job;
+        Ok(false)
+    }
+}
+
+pub(crate) fn try_gdn(job: &mut GdnJob<'_>) -> Result<bool, GemvError> {
+    #[cfg(windows)]
+    {
+        rt::try_gdn(job)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = job;
+        Ok(false)
+    }
+}
+
+pub(crate) fn try_hc(job: &mut HcJob<'_>) -> Result<bool, GemvError> {
+    #[cfg(windows)]
+    {
+        rt::try_hc(job)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = job;
+        Ok(false)
+    }
+}
+
+pub(crate) fn attach(session: &llmk_core::Session) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        rt::attach(session).map_err(|err| err.to_string())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = session;
+        Err("GPU cần nvcuda.dll trên Windows".into())
+    }
+}
+
+pub(crate) fn profile_note() -> String {
+    #[cfg(windows)]
+    {
+        rt::profile_note()
+    }
+    #[cfg(not(windows))]
+    String::new()
+}
+
+pub(crate) fn clear() {
+    let mut slot = GPU.lock().unwrap_or_else(|err| err.into_inner());
+    *slot = None;
+}
+
+fn release_expert(key: ExpertKey) {
+    #[cfg(windows)]
+    rt::release_expert(key);
+    #[cfg(not(windows))]
+    let _ = key;
+}
+
+fn weight_on_device(
+    weight: &[u8],
+    rows: usize,
+    cols: usize,
+    x: &[f32],
+    y: &mut [f32],
+) -> Result<bool, GemvError> {
+    #[cfg(windows)]
+    {
+        rt::try_gemv(weight, rows, cols, x, y)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (weight, rows, cols, x, y);
+        Ok(false)
+    }
+}
+
+fn probe_device() -> Result<(String, u64, u64), String> {
+    #[cfg(windows)]
+    {
+        let dev = drv::Device::open().map_err(|err| err.to_string())?;
+        let name = dev.name().map_err(|err| err.to_string())?;
+        let (free, total) = dev.mem_info().map_err(|err| err.to_string())?;
+        Ok((name, free, total))
+    }
+    #[cfg(not(windows))]
+    {
+        Err("GPU cần nvcuda.dll trên Windows".into())
+    }
+}
+
+pub(crate) struct MatSpec {
+    pub name: String,
+    pub ty: GgmlType,
+    pub rows: usize,
+    pub cols: usize,
+    pub f32_weights: bool,
+}
+
+pub(crate) struct VramLayout {
+    pub pinned: u64,
+    pub slot: u64,
+    pub count: u64,
+}
+
+pub(crate) fn vram_layout(index: &GgufIndex) -> Result<VramLayout, String> {
+    let mut pinned = 0u64;
+    for mat in resident_mats(index)? {
+        pinned = pinned
+            .checked_add(mat_device_bytes(mat.rows, mat.cols, mat.ty)?)
+            .ok_or_else(|| "tràn byte resident trên GPU".to_string())?;
+    }
+    let (slot, count) = expert_slot(index)?;
+    Ok(VramLayout {
+        pinned,
+        slot,
+        count,
+    })
+}
+
+pub(crate) fn resident_mats(index: &GgufIndex) -> Result<Vec<MatSpec>, String> {
+    let mut out = Vec::new();
+    for tensor in &index.tensors {
+        if tensor.class != TensorClass::Resident || tensor.dims.len() != 2 || !gemv_ty(tensor.ty) {
+            continue;
+        }
+        let cols = usize::try_from(tensor.dims[0]).map_err(|_| format!("{} cột", tensor.name))?;
+        let rows = usize::try_from(tensor.dims[1]).map_err(|_| format!("{} hàng", tensor.name))?;
+        if rows == 0 || cols == 0 {
+            continue;
+        }
+        out.push(MatSpec {
+            name: tensor.name.clone(),
+            ty: tensor.ty,
+            rows,
+            cols,
+            f32_weights: tensor.ty == GgmlType::F32,
+        });
+    }
+    Ok(out)
+}
+
+pub(crate) fn mat_device_bytes(rows: usize, cols: usize, ty: GgmlType) -> Result<u64, String> {
+    if ty == GgmlType::F32 {
+        return device_bytes(rows, cols, true);
+    }
+    if matches!(ty, GgmlType::Q4K | GgmlType::Q6K) {
+        let block: u64 = if ty == GgmlType::Q4K { 144 } else { 210 };
+        let elems = u64::try_from(rows)
+            .ok()
+            .and_then(|rows| {
+                u64::try_from(cols)
+                    .ok()
+                    .and_then(|cols| rows.checked_mul(cols))
+            })
+            .ok_or_else(|| "tràn số phần tử".to_string())?;
+        if elems.is_multiple_of(256) {
+            return (elems / 256)
+                .checked_mul(block)
+                .ok_or_else(|| "tràn byte GPU".to_string());
+        }
+    }
+    device_bytes(rows, cols, false)
+}
+
+fn device_bytes(rows: usize, cols: usize, f32_weights: bool) -> Result<u64, String> {
+    let elems = u64::try_from(rows)
+        .ok()
+        .and_then(|rows| {
+            u64::try_from(cols)
+                .ok()
+                .and_then(|cols| rows.checked_mul(cols))
+        })
+        .ok_or_else(|| "tràn số phần tử".to_string())?;
+    let width = if f32_weights { 4 } else { 2 };
+    elems
+        .checked_mul(width)
+        .ok_or_else(|| "tràn byte GPU".to_string())
+}
+
+fn expert_slot(index: &GgufIndex) -> Result<(u64, u64), String> {
+    let Some(experts) = index.meta_u64_any(&[
+        "llama.expert_count",
+        "qwen4.expert_count",
+        "qwen4exp.expert_count",
+    ]) else {
+        return Ok((0, 0));
+    };
+    let Some(blocks) = index.meta_u64_any(&[
+        "llama.block_count",
+        "qwen4.block_count",
+        "qwen4exp.block_count",
+    ]) else {
+        return Ok((0, 0));
+    };
+    if experts == 0 || blocks == 0 {
+        return Ok((0, 0));
+    }
+    let nextn = index.meta_u64("qwen4exp.nextn_predict_layers").unwrap_or(0);
+    let layers = blocks.saturating_sub(nextn);
+    if layers == 0 {
+        return Ok((0, 0));
+    }
+    let mut sums: Vec<(u32, u64)> = Vec::new();
+    for tensor in &index.tensors {
+        if tensor.class != TensorClass::Expert {
+            continue;
+        }
+        let Some(layer) = block_layer(&tensor.name) else {
+            continue;
+        };
+        if u64::from(layer) >= layers {
+            continue;
+        }
+        if matrix_elems(&tensor.dims, experts).is_none() {
+            continue;
+        }
+        let bytes = tensor.nbytes / experts;
+        if bytes == 0 || bytes.saturating_mul(experts) != tensor.nbytes {
+            return Err(format!("{} không chia hết cho số expert", tensor.name));
+        }
+        if let Some(slot) = sums.iter_mut().find(|(id, _)| *id == layer) {
+            slot.1 = slot
+                .1
+                .checked_add(bytes)
+                .ok_or_else(|| "tràn expert".to_string())?;
+        } else {
+            sums.push((layer, bytes));
+        }
+    }
+    let Some(slot) = sums.iter().map(|(_, n)| *n).max().filter(|n| *n > 0) else {
+        return Ok((0, 0));
+    };
+    let count = layers
+        .checked_mul(experts)
+        .ok_or_else(|| "tràn số expert".to_string())?;
+    Ok((slot, count))
+}
+
+fn matrix_elems(dims: &[u64], experts: u64) -> Option<u64> {
+    if dims.len() < 2 {
+        return None;
+    }
+    let pos = dims.iter().rposition(|d| *d == experts)?;
+    let mut prod = 1u64;
+    for (i, dim) in dims.iter().enumerate() {
+        if i != pos {
+            prod = prod.checked_mul(*dim)?;
+        }
+    }
+    (prod > 0).then_some(prod)
+}
+
+fn gemv_ty(ty: GgmlType) -> bool {
+    matches!(
+        ty,
+        GgmlType::F32
+            | GgmlType::BF16
+            | GgmlType::Q8_0
+            | GgmlType::Q5_0
+            | GgmlType::Q4K
+            | GgmlType::Q6K
+    )
+}
+
+fn report_from(name: String, free: u64, total: u64, layout: &VramLayout) -> VramReport {
+    let budget = free.saturating_sub(RESERVE);
+    let decision = decide(
+        &MemoryNeed {
+            pinned_bytes: layout.pinned,
+            expert_bytes: layout.slot.saturating_mul(layout.count),
+            expert_count: layout.count,
+            ngram_bytes: 0,
+            max_expert_bytes: layout.slot,
+        },
+        budget,
+    );
+    match decision {
+        Ok(decision) => VramReport {
+            name,
+            total_bytes: total,
+            free_bytes: free,
+            pinned_bytes: layout.pinned,
+            expert_slot_bytes: layout.slot,
+            mode: decision.mode,
+            slots: decision.slots,
+            shortfall_bytes: decision.shortfall_bytes,
+            expert_shortfall_bytes: decision.expert_shortfall_bytes,
+            ngram_cache_bytes: 0,
+        },
+        Err(_) => VramReport {
+            name,
+            total_bytes: total,
+            free_bytes: free,
+            pinned_bytes: layout.pinned,
+            expert_slot_bytes: layout.slot,
+            mode: ExpertMode::Lru,
+            slots: 0,
+            shortfall_bytes: layout.pinned.saturating_sub(budget),
+            expert_shortfall_bytes: 0,
+            ngram_cache_bytes: 0,
+        },
+    }
+}
+
+pub(crate) fn lock() -> std::sync::MutexGuard<'static, Option<Rt>> {
+    GPU.lock().unwrap_or_else(|err| err.into_inner())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use llmk_core::{OutValue, TensorOut, open, write_gguf};
+
+    #[test]
+    fn vram_layout_counts_raw_experts_and_skips_gather() {
+        let f32s = |n: usize| vec![0u8; n * 4];
+        let meta = vec![
+            ("llama.block_count".into(), OutValue::U32(1)),
+            ("llama.expert_count".into(), OutValue::U32(2)),
+        ];
+        let tensors = vec![
+            TensorOut {
+                name: "output.weight".into(),
+                dims: vec![4, 2],
+                ty: GgmlType::F32,
+                data: f32s(8),
+            },
+            TensorOut {
+                name: "blk.0.attn_norm.weight".into(),
+                dims: vec![4],
+                ty: GgmlType::F32,
+                data: f32s(4),
+            },
+            TensorOut {
+                name: "token_embd.weight".into(),
+                dims: vec![4, 2],
+                ty: GgmlType::F32,
+                data: f32s(8),
+            },
+            TensorOut {
+                name: "blk.0.ffn_gate_exps.weight".into(),
+                dims: vec![4, 2, 2],
+                ty: GgmlType::F32,
+                data: f32s(16),
+            },
+            TensorOut {
+                name: "blk.0.ffn_up_exps.weight".into(),
+                dims: vec![4, 2, 2],
+                ty: GgmlType::F32,
+                data: f32s(16),
+            },
+            TensorOut {
+                name: "blk.0.ffn_down_exps.weight".into(),
+                dims: vec![2, 4, 2],
+                ty: GgmlType::F32,
+                data: f32s(16),
+            },
+        ];
+        let bytes = write_gguf(&meta, &tensors).unwrap();
+        let path = std::env::temp_dir().join(format!("llmk-vram-{}.gguf", std::process::id()));
+        std::fs::write(&path, bytes).unwrap();
+        let index = open(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        let layout = vram_layout(&index).unwrap();
+        assert_eq!(layout.pinned, 32);
+        assert_eq!(layout.slot, 96);
+        assert_eq!(layout.count, 2);
+
+        let tight = report_from("cpu".into(), RESERVE + 8, RESERVE + 8, &layout);
+        assert!(!tight.pinned_fits());
+        assert_eq!(tight.ngram_cache_bytes, 0);
+
+        let wide = report_from("cpu".into(), RESERVE + 128, RESERVE + 128, &layout);
+        assert!(wide.pinned_fits());
+        assert_eq!(wide.mode, ExpertMode::Lru);
+        assert_eq!(wide.slots, 1);
+        assert_eq!(wide.ngram_cache_bytes, 0);
+    }
+}

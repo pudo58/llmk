@@ -21,10 +21,7 @@ pub fn disk_probe(dir: &Path, file_bytes: usize) -> io::Result<DiskRates> {
     write_file(&path, nbytes)?;
     let sequential = read_sequential(&path, nbytes, block)?;
     let random = read_random(&path, nbytes, block)?;
-    Ok(DiskRates {
-        sequential,
-        random,
-    })
+    Ok(DiskRates { sequential, random })
 }
 
 fn expert_block(nbytes: usize) -> usize {
@@ -124,9 +121,7 @@ fn random_worker(path: &Path, nbytes: usize, block: usize, seed: u64) -> io::Res
     let mut acc = 0u64;
     let mut done = 0u64;
     loop {
-        state = state
-            .wrapping_mul(6364136223846793005)
-            .wrapping_add(1);
+        state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
         let off = ((state as usize) % steps) as u64 * 4096;
         let buf = aligned_mut(&mut backing, 4096, block);
         let n = read_some(&file, off, buf)?;
@@ -182,10 +177,7 @@ fn o_direct_flag() -> io::Result<i32> {
     Ok(0x4000)
 }
 
-#[cfg(all(
-    target_os = "linux",
-    any(target_arch = "aarch64", target_arch = "arm")
-))]
+#[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm")))]
 fn o_direct_flag() -> io::Result<i32> {
     Ok(0x10000)
 }
@@ -205,10 +197,7 @@ fn o_direct_flag() -> io::Result<i32> {
 fn open_direct(path: &Path) -> io::Result<File> {
     use std::os::unix::fs::OpenOptionsExt;
     let flag = o_direct_flag()?;
-    OpenOptions::new()
-        .read(true)
-        .custom_flags(flag)
-        .open(path)
+    OpenOptions::new().read(true).custom_flags(flag).open(path)
 }
 
 #[cfg(target_os = "windows")]

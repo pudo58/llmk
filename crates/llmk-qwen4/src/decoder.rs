@@ -3,21 +3,22 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use llmk_core::{GgmlType, Session, SessionError};
-use llmk_cpu::{GemvDType, GemvError, WorkerPool, gemv};
+use llmk_core::{ExpertMode, GgmlType, Session, SessionError};
+use llmk_cpu::{GemvDType, GemvError, WorkerPool};
 
+use crate::block_group::MoeSessionBind;
 use crate::block_group::{
     BlockGroupError, BlockGroupState, block_group_step, merged_hidden_from_branches,
 };
-use crate::block_group::MoeSessionBind;
-use crate::block_group_load::{block_group_enabled, block_group_moe_enabled, BlockGroupHeap};
-use crate::stack_map::{
-    global_ngram_block, moe_geom_from_index, moe_router_dtype, ngram_tensor_for_block,
-};
+use crate::block_group_load::{BlockGroupHeap, block_group_enabled, block_group_moe_enabled};
 use crate::embedding::{EmbedError, gather_embedding_f32};
+use crate::exp::{ExpModel, runtime_state_bytes};
 use crate::model::{ModelError, QwenStackConfig, stack_config_from_index};
 use crate::moe::ggml_gemv_dtype;
 use crate::norm::{NormError, rms_norm};
+use crate::stack_map::{
+    global_ngram_block, moe_geom_from_index, moe_router_dtype, ngram_tensor_for_block,
+};
 
 #[derive(Debug)]
 pub enum DecoderError {
@@ -102,10 +103,7 @@ impl BlockGroupRunner {
         moe_geom: Option<crate::moe::MoeGeom>,
         moe_ty: Option<llmk_cpu::GemvDType>,
     ) -> Self {
-        let hidden = heaps
-            .first()
-            .map(|h| h.hidden)
-            .unwrap_or(1);
+        let hidden = heaps.first().map(|h| h.hidden).unwrap_or(1);
         let qsa_capacity = heaps.first().map(|h| h.qsa_capacity).unwrap_or(8);
         let logit_len = moe_geom.map(|g| g.num_experts).unwrap_or(1);
         Self {
@@ -141,11 +139,33 @@ pub struct GreedyDecoder {
     norm_weight: Option<Vec<f32>>,
     tokens_seen: u32,
     group: Option<BlockGroupRunner>,
+    exp: Option<ExpModel>,
     pool: Arc<WorkerPool>,
+    use_gpu: bool,
+}
+
+impl Drop for GreedyDecoder {
+    fn drop(&mut self) {
+        if self.use_gpu {
+            crate::gpu::clear();
+            self.use_gpu = false;
+        }
+    }
 }
 
 impl GreedyDecoder {
     pub fn open(path: &Path, ram_bytes: u64, state_bytes: u64) -> Result<Self, DecoderError> {
+        Self::open_mode(path, ram_bytes, state_bytes, false)
+    }
+
+    pub fn open_mode(
+        path: &Path,
+        ram_bytes: u64,
+        state_bytes: u64,
+        use_gpu: bool,
+    ) -> Result<Self, DecoderError> {
+        let peek = llmk_core::open(path).map_err(|err| DecoderError::Layout(err.to_string()))?;
+        let state_bytes = state_bytes.max(runtime_state_bytes(&peek, 4096));
         let session = Session::open(path, ram_bytes, state_bytes)?;
         let cfg = stack_config_from_index(session.index())?;
         let output = session
@@ -154,8 +174,9 @@ impl GreedyDecoder {
             .iter()
             .find(|t| t.name == cfg.output_tensor)
             .ok_or_else(|| DecoderError::Layout("output.weight mất khỏi index".into()))?;
-        let output_ty = ggml_gemv_dtype(output.ty)
-            .ok_or_else(|| DecoderError::Layout(format!("LM head dtype {:?} chưa GEMV", output.ty)))?;
+        let output_ty = ggml_gemv_dtype(output.ty).ok_or_else(|| {
+            DecoderError::Layout(format!("LM head dtype {:?} chưa GEMV", output.ty))
+        })?;
         let (output_rows, output_cols) = lm_head_dims(&cfg, output.dims.as_slice())?;
         validate_output_bytes(output.ty, output.nbytes, output_rows, output_cols)?;
 
@@ -168,6 +189,22 @@ impl GreedyDecoder {
             .transpose()?
             .filter(|w| w.len() == cfg.hidden);
 
+        let exp = if session.index().meta_str("general.architecture") == Some("qwen4exp") {
+            let model = ExpModel::load(session.index())
+                .map_err(|err| DecoderError::Layout(err.to_string()))?;
+            if model.vocab() != cfg.vocab {
+                return Err(DecoderError::Layout(format!(
+                    "vocab embedding {} lệch stack {}",
+                    model.vocab(),
+                    cfg.vocab
+                )));
+            }
+            Some(model)
+        } else {
+            None
+        };
+        let norm_weight = if exp.is_some() { None } else { norm_weight };
+
         let mut dec = Self {
             session,
             cfg,
@@ -177,13 +214,11 @@ impl GreedyDecoder {
             norm_weight,
             tokens_seen: 0,
             group: None,
-            pool: Arc::new(WorkerPool::new(
-                std::thread::available_parallelism()
-                    .map(|n| n.get())
-                    .unwrap_or(1),
-            )),
+            exp,
+            pool: Arc::new(WorkerPool::new(decode_threads())),
+            use_gpu: false,
         };
-        if block_group_enabled(dec.session.index()) {
+        if dec.exp.is_none() && block_group_enabled(dec.session.index()) {
             let heap0 = BlockGroupHeap::load(&dec.session, 0)?;
             let loops = if dec.cfg.num_groups > 0 {
                 dec.cfg.num_groups
@@ -197,13 +232,7 @@ impl GreedyDecoder {
             let ngram = dec.cfg.ngram_tensor.clone().or_else(|| {
                 let blk = global_ngram_block(dec.session.index());
                 let name = ngram_tensor_for_block(blk);
-                if dec
-                    .session
-                    .index()
-                    .tensors
-                    .iter()
-                    .any(|t| t.name == name)
-                {
+                if dec.session.index().tensors.iter().any(|t| t.name == name) {
                     Some(name)
                 } else {
                     None
@@ -216,12 +245,26 @@ impl GreedyDecoder {
             };
             let moe_ty = moe_router_dtype(dec.session.index());
             dec.group = Some(BlockGroupRunner::from_heaps(
-                heaps,
-                loops,
-                ngram,
-                moe_geom,
-                moe_ty,
+                heaps, loops, ngram, moe_geom, moe_ty,
             ));
+        }
+        if dec.session.plan().file.decision.mode == ExpertMode::Preload {
+            let tick = std::time::Instant::now();
+            let n = dec.session.preload_routed_experts()?;
+            if n > 0 {
+                let gib = dec.session.catalog().map_or(0.0, |cat| {
+                    n as f64 * cat.per_expert_bytes as f64 / (1024.0 * 1024.0 * 1024.0)
+                });
+                eprintln!(
+                    "llmk: nạp {n} expert vào RAM ({gib:.2} GiB) trong {:.1}s",
+                    tick.elapsed().as_secs_f64()
+                );
+                let _ = std::io::Write::flush(&mut std::io::stderr());
+            }
+        }
+        if use_gpu {
+            crate::gpu::attach(&dec.session).map_err(DecoderError::Layout)?;
+            dec.use_gpu = true;
         }
         Ok(dec)
     }
@@ -267,6 +310,15 @@ impl GreedyDecoder {
         })
     }
 
+    /// Nạp `token_id` rồi trả logits cho token kế tiếp. Dùng cho so sánh teacher-forced.
+    pub fn next_logits(&mut self, token_id: u32) -> Result<Vec<f32>, DecoderError> {
+        let pool = Arc::clone(&self.pool);
+        pool.install(|| {
+            let hidden = self.forward_hidden(token_id)?;
+            self.lm_head(&hidden)
+        })
+    }
+
     pub fn prefill(&mut self, token_id: u32) -> Result<(), DecoderError> {
         let _ = self.forward_hidden(token_id)?;
         Ok(())
@@ -275,7 +327,22 @@ impl GreedyDecoder {
     pub fn generate_next(&mut self, token_id: u32) -> Result<u32, DecoderError> {
         let hidden = self.forward_hidden(token_id)?;
         let logits = self.lm_head(&hidden)?;
-        Ok(argmax_greedy(&logits))
+        let best = argmax_greedy(&logits);
+        if profile_enabled() {
+            let top = logits[best as usize];
+            let (second, second_v) = logits
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| *i != best as usize)
+                .fold((0usize, f32::NEG_INFINITY), |acc, (i, v)| {
+                    if *v > acc.1 { (i, *v) } else { acc }
+                });
+            eprintln!(
+                "LLMK_PROFILE top1={best} logit={top:.5} top2={second} logit={second_v:.5} gap={:.5}",
+                top - second_v
+            );
+        }
+        Ok(best)
     }
 
     fn forward_hidden(&mut self, token_id: u32) -> Result<Vec<f32>, DecoderError> {
@@ -285,6 +352,8 @@ impl GreedyDecoder {
                 self.cfg.vocab
             )));
         }
+        let profile = profile_enabled();
+        let tick = profile.then(std::time::Instant::now);
         let mut embed = vec![0f32; self.cfg.hidden];
         gather_embedding_f32(
             &mut self.session,
@@ -293,8 +362,21 @@ impl GreedyDecoder {
             self.cfg.hidden,
             &mut embed,
         )?;
+        if let Some(tick) = tick {
+            eprintln!(
+                "LLMK_PROFILE embed_ms={:.1}",
+                tick.elapsed().as_secs_f64() * 1000.0
+            );
+        }
 
-        let hidden = if let Some(group) = &mut self.group {
+        let hidden = if self.exp.is_some() {
+            let mut exp = self.exp.take().expect("qwen4exp");
+            let result = exp
+                .step(&mut self.session, &embed, token_id)
+                .map_err(|err| DecoderError::Layout(err.to_string()));
+            self.exp = Some(exp);
+            result?
+        } else if let Some(group) = &mut self.group {
             run_group_stack(&mut self.session, group, &self.cfg, token_id, &embed)?
         } else {
             embed
@@ -304,6 +386,8 @@ impl GreedyDecoder {
     }
 
     fn lm_head(&self, hidden: &[f32]) -> Result<Vec<f32>, DecoderError> {
+        let profile = profile_enabled();
+        let tick = profile.then(std::time::Instant::now);
         let weight = self
             .session
             .resident_tensor(&self.cfg.output_tensor)
@@ -315,7 +399,7 @@ impl GreedyDecoder {
             normed = tmp;
         }
         let mut logits = vec![0f32; self.output_rows];
-        gemv(
+        crate::gpu::gemv_or_cpu(
             self.output_ty,
             weight,
             self.output_rows,
@@ -323,8 +407,36 @@ impl GreedyDecoder {
             &normed,
             &mut logits,
         )?;
+        if let Some(tick) = tick {
+            eprintln!(
+                "LLMK_PROFILE lm_ms={:.1}",
+                tick.elapsed().as_secs_f64() * 1000.0
+            );
+        }
         Ok(logits)
     }
+}
+
+/// Số luồng decode: `LLMK_THREADS` nếu đặt, không thì 3/4 số luồng logic.
+/// Worker quay chờ giữa các GEMV; để trống vài luồng logic thì luồng gọi không phải chia
+/// nhân với một worker đang quay. Trên i5-13400F (16 luồng), 12 nhanh hơn 16 khoảng 15%.
+fn decode_threads() -> usize {
+    std::env::var("LLMK_THREADS")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .filter(|n| *n > 0)
+        .unwrap_or_else(|| {
+            let logical = std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(1);
+            (logical * 3 / 4).max(1)
+        })
+}
+
+fn profile_enabled() -> bool {
+    use std::sync::OnceLock;
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LLMK_PROFILE").is_some())
 }
 
 fn run_group_stack(
@@ -334,10 +446,7 @@ fn run_group_stack(
     token_id: u32,
     embed: &[f32],
 ) -> Result<Vec<f32>, DecoderError> {
-    let ngram = group
-        .ngram_name
-        .as_deref()
-        .or(cfg.ngram_tensor.as_deref());
+    let ngram = group.ngram_name.as_deref().or(cfg.ngram_tensor.as_deref());
     let loops = group.num_groups.max(1);
     let mut h = embed.to_vec();
     let use_moe = group.moe_bind.is_some()
@@ -381,20 +490,20 @@ pub fn argmax_greedy(logits: &[f32]) -> u32 {
     logits
         .iter()
         .enumerate()
-        .max_by(|(_, a), (_, b)| {
-            a.partial_cmp(b)
-                .unwrap_or(std::cmp::Ordering::Equal)
-        })
+        .max_by(|(_, a), (_, b)| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal))
         .map(|(i, _)| i as u32)
         .unwrap_or(0)
 }
 
 fn lm_head_dims(cfg: &QwenStackConfig, dims: &[u64]) -> Result<(usize, usize), DecoderError> {
     if dims.len() >= 2 {
-        let rows = usize::try_from(dims[0]).map_err(|_| DecoderError::Layout("lm rows".into()))?;
-        let cols = usize::try_from(dims[1]).map_err(|_| DecoderError::Layout("lm cols".into()))?;
-        if cols == cfg.hidden {
-            return Ok((rows, cols));
+        let a = usize::try_from(dims[0]).map_err(|_| DecoderError::Layout("lm rows".into()))?;
+        let b = usize::try_from(dims[1]).map_err(|_| DecoderError::Layout("lm cols".into()))?;
+        if b == cfg.hidden && a == cfg.vocab {
+            return Ok((a, b));
+        }
+        if a == cfg.hidden && b == cfg.vocab {
+            return Ok((b, a));
         }
     }
     if dims.len() == 1 {

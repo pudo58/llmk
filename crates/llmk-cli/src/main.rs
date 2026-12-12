@@ -2,7 +2,7 @@ use std::env;
 use std::process::ExitCode;
 
 use llmk_core::{ProbeConfig, open, plan_file, probe_with};
-use llmk_qwen4::{DecodeRequest, decode};
+use llmk_qwen4::{DecodeRequest, decode_timed, vram_report};
 
 mod args;
 mod error;
@@ -12,7 +12,7 @@ mod print;
 use args::{Cmd, parse};
 use error::Stop;
 use ids::read_ids;
-use print::{eprint_help, print_help, print_plan, print_probe, print_tensors};
+use print::{eprint_help, print_help, print_plan, print_probe, print_tensors, print_vram};
 
 fn main() -> ExitCode {
     match run() {
@@ -54,12 +54,21 @@ fn run() -> Result<(), Stop> {
             ram,
             state,
             ssd_file_mib,
+            gpu,
         } => {
             let index = open(&model).map_err(|err| Stop::Data(err.to_string()))?;
+            let state = state.max(llmk_qwen4::runtime_state_bytes(&index, 4096));
             let plan = plan_file(&index, ram, state).map_err(|err| Stop::Data(err.to_string()))?;
             let probe = probe_with(probe_config(ssd_file_mib))
                 .map_err(|err| Stop::Data(err.to_string()))?;
             print_plan(&index, ram, state, &plan, Some(&probe));
+            if gpu {
+                let report = vram_report(&index).map_err(Stop::Data)?;
+                print_vram(&report);
+                if !report.pinned_fits() {
+                    return Err(Stop::Data("VRAM không chứa phần resident đã ghim".into()));
+                }
+            }
             if !plan.decision.can_run() {
                 return Err(Stop::Data("trần RAM không chứa phần resident".into()));
             }
@@ -77,7 +86,8 @@ fn probe_config(ssd_file_mib: u64) -> ProbeConfig {
     }
 }
 
-fn run_or_bench(job: args::Job, json: bool) -> Result<(), Stop> {
+fn run_or_bench(job: args::Job, bench: bool) -> Result<(), Stop> {
+    let json = bench;
     if !job.model.is_file() {
         return Err(Stop::Data(format!(
             "không thấy model {}",
@@ -89,20 +99,27 @@ fn run_or_bench(job: args::Job, json: bool) -> Result<(), Stop> {
         return Err(Stop::Usage("ctx và max-new phải lớn hơn 0".into()));
     }
     let index = open(&job.model).map_err(|err| Stop::Data(err.to_string()))?;
-    let plan = plan_file(&index, job.ram, job.state).map_err(|err| Stop::Data(err.to_string()))?;
+    let state = job
+        .state
+        .max(llmk_qwen4::runtime_state_bytes(&index, u64::from(job.ctx)));
+    let plan = plan_file(&index, job.ram, state).map_err(|err| Stop::Data(err.to_string()))?;
     if !plan.decision.can_run() {
-        print_plan(&index, job.ram, job.state, &plan, None);
+        print_plan(&index, job.ram, state, &plan, None);
         return Err(Stop::Data("trần RAM không chứa phần resident".into()));
     }
-    let generated = decode(DecodeRequest {
+    let (generated, timing) = decode_timed(DecodeRequest {
         model: &job.model,
         ids: &ids,
         ctx: job.ctx,
         max_new: job.max_new,
         ram_bytes: job.ram,
-        state_bytes: job.state,
+        state_bytes: state,
+        use_gpu: job.gpu,
     })
     .map_err(|err| Stop::Data(err.to_string()))?;
     print::print_token_ids(&generated, json);
+    if bench {
+        print::eprint_timing(&timing);
+    }
     Ok(())
 }

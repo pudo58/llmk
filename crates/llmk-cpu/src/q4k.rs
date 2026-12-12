@@ -66,7 +66,7 @@ pub fn gemv_q4_k(
         return Err(GemvError::Shape);
     }
     let y_ptr = RowPtr::new(y.as_mut_ptr());
-    pool::map_rows(rows, &|start, end| {
+    pool::map_rows_bytes(rows, weight.len(), &|start, end| {
         for row in start..end {
             let w_row = &weight[row * row_bytes..(row + 1) * row_bytes];
             let mut acc = 0f32;

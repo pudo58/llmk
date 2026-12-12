@@ -28,6 +28,7 @@ fn block_group_with_blk_moe_decodes() {
         max_new: 2,
         ram_bytes: 2 * 1024 * 1024,
         state_bytes: 0,
+        use_gpu: false,
     })
     .unwrap();
     let _ = std::fs::remove_file(&path);

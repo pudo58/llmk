@@ -88,8 +88,8 @@ impl<R: Read> Track<R> {
         Ok(())
     }
 
-    /// Đọc một mảng và bỏ payload. `depth` là số mảng đã lồng bên ngoài.
-    fn consume_array(&mut self, depth: u32) -> Result<(u32, u64), GgufError> {
+    /// Đọc một mảng. Mảng số nhỏ được giữ lại; chuỗi, mảng lồng và mảng quá dài chỉ bị bỏ.
+    fn consume_array(&mut self, depth: u32) -> Result<(u32, u64, Vec<u8>), GgufError> {
         if depth >= MAX_META_DEPTH {
             return Err(GgufError::Limit(format!(
                 "mảng lồng sâu hơn {MAX_META_DEPTH}"
@@ -101,21 +101,31 @@ impl<R: Read> Track<R> {
             return Err(GgufError::Limit(format!("mảng dài {len}")));
         }
         self.charge(len)?;
-        if let Some(size) = scalar_bytes(elem) {
+        let bytes = if let Some(size) = scalar_bytes(elem) {
             let nbytes = len.checked_mul(size).ok_or(GgufError::Overflow)?;
-            self.discard(nbytes)?;
+            if nbytes <= MAX_KEPT_ARRAY_BYTES {
+                let n = usize::try_from(nbytes).map_err(|_| GgufError::Overflow)?;
+                let mut buf = vec![0u8; n];
+                self.read_exact(&mut buf)?;
+                buf
+            } else {
+                self.discard(nbytes)?;
+                Vec::new()
+            }
         } else if elem == 8 {
             for _ in 0..len {
                 self.skip_string()?;
             }
+            Vec::new()
         } else if elem == 9 {
             for _ in 0..len {
                 let _ = self.consume_array(depth + 1)?;
             }
+            Vec::new()
         } else {
             return Err(GgufError::Limit(format!("metadata type {elem}")));
-        }
-        Ok((elem, len))
+        };
+        Ok((elem, len, bytes))
     }
 
     fn value(&mut self) -> Result<MetaValue, GgufError> {
@@ -138,8 +148,8 @@ impl<R: Read> Track<R> {
             11 => MetaValue::I64(i64::from_le_bytes(self.fixed::<8>()?)),
             12 => MetaValue::F64(f64::from_le_bytes(self.fixed::<8>()?)),
             9 => {
-                let (elem, len) = self.consume_array(depth)?;
-                MetaValue::Array { elem, len }
+                let (elem, len, bytes) = self.consume_array(depth)?;
+                MetaValue::Array { elem, len, bytes }
             }
             other => return Err(GgufError::Limit(format!("metadata type {other}"))),
         })
@@ -151,6 +161,9 @@ impl<R: Read> Track<R> {
         Ok(buf)
     }
 }
+
+/// Giữ payload mảng số tới mức này. Bảng token lớn hơn thì chỉ còn độ dài.
+const MAX_KEPT_ARRAY_BYTES: u64 = 4 * 1024 * 1024;
 
 fn scalar_bytes(ty: u32) -> Option<u64> {
     match ty {
@@ -226,7 +239,7 @@ pub fn open(path: &Path) -> Result<GgufIndex, GgufError> {
     }
     let data_start = align_up(reader.pos, alignment).ok_or(GgufError::Overflow)?;
     validate_ranges(file_len, data_start, &tensors)?;
-    Ok(GgufIndex {
+    let mut index = GgufIndex {
         path: path.to_path_buf(),
         version,
         alignment,
@@ -234,7 +247,28 @@ pub fn open(path: &Path) -> Result<GgufIndex, GgufError> {
         data_start,
         metadata,
         tensors,
-    })
+    };
+    mark_mtp_blocks(&mut index);
+    Ok(index)
+}
+
+/// `qwen4exp.nextn_predict_layers` lớp cuối, gồm expert của `blk.40`, là MTP.
+fn mark_mtp_blocks(index: &mut GgufIndex) {
+    let Some(blocks) = index.meta_u64("qwen4exp.block_count") else {
+        return;
+    };
+    let Some(nextn) = index.meta_u64("qwen4exp.nextn_predict_layers") else {
+        return;
+    };
+    if nextn == 0 || nextn >= blocks {
+        return;
+    }
+    let first = u32::try_from(blocks - nextn).unwrap_or(u32::MAX);
+    for tensor in &mut index.tensors {
+        if super::block_layer(&tensor.name).is_some_and(|layer| layer >= first) {
+            tensor.class = super::TensorClass::Mtp;
+        }
+    }
 }
 
 #[cfg(test)]

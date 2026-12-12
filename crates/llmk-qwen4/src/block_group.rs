@@ -6,10 +6,10 @@ use crate::checksum::f32_checksum;
 use crate::deltanet::{DeltaNetError, DeltaNetParams, DeltaNetState, deltanet_step};
 
 use crate::moe::{ExpertWeights, MoeError, MoeGeom, moe_layer, moe_layer_session};
-use crate::stack_map::{BlkMoeNames, block_index};
 use crate::ngram::{self, NgramError};
 use crate::qsa::{QsaCache, QsaError, QsaParams, qsa_step};
 use crate::residual4::{Residual4Error, branch_mix};
+use crate::stack_map::{BlkMoeNames, block_index};
 
 const DELTANET_LAYERS: usize = 3;
 const SUBLAYERS: usize = DELTANET_LAYERS + 1;
@@ -205,24 +205,12 @@ fn run_sublayer(
 
     match kind {
         SublayerKind::DeltaNet(idx) => {
-            deltanet_step(
-                params.deltanet,
-                &mut state.deltanet[idx],
-                mixed,
-                sub_out,
-            )
-            .map_err(BlockGroupError::DeltaNet)?;
+            deltanet_step(params.deltanet, &mut state.deltanet[idx], mixed, sub_out)
+                .map_err(BlockGroupError::DeltaNet)?;
         }
         SublayerKind::Qsa => {
-            qsa_step(
-                &params.qsa,
-                &mut state.qsa,
-                mixed,
-                mixed,
-                mixed,
-                sub_out,
-            )
-            .map_err(BlockGroupError::Qsa)?;
+            qsa_step(&params.qsa, &mut state.qsa, mixed, mixed, mixed, sub_out)
+                .map_err(BlockGroupError::Qsa)?;
         }
     }
 
@@ -310,8 +298,7 @@ pub fn block_group_step(
         );
         let nbytes = crate::ngram::NGRAM_ROWS * params.ngram_row_dim * 4;
         let mut raw = vec![0u8; nbytes];
-        sess
-            .gather_tensor_rows(name, &idx, &mut raw)
+        sess.gather_tensor_rows(name, &idx, &mut raw)
             .map_err(|e| BlockGroupError::Ngram(NgramError::from(e)))?;
         let chunks = raw.as_chunks::<4>();
         let gathered: Vec<f32> = chunks.0.iter().map(|c| f32::from_le_bytes(*c)).collect();
@@ -403,7 +390,10 @@ mod tests {
             mix_gates: &mix,
             scatter_gates: &scatter,
             deltanet: &dn,
-            qsa: QsaParams { top_k: 2, hidden: h },
+            qsa: QsaParams {
+                top_k: 2,
+                hidden: h,
+            },
             qsa_capacity: 8,
             moe: None,
         };

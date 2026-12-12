@@ -7,6 +7,8 @@ pub struct MemoryNeed {
     pub expert_bytes: u64,
     pub expert_count: u64,
     pub ngram_bytes: u64,
+    /// Byte của expert lớn nhất. 0 thì slot LRU dùng trung bình `expert_bytes / expert_count`.
+    pub max_expert_bytes: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -46,17 +48,28 @@ pub fn decide(need: &MemoryNeed, ram: u64) -> Result<Decision, PlanError> {
         });
     }
     let spare = ram - need.pinned_bytes;
-    if need.expert_bytes <= spare {
+    // Slot cache luôn dành chỗ cho expert lớn nhất. Q4_K và Q6_K khác số byte,
+    // nên preload chỉ khi `số expert × expert lớn nhất` còn nằm trong phần trống.
+    let padded = if need.max_expert_bytes > 0 {
+        need.max_expert_bytes.saturating_mul(need.expert_count)
+    } else {
+        need.expert_bytes
+    };
+    if padded <= spare {
         return Ok(Decision {
             mode: ExpertMode::Preload,
             slots: need.expert_count,
-            ngram_cache_bytes: spare - need.expert_bytes,
+            ngram_cache_bytes: spare - padded,
             shortfall_bytes: 0,
             expert_shortfall_bytes: 0,
             ngram_bytes: need.ngram_bytes,
         });
     }
-    let one = need.expert_bytes / need.expert_count;
+    let one = if need.max_expert_bytes > 0 {
+        need.max_expert_bytes
+    } else {
+        need.expert_bytes / need.expert_count
+    };
     if one == 0 {
         return Err(PlanError::ExpertCount);
     }
@@ -90,6 +103,7 @@ mod tests {
             expert_bytes: resident - pinned,
             expert_count: 1024,
             ngram_bytes: gib(14),
+            max_expert_bytes: 0,
         };
         let wide = decide(&need, gib(24)).unwrap();
         assert_eq!(wide.mode, ExpertMode::Preload);
@@ -106,5 +120,23 @@ mod tests {
         let too_small = decide(&need, gib(3)).unwrap();
         assert_eq!(too_small.shortfall_bytes, gib(1));
         assert!(!too_small.can_run());
+    }
+
+    #[test]
+    fn mixed_expert_sizes_preload_only_when_the_larger_slot_fits() {
+        let need = MemoryNeed {
+            pinned_bytes: 0,
+            expert_bytes: 300,
+            expert_count: 2,
+            ngram_bytes: 0,
+            max_expert_bytes: 200,
+        };
+        let tight = decide(&need, 350).unwrap();
+        assert_eq!(tight.mode, ExpertMode::Lru);
+        assert_eq!(tight.slots, 1);
+        let wide = decide(&need, 400).unwrap();
+        assert_eq!(wide.mode, ExpertMode::Preload);
+        assert_eq!(wide.slots, 2);
+        assert_eq!(wide.ngram_cache_bytes, 0);
     }
 }

@@ -16,7 +16,11 @@ impl std::fmt::Display for Residual4Error {
 impl std::error::Error for Residual4Error {}
 
 /// Trộn bốn nhánh thành một hidden: `out = Σ_k gate[k] * branch[k]`.
-pub fn branch_mix(gates: &[f32; 4], branches: [&[f32]; 4], out: &mut [f32]) -> Result<(), Residual4Error> {
+pub fn branch_mix(
+    gates: &[f32; 4],
+    branches: [&[f32]; 4],
+    out: &mut [f32],
+) -> Result<(), Residual4Error> {
     let hidden = out.len();
     if branches.iter().any(|b| b.len() != hidden) {
         return Err(Residual4Error::Shape);
@@ -49,7 +53,11 @@ pub fn branch_scatter(
 }
 
 /// `out[i] = base[i] + Σ_k branches[k][i]`.
-pub fn residual4_add(base: &[f32], branches: [&[f32]; 4], out: &mut [f32]) -> Result<(), Residual4Error> {
+pub fn residual4_add(
+    base: &[f32],
+    branches: [&[f32]; 4],
+    out: &mut [f32],
+) -> Result<(), Residual4Error> {
     let hidden = base.len();
     if out.len() != hidden || branches.iter().any(|b| b.len() != hidden) {
         return Err(Residual4Error::Shape);

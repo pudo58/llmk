@@ -4,10 +4,9 @@ use crate::gguf::GgufIndex;
 
 use super::file::{ExpertUnit, FilePlan};
 use super::perf::{
-    Bandwidths, PreloadRank, feasible_misses, feasible_misses_hierarchy,
-    feasible_misses_sequential, hierarchy_lower_nanos,
-    hierarchy_overlap_gain_nanos, hierarchy_sequential_nanos, hierarchy_transfer, preload_rank,
-    RoutedLoad,
+    Bandwidths, PreloadRank, RoutedLoad, feasible_misses, feasible_misses_hierarchy,
+    feasible_misses_sequential, hierarchy_lower_nanos, hierarchy_overlap_gain_nanos,
+    hierarchy_sequential_nanos, hierarchy_transfer, preload_rank,
 };
 
 const NANOS_PER_SEC: u128 = 1_000_000_000;
@@ -67,13 +66,21 @@ pub fn plan_token_estimate(
     let support = plan.support_bytes_per_token?;
     let row = plan.row_bytes_per_token;
     let hot = support.checked_sub(row)?.checked_sub(selected)?;
-    let layers = index.meta_u64_any(&["llama.block_count", "qwen4.block_count"])?;
-    let top_k = index.meta_u64_any(&["llama.expert_used_count", "qwen4.expert_used_count"])?;
+    let layers = super::file::moe_layer_count(index)?;
+    let top_k = index.meta_u64_any(&[
+        "llama.expert_used_count",
+        "qwen4.expert_used_count",
+        "qwen4exp.expert_used_count",
+    ])?;
     let routed_accesses = layers.checked_mul(top_k)?;
-    if routed_accesses == 0 || !selected.is_multiple_of(routed_accesses) {
+    if routed_accesses == 0 {
         return None;
     }
-    let expert_unit = selected / routed_accesses;
+    // Lớp Q4_K và Q6_K không cùng kích thước: lấy trần trung bình.
+    let expert_unit = selected.div_ceil(routed_accesses);
+    if expert_unit == 0 {
+        return None;
+    }
 
     let hit_transfer = hierarchy_transfer(hot, row, expert_unit, routed_accesses, 0)?;
     let miss_transfer =
@@ -83,11 +90,8 @@ pub fn plan_token_estimate(
     let nanos_seq = hierarchy_sequential_nanos(miss_transfer, bw);
     let overlap = hierarchy_overlap_gain_nanos(miss_transfer, bw);
 
-    let to_tps = |nanos: Option<u128>| {
-        nanos.and_then(|n| {
-            u64::try_from(NANOS_PER_SEC.checked_div(n)?).ok()
-        })
-    };
+    let to_tps =
+        |nanos: Option<u128>| nanos.and_then(|n| u64::try_from(NANOS_PER_SEC.checked_div(n)?).ok());
 
     let load = RoutedLoad {
         hot_ram_bytes: hot,
@@ -187,8 +191,7 @@ mod tests {
         let _ = std::fs::remove_file(&path);
         assert_eq!(est.routed_accesses, 4);
         assert!(
-            est.tokens_per_sec_lower_all_miss.unwrap()
-                < est.tokens_per_sec_lower_all_hit.unwrap()
+            est.tokens_per_sec_lower_all_miss.unwrap() < est.tokens_per_sec_lower_all_hit.unwrap()
         );
         let bound = est.feasible_misses_bound_at_1s.unwrap().1;
         let swap = est.feasible_misses_swap_at_1s.unwrap().1;

@@ -32,15 +32,28 @@ fn force_scalar() -> bool {
 }
 
 #[cfg(target_arch = "x86_64")]
-fn use_avx() -> bool {
+pub(crate) fn use_avx() -> bool {
     if force_scalar() {
         return false;
     }
     std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma")
 }
 
+/// `LLMK_ACT_F32=1`: bỏ lượng tử hoá activation. Chậm hơn, nhưng logit chỉ lệch ~1e-5
+/// trước nhiễu cỡ ulp, nên dùng để so hai bản build (xem `ref/LLAMACPP_BASELINE.md`).
+fn default_mode() -> ActMode {
+    static MODE: std::sync::OnceLock<ActMode> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| {
+        if std::env::var_os("LLMK_ACT_F32").is_some_and(|v| v == "1") {
+            ActMode::F32
+        } else {
+            ActMode::LlamaCompat
+        }
+    })
+}
+
 /// `weight` là bytes của tensor `[rows, cols]` theo layout ggml.
-/// Decode thật dùng `LlamaCompat`.
+/// Decode thật dùng `LlamaCompat`, trừ khi đặt `LLMK_ACT_F32=1`.
 pub fn gemv(
     ty: GemvDType,
     weight: &[u8],
@@ -49,7 +62,7 @@ pub fn gemv(
     x: &[f32],
     y: &mut [f32],
 ) -> Result<(), GemvError> {
-    gemv_mode(ty, ActMode::LlamaCompat, weight, rows, cols, x, y)
+    gemv_mode(ty, default_mode(), weight, rows, cols, x, y)
 }
 
 pub fn gemv_mode(
@@ -70,9 +83,8 @@ pub fn gemv_mode(
         (GemvDType::Q8_0, ActMode::LlamaCompat) => gemv_q8_llama(weight, rows, cols, x, y),
         (GemvDType::Q4K, ActMode::F32) => gemv_q4_f32(weight, rows, cols, x, y),
         (GemvDType::Q4K, ActMode::LlamaCompat) => gemv_q4_llama(weight, rows, cols, x, y),
-        // Q6_K chưa có AVX2: scalar ở cả hai chế độ.
         (GemvDType::Q6K, ActMode::F32) => gemv_q6_k(weight, rows, cols, x, y),
-        (GemvDType::Q6K, ActMode::LlamaCompat) => gemv_q6_k_llama(weight, rows, cols, x, y),
+        (GemvDType::Q6K, ActMode::LlamaCompat) => gemv_q6_llama(weight, rows, cols, x, y),
     }
 }
 
@@ -119,6 +131,21 @@ fn gemv_q4_f32(
         return unsafe { super::avx2::gemv_q4_k_f32(weight, rows, cols, x, y) };
     }
     gemv_q4_k(weight, rows, cols, x, y)
+}
+
+fn gemv_q6_llama(
+    weight: &[u8],
+    rows: usize,
+    cols: usize,
+    x: &[f32],
+    y: &mut [f32],
+) -> Result<(), GemvError> {
+    #[cfg(target_arch = "x86_64")]
+    if use_avx() {
+        // SAFETY: `use_avx` đã kiểm AVX2 và FMA.
+        return unsafe { super::avx2::gemv_q6_k_llama(weight, rows, cols, x, y) };
+    }
+    gemv_q6_k_llama(weight, rows, cols, x, y)
 }
 
 fn gemv_q4_llama(

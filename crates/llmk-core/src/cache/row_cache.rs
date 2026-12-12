@@ -92,7 +92,10 @@ impl RowCache {
         if need > self.budget_bytes {
             return Ok(());
         }
-        self.used_bytes = self.used_bytes.checked_add(need).ok_or(CacheError::Overflow)?;
+        self.used_bytes = self
+            .used_bytes
+            .checked_add(need)
+            .ok_or(CacheError::Overflow)?;
         let last_used = self.tick();
         self.map.insert(key, Entry { data, last_used });
         Ok(())

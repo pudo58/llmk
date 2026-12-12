@@ -166,7 +166,12 @@ fn record_golden_checksums() {
         eprintln!("  deltanet_checksums={:?}", t.deltanet_checksums);
         eprintln!("  qsa_selected={:?}", t.qsa_selected);
     }
-    let idx = ngram_row_indices(GOLDEN.tokens[1], GOLDEN.tokens[0], 0, GOLDEN.ngram_table_rows);
+    let idx = ngram_row_indices(
+        GOLDEN.tokens[1],
+        GOLDEN.tokens[0],
+        0,
+        GOLDEN.ngram_table_rows,
+    );
     eprintln!("ngram_row_indices step1={idx:?}");
 }
 

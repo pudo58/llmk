@@ -61,7 +61,13 @@ pub fn dequant_block_q6_k(block: &[u8], out: &mut [f32]) -> Result<(), GemvError
     Ok(())
 }
 
-fn check_shape(weight: &[u8], rows: usize, cols: usize, x: &[f32], y: &[f32]) -> Result<usize, GemvError> {
+fn check_shape(
+    weight: &[u8],
+    rows: usize,
+    cols: usize,
+    x: &[f32],
+    y: &[f32],
+) -> Result<usize, GemvError> {
     if !cols.is_multiple_of(QK_K) || x.len() != cols || y.len() != rows {
         return Err(GemvError::Shape);
     }
@@ -151,7 +157,7 @@ pub fn gemv_q6_k(
 ) -> Result<(), GemvError> {
     let row_bytes = check_shape(weight, rows, cols, x, y)?;
     let y_ptr = RowPtr::new(y.as_mut_ptr());
-    pool::map_rows(rows, &|start, end| {
+    pool::map_rows_bytes(rows, weight.len(), &|start, end| {
         for row in start..end {
             let acc = dot_q6_k_f32_row(&weight[row * row_bytes..(row + 1) * row_bytes], x);
             // SAFETY: `y` dài `rows`; mỗi hàng do đúng một luồng ghi; `map_rows` join trước khi trả.
@@ -173,7 +179,7 @@ pub fn gemv_q6_k_llama(
     let mut act = vec![0u8; cols / QK_K * Q8_K_BLOCK];
     quantize_row_q8_k(x, &mut act)?;
     let y_ptr = RowPtr::new(y.as_mut_ptr());
-    pool::map_rows(rows, &|start, end| {
+    pool::map_rows_bytes(rows, weight.len(), &|start, end| {
         for row in start..end {
             let w = &weight[row * row_bytes..(row + 1) * row_bytes];
             let acc = dot_q6_k_q8_k(w, &act).unwrap_or(f32::NAN);
@@ -218,7 +224,9 @@ mod tests {
     }
 
     fn lcg(state: &mut u64) -> u64 {
-        *state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        *state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
         *state >> 33
     }
 
@@ -277,11 +285,17 @@ mod tests {
             let mut deq = vec![0f32; cols];
             for b in 0..cols / QK_K {
                 let off = (row * cols / QK_K + b) * Q6_K_BLOCK;
-                dequant_block_q6_k(&weight[off..off + Q6_K_BLOCK], &mut deq[b * QK_K..(b + 1) * QK_K])
-                    .unwrap();
+                dequant_block_q6_k(
+                    &weight[off..off + Q6_K_BLOCK],
+                    &mut deq[b * QK_K..(b + 1) * QK_K],
+                )
+                .unwrap();
             }
             let scale: f32 = deq.iter().zip(&x).map(|(w, v)| (w * v).abs()).sum();
-            assert!((float[row] - llama[row]).abs() <= 0.02 * scale + 1e-3, "row {row}");
+            assert!(
+                (float[row] - llama[row]).abs() <= 0.02 * scale + 1e-3,
+                "row {row}"
+            );
         }
     }
 

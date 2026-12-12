@@ -1,0 +1,376 @@
+use llmk_core::Session;
+
+use super::ExpError;
+use super::config::ExpConfig;
+use super::math::{l2_norm, sigmoid, softplus};
+use super::state::ExpState;
+use super::tensor::{f32_named, gemv_named};
+use crate::norm::rms_norm;
+
+pub fn step(
+    session: &Session,
+    cfg: &ExpConfig,
+    state: &mut ExpState,
+    layer: usize,
+    x: &[f32],
+) -> Result<Vec<f32>, ExpError> {
+    let slot = state.linear_slot[layer]
+        .ok_or_else(|| ExpError::Layout(format!("lớp {layer} không phải DeltaNet")))?;
+    let d = cfg.ssm_d;
+    let qkv_dim = cfg.qkv_dim();
+    let z_dim = cfg.z_dim();
+    if crate::gpu::gpu_on() {
+        let mut out = vec![0f32; cfg.hidden];
+        let qkv_w = session.resident_tensor(&format!("blk.{layer}.attn_qkv_gate.weight"))?;
+        let beta_w = session.resident_tensor(&format!("blk.{layer}.ssm_beta_alpha.weight"))?;
+        let proj_w = session.resident_tensor(&format!("blk.{layer}.ssm_out.weight"))?;
+        let conv = f32_named(session, &format!("blk.{layer}.ssm_conv1d.weight"))?;
+        let norm_w = f32_named(session, &format!("blk.{layer}.ssm_norm.weight"))?;
+        let ssm_a = f32_named(session, &format!("blk.{layer}.ssm_a"))?;
+        let dt = f32_named(session, &format!("blk.{layer}.ssm_dt.bias"))?;
+        if norm_w.len() == d
+            && ssm_a.len() == cfg.n_v
+            && dt.len() == cfg.n_v
+            && cfg.n_qk > 0
+            && crate::gpu::try_delta(&mut crate::gpu::DeltaJob {
+                qkv: qkv_w,
+                qkv_rows: qkv_dim + z_dim,
+                beta: beta_w,
+                beta_rows: cfg.n_v * 2,
+                proj: proj_w,
+                proj_rows: cfg.hidden,
+                x,
+                conv: &conv,
+                conv_k: cfg.ssm_k,
+                channels: qkv_dim,
+                norm: &norm_w,
+                dt: &dt,
+                ssm_a: &ssm_a,
+                n_qk: cfg.n_qk,
+                n_v: cfg.n_v,
+                d,
+                eps: cfg.eps,
+                slot,
+                slots: state.ssm_s.len(),
+                y: &mut out,
+            })?
+        {
+            return Ok(out);
+        }
+    }
+    let mut qkvz = vec![0f32; qkv_dim + z_dim];
+    gemv_named(
+        session,
+        &format!("blk.{layer}.attn_qkv_gate.weight"),
+        x,
+        &mut qkvz,
+    )?;
+    let mut ba = vec![0f32; cfg.n_v * 2];
+    gemv_named(
+        session,
+        &format!("blk.{layer}.ssm_beta_alpha.weight"),
+        x,
+        &mut ba,
+    )?;
+    let ssm_a = f32_named(session, &format!("blk.{layer}.ssm_a"))?;
+    let dt = f32_named(session, &format!("blk.{layer}.ssm_dt.bias"))?;
+    if ssm_a.len() != cfg.n_v || dt.len() != cfg.n_v {
+        return Err(ExpError::Layout(format!("ssm_a/dt lớp {layer}")));
+    }
+    let mut qkv = qkvz[..qkv_dim].to_vec();
+    causal_conv(
+        session,
+        &format!("blk.{layer}.ssm_conv1d.weight"),
+        &mut state.ssm_conv[slot],
+        &mut qkv,
+        cfg.ssm_k,
+        1,
+        false,
+    )?;
+    llmk_cpu::silu_inplace(&mut qkv);
+    let q_end = cfg.n_qk * d;
+    let k_end = q_end + cfg.n_qk * d;
+    for h in 0..cfg.n_qk {
+        l2_norm(&mut qkv[h * d..(h + 1) * d], cfg.eps);
+        l2_norm(&mut qkv[q_end + h * d..q_end + (h + 1) * d], cfg.eps);
+    }
+    let norm_w = f32_named(session, &format!("blk.{layer}.ssm_norm.weight"))?;
+    if norm_w.len() != d {
+        return Err(ExpError::Layout(format!("ssm_norm lớp {layer}")));
+    }
+    let z = &qkvz[qkv_dim..];
+    let n_v = cfg.n_v;
+    let n_qk = cfg.n_qk;
+    if n_qk == 0 {
+        return Err(ExpError::Layout(format!("n_qk lớp {layer}")));
+    }
+    let eps = cfg.eps;
+    let mut core = vec![0f32; z_dim];
+    let gpu_gdn = gpu_gdn(
+        state.ssm_s.len(),
+        slot,
+        n_qk,
+        n_v,
+        d,
+        eps,
+        &qkv,
+        z,
+        &ba,
+        &dt,
+        &ssm_a,
+        &norm_w,
+        &mut core,
+    )?;
+    let s_ptr = WriteF32(state.ssm_s[slot].as_mut_ptr());
+    let core_ptr = WriteF32(core.as_mut_ptr());
+    let qkv_ptr = ReadF32(qkv.as_ptr());
+    let z_ptr = ReadF32(z.as_ptr());
+    let ba_ptr = ReadF32(ba.as_ptr());
+    let dt_ptr = ReadF32(dt.as_ptr());
+    let a_ptr = ReadF32(ssm_a.as_ptr());
+    let norm_ptr = ReadF32(norm_w.as_ptr());
+    // GPU giữ state trên card. CPU chỉ chạy khi card không nhận head này.
+    if !gpu_gdn {
+        llmk_cpu::parallel_for(n_v, &|start, end| {
+            for h in start..end {
+                let qk = h % n_qk;
+                // SAFETY: mỗi `h` ghi đúng `s[h*d*d ..]` và `core[h*d ..]`; không chồng.
+                // Buffer sống đến khi `parallel_for` trả về.
+                unsafe {
+                    let beta = sigmoid(*ba_ptr.get().add(h));
+                    let g = softplus(*ba_ptr.get().add(n_v + h) + *dt_ptr.get().add(h))
+                        * *a_ptr.get().add(h);
+                    let s = std::slice::from_raw_parts_mut(s_ptr.get().add(h * d * d), d * d);
+                    let o = std::slice::from_raw_parts_mut(core_ptr.get().add(h * d), d);
+                    let q = std::slice::from_raw_parts(qkv_ptr.get().add(qk * d), d);
+                    let k = std::slice::from_raw_parts(qkv_ptr.get().add(q_end + qk * d), d);
+                    let v = std::slice::from_raw_parts(qkv_ptr.get().add(k_end + h * d), d);
+                    let zh = std::slice::from_raw_parts(z_ptr.get().add(h * d), d);
+                    let w = std::slice::from_raw_parts(norm_ptr.get(), d);
+                    apply_head(q, k, v, zh, g, beta, s, o, w, eps);
+                }
+            }
+        });
+    }
+    let mut out = vec![0f32; cfg.hidden];
+    gemv_named(
+        session,
+        &format!("blk.{layer}.ssm_out.weight"),
+        &core,
+        &mut out,
+    )?;
+    Ok(out)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn gpu_gdn(
+    slots: usize,
+    slot: usize,
+    n_qk: usize,
+    n_v: usize,
+    d: usize,
+    eps: f32,
+    qkv: &[f32],
+    z: &[f32],
+    ba: &[f32],
+    dt: &[f32],
+    ssm_a: &[f32],
+    norm_w: &[f32],
+    core: &mut [f32],
+) -> Result<bool, ExpError> {
+    if !crate::gpu::gpu_on() {
+        return Ok(false);
+    }
+    let q_end = n_qk * d;
+    let k_end = q_end + n_qk * d;
+    if qkv.len() < k_end + n_v * d || z.len() != n_v * d || ba.len() != n_v * 2 {
+        return Ok(false);
+    }
+    let mut beta_h = vec![0f32; n_v];
+    let mut g_h = vec![0f32; n_v];
+    for h in 0..n_v {
+        beta_h[h] = sigmoid(ba[h]);
+        g_h[h] = softplus(ba[n_v + h] + dt[h]) * ssm_a[h];
+    }
+    crate::gpu::try_gdn(&mut crate::gpu::GdnJob {
+        slot,
+        slots,
+        n_qk,
+        d,
+        eps,
+        q: &qkv[..q_end],
+        k: &qkv[q_end..k_end],
+        v: &qkv[k_end..k_end + n_v * d],
+        z,
+        g: &g_h,
+        beta: &beta_h,
+        norm: norm_w,
+        out: core,
+    })
+    .map_err(ExpError::from)
+}
+
+/// State lưu hàng `j` liền nhau: `s[j * d + i] = S[i][j]`. Đọc `o` sau khi cập nhật, scale `1/√d`.
+pub fn gdn(q: &[f32], k: &[f32], v: &[f32], g: f32, beta: f32, s: &mut [f32], o: &mut [f32]) {
+    let d = q.len();
+    debug_assert_eq!(k.len(), d);
+    debug_assert_eq!(v.len(), d);
+    debug_assert_eq!(s.len(), d * d);
+    debug_assert_eq!(o.len(), d);
+    let decay = g.exp();
+    for value in s.iter_mut() {
+        *value *= decay;
+    }
+    let mut delta = vec![0f32; d];
+    for (j, slot) in delta.iter_mut().enumerate() {
+        let row = &s[j * d..(j + 1) * d];
+        let mut sum = 0.0f32;
+        for (cell, k_i) in row.iter().zip(k) {
+            sum += cell * k_i;
+        }
+        *slot = (v[j] - sum) * beta;
+    }
+    for (j, &dj) in delta.iter().enumerate() {
+        let row = &mut s[j * d..(j + 1) * d];
+        for (cell, k_i) in row.iter_mut().zip(k) {
+            *cell += k_i * dj;
+        }
+    }
+    let scale = 1.0 / (d as f32).sqrt();
+    for (j, slot) in o.iter_mut().enumerate() {
+        let row = &s[j * d..(j + 1) * d];
+        let mut sum = 0.0f32;
+        for (cell, q_i) in row.iter().zip(q) {
+            sum += cell * q_i;
+        }
+        *slot = sum * scale;
+    }
+}
+
+/// Đọc chia cho các head. Không ai ghi vào vùng này trong lúc chạy song song.
+#[derive(Clone, Copy)]
+struct ReadF32(*const f32);
+unsafe impl Send for ReadF32 {}
+unsafe impl Sync for ReadF32 {}
+
+impl ReadF32 {
+    fn get(self) -> *const f32 {
+        self.0
+    }
+}
+
+/// Ghi chia cho các head. Mỗi head một khoảng chỉ số không chồng.
+#[derive(Clone, Copy)]
+struct WriteF32(*mut f32);
+unsafe impl Send for WriteF32 {}
+unsafe impl Sync for WriteF32 {}
+
+impl WriteF32 {
+    fn get(self) -> *mut f32 {
+        self.0
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_head(
+    q: &[f32],
+    k: &[f32],
+    v: &[f32],
+    z: &[f32],
+    g: f32,
+    beta: f32,
+    s: &mut [f32],
+    o: &mut [f32],
+    norm_w: &[f32],
+    eps: f32,
+) {
+    gdn(q, k, v, g, beta, s, o);
+    let mut normed = vec![0f32; o.len()];
+    if rms_norm(o, norm_w, eps, &mut normed).is_ok() {
+        let mut gate = z.to_vec();
+        llmk_cpu::sigmoid_inplace(&mut gate);
+        for (slot, (norm, gate)) in o.iter_mut().zip(normed.iter().zip(&gate)) {
+            *slot = norm * gate;
+        }
+    }
+}
+
+pub fn causal_conv(
+    session: &Session,
+    name: &str,
+    history: &mut [f32],
+    current: &mut [f32],
+    kernel: usize,
+    dilation: usize,
+    f16: bool,
+) -> Result<(), ExpError> {
+    let channels = current.len();
+    let hist = kernel.saturating_sub(1).saturating_mul(dilation.max(1));
+    if history.len() != hist * channels || kernel == 0 {
+        return Err(ExpError::Layout(format!("{name} state conv")));
+    }
+    let weight = session.resident_tensor(name)?;
+    let elem = if f16 { 2 } else { 4 };
+    if weight.len() < kernel * channels * elem {
+        return Err(ExpError::Layout(format!("{name} ngắn hơn kernel")));
+    }
+    let mut out = vec![0f32; channels];
+    for c in 0..channels {
+        let mut sum = 0.0f32;
+        for k in 0..kernel {
+            let lag = (kernel - 1 - k) * dilation.max(1);
+            let sample = if lag == 0 {
+                current[c]
+            } else {
+                history[(hist - lag) * channels + c]
+            };
+            sum += weight_at(weight, k + kernel * c, f16) * sample;
+        }
+        out[c] = sum;
+    }
+    if hist > 0 {
+        history.copy_within(channels.., 0);
+        let tail = history.len() - channels;
+        history[tail..].copy_from_slice(current);
+    }
+    current.copy_from_slice(&out);
+    Ok(())
+}
+
+fn weight_at(bytes: &[u8], index: usize, f16: bool) -> f32 {
+    if f16 {
+        let off = index * 2;
+        llmk_cpu::f16_to_f32(u16::from_le_bytes([bytes[off], bytes[off + 1]]))
+    } else {
+        let off = index * 4;
+        let mut buf = [0u8; 4];
+        buf.copy_from_slice(&bytes[off..off + 4]);
+        f32::from_le_bytes(buf)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn state_update_matches_the_delta_rule() {
+        let q = [1.0, 0.0];
+        let k = [1.0, 0.0];
+        let v = [0.0, 1.0];
+        let mut s = vec![0f32; 4];
+        let mut o = [0.0; 2];
+        gdn(&q, &k, &v, 0.0, 1.0, &mut s, &mut o);
+        let scale = 1.0 / 2.0f32.sqrt();
+        assert!((o[0]).abs() < 1e-6);
+        assert!((o[1] - scale).abs() < 1e-5);
+        // S[i=0][j=1] = 1 nằm ở hàng j=1, cột i=0.
+        assert!((s[2] - 1.0).abs() < 1e-6);
+        let q2 = [0.0, 1.0];
+        let k2 = [0.0, 1.0];
+        let v2 = [1.0, 0.0];
+        gdn(&q2, &k2, &v2, 0.0, 1.0, &mut s, &mut o);
+        assert!((o[0] - scale).abs() < 1e-5);
+        assert!(o[1].abs() < 1e-5);
+    }
+}

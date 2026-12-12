@@ -14,7 +14,10 @@ pub struct ToyGgufSpec {
     pub moe_layers: u32,
 }
 
-pub fn write_toy_decode_gguf(path: &std::path::Path, spec: ToyGgufSpec) -> Result<(), std::io::Error> {
+pub fn write_toy_decode_gguf(
+    path: &std::path::Path,
+    spec: ToyGgufSpec,
+) -> Result<(), std::io::Error> {
     let h = spec.hidden;
     let v = spec.vocab;
     let mut emb = vec![0u8; h * v * 4];
@@ -47,28 +50,23 @@ pub fn write_toy_decode_gguf(path: &std::path::Path, spec: ToyGgufSpec) -> Resul
         0
     };
     if layers > 0 {
-        meta.push((
-            "llama.block_count".into(),
-            llmk_core::OutValue::U32(layers),
-        ));
+        meta.push(("llama.block_count".into(), llmk_core::OutValue::U32(layers)));
     }
     if spec.with_blk_moe {
         meta.push(("llama.expert_count".into(), llmk_core::OutValue::U32(4)));
-        meta.push(("llama.expert_used_count".into(), llmk_core::OutValue::U32(2)));
+        meta.push((
+            "llama.expert_used_count".into(),
+            llmk_core::OutValue::U32(2),
+        ));
         meta.push(("llmk.block_group.moe".into(), llmk_core::OutValue::U64(1)));
-        append_toy_moe_blk(
-            &mut tensors,
-            h,
-            spec.moe_layers.max(layers).max(1),
-        );
+        append_toy_moe_blk(&mut tensors, h, spec.moe_layers.max(layers).max(1));
     }
     if spec.with_block_group {
         meta.extend(meta_pairs_block_group(h));
         let diag = |scale: f32| -> Vec<u8> {
             let mut m = vec![0u8; h * h * 4];
             for i in 0..h {
-                m[i * h * 4 + i * 4..i * h * 4 + i * 4 + 4]
-                    .copy_from_slice(&scale.to_le_bytes());
+                m[i * h * 4 + i * 4..i * h * 4 + i * 4 + 4].copy_from_slice(&scale.to_le_bytes());
             }
             m
         };

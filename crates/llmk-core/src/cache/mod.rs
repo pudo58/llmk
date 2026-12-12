@@ -130,6 +130,24 @@ impl<R: RandomRead> ExpertCache<R> {
             .ok_or(CacheError::BadSlot)
     }
 
+    /// Đưa expert đã đọc xong vào slot, không giữ. Khóa đã có thì bỏ qua.
+    pub(crate) fn store_idle(&mut self, key: ExpertKey, data: Vec<u8>) -> Result<bool, CacheError> {
+        if self.index.contains_key(&key) {
+            return Ok(false);
+        }
+        let slot = self.take_slot()?;
+        let last_used = self.tick();
+        self.reads += 1;
+        self.slots[slot] = Some(Slot {
+            key,
+            data,
+            users: 0,
+            last_used,
+        });
+        self.index.insert(key, slot);
+        Ok(true)
+    }
+
     pub fn release(&mut self, slot: usize) -> Result<(), CacheError> {
         let users = self
             .slots
@@ -265,6 +283,22 @@ mod tests {
         assert!(matches!(err, CacheError::NoFreeSlot));
         assert_eq!(cache.read_count(), 1);
         cache.release(held).unwrap();
+    }
+
+    #[test]
+    fn store_idle_stays_until_acquire_and_does_not_reread() {
+        let mut cache = ExpertCache::new(reader(), 2);
+        let key = ExpertKey {
+            layer: 1,
+            expert: 2,
+        };
+        assert!(cache.store_idle(key, vec![7, 7, 7, 7]).unwrap());
+        assert!(!cache.store_idle(key, vec![1, 1, 1, 1]).unwrap());
+        assert_eq!(cache.read_count(), 1);
+        let slot = cache.acquire(key, 0, 4).unwrap();
+        assert_eq!(cache.bytes(slot).unwrap()[0], 7);
+        assert_eq!(cache.read_count(), 1);
+        cache.release(slot).unwrap();
     }
 
     #[test]

@@ -40,7 +40,8 @@ pub fn probe_report() -> std::io::Result<ProbeReport> {
 
 pub fn probe_with(config: ProbeConfig) -> std::io::Result<ProbeReport> {
     let memory = memory_status()?;
-    let disk = disk_probe(&std::env::temp_dir(), config.ssd_file_bytes).map_err(|err| err.to_string());
+    let disk =
+        disk_probe(&std::env::temp_dir(), config.ssd_file_bytes).map_err(|err| err.to_string());
     Ok(ProbeReport {
         features: cpu_features(),
         memory,

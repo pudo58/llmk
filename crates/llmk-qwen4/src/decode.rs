@@ -10,6 +10,7 @@ pub struct DecodeRequest<'a> {
     pub max_new: u32,
     pub ram_bytes: u64,
     pub state_bytes: u64,
+    pub use_gpu: bool,
 }
 
 #[derive(Debug)]
@@ -39,11 +40,26 @@ impl From<DecoderError> for DecodeError {
     }
 }
 
+/// Thời gian của một lần `decode_timed`, không gồm mở model và nạp expert.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct DecodeTiming {
+    pub prefill_tokens: u32,
+    pub prefill_secs: f64,
+    pub gen_tokens: u32,
+    pub gen_secs: f64,
+}
+
 /// Teacher-force prompt, rồi greedy `max_new` token (mốc 7).
 pub fn decode(request: DecodeRequest<'_>) -> Result<Vec<u32>, DecodeError> {
+    decode_timed(request).map(|(ids, _)| ids)
+}
+
+/// Như `decode`, kèm thời gian prefill và sinh token.
+pub fn decode_timed(request: DecodeRequest<'_>) -> Result<(Vec<u32>, DecodeTiming), DecodeError> {
     let ctx = usize::try_from(request.ctx).unwrap_or(usize::MAX);
+    let mut timing = DecodeTiming::default();
     if request.ids.is_empty() {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), timing));
     }
     if request.ids.len() > ctx {
         return Err(DecodeError::Decoder(crate::decoder::DecoderError::Layout(
@@ -51,16 +67,25 @@ pub fn decode(request: DecodeRequest<'_>) -> Result<Vec<u32>, DecodeError> {
         )));
     }
 
-    let mut dec = GreedyDecoder::open(request.model, request.ram_bytes, request.state_bytes)?;
+    let mut dec = GreedyDecoder::open_mode(
+        request.model,
+        request.ram_bytes,
+        request.state_bytes,
+        request.use_gpu,
+    )?;
     let mut out = request.ids.to_vec();
+    let tick = std::time::Instant::now();
     if out.len() > 1 {
         for &tid in &out[..out.len() - 1] {
             if dec.tokens_seen() as usize >= ctx {
                 break;
             }
             dec.step_token(tid, false)?;
+            timing.prefill_tokens += 1;
         }
     }
+    timing.prefill_secs = tick.elapsed().as_secs_f64();
+    let tick = std::time::Instant::now();
     let mut cur = *out.last().expect("ids không rỗng");
     for _ in 0..request.max_new {
         if dec.tokens_seen() as usize >= ctx {
@@ -69,8 +94,10 @@ pub fn decode(request: DecodeRequest<'_>) -> Result<Vec<u32>, DecodeError> {
         let next = dec.step_token(cur, true)?.expect("generate phải trả token");
         out.push(next);
         cur = next;
+        timing.gen_tokens += 1;
     }
-    Ok(out)
+    timing.gen_secs = tick.elapsed().as_secs_f64();
+    Ok((out, timing))
 }
 
 #[cfg(test)]
@@ -116,6 +143,7 @@ mod tests {
             max_new: 2,
             ram_bytes: 64 * 1024,
             state_bytes: 0,
+            use_gpu: false,
         })
         .unwrap();
         let _ = std::fs::remove_file(&path);
@@ -152,12 +180,14 @@ mod tests {
             max_new: 1,
             ram_bytes: 1000,
             state_bytes: 0,
+            use_gpu: false,
         })
         .unwrap_err();
         let _ = std::fs::remove_file(&path);
         match err {
-            DecodeError::Decoder(DecoderError::Session(llmk_core::SessionError::CannotRun { .. })) => {
-            }
+            DecodeError::Decoder(DecoderError::Session(llmk_core::SessionError::CannotRun {
+                ..
+            })) => {}
             other => panic!("kỳ vọng CannotRun, gặp {other}"),
         }
     }

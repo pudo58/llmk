@@ -2,32 +2,35 @@
 
 use std::cell::Cell;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
-const MIN_ROWS: usize = 1024;
+/// Dưới mức này một GEMV ở lại luồng gọi. 128 vẫn chia các chiếu HC 260 hàng.
+const MIN_ROWS: usize = 128;
 
-struct FnPtr(*const ());
+/// Worker quay chờ job mới chừng này trước khi ngủ trên Condvar. Decode gọi GEMV liên tục,
+/// đánh thức qua Condvar tốn hàng chục µs mỗi job, nhiều hơn cả một GEMV nhỏ.
+const SPIN: Duration = Duration::from_millis(2);
 
-unsafe impl Send for FnPtr {}
-unsafe impl Sync for FnPtr {}
+type CallFn = unsafe fn(*const (), usize);
 
-struct State {
-    epoch: u64,
-    shutdown: bool,
-    n_tasks: usize,
-    finished: usize,
-    func: FnPtr,
-    call: unsafe fn(*const (), usize),
-}
-
+/// Trạng thái job dùng atomic: worker đang quay đọc được mà không cần khoá.
+/// `func`, `call`, `n_tasks` chỉ đổi khi mọi worker đã báo `finished` cho job trước.
 struct Shared {
-    state: Mutex<State>,
-    work: Condvar,
-    done: Condvar,
+    epoch: AtomicU64,
+    shutdown: AtomicBool,
+    n_tasks: AtomicUsize,
+    func: AtomicPtr<()>,
+    call: AtomicUsize,
     next: AtomicUsize,
+    finished: AtomicUsize,
     panicked: AtomicBool,
+    /// Số worker đang ngủ. Luồng gọi chỉ khoá và notify khi khác 0.
+    sleepers: AtomicUsize,
+    lock: Mutex<()>,
+    work: Condvar,
 }
 
 /// Con trỏ chia cho nhiều luồng. Mỗi luồng chỉ ghi một đoạn chỉ số không chồng.
@@ -76,18 +79,63 @@ impl SrcPtr {
     }
 }
 
-pub fn map_rows<F>(rows: usize, run: &F)
+/// Byte trọng số tối thiểu để chia GEMV cho pool, và tối thiểu cho mỗi phần.
+const MIN_SPLIT_BYTES: usize = 32 * 1024;
+const MIN_CHUNK_BYTES: usize = 8 * 1024;
+/// Số phần trên mỗi worker. Nhân P và E chạy khác tốc độ; phần nhỏ hơn để luồng nhanh lấy thêm.
+const CHUNKS_PER_WORKER: usize = 4;
+
+/// Như `map_rows`, nhưng chia theo byte trọng số `weight_bytes` của cả `rows` hàng.
+/// GEMV ít hàng mà hàng dài (260×8192) vẫn được chia đủ cho mọi worker.
+pub fn map_rows_bytes<F>(rows: usize, weight_bytes: usize, run: &F)
+where
+    F: Fn(usize, usize) + Sync,
+{
+    if rows == 0 {
+        return;
+    }
+    let inside = IN_JOB.with(|flag| flag.get());
+    if inside || weight_bytes < MIN_SPLIT_BYTES {
+        run(0, rows);
+        return;
+    }
+    WorkerPool::with_current(|pool| match pool {
+        Some(pool) if pool.workers > 1 => {
+            let row_bytes = (weight_bytes / rows).max(1);
+            let min_each = MIN_CHUNK_BYTES.div_ceil(row_bytes).max(1);
+            let chunks = (rows / min_each)
+                .min(pool.workers * CHUNKS_PER_WORKER)
+                .max(1);
+            if chunks <= 1 {
+                run(0, rows);
+                return;
+            }
+            let base = rows / chunks;
+            let rem = rows % chunks;
+            pool.join_n(chunks, &|c| {
+                let start = c * base + c.min(rem);
+                let width = base + usize::from(c < rem);
+                run(start, start + width);
+            });
+        }
+        _ => run(0, rows),
+    });
+}
+
+/// Chia `n` phần độc lập cho pool đang cài, kể cả khi `n` nhỏ hơn ngưỡng GEMV.
+/// Một phần, hoặc đang ở trong job khác, thì chạy trên luồng này.
+pub fn parallel_for<F>(n: usize, run: &F)
 where
     F: Fn(usize, usize) + Sync,
 {
     let inside = IN_JOB.with(|flag| flag.get());
     if inside {
-        run(0, rows);
+        run(0, n);
         return;
     }
     WorkerPool::with_current(|pool| match pool {
-        Some(pool) => pool.join_ranges(rows, run),
-        None => run(0, rows),
+        Some(pool) => pool.join_ranges_at(n, 2, 1, run),
+        None => run(0, n),
     });
 }
 
@@ -113,18 +161,17 @@ impl WorkerPool {
     pub fn new(workers: usize) -> Self {
         let workers = workers.max(1);
         let shared = Arc::new(Shared {
-            state: Mutex::new(State {
-                epoch: 0,
-                shutdown: false,
-                n_tasks: 0,
-                finished: 0,
-                func: FnPtr(std::ptr::null()),
-                call: noop_call,
-            }),
-            work: Condvar::new(),
-            done: Condvar::new(),
+            epoch: AtomicU64::new(0),
+            shutdown: AtomicBool::new(false),
+            n_tasks: AtomicUsize::new(0),
+            func: AtomicPtr::new(std::ptr::null_mut()),
+            call: AtomicUsize::new(noop_call as CallFn as usize),
             next: AtomicUsize::new(0),
+            finished: AtomicUsize::new(0),
             panicked: AtomicBool::new(false),
+            sleepers: AtomicUsize::new(0),
+            lock: Mutex::new(()),
+            work: Condvar::new(),
         });
         let mut handles = Vec::with_capacity(workers.saturating_sub(1));
         // Một "worker" là luồng gọi. Các luồng nền là workers - 1, tổng cộng `workers` người lấy việc.
@@ -134,7 +181,7 @@ impl WorkerPool {
             handles.push(
                 std::thread::Builder::new()
                     .name("llmk-gemv".into())
-                    .spawn(move || worker_loop(shared, workers))
+                    .spawn(move || worker_loop(shared))
                     .expect("tạo luồng gemv"),
             );
         }
@@ -189,31 +236,41 @@ impl WorkerPool {
         }
         // Khoá bị poison chỉ khi một job trước panic; `State` đã được dọn trước khi panic.
         let _job = self.job.lock().unwrap_or_else(|err| err.into_inner());
-        self.shared.panicked.store(false, Ordering::Relaxed);
-        self.shared.next.store(0, Ordering::Relaxed);
-        {
-            let mut guard = self.shared.state.lock().expect("pool");
-            guard.n_tasks = n;
-            guard.finished = 0;
-            guard.func = FnPtr(std::ptr::from_ref(f).cast());
-            guard.call = call_fn::<F>;
-            guard.epoch = guard.epoch.wrapping_add(1);
-            self.shared.work.notify_all();
+        let shared = &*self.shared;
+        // Mọi worker đã báo `finished` cho job trước, không ai còn đọc các ô này.
+        shared.panicked.store(false, Ordering::Relaxed);
+        shared.next.store(0, Ordering::Relaxed);
+        shared.finished.store(0, Ordering::Relaxed);
+        shared.n_tasks.store(n, Ordering::Relaxed);
+        shared.func.store(
+            std::ptr::from_ref(f).cast::<()>().cast_mut(),
+            Ordering::Relaxed,
+        );
+        shared
+            .call
+            .store(call_fn::<F> as CallFn as usize, Ordering::Relaxed);
+        // SeqCst cặp với `sleepers` trong `wait_epoch`: hoặc worker thấy epoch mới,
+        // hoặc luồng gọi thấy worker đang ngủ và đánh thức nó.
+        shared.epoch.fetch_add(1, Ordering::SeqCst);
+        if shared.sleepers.load(Ordering::SeqCst) > 0 {
+            let _guard = shared.lock.lock().unwrap_or_else(|err| err.into_inner());
+            shared.work.notify_all();
         }
         // Luồng gọi cũng lấy việc, nếu không pool chỉ có nền sẽ thiếu một slot finished.
-        run_available(&self.shared);
-        {
-            let mut guard = self.shared.state.lock().expect("pool");
-            guard.finished += 1;
-            if guard.finished == self.workers {
-                self.shared.done.notify_one();
+        run_available(shared);
+        shared.finished.fetch_add(1, Ordering::AcqRel);
+        let start = Instant::now();
+        let mut spins = 0u32;
+        while shared.finished.load(Ordering::Acquire) < self.workers {
+            spins = spins.wrapping_add(1);
+            if spins.is_multiple_of(256) && start.elapsed() > SPIN {
+                std::thread::yield_now();
+            } else {
+                std::hint::spin_loop();
             }
-            while guard.finished < self.workers {
-                guard = self.shared.done.wait(guard).expect("pool");
-            }
-            guard.func = FnPtr(std::ptr::null());
         }
-        if self.shared.panicked.load(Ordering::Relaxed) {
+        shared.func.store(std::ptr::null_mut(), Ordering::Relaxed);
+        if shared.panicked.load(Ordering::Relaxed) {
             panic!("worker gemv panic");
         }
     }
@@ -222,14 +279,25 @@ impl WorkerPool {
     where
         F: Fn(usize, usize) + Sync,
     {
+        self.join_ranges_at(len, MIN_ROWS, 64, f);
+    }
+
+    fn join_ranges_at<F>(&self, len: usize, min: usize, min_each: usize, f: &F)
+    where
+        F: Fn(usize, usize) + Sync,
+    {
         if len == 0 {
             return;
         }
-        if self.workers <= 1 || len < MIN_ROWS {
+        if self.workers <= 1 || len < min {
             f(0, len);
             return;
         }
-        let chunks = self.workers.min(len);
+        let chunks = self.workers.min(len / min_each.max(1)).max(1);
+        if chunks <= 1 {
+            f(0, len);
+            return;
+        }
         let base = len / chunks;
         let rem = len % chunks;
         self.join_n(chunks, &|c| {
@@ -270,10 +338,15 @@ unsafe fn call_fn<F: Fn(usize)>(ptr: *const (), i: usize) {
 fn run_available(shared: &Shared) {
     IN_JOB.with(|flag| flag.set(true));
     let _guard = JobGuard;
-    let call = {
-        let guard = shared.state.lock().expect("pool");
-        (guard.call, guard.func.0, guard.n_tasks)
-    };
+    // Acquire sau khi thấy epoch mới (Acquire/SeqCst), nên đọc đúng job hiện hành.
+    let raw = shared.call.load(Ordering::Acquire);
+    // SAFETY: `call` chỉ từng chứa giá trị `CallFn as usize`.
+    let call_ptr = unsafe { std::mem::transmute::<usize, CallFn>(raw) };
+    let call = (
+        call_ptr,
+        shared.func.load(Ordering::Acquire).cast_const(),
+        shared.n_tasks.load(Ordering::Acquire),
+    );
     loop {
         let i = shared.next.fetch_add(1, Ordering::Relaxed);
         if i >= call.2 {
@@ -289,35 +362,62 @@ fn run_available(shared: &Shared) {
     }
 }
 
-fn worker_loop(shared: Arc<Shared>, nworkers: usize) {
+fn worker_loop(shared: Arc<Shared>) {
     let mut seen = 0u64;
-    loop {
-        let epoch = {
-            let mut guard = shared.state.lock().expect("pool");
-            while guard.epoch == seen && !guard.shutdown {
-                guard = shared.work.wait(guard).expect("pool");
-            }
-            if guard.shutdown {
-                return;
-            }
-            seen = guard.epoch;
-            guard.epoch
-        };
-        let _ = epoch;
+    while let Some(epoch) = wait_epoch(&shared, seen) {
+        seen = epoch;
         run_available(&shared);
-        let mut guard = shared.state.lock().expect("pool");
-        guard.finished += 1;
-        if guard.finished == nworkers {
-            shared.done.notify_one();
+        shared.finished.fetch_add(1, Ordering::AcqRel);
+    }
+}
+
+/// Quay chờ epoch khác `seen` trong `SPIN`, rồi ngủ. `None` khi pool đóng.
+fn wait_epoch(shared: &Shared, seen: u64) -> Option<u64> {
+    let start = Instant::now();
+    let mut spins = 0u32;
+    loop {
+        if shared.shutdown.load(Ordering::Acquire) {
+            return None;
+        }
+        let epoch = shared.epoch.load(Ordering::Acquire);
+        if epoch != seen {
+            return Some(epoch);
+        }
+        std::hint::spin_loop();
+        spins = spins.wrapping_add(1);
+        if spins.is_multiple_of(256) && start.elapsed() > SPIN {
+            break;
         }
     }
+    let mut guard = shared.lock.lock().unwrap_or_else(|err| err.into_inner());
+    shared.sleepers.fetch_add(1, Ordering::SeqCst);
+    let out = loop {
+        if shared.shutdown.load(Ordering::SeqCst) {
+            break None;
+        }
+        let epoch = shared.epoch.load(Ordering::SeqCst);
+        if epoch != seen {
+            break Some(epoch);
+        }
+        guard = shared
+            .work
+            .wait(guard)
+            .unwrap_or_else(|err| err.into_inner());
+    };
+    shared.sleepers.fetch_sub(1, Ordering::SeqCst);
+    drop(guard);
+    out
 }
 
 impl Drop for WorkerPool {
     fn drop(&mut self) {
+        self.shared.shutdown.store(true, Ordering::SeqCst);
         {
-            let mut guard = self.shared.state.lock().expect("pool");
-            guard.shutdown = true;
+            let _guard = self
+                .shared
+                .lock
+                .lock()
+                .unwrap_or_else(|err| err.into_inner());
             self.shared.work.notify_all();
         }
         for handle in self.handles.drain(..) {

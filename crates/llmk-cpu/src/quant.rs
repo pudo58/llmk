@@ -248,7 +248,7 @@ pub fn gemv_q8_0_llama(
     quantize_row_q8_0(x, &mut act)?;
     let y_ptr = pool::RowPtr::new(y.as_mut_ptr());
     let weight_ptr = pool::SrcPtr::new(weight.as_ptr());
-    pool::map_rows(rows, &|start, end| {
+    pool::map_rows_bytes(rows, weight.len(), &|start, end| {
         for row in start..end {
             // SAFETY: `weight` sống đến khi `map_rows` trả về; mỗi luồng đọc một hàng riêng.
             let w = unsafe {
@@ -280,7 +280,7 @@ pub fn gemv_q4_k_llama(
     quantize_row_q8_k(x, &mut act)?;
     let y_ptr = pool::RowPtr::new(y.as_mut_ptr());
     let weight_ptr = pool::SrcPtr::new(weight.as_ptr());
-    pool::map_rows(rows, &|start, end| {
+    pool::map_rows_bytes(rows, weight.len(), &|start, end| {
         for row in start..end {
             // SAFETY: `weight` sống đến khi `map_rows` trả về; mỗi luồng đọc một hàng riêng.
             let w = unsafe {

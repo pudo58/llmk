@@ -5,7 +5,9 @@ use std::fmt;
 use std::sync::atomic::{AtomicU8, Ordering};
 
 use llmk_core::{ExpertKey, GgmlType, Session, SessionError};
-use llmk_cpu::{GemvDType, GemvError, WorkerPool, gemv, gemv_f32};
+use llmk_cpu::{GemvDType, GemvError, WorkerPool, gemv_f32};
+
+use crate::gpu::gemv_or_cpu as gemv;
 
 const TOPK_MAX: usize = 8;
 
@@ -109,10 +111,7 @@ pub fn expert_weights_from_packed<'a>(
 impl std::error::Error for MoeError {}
 
 fn softmax(logits: &mut [f32]) {
-    let max = logits
-        .iter()
-        .copied()
-        .fold(f32::NEG_INFINITY, f32::max);
+    let max = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
     let mut sum = 0f32;
     for v in logits.iter_mut() {
         *v = (*v - max).exp();
@@ -187,15 +186,42 @@ fn swiglu(
     x: &[f32],
     out: &mut [f32],
 ) -> Result<(), GemvError> {
+    swiglu_parts(
+        ty,
+        ty,
+        ty,
+        gate_w,
+        up_w,
+        down_w,
+        hidden,
+        intermediate,
+        x,
+        out,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn swiglu_parts(
+    gate_ty: GemvDType,
+    up_ty: GemvDType,
+    down_ty: GemvDType,
+    gate_w: &[u8],
+    up_w: &[u8],
+    down_w: &[u8],
+    hidden: usize,
+    intermediate: usize,
+    x: &[f32],
+    out: &mut [f32],
+) -> Result<(), GemvError> {
     let mut gate = vec![0f32; intermediate];
     let mut up = vec![0f32; intermediate];
-    gemv(ty, gate_w, intermediate, hidden, x, &mut gate)?;
-    gemv(ty, up_w, intermediate, hidden, x, &mut up)?;
+    gemv(gate_ty, gate_w, intermediate, hidden, x, &mut gate)?;
+    gemv(up_ty, up_w, intermediate, hidden, x, &mut up)?;
     for (g, u) in gate.iter_mut().zip(up.iter()) {
         let silu = *g / (1.0 + (-*g).exp());
         *g = silu * u;
     }
-    gemv(ty, down_w, hidden, intermediate, &gate, out)
+    gemv(down_ty, down_w, hidden, intermediate, &gate, out)
 }
 
 fn swiglu_f32(
@@ -234,7 +260,7 @@ impl OutPtr {
 }
 
 /// Cộng expert theo đúng thứ tự `picked`. Nhiều luồng chỉ khi pool đang gắn và top-k > 1.
-fn add_routed<F>(
+pub(crate) fn add_routed<F>(
     picked: &[u32],
     scales: &[f32],
     hidden: usize,
@@ -309,8 +335,14 @@ pub fn moe_layer_f32(
         return Err(MoeError::Shape);
     }
     out.fill(0.0);
-    gemv_f32(router, num_experts, hidden, x, &mut scratch_logits[..num_experts])
-        .map_err(MoeError::Gemv)?;
+    gemv_f32(
+        router,
+        num_experts,
+        hidden,
+        x,
+        &mut scratch_logits[..num_experts],
+    )
+    .map_err(MoeError::Gemv)?;
     softmax(&mut scratch_logits[..num_experts]);
     let mut picked = vec![0u32; top_k];
     top_k_indices(&scratch_logits[..num_experts], top_k, &mut picked)?;
@@ -334,15 +366,7 @@ pub fn moe_layer_f32(
         scratch_hidden,
         &|_index, eid, dst| {
             let ew = routed[eid as usize];
-            swiglu_f32(
-                ew.gate,
-                ew.up,
-                ew.down,
-                hidden,
-                ew.intermediate,
-                x,
-                dst,
-            )
+            swiglu_f32(ew.gate, ew.up, ew.down, hidden, ew.intermediate, x, dst)
         },
     )?;
     picked.sort_unstable();
@@ -372,8 +396,15 @@ pub fn moe_layer(
         return Err(MoeError::Shape);
     }
     out.fill(0.0);
-    gemv(ty, router, num_experts, hidden, x, &mut scratch_logits[..num_experts])
-        .map_err(MoeError::Gemv)?;
+    gemv(
+        ty,
+        router,
+        num_experts,
+        hidden,
+        x,
+        &mut scratch_logits[..num_experts],
+    )
+    .map_err(MoeError::Gemv)?;
     softmax(&mut scratch_logits[..num_experts]);
     let mut picked = vec![0u32; top_k];
     top_k_indices(&scratch_logits[..num_experts], top_k, &mut picked)?;
@@ -398,16 +429,7 @@ pub fn moe_layer(
         scratch_hidden,
         &|_index, eid, dst| {
             let ew = routed[eid as usize];
-            swiglu(
-                ty,
-                ew.gate,
-                ew.up,
-                ew.down,
-                hidden,
-                ew.intermediate,
-                x,
-                dst,
-            )
+            swiglu(ty, ew.gate, ew.up, ew.down, hidden, ew.intermediate, x, dst)
         },
     )?;
     picked.sort_unstable();
@@ -444,9 +466,16 @@ pub fn moe_layer_session(
         intermediate,
         hidden,
     };
-  out.fill(0.0);
-    gemv(ty, router, num_experts, hidden, x, &mut scratch_logits[..num_experts])
-        .map_err(MoeError::Gemv)?;
+    out.fill(0.0);
+    gemv(
+        ty,
+        router,
+        num_experts,
+        hidden,
+        x,
+        &mut scratch_logits[..num_experts],
+    )
+    .map_err(MoeError::Gemv)?;
     softmax(&mut scratch_logits[..num_experts]);
     let mut picked = vec![0u32; top_k];
     top_k_indices(&scratch_logits[..num_experts], top_k, &mut picked)?;
@@ -472,28 +501,31 @@ pub fn moe_layer_session(
         for &eid in picked.iter().take(top_k) {
             let scale = scratch_logits[eid as usize];
             scratch_hidden.fill(0.0);
-            session.with_expert(
-                ExpertKey {
-                    layer,
-                    expert: eid,
-                },
-                |blob| {
-                    let ew = expert_weights_from_packed(blob, &part_lens, hidden, intermediate)
-                        .map_err(|e| SessionError::ExpertLayout(format!("{e}")))?;
-                    swiglu(
-                        ty,
-                        ew.gate,
-                        ew.up,
-                        ew.down,
-                        hidden,
-                        intermediate,
-                        x,
-                        scratch_hidden,
-                    )
+            session.with_expert(ExpertKey { layer, expert: eid }, |blob| {
+                let ew = expert_weights_from_packed(blob, &part_lens, hidden, intermediate)
                     .map_err(|e| SessionError::ExpertLayout(format!("{e}")))?;
-                    Ok::<(), SessionError>(())
-                },
-            )?;
+                let _hold = crate::gpu::hold_expert(crate::gpu::ExpertJob {
+                    key: ExpertKey { layer, expert: eid },
+                    blob,
+                    part_lens: &part_lens,
+                    types: [ty, ty, ty],
+                    hidden,
+                    intermediate,
+                })
+                .map_err(|e| SessionError::ExpertLayout(format!("{e}")))?;
+                swiglu(
+                    ty,
+                    ew.gate,
+                    ew.up,
+                    ew.down,
+                    hidden,
+                    intermediate,
+                    x,
+                    scratch_hidden,
+                )
+                .map_err(|e| SessionError::ExpertLayout(format!("{e}")))?;
+                Ok::<(), SessionError>(())
+            })?;
             for (slot, value) in out.iter_mut().zip(scratch_hidden.iter()) {
                 *slot += scale * value;
             }
@@ -512,10 +544,18 @@ pub fn moe_layer_session(
                 hidden,
                 out,
                 scratch_hidden,
-                &|index, _eid, dst| {
+                &|index, eid, dst| {
                     let ew =
                         expert_weights_from_packed(blobs[index], &part_lens, hidden, intermediate)
                             .map_err(|_| GemvError::Shape)?;
+                    let _hold = crate::gpu::hold_expert(crate::gpu::ExpertJob {
+                        key: ExpertKey { layer, expert: eid },
+                        blob: blobs[index],
+                        part_lens: &part_lens,
+                        types: [ty, ty, ty],
+                        hidden,
+                        intermediate,
+                    })?;
                     swiglu(ty, ew.gate, ew.up, ew.down, hidden, intermediate, x, dst)
                 },
             ))
@@ -634,7 +674,7 @@ mod tests {
         let mut state = 0x1234_5678_u32;
         let mut next = || {
             state = state.wrapping_mul(1664525).wrapping_add(1013904223);
-(state % 1000) as f32 - 500.0
+            (state % 1000) as f32 - 500.0
         };
         for n in [1usize, 8, 64, 256] {
             let logits: Vec<f32> = (0..n).map(|_| next()).collect();
@@ -806,15 +846,23 @@ mod tests {
         let mut down_blocks = Vec::new();
         for e in 0..E {
             let strength = 4.0 + e as f32;
-            gate_blocks.extend(f32_mat(I, H, |r, c| {
-                if r == 0 && c == 0 {
-                    strength
-                } else {
-                    0.0
-                }
-            }));
-            up_blocks.extend(f32_mat(I, H, |r, c| if r == 0 && c == 0 { 1.0 } else { 0.0 }));
-            down_blocks.extend(f32_mat(H, I, |r, c| if r == 0 && c == 0 { 1.0 } else { 0.0 }));
+            gate_blocks.extend(f32_mat(
+                I,
+                H,
+                |r, c| {
+                    if r == 0 && c == 0 { strength } else { 0.0 }
+                },
+            ));
+            up_blocks.extend(f32_mat(
+                I,
+                H,
+                |r, c| if r == 0 && c == 0 { 1.0 } else { 0.0 },
+            ));
+            down_blocks.extend(f32_mat(
+                H,
+                I,
+                |r, c| if r == 0 && c == 0 { 1.0 } else { 0.0 },
+            ));
         }
 
         let meta = vec![
@@ -867,10 +915,7 @@ mod tests {
             },
         ];
         let bytes = write_gguf(&meta, &tensors).unwrap();
-        let path = std::env::temp_dir().join(format!(
-            "llmk-moe-ab-{}.gguf",
-            std::process::id()
-        ));
+        let path = std::env::temp_dir().join(format!("llmk-moe-ab-{}.gguf", std::process::id()));
         std::fs::write(&path, bytes).unwrap();
 
         let pinned = router.len() as u64 + 3 * slice as u64;
@@ -946,7 +991,10 @@ mod tests {
         )
         .unwrap();
         assert_eq!(picked_a, picked_b);
-        assert_eq!(preload.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), via_cache.iter().map(|v| v.to_bits()).collect::<Vec<_>>());
+        assert_eq!(
+            preload.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            via_cache.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+        );
 
         assert_eq!(session.expert_cache().read_count(), TOP as u64);
         let mut logits2 = [0.0; E];

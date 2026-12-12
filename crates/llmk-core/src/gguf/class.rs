@@ -35,7 +35,7 @@ pub fn classify(name: &str) -> TensorClass {
     {
         return TensorClass::Vision;
     }
-    if name.starts_with("mtp.") || name.split('.').any(|part| part == "mtp") {
+    if name.starts_with("mtp.") || name.split('.').any(|part| part == "mtp" || part == "nextn") {
         return TensorClass::Mtp;
     }
     if name.contains("shexp") || name.contains("shared_expert") || name.contains("shared.expert") {
@@ -48,6 +48,13 @@ pub fn classify(name: &str) -> TensorClass {
         return TensorClass::Gather;
     }
     TensorClass::Resident
+}
+
+/// Chỉ số lớp trong tên `blk.{n}.*`.
+pub fn block_layer(name: &str) -> Option<u32> {
+    let rest = name.strip_prefix("blk.")?;
+    let end = rest.find(['.', '/'])?;
+    rest[..end].parse().ok()
 }
 
 #[cfg(test)]
@@ -72,13 +79,13 @@ mod tests {
             TensorClass::Ngram
         );
         assert_eq!(classify("mtp.fc.weight"), TensorClass::Mtp);
+        assert_eq!(classify("blk.40.nextn.eh_proj.weight"), TensorClass::Mtp);
+        assert_eq!(block_layer("blk.40.ffn_gate_exps.weight"), Some(40));
+        assert_eq!(block_layer("blk.0.attn_q.weight"), Some(0));
         assert_eq!(classify("vision.blk.0.attn.weight"), TensorClass::Vision);
         assert_eq!(classify("token_embd.weight"), TensorClass::Gather);
         assert_eq!(classify("output.weight"), TensorClass::Resident);
         assert_eq!(classify("blk.0.attn_q.weight"), TensorClass::Resident);
-        assert_eq!(
-            classify("blk.0.ffn_gate_inp.weight"),
-            TensorClass::Resident
-        );
+        assert_eq!(classify("blk.0.ffn_gate_inp.weight"), TensorClass::Resident);
     }
 }

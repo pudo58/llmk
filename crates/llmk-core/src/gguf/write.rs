@@ -124,7 +124,7 @@ mod tests {
     use crate::gguf::{TensorClass, open};
 
     #[test]
-    fn roundtrip_skips_arrays_and_checks_bytes() {
+    fn roundtrip_keeps_numeric_arrays_and_checks_bytes() {
         let meta = vec![
             ("general.alignment".into(), OutValue::U32(64)),
             ("llama.block_count".into(), OutValue::U32(2)),
@@ -149,6 +149,7 @@ mod tests {
         assert_eq!(index.alignment, 64);
         assert_eq!(index.data_start % 64, 0);
         assert_eq!(index.meta_u64("llama.block_count"), Some(2));
+        assert_eq!(index.meta_u32s("test.flags"), Some(vec![1, 2, 3]));
         assert_eq!(index.tensors.len(), 1);
         assert_eq!(index.tensors[0].class, TensorClass::Gather);
         let start = index.data_start as usize;

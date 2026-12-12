@@ -38,26 +38,105 @@ pub fn gather_embedding_f32(
     if out.len() != hidden {
         return Err(EmbedError::Shape);
     }
-    let tensor = session
-        .index()
-        .tensors
-        .iter()
-        .find(|t| t.name == tensor_name)
-        .ok_or_else(|| {
-            SessionError::ExpertLayout(format!("không thấy tensor {tensor_name}"))
-        })?;
-    if tensor.ty != GgmlType::F32 {
-        return Err(EmbedError::Session(SessionError::ExpertLayout(
-            "gather_embedding_f32 chỉ hỗ trợ F32 trong mốc 6a".into(),
-        )));
-    }
-    let row_bytes = hidden * 4;
+    let (ty, row_bytes) = {
+        let tensor = session
+            .index()
+            .tensors
+            .iter()
+            .find(|t| t.name == tensor_name)
+            .ok_or_else(|| {
+                SessionError::ExpertLayout(format!("không thấy tensor {tensor_name}"))
+            })?;
+        let axis = tensor
+            .dims
+            .last()
+            .copied()
+            .filter(|n| *n > 0)
+            .ok_or(EmbedError::Shape)?;
+        let row_bytes = usize::try_from(tensor.nbytes / axis).map_err(|_| EmbedError::Shape)?;
+        (tensor.ty, row_bytes)
+    };
     let mut raw = vec![0u8; row_bytes];
     session.gather_tensor_rows(tensor_name, &[token_id], &mut raw)?;
-    let rows = raw.as_chunks::<4>();
-    debug_assert_eq!(rows.1.len(), 0);
-    for (o, chunk) in out.iter_mut().zip(rows.0) {
-        *o = f32::from_le_bytes(*chunk);
+    dequant_row(ty, &raw, out).map_err(|_| EmbedError::Shape)
+}
+
+pub(crate) fn dequant_row(ty: GgmlType, raw: &[u8], out: &mut [f32]) -> Result<(), ()> {
+    match ty {
+        GgmlType::F32 => {
+            if raw.len() != out.len() * 4 {
+                return Err(());
+            }
+            for (slot, chunk) in out.iter_mut().zip(raw.as_chunks::<4>().0) {
+                *slot = f32::from_le_bytes(*chunk);
+            }
+            Ok(())
+        }
+        GgmlType::F16 => half_row(raw, out, llmk_cpu::f16_to_f32),
+        GgmlType::BF16 => half_row(raw, out, llmk_cpu::bf16_to_f32),
+        GgmlType::Q8_0 => block_row(raw, out, 32, 34, dequant_q8_0),
+        GgmlType::Q5_0 => block_row(raw, out, 32, 22, dequant_q5_0),
+        GgmlType::Q4K => block_row(raw, out, 256, 144, |block, dst| {
+            llmk_cpu::dequant_block_q4_k(block, dst).map_err(|_| ())
+        }),
+        GgmlType::Q6K => block_row(raw, out, 256, 210, |block, dst| {
+            llmk_cpu::dequant_block_q6_k(block, dst).map_err(|_| ())
+        }),
+        _ => Err(()),
+    }
+}
+
+fn half_row(raw: &[u8], out: &mut [f32], map: fn(u16) -> f32) -> Result<(), ()> {
+    if raw.len() != out.len() * 2 {
+        return Err(());
+    }
+    for (slot, chunk) in out.iter_mut().zip(raw.as_chunks::<2>().0) {
+        *slot = map(u16::from_le_bytes(*chunk));
+    }
+    Ok(())
+}
+
+fn block_row(
+    raw: &[u8],
+    out: &mut [f32],
+    qk: usize,
+    block_bytes: usize,
+    dequant: impl Fn(&[u8], &mut [f32]) -> Result<(), ()>,
+) -> Result<(), ()> {
+    if !out.len().is_multiple_of(qk) || raw.len() != out.len() / qk * block_bytes {
+        return Err(());
+    }
+    for (block, dst) in raw.chunks(block_bytes).zip(out.chunks_mut(qk)) {
+        dequant(block, dst)?;
+    }
+    Ok(())
+}
+
+fn dequant_q8_0(block: &[u8], out: &mut [f32]) -> Result<(), ()> {
+    if block.len() != 34 || out.len() != 32 {
+        return Err(());
+    }
+    let d = llmk_cpu::f16_to_f32(u16::from_le_bytes([block[0], block[1]]));
+    for (slot, byte) in out.iter_mut().zip(&block[2..]) {
+        *slot = d * f32::from(*byte as i8);
+    }
+    Ok(())
+}
+
+fn dequant_q5_0(block: &[u8], out: &mut [f32]) -> Result<(), ()> {
+    if block.len() != 22 || out.len() != 32 {
+        return Err(());
+    }
+    let d = llmk_cpu::f16_to_f32(u16::from_le_bytes([block[0], block[1]]));
+    let qh = u32::from_le_bytes([block[2], block[3], block[4], block[5]]);
+    let qs = &block[6..];
+    for j in 0..16 {
+        let xh_0 = ((qh >> j) << 4) & 0x10;
+        let xh_1 = (qh >> (j + 12)) & 0x10;
+        let x0 = (((qs[j] & 0x0F) as u32) | xh_0).wrapping_sub(16) as i32;
+        let x1 = (((qs[j] >> 4) as u32) | xh_1).wrapping_sub(16) as i32;
+        out[j] = d * x0 as f32;
+        out[j + 16] = d * x1 as f32;
     }
     Ok(())
 }
@@ -82,8 +161,7 @@ mod tests {
             data,
         }];
         let bytes = write_gguf(&[], &tensors).unwrap();
-        let path =
-            std::env::temp_dir().join(format!("llmk-embed-{}.gguf", std::process::id()));
+        let path = std::env::temp_dir().join(format!("llmk-embed-{}.gguf", std::process::id()));
         std::fs::write(&path, bytes).unwrap();
         let mut session = Session::open(Path::new(&path), 10_000, 0).unwrap();
         let mut out = [0f32; 1];

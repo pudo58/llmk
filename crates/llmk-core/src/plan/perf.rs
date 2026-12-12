@@ -446,12 +446,8 @@ pub fn optimal_spare_split(spare: u64, expert_unit_bytes: u64) -> SpareSplit {
 }
 
 /// Phần thời gian có thể tiết kiệm nếu chồng RAM và SSD đạt cận `max` (Định lý 3).
-pub fn hierarchy_overlap_gain_nanos(
-    transfer: HierarchyTransfer,
-    bw: Bandwidths,
-) -> Option<u128> {
-    hierarchy_sequential_nanos(transfer, bw)?
-        .checked_sub(hierarchy_lower_nanos(transfer, bw)?)
+pub fn hierarchy_overlap_gain_nanos(transfer: HierarchyTransfer, bw: Bandwidths) -> Option<u128> {
+    hierarchy_sequential_nanos(transfer, bw)?.checked_sub(hierarchy_lower_nanos(transfer, bw)?)
 }
 
 /// Miss khả thi theo cận `hierarchy_lower_nanos`. Đây là **cận lạc quan**: nó cho
@@ -511,13 +507,7 @@ fn feasible_misses_hierarchy_by(
         return None;
     }
     let ok = |misses: u64| -> Option<bool> {
-        let transfer = hierarchy_transfer(
-            hot_bytes,
-            row_bytes,
-            expert_bytes,
-            accesses,
-            misses,
-        )?;
+        let transfer = hierarchy_transfer(hot_bytes, row_bytes, expert_bytes, accesses, misses)?;
         Some(nanos(transfer)? <= budget_nanos)
     };
     if !ok(0)? {
@@ -589,7 +579,7 @@ mod tests {
 
     #[test]
     fn optimal_spare_split_matches_decide_lru() {
-        use crate::plan::decide::{decide, MemoryNeed};
+        use crate::plan::decide::{MemoryNeed, decide};
         let pinned = 4 * 1024;
         let one = 1024u64;
         let count = 100u64;
@@ -598,6 +588,7 @@ mod tests {
             expert_bytes: one * count,
             expert_count: count,
             ngram_bytes: 0,
+            max_expert_bytes: 0,
         };
         let ram = pinned + one * 3 + 500;
         let d = decide(&need, ram).unwrap();
@@ -647,7 +638,12 @@ mod tests {
                 accesses: 4,
                 ngram_ssd_bytes: 50,
             };
-            let args = (load.hot_ram_bytes, load.ngram_ssd_bytes, load.expert_bytes, 4);
+            let args = (
+                load.hot_ram_bytes,
+                load.ngram_ssd_bytes,
+                load.expert_bytes,
+                4,
+            );
             let seq = feasible_misses_sequential(args.0, args.1, args.2, args.3, bw, budget);
             let lower = feasible_misses_hierarchy(args.0, args.1, args.2, args.3, bw, budget);
             let swap = feasible_misses(load, bw, budget);

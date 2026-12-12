@@ -6,11 +6,15 @@ use super::pool::{self, RowPtr};
 #[derive(Debug)]
 pub enum GemvError {
     Shape,
+    Device(String),
 }
 
 impl fmt::Display for GemvError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("kích thước ma trận không khớp vector")
+        match self {
+            Self::Shape => f.write_str("kích thước ma trận không khớp vector"),
+            Self::Device(msg) => write!(f, "GPU: {msg}"),
+        }
     }
 }
 
@@ -28,7 +32,7 @@ pub fn gemv_f32(
     }
     let y_ptr = RowPtr::new(y.as_mut_ptr());
     let row_bytes = cols * 4;
-    pool::map_rows(rows, &|start, end| {
+    pool::map_rows_bytes(rows, weight.len(), &|start, end| {
         for row in start..end {
             let w_row = &weight[row * row_bytes..(row + 1) * row_bytes];
             let mut acc = 0f32;
@@ -54,7 +58,7 @@ pub fn gemv_bf16(
     }
     let y_ptr = RowPtr::new(y.as_mut_ptr());
     let row_bytes = cols * 2;
-    pool::map_rows(rows, &|start, end| {
+    pool::map_rows_bytes(rows, weight.len(), &|start, end| {
         for row in start..end {
             let w_row = &weight[row * row_bytes..(row + 1) * row_bytes];
             let mut acc = 0f32;
@@ -84,7 +88,7 @@ pub fn gemv_q8_0(
         return Err(GemvError::Shape);
     }
     let y_ptr = RowPtr::new(y.as_mut_ptr());
-    pool::map_rows(rows, &|start, end| {
+    pool::map_rows_bytes(rows, weight.len(), &|start, end| {
         for row in start..end {
             let w_row = &weight[row * row_bytes..(row + 1) * row_bytes];
             let mut acc = 0f32;

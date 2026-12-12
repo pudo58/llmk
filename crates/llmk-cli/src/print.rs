@@ -160,9 +160,18 @@ fn print_plan_token_estimate(
         Some((lo, hi)) => println!("{label}: {lo}..={hi}"),
         None => println!("{label}: không đạt 1 token/giây"),
     };
-    show("feasible_misses_at_1s_budget", est.feasible_misses_budget_at_1s);
-    show("feasible_misses_at_1s_bound", est.feasible_misses_bound_at_1s);
-    show("feasible_misses_at_1s_device_swap", est.feasible_misses_swap_at_1s);
+    show(
+        "feasible_misses_at_1s_budget",
+        est.feasible_misses_budget_at_1s,
+    );
+    show(
+        "feasible_misses_at_1s_bound",
+        est.feasible_misses_bound_at_1s,
+    );
+    show(
+        "feasible_misses_at_1s_device_swap",
+        est.feasible_misses_swap_at_1s,
+    );
     if let Some(gain) = est.overlap_gain_all_miss_nanos {
         println!("overlap_gain_all_miss_ms: {:.3}", gain as f64 / 1_000_000.0);
     }
@@ -181,6 +190,26 @@ fn fmt_bytes(bytes: u64) -> String {
     format!("{bytes} ({:.2} GiB)", bytes as f64 / GIB)
 }
 
+pub(crate) fn print_vram(report: &llmk_qwen4::VramReport) {
+    println!("vram_name: {}", report.name);
+    println!("vram_total: {}", fmt_bytes(report.total_bytes));
+    println!("vram_free: {}", fmt_bytes(report.free_bytes));
+    println!("vram_pinned: {}", fmt_bytes(report.pinned_bytes));
+    println!("vram_expert_slot: {}", fmt_bytes(report.expert_slot_bytes));
+    match report.mode {
+        ExpertMode::Preload => println!("vram_expert_mode: preload"),
+        ExpertMode::Lru => println!("vram_expert_mode: lru"),
+    }
+    println!("vram_expert_slots: {}", report.slots);
+    println!("vram_ngram_cache: {}", report.ngram_cache_bytes);
+    println!("vram_shortfall: {}", fmt_bytes(report.shortfall_bytes));
+    println!(
+        "vram_expert_shortfall: {}",
+        fmt_bytes(report.expert_shortfall_bytes)
+    );
+    println!("vram_can_run: {}", yes(report.pinned_fits()));
+}
+
 fn yes(value: bool) -> &'static str {
     if value { "yes" } else { "no" }
 }
@@ -193,9 +222,9 @@ Runtime suy luận Qwen4 MoE (GGUF). Planner, cache expert, greedy decode (mốc
 
   llmk probe [--ssd-file-mib 1024]
   llmk tensors --model MODEL
-  llmk plan --model MODEL --ram 24GiB [--state 256MiB] [--ssd-file-mib 1024]
-  llmk run --model MODEL --ids-file IDS --ctx 4096 --max-new 128 --ram 24GiB [--state 256MiB]
-  llmk bench --model MODEL --ids-file IDS --ctx 4096 --max-new 128 --ram 24GiB [--state 256MiB] [--json]"
+  llmk plan --model MODEL --ram 24GiB [--state 256MiB] [--ssd-file-mib 1024] [--gpu]
+  llmk run --model MODEL --ids-file IDS --ctx 4096 --max-new 128 --ram 24GiB [--state 256MiB] [--gpu]
+  llmk bench --model MODEL --ids-file IDS --ctx 4096 --max-new 128 --ram 24GiB [--state 256MiB] [--gpu] [--json]"
     );
 }
 
@@ -212,4 +241,21 @@ pub(crate) fn print_token_ids(ids: &[u32], json: bool) {
             println!("{id}");
         }
     }
+}
+
+/// `llmk bench`: tốc độ prefill và sinh token, không gồm mở model và nạp expert.
+pub(crate) fn eprint_timing(timing: &llmk_qwen4::DecodeTiming) {
+    let rate = |n: u32, secs: f64| if secs > 0.0 { f64::from(n) / secs } else { 0.0 };
+    eprintln!(
+        "prefill: {} token trong {:.2}s ({:.2} token/s)",
+        timing.prefill_tokens,
+        timing.prefill_secs,
+        rate(timing.prefill_tokens, timing.prefill_secs)
+    );
+    eprintln!(
+        "generate: {} token trong {:.2}s ({:.2} token/s)",
+        timing.gen_tokens,
+        timing.gen_secs,
+        rate(timing.gen_tokens, timing.gen_secs)
+    );
 }

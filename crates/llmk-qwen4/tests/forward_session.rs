@@ -24,11 +24,11 @@ fn forward_session_matches_decode_helper() {
         max_new: 2,
         ram_bytes: 128 * 1024,
         state_bytes: 0,
+        use_gpu: false,
     })
     .unwrap();
 
-    let mut sess =
-        QwenForwardSession::open(&path, 128 * 1024, 0, 64).expect("open");
+    let mut sess = QwenForwardSession::open(&path, 128 * 1024, 0, 64).expect("open");
     sess.feed_prompt(1).unwrap();
     let t1 = sess.generate_one(2).unwrap();
     let t2 = sess.generate_one(t1).unwrap();

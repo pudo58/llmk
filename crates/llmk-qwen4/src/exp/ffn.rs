@@ -1,0 +1,516 @@
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use llmk_core::{ExpertKey, Session, SessionError};
+use llmk_cpu::{GemvDType, GemvError, WorkerPool, gemv};
+
+use super::ExpError;
+use super::config::ExpConfig;
+use super::math::sigmoid;
+use super::tensor::{dtype_named, f32_named, gemv_named};
+use crate::moe::{add_routed, expert_weights_from_packed, swiglu_parts, top_k_indices};
+
+pub fn step(
+    session: &mut Session,
+    cfg: &ExpConfig,
+    layer: usize,
+    x: &[f32],
+) -> Result<Vec<f32>, ExpError> {
+    let hidden = cfg.hidden;
+    let intermediate = cfg.ffn;
+    let mut logits = vec![0f32; cfg.experts];
+    gemv_named(
+        session,
+        &format!("blk.{layer}.ffn_gate_inp.weight"),
+        x,
+        &mut logits,
+    )?;
+    softmax(&mut logits);
+    let mut picked = vec![0u32; cfg.top_k];
+    top_k_indices(&logits, cfg.top_k, &mut picked)
+        .map_err(|err| ExpError::Layout(err.to_string()))?;
+    let mut mass = 0.0f32;
+    for &id in &picked {
+        mass += logits[id as usize];
+    }
+    if mass > 0.0 {
+        for &id in &picked {
+            logits[id as usize] /= mass;
+        }
+    }
+    let gate_ty = dtype_named(session, &format!("blk.{layer}.ffn_gate_exps.weight"))?;
+    let up_ty = dtype_named(session, &format!("blk.{layer}.ffn_up_exps.weight"))?;
+    let down_ty = dtype_named(session, &format!("blk.{layer}.ffn_down_exps.weight"))?;
+    let part_lens = session.catalog()?.part_byte_lens(layer as u32)?;
+    let mut out = vec![0f32; hidden];
+    let gain = shared_gain(session, layer, x)?;
+    let shared_mats = {
+        let gate = session.resident_tensor(&format!("blk.{layer}.ffn_gate_shexp.weight"))?;
+        let up = session.resident_tensor(&format!("blk.{layer}.ffn_up_shexp.weight"))?;
+        let down = session.resident_tensor(&format!("blk.{layer}.ffn_down_shexp.weight"))?;
+        crate::gpu::lookup_shared(gate, up, down, intermediate, hidden)
+    };
+    let (gpu_routed, gpu_shared) = gpu_routed(
+        session,
+        layer,
+        &picked,
+        &logits,
+        gate_ty,
+        up_ty,
+        down_ty,
+        &part_lens,
+        hidden,
+        intermediate,
+        x,
+        &mut out,
+        shared_mats,
+        gain,
+    )?;
+    let parallel = !gpu_routed
+        && cfg.top_k > 1
+        && session.expert_cache().capacity() >= cfg.top_k
+        && WorkerPool::with_current(|pool| pool.is_some_and(|pool| pool.workers() > 1));
+    if !gpu_routed && !parallel {
+        let mut scratch = vec![0f32; hidden];
+        for &id in &picked {
+            let scale = logits[id as usize];
+            scratch.fill(0.0);
+            session.with_expert(
+                ExpertKey {
+                    layer: layer as u32,
+                    expert: id,
+                },
+                |blob| {
+                    let ew = expert_weights_from_packed(blob, &part_lens, hidden, intermediate)
+                        .map_err(|err| SessionError::ExpertLayout(err.to_string()))?;
+                    let _hold = crate::gpu::hold_expert(crate::gpu::ExpertJob {
+                        key: ExpertKey {
+                            layer: layer as u32,
+                            expert: id,
+                        },
+                        blob,
+                        part_lens: &part_lens,
+                        types: [gate_ty, up_ty, down_ty],
+                        hidden,
+                        intermediate,
+                    })
+                    .map_err(|err| SessionError::ExpertLayout(err.to_string()))?;
+                    swiglu_parts(
+                        gate_ty,
+                        up_ty,
+                        down_ty,
+                        ew.gate,
+                        ew.up,
+                        ew.down,
+                        hidden,
+                        intermediate,
+                        x,
+                        &mut scratch,
+                    )
+                    .map_err(|err| SessionError::ExpertLayout(err.to_string()))?;
+                    Ok(())
+                },
+            )?;
+            for (slot, value) in out.iter_mut().zip(scratch.iter()) {
+                *slot += scale * value;
+            }
+        }
+    } else if !gpu_routed && !crate::gpu::gpu_on() {
+        let keys: Vec<ExpertKey> = picked
+            .iter()
+            .map(|&id| ExpertKey {
+                layer: layer as u32,
+                expert: id,
+            })
+            .collect();
+        session.with_experts(&keys, |blobs| {
+            routed_batched(
+                blobs,
+                &picked,
+                &logits,
+                &part_lens,
+                [gate_ty, up_ty, down_ty],
+                hidden,
+                intermediate,
+                x,
+                &mut out,
+            )
+            .map_err(|err| SessionError::ExpertLayout(err.to_string()))
+        })?;
+    } else if !gpu_routed {
+        let keys: Vec<ExpertKey> = picked
+            .iter()
+            .map(|&id| ExpertKey {
+                layer: layer as u32,
+                expert: id,
+            })
+            .collect();
+        let mut scratch = vec![0f32; hidden];
+        session.with_experts(&keys, |blobs| {
+            add_routed(
+                &picked,
+                &logits,
+                hidden,
+                &mut out,
+                &mut scratch,
+                &|index, _, dst| {
+                    let ew =
+                        expert_weights_from_packed(blobs[index], &part_lens, hidden, intermediate)
+                            .map_err(|_| llmk_cpu::GemvError::Shape)?;
+                    let _hold = crate::gpu::hold_expert(crate::gpu::ExpertJob {
+                        key: ExpertKey {
+                            layer: layer as u32,
+                            expert: picked[index],
+                        },
+                        blob: blobs[index],
+                        part_lens: &part_lens,
+                        types: [gate_ty, up_ty, down_ty],
+                        hidden,
+                        intermediate,
+                    })?;
+                    swiglu_parts(
+                        gate_ty,
+                        up_ty,
+                        down_ty,
+                        ew.gate,
+                        ew.up,
+                        ew.down,
+                        hidden,
+                        intermediate,
+                        x,
+                        dst,
+                    )
+                },
+            )
+            .map_err(|err| SessionError::ExpertLayout(err.to_string()))
+        })?;
+    }
+    if !gpu_shared {
+        let gate_s = session.resident_tensor(&format!("blk.{layer}.ffn_gate_shexp.weight"))?;
+        let up_s = session.resident_tensor(&format!("blk.{layer}.ffn_up_shexp.weight"))?;
+        let down_s = session.resident_tensor(&format!("blk.{layer}.ffn_down_shexp.weight"))?;
+        let gate_ty = dtype_named(session, &format!("blk.{layer}.ffn_gate_shexp.weight"))?;
+        let up_ty = dtype_named(session, &format!("blk.{layer}.ffn_up_shexp.weight"))?;
+        let down_ty = dtype_named(session, &format!("blk.{layer}.ffn_down_shexp.weight"))?;
+        let mut shexp = vec![0f32; hidden];
+        swiglu_parts(
+            gate_ty,
+            up_ty,
+            down_ty,
+            gate_s,
+            up_s,
+            down_s,
+            hidden,
+            intermediate,
+            x,
+            &mut shexp,
+        )?;
+        for (slot, value) in out.iter_mut().zip(shexp) {
+            *slot += value * gain;
+        }
+    }
+    Ok(out)
+}
+
+fn shared_gain(session: &Session, layer: usize, x: &[f32]) -> Result<f32, ExpError> {
+    let gate_vec = f32_named(session, &format!("blk.{layer}.ffn_gate_inp_shexp.weight"))?;
+    let mut dot = 0.0f32;
+    for (w, v) in gate_vec.iter().zip(x) {
+        dot += w * v;
+    }
+    Ok(sigmoid(dot))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn gpu_routed(
+    session: &mut Session,
+    layer: usize,
+    picked: &[u32],
+    logits: &[f32],
+    gate_ty: llmk_cpu::GemvDType,
+    up_ty: llmk_cpu::GemvDType,
+    down_ty: llmk_cpu::GemvDType,
+    part_lens: &[usize],
+    hidden: usize,
+    intermediate: usize,
+    x: &[f32],
+    out: &mut [f32],
+    shared: Option<crate::gpu::SharedMats>,
+    gain: f32,
+) -> Result<(bool, bool), ExpError> {
+    if !crate::gpu::gpu_on() || picked.is_empty() {
+        return Ok((false, false));
+    }
+    let keys: Vec<ExpertKey> = picked
+        .iter()
+        .map(|&id| ExpertKey {
+            layer: layer as u32,
+            expert: id,
+        })
+        .collect();
+    let budget = insert_budget();
+    session
+        .with_experts(&keys, |blobs| {
+            // Expert đã trên card tính trên card; expert miss tính trên CPU cùng lúc,
+            // đọc thẳng RAM, không chép 2 MB qua PCIe trên đường găng.
+            let mut holds = Vec::with_capacity(keys.len());
+            let mut gpu_keys = Vec::with_capacity(keys.len());
+            let mut gpu_scales = Vec::with_capacity(keys.len());
+            let mut cpu_index = Vec::new();
+            for (index, key) in keys.iter().copied().enumerate() {
+                let hold = if crate::gpu::expert_cached(key) {
+                    crate::gpu::hold_expert(crate::gpu::ExpertJob {
+                        key,
+                        blob: blobs[index],
+                        part_lens,
+                        types: [gate_ty, up_ty, down_ty],
+                        hidden,
+                        intermediate,
+                    })
+                    .map_err(|err| SessionError::ExpertLayout(err.to_string()))?
+                } else {
+                    None
+                };
+                match hold {
+                    Some(hold) => {
+                        holds.push(hold);
+                        gpu_keys.push(key);
+                        gpu_scales.push(logits[key.expert as usize]);
+                    }
+                    None => cpu_index.push(index),
+                }
+            }
+            let pending = crate::gpu::moe_routed_begin(
+                &gpu_keys,
+                &gpu_scales,
+                x,
+                hidden,
+                intermediate,
+                shared.map(|mats| (mats, gain)),
+            )
+            .map_err(|err| SessionError::ExpertLayout(err.to_string()))?;
+            let Some(y_dev) = pending else {
+                return Ok((false, false));
+            };
+            let mut cpu_out = vec![0f32; hidden];
+            if !cpu_index.is_empty() {
+                let cpu_blobs: Vec<&[u8]> = cpu_index.iter().map(|&i| blobs[i]).collect();
+                let cpu_picked: Vec<u32> = cpu_index.iter().map(|&i| picked[i]).collect();
+                let ran = routed_batched(
+                    &cpu_blobs,
+                    &cpu_picked,
+                    logits,
+                    part_lens,
+                    [gate_ty, up_ty, down_ty],
+                    hidden,
+                    intermediate,
+                    x,
+                    &mut cpu_out,
+                );
+                if let Err(err) = ran {
+                    // Card vẫn đang chạy trên scratch; đợi xong trước khi trả lỗi.
+                    let mut sink = vec![0f32; hidden];
+                    let _ = crate::gpu::moe_routed_finish(y_dev, &mut sink);
+                    return Err(SessionError::ExpertLayout(err.to_string()));
+                }
+            }
+            crate::gpu::moe_routed_finish(y_dev, out)
+                .map_err(|err| SessionError::ExpertLayout(err.to_string()))?;
+            drop(holds);
+            for (slot, value) in out.iter_mut().zip(&cpu_out) {
+                *slot += value;
+            }
+            // Đưa vài expert miss lên card cho token sau. Copy chạy trên stream riêng, không đợi.
+            for &index in cpu_index.iter().take(budget) {
+                let hold = crate::gpu::hold_expert(crate::gpu::ExpertJob {
+                    key: keys[index],
+                    blob: blobs[index],
+                    part_lens,
+                    types: [gate_ty, up_ty, down_ty],
+                    hidden,
+                    intermediate,
+                })
+                .map_err(|err| SessionError::ExpertLayout(err.to_string()))?;
+                drop(hold);
+            }
+            Ok((true, shared.is_some()))
+        })
+        .map_err(ExpError::from)
+}
+
+/// Số expert miss mỗi lớp được chép lên card: `LLMK_GPU_INSERT`, mặc định 2.
+/// Đo 512 token trên RTX 4060: 1 → 14,5, 2 → 20,3, 4 → 17,9 token/s.
+fn insert_budget() -> usize {
+    static BUDGET: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *BUDGET.get_or_init(|| {
+        std::env::var("LLMK_GPU_INSERT")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(2)
+    })
+}
+
+/// Một ma trận trong một pha: `rows` hàng nhân `input`, ghi vào `out[out_at..out_at + rows]`.
+struct Mat<'a> {
+    ty: GemvDType,
+    w: &'a [u8],
+    rows: usize,
+    cols: usize,
+    input: &'a [f32],
+    out_at: usize,
+}
+
+/// Byte trọng số mỗi task. Đủ lớn để chi phí lượng tử hoá activation mỗi task không đáng kể.
+const TASK_BYTES: usize = 96 * 1024;
+
+pub(crate) struct OutPtr(pub(crate) *mut f32);
+
+// SAFETY: mỗi task ghi một đoạn hàng riêng, `run_mats` join trước khi trả.
+unsafe impl Sync for OutPtr {}
+
+impl OutPtr {
+    pub(crate) fn get(&self) -> *mut f32 {
+        self.0
+    }
+}
+
+/// Chạy mọi ma trận của một pha trong một lần chia pool, theo khúc hàng.
+/// Mỗi hàng tính đúng như `gemv` trên cả ma trận.
+fn run_mats(mats: &[Mat<'_>], out: &mut [f32]) -> Result<(), GemvError> {
+    let mut tasks = Vec::new();
+    for (m, mat) in mats.iter().enumerate() {
+        if mat.rows == 0
+            || !mat.w.len().is_multiple_of(mat.rows)
+            || mat.out_at + mat.rows > out.len()
+        {
+            return Err(GemvError::Shape);
+        }
+        let row_bytes = (mat.w.len() / mat.rows).max(1);
+        let step = TASK_BYTES.div_ceil(row_bytes).clamp(1, mat.rows);
+        let mut start = 0;
+        while start < mat.rows {
+            let end = (start + step).min(mat.rows);
+            tasks.push((m, start, end));
+            start = end;
+        }
+    }
+    let ptr = OutPtr(out.as_mut_ptr());
+    let failed = AtomicBool::new(false);
+    let run = |i: usize| {
+        let (m, start, end) = tasks[i];
+        let mat = &mats[m];
+        let row_bytes = mat.w.len() / mat.rows;
+        // SAFETY: `out_at + rows <= out.len()` đã kiểm; các task không chồng hàng.
+        let dst = unsafe {
+            std::slice::from_raw_parts_mut(ptr.get().add(mat.out_at + start), end - start)
+        };
+        let w = &mat.w[start * row_bytes..end * row_bytes];
+        if gemv(mat.ty, w, end - start, mat.cols, mat.input, dst).is_err() {
+            failed.store(true, Ordering::Relaxed);
+        }
+    };
+    WorkerPool::with_current(|pool| match pool {
+        Some(pool) => pool.join_n(tasks.len(), &run),
+        None => (0..tasks.len()).for_each(run),
+    });
+    if failed.load(Ordering::Relaxed) {
+        return Err(GemvError::Shape);
+    }
+    Ok(())
+}
+
+/// Top-k expert trên CPU: pha gate+up cho mọi expert, SwiGLU, rồi pha down.
+/// Cộng theo thứ tự `picked` như `add_routed`.
+#[allow(clippy::too_many_arguments)]
+fn routed_batched(
+    blobs: &[&[u8]],
+    picked: &[u32],
+    scales: &[f32],
+    part_lens: &[usize],
+    types: [GemvDType; 3],
+    hidden: usize,
+    inter: usize,
+    x: &[f32],
+    out: &mut [f32],
+) -> Result<(), GemvError> {
+    let k = blobs.len();
+    if k != picked.len() {
+        return Err(GemvError::Shape);
+    }
+    let ews = blobs
+        .iter()
+        .map(|blob| expert_weights_from_packed(blob, part_lens, hidden, inter))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| GemvError::Shape)?;
+    let [gate_ty, up_ty, down_ty] = types;
+    let mut gu = vec![0f32; 2 * k * inter];
+    let mats: Vec<Mat<'_>> = ews
+        .iter()
+        .enumerate()
+        .flat_map(|(e, ew)| {
+            [
+                Mat {
+                    ty: gate_ty,
+                    w: ew.gate,
+                    rows: inter,
+                    cols: hidden,
+                    input: x,
+                    out_at: 2 * e * inter,
+                },
+                Mat {
+                    ty: up_ty,
+                    w: ew.up,
+                    rows: inter,
+                    cols: hidden,
+                    input: x,
+                    out_at: (2 * e + 1) * inter,
+                },
+            ]
+        })
+        .collect();
+    run_mats(&mats, &mut gu)?;
+    let mut act = vec![0f32; k * inter];
+    for (e, a) in act.chunks_exact_mut(inter).enumerate() {
+        let gate = &gu[2 * e * inter..(2 * e + 1) * inter];
+        let up = &gu[(2 * e + 1) * inter..(2 * e + 2) * inter];
+        a.copy_from_slice(gate);
+        llmk_cpu::silu_inplace(a);
+        for (a, u) in a.iter_mut().zip(up) {
+            *a *= u;
+        }
+    }
+    let mut down = vec![0f32; k * hidden];
+    let mats: Vec<Mat<'_>> = ews
+        .iter()
+        .enumerate()
+        .map(|(e, ew)| Mat {
+            ty: down_ty,
+            w: ew.down,
+            rows: hidden,
+            cols: inter,
+            input: &act[e * inter..(e + 1) * inter],
+            out_at: e * hidden,
+        })
+        .collect();
+    run_mats(&mats, &mut down)?;
+    for (i, &eid) in picked.iter().enumerate() {
+        let scale = scales[eid as usize];
+        for (slot, value) in out.iter_mut().zip(&down[i * hidden..(i + 1) * hidden]) {
+            *slot += scale * value;
+        }
+    }
+    Ok(())
+}
+
+fn softmax(logits: &mut [f32]) {
+    let max = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    let mut sum = 0.0f32;
+    for v in logits.iter_mut() {
+        *v = (*v - max).exp();
+        sum += *v;
+    }
+    if sum > 0.0 {
+        for v in logits.iter_mut() {
+            *v /= sum;
+        }
+    }
+}

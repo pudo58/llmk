@@ -14,13 +14,15 @@ pub struct QwenForwardSession {
 }
 
 impl QwenForwardSession {
-    pub fn open(path: &Path, ram_bytes: u64, state_bytes: u64, ctx: u32) -> Result<Self, DecodeError> {
+    pub fn open(
+        path: &Path,
+        ram_bytes: u64,
+        state_bytes: u64,
+        ctx: u32,
+    ) -> Result<Self, DecodeError> {
         let ctx_limit = usize::try_from(ctx).unwrap_or(usize::MAX);
         let decoder = GreedyDecoder::open(path, ram_bytes, state_bytes)?;
-        Ok(Self {
-            decoder,
-            ctx_limit,
-        })
+        Ok(Self { decoder, ctx_limit })
     }
 
     pub fn from_decoder(decoder: GreedyDecoder, ctx: u32) -> Self {
@@ -51,7 +53,8 @@ impl QwenForwardSession {
     }
 
     pub fn ctx_remaining(&self) -> usize {
-        self.ctx_limit.saturating_sub(self.decoder.tokens_seen() as usize)
+        self.ctx_limit
+            .saturating_sub(self.decoder.tokens_seen() as usize)
     }
 
     /// Teacher-force một token prompt (không sinh id mới).

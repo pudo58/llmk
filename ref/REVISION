@@ -1,4 +1,5 @@
-# Transformers / Qwen4 modeling (chưa ghim commit thật)
+# Tham chiếu
 
-Mốc 6 dùng config thu nhỏ trong `fixtures/block_group_small.json`.
-Khi có file GGUF Qwen4-35B trên máy, cập nhật dòng này bằng commit `transformers` đã đối chiếu logits.
+- llama.cpp `d521ac526c4a` (2026-12-10), CPU, file `src/models/qwen4exp.cpp` và `src/models/delta-net-base.cpp`.
+- Mốc 6 vẫn dùng config thu nhỏ trong `fixtures/block_group_small.json`.
+- Commit `transformers` chưa dùng: forward đối chiếu llama.cpp, không đối chiếu PyTorch.

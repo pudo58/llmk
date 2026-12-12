@@ -45,7 +45,6 @@ impl QsaCache {
     fn slot_slice(ring: &[f32], hidden: usize, slot: usize) -> &[f32] {
         &ring[slot * hidden..(slot + 1) * hidden]
     }
-
 }
 
 pub struct QsaParams {
@@ -71,12 +70,8 @@ pub fn qsa_step(
     }
 
     let write_slot = cache.head % cache.capacity;
-    cache
-        .k_ring[write_slot * h..(write_slot + 1) * h]
-        .copy_from_slice(k_proj);
-    cache
-        .v_ring[write_slot * h..(write_slot + 1) * h]
-        .copy_from_slice(v_proj);
+    cache.k_ring[write_slot * h..(write_slot + 1) * h].copy_from_slice(k_proj);
+    cache.v_ring[write_slot * h..(write_slot + 1) * h].copy_from_slice(v_proj);
     cache.head = (cache.head + 1) % cache.capacity;
     if cache.len < cache.capacity {
         cache.len += 1;
@@ -113,10 +108,7 @@ pub fn qsa_step(
     }
     cache.last_selected.sort_unstable();
 
-    let max = scores
-        .iter()
-        .copied()
-        .fold(f32::NEG_INFINITY, f32::max);
+    let max = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
     let mut exp_sum = 0f32;
     let mut weights = vec![0f32; lookback];
     for (w, &s) in weights.iter_mut().zip(scores.iter()) {

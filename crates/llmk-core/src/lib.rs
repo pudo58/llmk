@@ -17,26 +17,25 @@ pub use cache::{
 };
 pub use gguf::{
     GgmlType, GgufError, GgufIndex, MetaValue, OutValue, TensorClass, TensorInfo, TensorOut,
-    classify, open, write_gguf,
+    block_layer, classify, open, write_gguf,
 };
+pub use hot_pool::HotPool;
 pub use io::FileReader;
 pub use plan::{
     Bandwidths, Decision, ExpertMode, ExpertUnit, FilePlan, HierarchyTransfer, MemoryNeed,
-    PinLayout, PlanError, PreloadRank, RoutedLoad, TokenTraffic, bandwidth_bound,
-    PlanTokenEstimate, bandwidths_from_probe, blocks_to_guarantee, compare_slot_to_ngram, decide,
-    expert_ram_matching_preload, plan_token_estimate,
-    feasible_misses, feasible_misses_hierarchy, feasible_misses_sequential, finishes_within, gathered_bytes,
-    guaranteed_blocks, hierarchy_lower_nanos, hierarchy_overlap_gain_nanos,
-    hierarchy_sequential_nanos, hierarchy_transfer, hits_to_beat_ngram,
-    misses_matching_preload, moe_expert_bytes, one_reader_covers, optimal_spare_split,
-    parse_bytes, pinned_traffic, plan_file, preload_rank, quant_speed_ratio, ram_bytes_to_hide,
-    ssd_fully_hidden, support_bytes, token_nanos, token_traffic, wasted_prefetch_bytes,
-    worst_case_read_bytes, SpareSplit,
+    PinLayout, PlanError, PlanTokenEstimate, PreloadRank, RoutedLoad, SpareSplit, TokenTraffic,
+    bandwidth_bound, bandwidths_from_probe, blocks_to_guarantee, compare_slot_to_ngram, decide,
+    expert_ram_matching_preload, feasible_misses, feasible_misses_hierarchy,
+    feasible_misses_sequential, finishes_within, gathered_bytes, guaranteed_blocks,
+    hierarchy_lower_nanos, hierarchy_overlap_gain_nanos, hierarchy_sequential_nanos,
+    hierarchy_transfer, hits_to_beat_ngram, misses_matching_preload, moe_expert_bytes,
+    one_reader_covers, optimal_spare_split, parse_bytes, pinned_traffic, plan_file,
+    plan_token_estimate, preload_rank, quant_speed_ratio, ram_bytes_to_hide, ssd_fully_hidden,
+    support_bytes, token_nanos, token_traffic, wasted_prefetch_bytes, worst_case_read_bytes,
 };
 pub use probe::{
     CpuFeatures, DiskRates, MemoryStatus, ProbeConfig, ProbeReport, cpu_features, disk_probe,
     memory_status, probe_report, probe_with, ram_read_bytes_per_sec, ram_read_mt,
 };
-pub use hot_pool::HotPool;
 pub use session::{ExpertCatalog, Session, SessionError, SessionPlan};
 pub use transfer::gather_rows;
