@@ -618,7 +618,6 @@ impl Device {
             self.htod_bytes(self.x, f32_bytes(job.x))?;
             self.x
         };
-        self.htod_bytes(self.at(off_a), f32_bytes(&weights))?;
         let mut first = Vec::with_capacity(2 * n);
         for i in 0..n {
             let gate = gates[i];
@@ -640,7 +639,8 @@ impl Device {
                 self.at(off_down + i * hid),
             ));
         }
-        let plan = self.batch_tables(&[&first, &second], off_tab)?;
+        // L7: hệ số expert và bảng con trỏ đi chung một HtoD.
+        let plan = self.batch_tables(&[&first, &second], off_tab, Some((off_a, &weights)))?;
         self.wait_copies()?;
         self.launch_batches(&first, &plan[0])?;
         self.launch_swiglu(
@@ -1424,10 +1424,13 @@ impl Device {
     /// Gom các GEMV của mỗi pha thành nhóm cùng loại và hình dạng, ghi bảng con trỏ của mọi
     /// nhóm vào scratch từ `off_tab` (số f32) bằng một lần copy. Phần tử không gom được
     /// (loại khác Q4_K/Q6_K, x lệch căn) thành nhóm một phần tử, chạy bằng `launch_kind`.
+    /// `head = Some((off, v))`: `v` nằm ở `off` (số f32), ngay trước `off_tab`; chép chung
+    /// với bảng trong một HtoD.
     fn batch_tables(
         &self,
         phases: &[&[(DevMat, u64, u64)]],
         off_tab: usize,
+        head: Option<(usize, &[f32])>,
     ) -> Result<Vec<Vec<Batch>>, GpuError> {
         let mut host: Vec<u64> = Vec::new();
         let mut plans = Vec::with_capacity(phases.len());
@@ -1467,9 +1470,25 @@ impl Device {
             }
             plans.push(plan);
         }
-        if !host.is_empty() {
-            let bytes: Vec<u8> = host.iter().flat_map(|p| p.to_le_bytes()).collect();
-            self.htod_bytes(self.at(off_tab), &bytes)?;
+        let tab_bytes = host.iter().flat_map(|p| p.to_le_bytes());
+        match head {
+            Some((off, v)) if off + v.len() <= off_tab => {
+                // Một HtoD: `v`, đệm 0 tới `off_tab`, rồi bảng con trỏ (nếu có).
+                let mut bytes: Vec<u8> = Vec::with_capacity((off_tab - off) * 4 + host.len() * 8);
+                bytes.extend_from_slice(f32_bytes(v));
+                bytes.resize((off_tab - off) * 4, 0);
+                if !host.is_empty() {
+                    bytes.extend(tab_bytes);
+                }
+                self.htod_bytes(self.at(off), &bytes)?;
+            }
+            Some(_) => return Err(GpuError::msg("đầu bảng chồng lên bảng con trỏ")),
+            None => {
+                if !host.is_empty() {
+                    let bytes: Vec<u8> = tab_bytes.collect();
+                    self.htod_bytes(self.at(off_tab), &bytes)?;
+                }
+            }
         }
         Ok(plans)
     }

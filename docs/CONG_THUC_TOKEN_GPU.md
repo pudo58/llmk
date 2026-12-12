@@ -185,3 +185,39 @@ lm ≈ 2.0, evict ≈ 19/token cả hai. L6 thắng cả 3 cặp: trung bình 28
 3. **L3b moe_wait 3.0 ms:** softmax/top-k router trên card + đọc 8 chỉ số thay vì logits+x → bớt DtoH, cho phép xếp MoE không cần host giữa chừng.
 4. **moe_route 1.0 ms:** một lần khoá cho cả 8 expert (`hold_experts` theo lô).
 5. hc: gộp kernel chỉ đáng khi viết Q4_K GEMV có prologue scale+silu; lợi nhỏ.
+
+## 10. L7 — lọc nhận expert vào cache card + gộp HtoD MoE (đã làm, đo)
+
+**Chẩn đoán:** `gpu_miss` trong profile thực ra đếm **số lần chép expert lên card** (`hold_expert` gọi `insert_expert`), không phải số expert trượt. Thêm `moe_cpu_n` (expert chạy CPU = trượt thật) và `moe_ins_n` (số lần chép). Với chính sách cũ (`LLMK_GPU_INSERT=2`, nhận mọi expert trượt, đuổi LRU): 18.4 lần chép (≈ 33 MB) mà vẫn 20.9 expert trượt/token → cache bị xoay vòng bởi expert chỉ dùng một lần.
+
+**Thay đổi:**
+1. **Lọc nhận kiểu "trượt hai lần" (`exp/ffn.rs`):** expert trượt chỉ được chép lên card nếu đã trượt một lần trong `LLMK_GPU_ADMIT` token gần nhất (mặc định 16; 0 = như cũ). Danh sách "ma" `GHOSTS` (key → token trượt cuối), dọn khi > 65 536 mục. Ngân sách `LLMK_GPU_INSERT` vẫn giữ.
+2. **Gộp HtoD trong `moe_enqueue` (`gpu/drv.rs`):** hệ số expert (`weights`) và bảng con trỏ batched đi chung một HtoD (`batch_tables(.., head)`), bớt 1 HtoD/lớp.
+3. Thêm `moe_cpu_n`/`moe_ins_n` vào dòng profile.
+
+**Quét tham số** (1 lần mỗi cấu hình, bản L7): ADMIT=0: 18.4 chép, 20.9 trượt, 31.4 tok/s · ADMIT=16: 3.8 chép, 19.4 trượt, 35.2 · ADMIT=64: 7.1 chép, 20.2 trượt, 34.7 · INSERT=1 không lọc: 3.7 chép, 19.4 trượt, 35.6 · INSERT=0: 320 trượt (mọi expert chạy CPU), 19 tok/s.
+
+**A/B xen kẽ** (L6 `f5e7b7d` ↔ L7, 3 cặp, env sạch; ms/token trung bình 256 token sinh):
+
+| cặp | bản | gen tok/s | prefill | hc | linear | attn | moe | wait | route | enq | cpu | ins | trượt thật | chép (gpu_miss=evict) |
+|---|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1 | L6 | 31.22 | 30.62 | 2.88 | 7.33 | 6.23 | 11.52 | 2.99 | 1.02 | 1.98 | 2.21 | 2.40 | (20.9*) | 18.43 |
+| 1 | L7 | 35.57 | 32.43 | 2.73 | 6.76 | 5.87 | 8.75 | 2.82 | 1.00 | 1.56 | 2.00 | 0.52 | 19.78 | 4.01 |
+| 2 | L6 | 31.52 | 30.14 | 2.84 | 7.27 | 6.15 | 11.40 | 3.00 | 1.00 | 1.92 | 2.21 | 2.37 | (20.9*) | 18.54 |
+| 2 | L7 | 34.68 | 32.49 | 2.90 | 6.98 | 5.95 | 8.96 | 2.99 | 1.00 | 1.59 | 2.01 | 0.49 | 19.18 | 3.75 |
+| 3 | L6 | 31.60 | 30.21 | 2.84 | 7.28 | 6.13 | 11.31 | 3.00 | 0.99 | 1.93 | 2.15 | 2.34 | (20.9*) | 18.63 |
+| 3 | L7 | 34.06 | 32.46 | 2.91 | 7.03 | 6.16 | 9.17 | 3.00 | 1.04 | 1.64 | 2.07 | 0.52 | 19.18 | 3.75 |
+
+\* bản L6 chưa có `moe_cpu_n`; 20.9 đo bằng bản L7 với `LLMK_GPU_ADMIT=0` (cùng chính sách L6).
+
+Trung bình: generate 31.45 → **34.77 tok/s (+10.6%, −3.0 ms/token)**, prefill 30.3 → 32.5 (+7%). moe 11.41 → 8.96 ms: moe_ins 2.37 → 0.51, moe_enq 1.94 → 1.60; linear/attn cũng giảm ~0.3 ms vì pool CPU không còn bận memcpy 33 MB/token vào buffer ghim. Trượt thật giảm nhẹ (20.9 → 19.4). Token trùng bit với L6 (cả 3 lần). `gpu_matches_cpu` top-1 44/44, max |Δlogit| 0.00016 (trước 0.00011: chính sách cache khác → tập expert chạy GPU/CPU khác trong test; vẫn trong ngưỡng 1e-4 bậc).
+
+**Không làm:** khoá gộp 8 expert trong `hold_expert` — Mutex không tranh chấp (~vài chục ns), moe_route 1.0 ms chủ yếu là `route` + `with_experts`, lợi < 0.1 ms.
+
+**Ngân sách token sau L7** (≈ 28.8 ms): linear 6.9 · attn 6.0 · moe 9.0 (wait 3.0, cpu 2.0, enq 1.6, route 1.0, ins 0.5, phần còn lại ~0.9) · hc 2.9 · lm 2.0 · ple 1.3.
+
+**Đòn bẩy tiếp:**
+1. **L2 — DeltaNet 0 lần đợi (linear 6.9 ms, 30 lớp):** sigmoid/softplus của beta/g trên card để phase 1→2 không cần host.
+2. **L3b — router top-k trên card (moe_wait 3.0 ms):** đọc 8 chỉ số thay vì logits+x.
+3. **Expert trượt còn ~19/token (moe_cpu 2.0 ms):** tăng dung lượng cache (VRAM còn trống?) hoặc ưu tiên giữ expert theo tần suất lớp.
+4. attn 6.0 ms: lõi attention trên CPU → đưa lên card.

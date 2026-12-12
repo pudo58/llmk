@@ -233,6 +233,48 @@ pub enum DevFfn {
 /// router+đợi, chọn+giữ expert, xếp kernel, expert CPU, chép expert mới.
 static MOE_US: [std::sync::atomic::AtomicU64; 5] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+/// Số expert chạy CPU (trượt thật) và số expert chép lên card, cộng dồn tới `moe_note`.
+static MOE_N: [std::sync::atomic::AtomicU64; 2] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+/// Đồng hồ token cho bộ lọc nhận expert (tăng ở lớp 0).
+static ADMIT_CLOCK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Expert trượt gần đây chưa được nhận: key → token trượt lần cuối.
+static GHOSTS: std::sync::Mutex<Option<std::collections::HashMap<ExpertKey, u64>>> =
+    std::sync::Mutex::new(None);
+
+/// Cửa sổ (token) của bộ lọc nhận: expert trượt chỉ được chép lên card nếu đã trượt một
+/// lần trong `LLMK_GPU_ADMIT` token gần nhất. 0 = nhận mọi expert trượt (như trước).
+fn admit_window() -> u64 {
+    static WINDOW: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *WINDOW.get_or_init(|| {
+        std::env::var("LLMK_GPU_ADMIT")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(ADMIT_DEFAULT)
+    })
+}
+
+/// Đo trên RTX 4060 (mục 10): 0 → 18,4 lần chép và 20,9 expert trượt/token;
+/// 16 → 3,8 lần chép và 19,4 expert trượt/token.
+const ADMIT_DEFAULT: u64 = 16;
+
+/// `try_admit`: có nhận `key` không (xoá khỏi danh sách ma khi nhận). Không thử thì chỉ ghi.
+fn ghost(key: ExpertKey, now: u64, window: u64, try_admit: bool) -> bool {
+    let mut guard = GHOSTS.lock().unwrap_or_else(|err| err.into_inner());
+    let map = guard.get_or_insert_with(std::collections::HashMap::new);
+    let recent = map
+        .get(&key)
+        .is_some_and(|&seen| now.saturating_sub(seen) <= window);
+    if try_admit && recent {
+        map.remove(&key);
+        return true;
+    }
+    map.insert(key, now);
+    if map.len() > 1 << 16 {
+        map.retain(|_, seen| now.saturating_sub(*seen) <= window);
+    }
+    false
+}
 
 fn moe_tick(phase: usize, since: &mut std::time::Instant) {
     let now = std::time::Instant::now();
@@ -246,13 +288,16 @@ fn moe_tick(phase: usize, since: &mut std::time::Instant) {
 /// `moe_wait_ms=.. moe_route_ms=.. moe_enq_ms=.. moe_cpu_ms=.. moe_ins_ms=..`, rồi đặt lại.
 pub fn moe_note() -> String {
     let take = |i: usize| MOE_US[i].swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / 1000.0;
+    let count = |i: usize| MOE_N[i].swap(0, std::sync::atomic::Ordering::Relaxed);
     format!(
-        "moe_wait_ms={:.1} moe_route_ms={:.1} moe_enq_ms={:.1} moe_cpu_ms={:.1} moe_ins_ms={:.1}",
+        "moe_wait_ms={:.1} moe_route_ms={:.1} moe_enq_ms={:.1} moe_cpu_ms={:.1} moe_ins_ms={:.1} moe_cpu_n={} moe_ins_n={}",
         take(0),
         take(1),
         take(2),
         take(3),
-        take(4)
+        take(4),
+        count(0),
+        count(1)
     )
 }
 
@@ -269,6 +314,9 @@ pub fn step_dev(
     let mut logits = vec![0f32; cfg.experts];
     let mut x = vec![0f32; hidden];
     let mut since = std::time::Instant::now();
+    if layer == 0 {
+        ADMIT_CLOCK.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
     let routed = {
         let router = session.resident(w.router);
         crate::gpu::try_gemv_many_dev(&[(router, cfg.experts)], x_dev, hidden, &mut [&mut logits])?
@@ -364,7 +412,20 @@ pub fn step_dev(
         // Kernel MoE còn xếp trên stream khi bỏ hold: copy expert mới vào slot cũ chỉ chạy
         // sau mọi kernel đã xếp (`Device::upload_queued` ghi `compute_done` trước copy).
         drop(holds);
-        for &index in cpu_index.iter().take(budget) {
+        MOE_N[0].fetch_add(cpu_index.len() as u64, std::sync::atomic::Ordering::Relaxed);
+        let window = admit_window();
+        let now = ADMIT_CLOCK.load(std::sync::atomic::Ordering::Relaxed);
+        let mut inserted = 0usize;
+        for &index in &cpu_index {
+            if window > 0 {
+                let room = inserted < budget;
+                if !ghost(keys[index], now, window, room) {
+                    continue;
+                }
+            } else if inserted == budget {
+                break;
+            }
+            inserted += 1;
             let hold = crate::gpu::hold_expert(crate::gpu::ExpertJob {
                 key: keys[index],
                 blob: blobs[index],
@@ -376,6 +437,7 @@ pub fn step_dev(
             .map_err(|err| SessionError::ExpertLayout(err.to_string()))?;
             drop(hold);
         }
+        MOE_N[1].fetch_add(inserted as u64, std::sync::atomic::Ordering::Relaxed);
         moe_tick(4, &mut since);
         Ok(Some((y, cpu)))
     })?;
