@@ -53,6 +53,8 @@ pub fn step(
                 slot,
                 slots: state.ssm_s.len(),
                 y: &mut out,
+                x_dev: 0,
+                inject: None,
             })?
         {
             return Ok(out);
@@ -160,6 +162,58 @@ pub fn step(
         &mut out,
     )?;
     Ok(out)
+}
+
+/// DeltaNet với `x` đã nằm trên card (mixed của HC, L1). Đọc kèm `inject` ở lần đợi
+/// phase 1; đầu ra ở lại card và trả con trỏ device. `None` khi card không nhận lớp này.
+pub fn step_dev(
+    session: &Session,
+    cfg: &ExpConfig,
+    state: &ExpState,
+    layer: usize,
+    x_dev: u64,
+    inject: &mut [f32],
+) -> Result<Option<u64>, ExpError> {
+    let slot = state.linear_slot[layer]
+        .ok_or_else(|| ExpError::Layout(format!("lớp {layer} không phải DeltaNet")))?;
+    let d = cfg.ssm_d;
+    let qkv_dim = cfg.qkv_dim();
+    let z_dim = cfg.z_dim();
+    let qkv_w = session.resident_tensor(&format!("blk.{layer}.attn_qkv_gate.weight"))?;
+    let beta_w = session.resident_tensor(&format!("blk.{layer}.ssm_beta_alpha.weight"))?;
+    let proj_w = session.resident_tensor(&format!("blk.{layer}.ssm_out.weight"))?;
+    let conv = f32_named(session, &format!("blk.{layer}.ssm_conv1d.weight"))?;
+    let norm_w = f32_named(session, &format!("blk.{layer}.ssm_norm.weight"))?;
+    let ssm_a = f32_named(session, &format!("blk.{layer}.ssm_a"))?;
+    let dt = f32_named(session, &format!("blk.{layer}.ssm_dt.bias"))?;
+    if norm_w.len() != d || ssm_a.len() != cfg.n_v || dt.len() != cfg.n_v || cfg.n_qk == 0 {
+        return Ok(None);
+    }
+    crate::gpu::try_delta_dev(&mut crate::gpu::DeltaJob {
+        qkv: qkv_w,
+        qkv_rows: qkv_dim + z_dim,
+        beta: beta_w,
+        beta_rows: cfg.n_v * 2,
+        proj: proj_w,
+        proj_rows: cfg.hidden,
+        x: &[],
+        conv: &conv,
+        conv_k: cfg.ssm_k,
+        channels: qkv_dim,
+        norm: &norm_w,
+        dt: &dt,
+        ssm_a: &ssm_a,
+        n_qk: cfg.n_qk,
+        n_v: cfg.n_v,
+        d,
+        eps: cfg.eps,
+        slot,
+        slots: state.ssm_s.len(),
+        y: &mut [],
+        x_dev,
+        inject: Some(inject),
+    })
+    .map_err(ExpError::from)
 }
 
 #[allow(clippy::too_many_arguments)]

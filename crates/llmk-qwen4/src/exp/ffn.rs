@@ -24,19 +24,7 @@ pub fn step(
         x,
         &mut logits,
     )?;
-    softmax(&mut logits);
-    let mut picked = vec![0u32; cfg.top_k];
-    top_k_indices(&logits, cfg.top_k, &mut picked)
-        .map_err(|err| ExpError::Layout(err.to_string()))?;
-    let mut mass = 0.0f32;
-    for &id in &picked {
-        mass += logits[id as usize];
-    }
-    if mass > 0.0 {
-        for &id in &picked {
-            logits[id as usize] /= mass;
-        }
-    }
+    let picked = route(cfg, &mut logits)?;
     let gate_ty = dtype_named(session, &format!("blk.{layer}.ffn_gate_exps.weight"))?;
     let up_ty = dtype_named(session, &format!("blk.{layer}.ffn_up_exps.weight"))?;
     let down_ty = dtype_named(session, &format!("blk.{layer}.ffn_down_exps.weight"))?;
@@ -209,6 +197,161 @@ pub fn step(
         }
     }
     Ok(out)
+}
+
+/// Softmax, top-k, chuẩn hoá lại khối lượng của các expert được chọn.
+fn route(cfg: &ExpConfig, logits: &mut [f32]) -> Result<Vec<u32>, ExpError> {
+    softmax(logits);
+    let mut picked = vec![0u32; cfg.top_k];
+    top_k_indices(logits, cfg.top_k, &mut picked)
+        .map_err(|err| ExpError::Layout(err.to_string()))?;
+    let mut mass = 0.0f32;
+    for &id in &picked {
+        mass += logits[id as usize];
+    }
+    if mass > 0.0 {
+        for &id in &picked {
+            logits[id as usize] /= mass;
+        }
+    }
+    Ok(picked)
+}
+
+/// Kết quả MoE khi `x` nằm trên card (L1).
+pub enum DevFfn {
+    /// Đã xếp lên card: `y` là con trỏ device, `cpu` là phần expert trượt tính trên CPU.
+    Queued { y: u64, cpu: Option<Vec<f32>> },
+    /// Card không nhận; `x` đã đọc về host để chạy `step`.
+    Host { x: Vec<f32> },
+}
+
+/// MoE với `x` đã nằm trên card: router trên card, một lần đợi đọc logits, `x` và
+/// `inject`; expert trúng cache cùng shared xếp lên card, expert trượt tính trên CPU
+/// cùng lúc. Không đợi kết quả: caller cộng thẳng vào residual trên card.
+pub fn step_dev(
+    session: &mut Session,
+    cfg: &ExpConfig,
+    layer: usize,
+    x_dev: u64,
+    inject: &mut [f32],
+) -> Result<DevFfn, ExpError> {
+    let hidden = cfg.hidden;
+    let intermediate = cfg.ffn;
+    let mut logits = vec![0f32; cfg.experts];
+    let mut x = vec![0f32; hidden];
+    let routed = {
+        let router = session.resident_tensor(&format!("blk.{layer}.ffn_gate_inp.weight"))?;
+        crate::gpu::try_gemv_many_dev(&[(router, cfg.experts)], x_dev, hidden, &mut [&mut logits])?
+    };
+    crate::gpu::mix_read(inject, Some(&mut x))?;
+    if !routed {
+        return Ok(DevFfn::Host { x });
+    }
+    let shared = {
+        let gate = session.resident_tensor(&format!("blk.{layer}.ffn_gate_shexp.weight"))?;
+        let up = session.resident_tensor(&format!("blk.{layer}.ffn_up_shexp.weight"))?;
+        let down = session.resident_tensor(&format!("blk.{layer}.ffn_down_shexp.weight"))?;
+        crate::gpu::lookup_shared(gate, up, down, intermediate, hidden)
+    };
+    let Some(shared) = shared else {
+        return Ok(DevFfn::Host { x });
+    };
+    let picked = route(cfg, &mut logits)?;
+    let gate_ty = dtype_named(session, &format!("blk.{layer}.ffn_gate_exps.weight"))?;
+    let up_ty = dtype_named(session, &format!("blk.{layer}.ffn_up_exps.weight"))?;
+    let down_ty = dtype_named(session, &format!("blk.{layer}.ffn_down_exps.weight"))?;
+    let part_lens = session.catalog()?.part_byte_lens(layer as u32)?;
+    let gain = shared_gain(session, layer, &x)?;
+    let keys: Vec<ExpertKey> = picked
+        .iter()
+        .map(|&id| ExpertKey {
+            layer: layer as u32,
+            expert: id,
+        })
+        .collect();
+    let budget = insert_budget();
+    let types = [gate_ty, up_ty, down_ty];
+    let queued = session.with_experts(&keys, |blobs| {
+        let mut holds = Vec::with_capacity(keys.len());
+        let mut gpu_keys = Vec::with_capacity(keys.len());
+        let mut gpu_scales = Vec::with_capacity(keys.len());
+        let mut cpu_index = Vec::new();
+        for (index, key) in keys.iter().copied().enumerate() {
+            let hold = if crate::gpu::expert_cached(key) {
+                crate::gpu::hold_expert(crate::gpu::ExpertJob {
+                    key,
+                    blob: blobs[index],
+                    part_lens: &part_lens,
+                    types,
+                    hidden,
+                    intermediate,
+                })
+                .map_err(|err| SessionError::ExpertLayout(err.to_string()))?
+            } else {
+                None
+            };
+            match hold {
+                Some(hold) => {
+                    holds.push(hold);
+                    gpu_keys.push(key);
+                    gpu_scales.push(logits[key.expert as usize]);
+                }
+                None => cpu_index.push(index),
+            }
+        }
+        let Some(y) = crate::gpu::moe_routed_begin(
+            &gpu_keys,
+            &gpu_scales,
+            &x,
+            hidden,
+            intermediate,
+            Some((shared, gain)),
+        )
+        .map_err(|err| SessionError::ExpertLayout(err.to_string()))?
+        else {
+            return Ok(None);
+        };
+        let cpu = if cpu_index.is_empty() {
+            None
+        } else {
+            let cpu_blobs: Vec<&[u8]> = cpu_index.iter().map(|&i| blobs[i]).collect();
+            let cpu_picked: Vec<u32> = cpu_index.iter().map(|&i| picked[i]).collect();
+            let mut cpu_out = vec![0f32; hidden];
+            routed_batched(
+                &cpu_blobs,
+                &cpu_picked,
+                &logits,
+                &part_lens,
+                types,
+                hidden,
+                intermediate,
+                &x,
+                &mut cpu_out,
+            )
+            .map_err(|err| SessionError::ExpertLayout(err.to_string()))?;
+            Some(cpu_out)
+        };
+        // Kernel MoE còn xếp trên stream khi bỏ hold: copy expert mới vào slot cũ chỉ chạy
+        // sau mọi kernel đã xếp (`Device::upload_queued` ghi `compute_done` trước copy).
+        drop(holds);
+        for &index in cpu_index.iter().take(budget) {
+            let hold = crate::gpu::hold_expert(crate::gpu::ExpertJob {
+                key: keys[index],
+                blob: blobs[index],
+                part_lens: &part_lens,
+                types,
+                hidden,
+                intermediate,
+            })
+            .map_err(|err| SessionError::ExpertLayout(err.to_string()))?;
+            drop(hold);
+        }
+        Ok(Some((y, cpu)))
+    })?;
+    Ok(match queued {
+        Some((y, cpu)) => DevFfn::Queued { y, cpu },
+        None => DevFfn::Host { x },
+    })
 }
 
 fn shared_gain(session: &Session, layer: usize, x: &[f32]) -> Result<f32, ExpError> {

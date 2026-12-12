@@ -89,3 +89,38 @@ Sau L4–L6, \(T\) tiến về \(T_{\text{vram}} + \) phần lộ ra của miss 
 3. Expert trượt trên CPU có thật chồng hết với MoE trên card không? `wait_ms` ≈ 2.4 ms gợi ý card phải đợi CPU ở một số lớp.
 4. Có nên đo hiệu suất kernel GEMV (GB/s đạt được trên `q4gemv2`) để biết \(T_{\text{vram}}\) thật là 8 ms hay cao hơn?
 5. Thứ tự làm đề xuất: L1 → L3 → L2 (gộp thành L4), rồi L5, L6.
+
+
+## 7. L1 đã làm (12/12/2026 13:10–13:25 ICT): residual HC sống trên VRAM
+
+**Thiết kế:** residual `hc × hidden` nằm trong buffer device suốt token. `HC_MIX` (rms → down → scale_silu → up → mix_sig) đọc residual trên card, ghi `mixed`/`inject` vào buffer riêng, **không đợi**. Block nhận `x = mixed` bằng con trỏ device. Phép cộng residual chạy bằng kernel PTX mới `hc_combine`: `R[s] += (src + extra) · gain[s]`, cộng/nhân/cộng làm tròn riêng (không fma) để trùng bit với CPU; `gain[s] = 2·sigmoid(inject[s])` tính trên host từ `inject` đọc kèm lần đợi sẵn có của block. Mỗi lớp chỉ còn lần đợi mà phần CPU thật sự cần:
+
+| Khối | Lần đợi duy nhất | Kết quả block |
+|---|---|---|
+| DeltaNet | phase 1 tải `ba` (+ `inject`) | phase 2 ở lại card, cộng thẳng |
+| Attention | q/k/v/idx-k một lần (+ `inject`), lõi CPU | GEMV output ở lại card |
+| MoE | router trên card, tải logits + `x` + `inject` | expert trúng + shared ở lại card; expert trượt (CPU) đẩy lên làm `extra`; bỏ `moe_routed_finish` |
+| PLE | đọc residual, `ple::apply` trên host, ghi lại | |
+| Đầu ra | HC đầu ra rồi tải `mixed` | |
+
+\(N_{\text{sync}}\): ≈ 245 → ≈ 90 mỗi token (bớt ≈ 155).
+
+**A/B xen kẽ** (`bd67236` ↔ L1, 13:19–13:24 ICT, mỗi bản 2 lần):
+
+| | generate tok/s | prefill tok/s | hc | linear | attn | moe | lm | wait | gpu_miss | evict |
+|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `bd67236` | 23.61 / 23.57 | 21.37 / 21.62 | 7.7 | 8.2 | 6.3 | 16.7 | 2.0 | 2.4 | 19.8 | 21.4 |
+| L1 | 25.85 / 26.29 (**+10.5%**) | 23.59 / 23.53 (+9.7%) | 3.1 | 9.4 | 6.4 | 16.4 | 2.0 | 0 | 19.9 | 21.1 |
+
+Ms/token: 42.4 → 38.4 (**−4.0 ms**). Token sinh ra trùng bit với `bd67236` và `b1a064c`; `gpu_matches_cpu`: top-1 44/44, max |Δlogit| 0.00011.
+
+**So với công thức:** dự đoán mục 5 là 5–7 ms (có tính phần chồng CPU/GPU). Riêng hạng tử \(N_{\text{sync}} t_{\text{rt}}\) dự đoán \(155 \times 25\,\mu s \approx 3.9\) ms; đo được 4.0 ms. Hạng tử đợi khớp tốt; phần chồng CPU/GPU chưa xuất hiện vì CPU vẫn đứng chờ ở lần đợi của mỗi block.
+
+**Đọc số profile sau L1:** hc_ms giờ chỉ là thời gian xếp lệnh (≈ 38 µs mỗi lần HC, 81 lần ≈ 3.1 ms) — đó là \(T_{\text{host}}\): khoá Mutex, `format!` tên tensor, quét `index.tensors`, 5 lần launch. linear_ms tăng 1.2 ms vì lần đợi phase 1 của DeltaNet giờ gánh luôn thời gian kernel HC. wait_ms = 0 vì không còn `moe_routed_finish`.
+
+**Đòn bẩy cập nhật:**
+1. **L5 (giờ lớn nhất):** cache theo lớp `(DevMat, con trỏ norm)` cho HC/DeltaNet/attention/router, bỏ `format!` + quét tên + `f32_named` mỗi token. Ước 3–5 ms (hc_ms 3.1 → < 0.5, phần tương tự trong linear/attn/moe).
+2. **L3b:** gain shared và softmax/top-k router trên card → MoE không cần tải `x` trừ khi có expert trượt.
+3. **L2:** sigmoid/softplus của `beta/g` trên card → DeltaNet 0 lần đợi; cần exp chính xác (kiểm `gpu_matches_cpu`).
+4. **L6:** CUDA Graph cho chuỗi HC + DeltaNet (khi đã 0 lần đợi).
+5. Expert trượt: chồng CPU với card bằng cách xếp lớp kế trước khi CPU xong (cần router lớp kế, khó vì phụ thuộc dữ liệu).

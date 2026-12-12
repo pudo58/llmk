@@ -109,6 +109,10 @@ pub(crate) struct DeltaJob<'a> {
     pub slot: usize,
     pub slots: usize,
     pub y: &'a mut [f32],
+    /// Khác 0: `x` đã nằm trên card ở địa chỉ này (bỏ qua `x`), kết quả ở lại card.
+    pub x_dev: u64,
+    /// Đọc kèm `inject` của HC ở lần đợi phase 1.
+    pub inject: Option<&'a mut [f32]>,
 }
 
 pub(crate) struct GdnJob<'a> {
@@ -125,6 +129,17 @@ pub(crate) struct GdnJob<'a> {
     pub beta: &'a [f32],
     pub norm: &'a [f32],
     pub out: &'a mut [f32],
+}
+
+pub(crate) struct HcResJob<'a> {
+    pub norm_raw: &'a [u8],
+    pub down: &'a [u8],
+    pub up: &'a [u8],
+    pub hc: usize,
+    pub hidden: usize,
+    pub rank: usize,
+    pub with_inject: bool,
+    pub eps: f32,
 }
 
 pub(crate) struct HcJob<'a> {
@@ -292,6 +307,120 @@ pub(crate) fn try_gemv_many(
     {
         let _ = (weights, x, ys);
         Ok(false)
+    }
+}
+
+// Residual HC sống trên card (L1). Mỗi hàm chỉ có nghĩa khi `gpu_on()`; ngoài Windows
+// `res_write` trả `false` nên forward không bao giờ vào đường này.
+
+pub(crate) fn res_write(data: &[f32]) -> Result<bool, GemvError> {
+    #[cfg(windows)]
+    {
+        rt::res_write(data)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = data;
+        Ok(false)
+    }
+}
+
+pub(crate) fn res_read(out: &mut [f32]) -> Result<(), GemvError> {
+    #[cfg(windows)]
+    {
+        rt::res_read(out)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = out;
+        Err(GemvError::Device("GPU cần Windows".into()))
+    }
+}
+
+pub(crate) fn hc_res(job: &HcResJob<'_>) -> Result<Option<u64>, GemvError> {
+    #[cfg(windows)]
+    {
+        rt::hc_res(job)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = job;
+        Ok(None)
+    }
+}
+
+pub(crate) fn mix_read(inject: &mut [f32], mixed: Option<&mut [f32]>) -> Result<(), GemvError> {
+    #[cfg(windows)]
+    {
+        rt::mix_read(inject, mixed)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (inject, mixed);
+        Err(GemvError::Device("GPU cần Windows".into()))
+    }
+}
+
+pub(crate) fn combine(
+    src: u64,
+    host: Option<&[f32]>,
+    extra: Option<&[f32]>,
+    gains: &[f32],
+    hidden: usize,
+) -> Result<(), GemvError> {
+    #[cfg(windows)]
+    {
+        rt::combine(src, host, extra, gains, hidden)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (src, host, extra, gains, hidden);
+        Err(GemvError::Device("GPU cần Windows".into()))
+    }
+}
+
+pub(crate) fn try_gemv_many_dev(
+    weights: &[(&[u8], usize)],
+    x_dev: u64,
+    cols: usize,
+    ys: &mut [&mut [f32]],
+) -> Result<bool, GemvError> {
+    #[cfg(windows)]
+    {
+        rt::try_gemv_many_dev(weights, x_dev, cols, ys)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (weights, x_dev, cols, ys);
+        Ok(false)
+    }
+}
+
+pub(crate) fn gemv_enqueue(
+    weight: &[u8],
+    rows: usize,
+    x: &[f32],
+) -> Result<Option<u64>, GemvError> {
+    #[cfg(windows)]
+    {
+        rt::gemv_enqueue(weight, rows, x)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (weight, rows, x);
+        Ok(None)
+    }
+}
+
+pub(crate) fn try_delta_dev(job: &mut DeltaJob<'_>) -> Result<Option<u64>, GemvError> {
+    #[cfg(windows)]
+    {
+        rt::try_delta_dev(job)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = job;
+        Ok(None)
     }
 }
 

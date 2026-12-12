@@ -359,9 +359,19 @@ pub(crate) fn try_gdn(job: &mut GdnJob<'_>) -> Result<bool, GemvError> {
 }
 
 pub(crate) fn try_delta(job: &mut DeltaJob<'_>) -> Result<bool, GemvError> {
+    Ok(delta_impl(job)?.is_some())
+}
+
+/// DeltaNet trên card. `job.x_dev` khác 0: `x` là `mixed` đã nằm trên card, kết quả
+/// ở lại card và trả con trỏ của nó (không đợi phase 2). `None` khi card không nhận.
+pub(crate) fn try_delta_dev(job: &mut DeltaJob<'_>) -> Result<Option<u64>, GemvError> {
+    delta_impl(job)
+}
+
+fn delta_impl(job: &mut DeltaJob<'_>) -> Result<Option<u64>, GemvError> {
     let mut slot = lock();
     let Some(rt) = slot.as_mut() else {
-        return Ok(false);
+        return Ok(None);
     };
     if job.d != 128
         || job.n_qk == 0
@@ -371,22 +381,27 @@ pub(crate) fn try_delta(job: &mut DeltaJob<'_>) -> Result<bool, GemvError> {
         || job.ssm_a.len() != job.n_v
         || rt.gdn_cpu
     {
-        return Ok(false);
+        return Ok(None);
     }
-    let Some(qkv) = rt.resident_mat(job.qkv, job.qkv_rows, job.x.len()) else {
-        return Ok(false);
+    let cols = if job.x_dev != 0 {
+        job.proj_rows
+    } else {
+        job.x.len()
     };
-    let Some(beta) = rt.resident_mat(job.beta, job.beta_rows, job.x.len()) else {
-        return Ok(false);
+    let Some(qkv) = rt.resident_mat(job.qkv, job.qkv_rows, cols) else {
+        return Ok(None);
+    };
+    let Some(beta) = rt.resident_mat(job.beta, job.beta_rows, cols) else {
+        return Ok(None);
     };
     let Some(proj) = rt.resident_mat(job.proj, job.proj_rows, job.n_v.saturating_mul(job.d)) else {
-        return Ok(false);
+        return Ok(None);
     };
     if !rt
         .ensure_ssm(job.slots, job.n_v, job.d)
         .map_err(|err| GemvError::Device(err.msg))?
     {
-        return Ok(false);
+        return Ok(None);
     }
     let hist = rt
         .ensure_conv(job.slots, job.slot, job.conv_k, job.channels)
@@ -408,6 +423,7 @@ pub(crate) fn try_delta(job: &mut DeltaJob<'_>) -> Result<bool, GemvError> {
             qkv,
             beta,
             job.x,
+            job.x_dev,
             job.conv,
             hist,
             job.channels,
@@ -418,20 +434,32 @@ pub(crate) fn try_delta(job: &mut DeltaJob<'_>) -> Result<bool, GemvError> {
             &mut ba,
         )
         .map_err(|err| GemvError::Device(err.msg))?;
+    if let Some(inject) = job.inject.as_deref_mut() {
+        // Stream vừa đợi ở phase 1: đọc inject của HC kèm theo, không thêm lần đợi.
+        rt.dev
+            .mix_read(inject, None)
+            .map_err(|err| GemvError::Device(err.msg))?;
+    }
     let mut beta_h = vec![0f32; job.n_v];
     let mut g_h = vec![0f32; job.n_v];
     for h in 0..job.n_v {
         beta_h[h] = sigmoid_exact(ba[h]);
         g_h[h] = softplus_exact(ba[job.n_v + h] + job.dt[h]) * job.ssm_a[h];
     }
-    rt.dev
+    let y_out = if job.x_dev != 0 {
+        None
+    } else {
+        Some(&mut *job.y)
+    };
+    let y_ptr = rt
+        .dev
         .delta_phase2(
-            proj, state, job.n_qk, job.n_v, job.d, job.eps, job.norm, &g_h, &beta_h, job.y,
+            proj, state, job.n_qk, job.n_v, job.d, job.eps, job.norm, &g_h, &beta_h, y_out,
         )
         .map_err(|err| GemvError::Device(err.msg))?;
     GEMV_US.fetch_add(started.elapsed().as_micros() as u64, Relaxed);
     GEMV_N.fetch_add(3, Relaxed);
-    Ok(true)
+    Ok(Some(y_ptr))
 }
 
 fn sigmoid_exact(x: f32) -> f32 {
@@ -511,11 +539,150 @@ pub(crate) fn try_gemv_many(
     }
     let started = std::time::Instant::now();
     rt.dev
-        .gemv_many(&mats, x, ys)
+        .gemv_many(&mats, x, 0, ys)
         .map_err(|err| GemvError::Device(err.msg))?;
     GEMV_US.fetch_add(started.elapsed().as_micros() as u64, Relaxed);
     GEMV_N.fetch_add(mats.len() as u64, Relaxed);
     Ok(true)
+}
+
+/// Residual HC trên card: ghi (đầu token, sau PLE), đọc về host (PLE, kiểm tra).
+pub(crate) fn res_write(data: &[f32]) -> Result<bool, GemvError> {
+    let mut slot = lock();
+    let Some(rt) = slot.as_mut() else {
+        return Ok(false);
+    };
+    rt.dev
+        .res_write(data)
+        .map_err(|err| GemvError::Device(err.msg))?;
+    Ok(true)
+}
+
+pub(crate) fn res_read(out: &mut [f32]) -> Result<(), GemvError> {
+    let mut slot = lock();
+    let Some(rt) = slot.as_mut() else {
+        return Err(GemvError::Device("GPU đã tắt giữa token".into()));
+    };
+    rt.dev
+        .res_read(out)
+        .map_err(|err| GemvError::Device(err.msg))
+}
+
+/// `HC_MIX` trên residual đang ở card. `Some(con trỏ mixed)` khi đã xếp; `None` khi
+/// trọng số không nằm trên card (caller dùng đường host).
+pub(crate) fn hc_res(job: &super::HcResJob<'_>) -> Result<Option<u64>, GemvError> {
+    let mut slot = lock();
+    let Some(rt) = slot.as_mut() else {
+        return Ok(None);
+    };
+    let width = job.hc.saturating_mul(job.hidden);
+    let down_rows = if job.with_inject {
+        job.rank + job.hc
+    } else {
+        job.rank
+    };
+    let Some(down) = rt.resident_mat(job.down, down_rows, width) else {
+        return Ok(None);
+    };
+    let Some(up) = rt.resident_mat(job.up, width, job.rank) else {
+        return Ok(None);
+    };
+    if job.norm_raw.len() != width.saturating_mul(4) {
+        return Ok(None);
+    }
+    let norm_dev = rt
+        .pinned_vec(job.norm_raw)
+        .map_err(|err| GemvError::Device(err.msg))?;
+    let mixed = rt
+        .dev
+        .hc_res(
+            norm_dev,
+            down,
+            up,
+            job.hc,
+            job.hidden,
+            job.rank,
+            job.with_inject,
+            job.eps,
+        )
+        .map_err(|err| GemvError::Device(err.msg))?;
+    Ok(Some(mixed))
+}
+
+/// Đợi card, đọc `inject` và (nếu cần) `mixed` của lần `hc_res` gần nhất.
+pub(crate) fn mix_read(inject: &mut [f32], mixed: Option<&mut [f32]>) -> Result<(), GemvError> {
+    let mut slot = lock();
+    let Some(rt) = slot.as_mut() else {
+        return Err(GemvError::Device("GPU đã tắt giữa token".into()));
+    };
+    rt.dev
+        .mix_read(inject, mixed)
+        .map_err(|err| GemvError::Device(err.msg))
+}
+
+/// `R[s] += (src + extra) * gains[s]` trên card. `src = 0` thì khối lấy từ `host`.
+pub(crate) fn combine(
+    src: u64,
+    host: Option<&[f32]>,
+    extra: Option<&[f32]>,
+    gains: &[f32],
+    hidden: usize,
+) -> Result<(), GemvError> {
+    let mut slot = lock();
+    let Some(rt) = slot.as_mut() else {
+        return Err(GemvError::Device("GPU đã tắt giữa token".into()));
+    };
+    rt.dev
+        .hc_combine(src, host, extra, gains, hidden)
+        .map_err(|err| GemvError::Device(err.msg))
+}
+
+/// Như `try_gemv_many` nhưng `x` là con trỏ device (`cols` f32).
+pub(crate) fn try_gemv_many_dev(
+    weights: &[(&[u8], usize)],
+    x_dev: u64,
+    cols: usize,
+    ys: &mut [&mut [f32]],
+) -> Result<bool, GemvError> {
+    let mut slot = lock();
+    let Some(rt) = slot.as_mut() else {
+        return Ok(false);
+    };
+    let mut mats = Vec::with_capacity(weights.len());
+    for &(weight, rows) in weights {
+        let Some(mat) = rt.resident_mat(weight, rows, cols) else {
+            return Ok(false);
+        };
+        mats.push(mat);
+    }
+    let started = std::time::Instant::now();
+    rt.dev
+        .gemv_many(&mats, &[], x_dev, ys)
+        .map_err(|err| GemvError::Device(err.msg))?;
+    GEMV_US.fetch_add(started.elapsed().as_micros() as u64, Relaxed);
+    GEMV_N.fetch_add(mats.len() as u64, Relaxed);
+    Ok(true)
+}
+
+/// GEMV resident với `x` từ host, kết quả ở lại card. `None` khi ma trận không ở card.
+pub(crate) fn gemv_enqueue(
+    weight: &[u8],
+    rows: usize,
+    x: &[f32],
+) -> Result<Option<u64>, GemvError> {
+    let mut slot = lock();
+    let Some(rt) = slot.as_mut() else {
+        return Ok(None);
+    };
+    let Some(mat) = rt.resident_mat(weight, rows, x.len()) else {
+        return Ok(None);
+    };
+    let y = rt
+        .dev
+        .gemv_enqueue(mat, x)
+        .map_err(|err| GemvError::Device(err.msg))?;
+    GEMV_N.fetch_add(1, Relaxed);
+    Ok(Some(y))
 }
 
 fn copied_resident(rt: &Runtime, bytes: &[u8]) -> Option<DevMat> {

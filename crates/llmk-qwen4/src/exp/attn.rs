@@ -65,6 +65,86 @@ pub fn step(
         x,
         &mut [&mut qg, &mut k, &mut v, &mut idx_raw],
     )?;
+    let attn = core(session, cfg, state, layer, slot, x, &qg, k, v, &idx_raw)?;
+    let mut out = vec![0f32; cfg.hidden];
+    gemv_named(
+        session,
+        &format!("blk.{layer}.attn_output.weight"),
+        &attn,
+        &mut out,
+    )?;
+    Ok(out)
+}
+
+/// Attention với `x` đã nằm trên card (mixed của HC, L1): q/k/v/indexer-k trong một lần
+/// đợi (đọc kèm `inject`), lõi trên CPU, GEMV output ở lại card. Trả con trỏ device của
+/// đầu ra; `None` khi lớp cần `x` trên host (indexer q) hoặc trọng số không ở card.
+pub fn step_dev(
+    session: &Session,
+    cfg: &ExpConfig,
+    state: &mut ExpState,
+    layer: usize,
+    x_dev: u64,
+    inject: &mut [f32],
+) -> Result<Option<u64>, ExpError> {
+    let slot = state.attn_slot[layer]
+        .ok_or_else(|| ExpError::Layout(format!("lớp {layer} không phải attention")))?;
+    let head = cfg.head_dim;
+    let q_dim = cfg.n_q * head * 2;
+    let kv_dim = cfg.n_kv * head;
+    let compress = cfg.compress.get(layer).copied().unwrap_or(0).max(0) as usize;
+    let n_pos = state.k_cache[slot].len() / kv_dim.max(1) + 1;
+    if compress > 1 && n_pos > cfg.indexer_topk {
+        return Ok(None);
+    }
+    let names = [
+        format!("blk.{layer}.attn_q.weight"),
+        format!("blk.{layer}.attn_k.weight"),
+        format!("blk.{layer}.attn_v.weight"),
+        format!("blk.{layer}.indexer.k_proj.weight"),
+    ];
+    let rows = [q_dim, kv_dim, kv_dim, cfg.indexer_dim];
+    let mut weights = Vec::with_capacity(names.len());
+    for (name, rows) in names.iter().zip(rows) {
+        weights.push((session.resident_tensor(name)?, rows));
+    }
+    let out_w = session.resident_tensor(&format!("blk.{layer}.attn_output.weight"))?;
+    let mut qg = vec![0f32; q_dim];
+    let mut k = vec![0f32; kv_dim];
+    let mut v = vec![0f32; kv_dim];
+    let mut idx_raw = vec![0f32; cfg.indexer_dim];
+    if !crate::gpu::try_gemv_many_dev(
+        &weights,
+        x_dev,
+        cfg.hidden,
+        &mut [&mut qg, &mut k, &mut v, &mut idx_raw],
+    )? {
+        return Ok(None);
+    }
+    crate::gpu::mix_read(inject, None)?;
+    // Đã loại trường hợp indexer cần q, nên lõi không đọc `x`.
+    let attn = core(session, cfg, state, layer, slot, &[], &qg, k, v, &idx_raw)?;
+    crate::gpu::gemv_enqueue(out_w, cfg.hidden, &attn)?
+        .map(Some)
+        .ok_or_else(|| ExpError::Layout(format!("attn_output lớp {layer} rời card")))
+}
+
+/// RMS/RoPE q k, ghi KV cache, chọn vị trí, softmax từng head. Trả `attn` trước GEMV output.
+#[allow(clippy::too_many_arguments)]
+fn core(
+    session: &Session,
+    cfg: &ExpConfig,
+    state: &mut ExpState,
+    layer: usize,
+    slot: usize,
+    x: &[f32],
+    qg: &[f32],
+    mut k: Vec<f32>,
+    v: Vec<f32>,
+    idx_raw: &[f32],
+) -> Result<Vec<f32>, ExpError> {
+    let head = cfg.head_dim;
+    let kv_dim = cfg.n_kv * head;
     let q_norm = f32_named(session, &format!("blk.{layer}.attn_q_norm.weight"))?;
     let k_norm = f32_named(session, &format!("blk.{layer}.attn_k_norm.weight"))?;
     let mut q = vec![0f32; cfg.n_q * head];
@@ -103,7 +183,7 @@ pub fn step(
     }
     state.k_cache[slot].extend_from_slice(&k);
     state.v_cache[slot].extend_from_slice(&v);
-    state.idx_k[slot].extend_from_slice(&idx_raw);
+    state.idx_k[slot].extend_from_slice(idx_raw);
     let n_pos = state.k_cache[slot].len() / kv_dim;
     let selected = positions(session, cfg, state, layer, slot, x, pos, n_pos)?;
     let scale = 1.0 / (head as f32).sqrt();
@@ -139,14 +219,7 @@ pub fn step(
             }
         }
     });
-    let mut out = vec![0f32; cfg.hidden];
-    gemv_named(
-        session,
-        &format!("blk.{layer}.attn_output.weight"),
-        &attn,
-        &mut out,
-    )?;
-    Ok(out)
+    Ok(attn)
 }
 
 #[allow(clippy::too_many_arguments)]

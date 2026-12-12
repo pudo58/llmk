@@ -2439,3 +2439,55 @@ gdn2_done:
     ret;
 }
 // gemv2 end
+
+// R[s*hidden+i] += (src[i] (+ extra[i])) * gain[s], idx = s*hidden+i < total.
+// add, mul, add each rounded separately (no fma) so the result is bit-identical to hc::combine on the CPU.
+.visible .entry hc_combine(
+    .param .u64 pres,
+    .param .u64 psrc,
+    .param .u64 pextra,
+    .param .u64 pgain,
+    .param .u32 phidden,
+    .param .u32 ptotal
+)
+{
+    .reg .pred %p, %q;
+    .reg .f32 %v, %e, %g, %r;
+    .reg .u32 %idx, %total, %hidden, %s, %i, %cta, %tx;
+    .reg .u64 %res, %src, %extra, %gain, %a;
+
+    ld.param.u64 %res, [pres];
+    ld.param.u64 %src, [psrc];
+    ld.param.u64 %extra, [pextra];
+    ld.param.u64 %gain, [pgain];
+    ld.param.u32 %hidden, [phidden];
+    ld.param.u32 %total, [ptotal];
+    mov.u32 %cta, %ctaid.x;
+    mov.u32 %tx, %tid.x;
+    mad.lo.u32 %idx, %cta, 128, %tx;
+    setp.ge.u32 %p, %idx, %total;
+    @%p bra comb_done;
+    div.u32 %s, %idx, %hidden;
+    rem.u32 %i, %idx, %hidden;
+    mul.wide.u32 %a, %i, 4;
+    add.u64 %a, %src, %a;
+    ld.global.f32 %v, [%a];
+    setp.eq.u64 %q, %extra, 0;
+    @%q bra comb_scale;
+    mul.wide.u32 %a, %i, 4;
+    add.u64 %a, %extra, %a;
+    ld.global.f32 %e, [%a];
+    add.rn.f32 %v, %v, %e;
+comb_scale:
+    mul.wide.u32 %a, %s, 4;
+    add.u64 %a, %gain, %a;
+    ld.global.f32 %g, [%a];
+    mul.rn.f32 %v, %v, %g;
+    mul.wide.u32 %a, %idx, 4;
+    add.u64 %a, %res, %a;
+    ld.global.f32 %r, [%a];
+    add.rn.f32 %r, %r, %v;
+    st.global.f32 [%a], %r;
+comb_done:
+    ret;
+}

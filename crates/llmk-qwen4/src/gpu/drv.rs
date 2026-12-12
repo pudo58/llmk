@@ -32,8 +32,9 @@ const K_Q6V2: usize = 14;
 const K_Q4V2B: usize = 15;
 const K_Q6V2B: usize = 16;
 const K_GDN2: usize = 17;
+const K_COMBINE: usize = 18;
 
-const KERNEL_NAMES: [&CStr; 18] = [
+const KERNEL_NAMES: [&CStr; 19] = [
     c"gemv",
     c"dequant",
     c"q4gemv",
@@ -52,6 +53,7 @@ const KERNEL_NAMES: [&CStr; 18] = [
     c"q4gemv2b",
     c"q6gemv2b",
     c"gdn2",
+    c"hc_combine",
 ];
 
 /// Số warp chia một hàng Q4_K/Q6_K của kernel v2; đo trên RTX 4060 (`gpu_timing`).
@@ -149,7 +151,7 @@ pub(crate) struct Device {
     ctx: usize,
     device: i32,
     module: usize,
-    kernels: [usize; 18],
+    kernels: [usize; 19],
     stream: usize,
     x: u64,
     x_cap: usize,
@@ -174,6 +176,17 @@ pub(crate) struct Device {
     /// Ghi trên `stream` trước mỗi copy: copy đè slot cũ chỉ chạy sau kernel đã xếp.
     compute_done: usize,
     copies_pending: Cell<bool>,
+    /// Residual HC sống trên card qua mọi lớp của một token (`hc * hidden` f32).
+    res: u64,
+    res_cap: usize,
+    /// Đầu ra HC trên card: `y` (down_rows, inject = `y[rank..]`) rồi `mixed` căn 16 byte.
+    hcb: u64,
+    hcb_cap: usize,
+    /// Offset f32 của `mixed` trong `hcb` và `rank`, `hc`, `hidden` của lần HC gần nhất.
+    hc_shape: (usize, usize, usize, usize),
+    /// Buffer cho khối và gain do host đẩy lên trước `hc_combine`.
+    comb: u64,
+    comb_cap: usize,
 }
 
 struct Api {
@@ -709,13 +722,20 @@ impl Device {
         &mut self,
         mats: &[DevMat],
         x: &[f32],
+        x_dev: u64,
         ys: &mut [&mut [f32]],
     ) -> Result<(), GpuError> {
+        // `x_dev` khác 0: `x` đã nằm trên card (mixed của HC), bỏ qua slice `x`.
+        let cols = if x_dev != 0 {
+            mats.first().map_or(0, |m| m.cols)
+        } else {
+            x.len()
+        };
         if mats.len() != ys.len()
             || mats
                 .iter()
                 .zip(ys.iter())
-                .any(|(m, y)| m.cols != x.len() || m.rows != y.len())
+                .any(|(m, y)| m.cols != cols || m.rows != y.len())
         {
             return Err(GpuError::msg("GEMV gộp lệch kích thước"));
         }
@@ -724,12 +744,17 @@ impl Device {
             return Ok(());
         }
         self.bind()?;
-        self.grow_x(x.len().saturating_mul(4))?;
+        self.grow_x(cols.saturating_mul(4))?;
         self.grow_y(total.saturating_mul(4))?;
-        self.htod_bytes(self.x, f32_bytes(x))?;
+        let xp = if x_dev != 0 {
+            x_dev
+        } else {
+            self.htod_bytes(self.x, f32_bytes(x))?;
+            self.x
+        };
         let mut at = 0usize;
         for mat in mats {
-            self.launch_kind(*mat, self.x, self.y + (at.saturating_mul(4) as u64))?;
+            self.launch_kind(*mat, xp, self.y + (at.saturating_mul(4) as u64))?;
             at += mat.rows;
         }
         self.stream_sync()?;
@@ -742,6 +767,200 @@ impl Device {
             at += n;
         }
         Ok(())
+    }
+
+    /// Ghi residual HC lên card (đầu token, hoặc sau PLE trên host). Không đợi.
+    pub(crate) fn res_write(&mut self, data: &[f32]) -> Result<(), GpuError> {
+        self.bind()?;
+        let bytes = data.len().saturating_mul(4);
+        if bytes > self.res_cap {
+            let old = self.res;
+            self.res = 0;
+            self.res_cap = 0;
+            self.free_ptr(old);
+            self.res = self.alloc(bytes)?;
+            self.res_cap = bytes;
+        }
+        self.htod_bytes(self.res, f32_bytes(data))
+    }
+
+    /// Đợi stream rồi đọc residual HC về host.
+    pub(crate) fn res_read(&mut self, out: &mut [f32]) -> Result<(), GpuError> {
+        if out.len().saturating_mul(4) > self.res_cap {
+            return Err(GpuError::msg("residual trên card chưa có"));
+        }
+        self.bind()?;
+        self.stream_sync()?;
+        self.dtoh_bytes(f32_bytes_mut(out), self.res)
+    }
+
+    /// `HC_MIX` đọc residual đang nằm trên card, ghi `mixed`/`inject` vào `hcb`. Không đợi.
+    /// Trả con trỏ device của `mixed` (căn 16 byte, dùng thẳng làm `x` cho GEMV v2).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn hc_res(
+        &mut self,
+        norm_dev: u64,
+        down: DevMat,
+        up: DevMat,
+        hc: usize,
+        hidden: usize,
+        rank: usize,
+        with_inject: bool,
+        eps: f32,
+    ) -> Result<u64, GpuError> {
+        let width = hc.saturating_mul(hidden);
+        let down_rows = if with_inject { rank + hc } else { rank };
+        if hidden == 0
+            || hc == 0
+            || norm_dev == 0
+            || width.saturating_mul(4) > self.res_cap
+            || down.cols != width
+            || down.rows != down_rows
+            || up.cols != rank
+            || up.rows != width
+        {
+            return Err(GpuError::msg("HC trên card lệch kích thước"));
+        }
+        let off_mixed = down_rows.next_multiple_of(4);
+        self.bind()?;
+        let need = (off_mixed + hidden).saturating_mul(4);
+        if need > self.hcb_cap {
+            let old = self.hcb;
+            self.hcb = 0;
+            self.hcb_cap = 0;
+            self.free_ptr(old);
+            self.hcb = self.alloc(need)?;
+            self.hcb_cap = need;
+        }
+        // xn và gate dùng scratch: chỉ sống trong chuỗi kernel này trên cùng stream.
+        self.grow_scratch(width.saturating_mul(2).saturating_mul(4))?;
+        let xn = self.at(0);
+        let gate = self.at(width);
+        let y = self.hcb;
+        let mixed = self.hcb + (off_mixed.saturating_mul(4) as u64);
+        self.launch_rms(self.res, norm_dev, xn, hidden, hc, eps)?;
+        self.launch_kind(down, xn, y)?;
+        let scale = 1.0 / hc as f32;
+        self.launch_scale_silu(y, down_rows, rank, scale)?;
+        self.launch_kind(up, y, gate)?;
+        self.launch_mix_sig(xn, gate, mixed, hidden, hc, scale)?;
+        self.hc_shape = (off_mixed, rank, if with_inject { hc } else { 0 }, hidden);
+        Ok(mixed)
+    }
+
+    /// Đợi stream, đọc `inject` (và `mixed` nếu cần) của lần `hc_res` gần nhất. Một DtoH.
+    pub(crate) fn mix_read(
+        &mut self,
+        inject: &mut [f32],
+        mixed: Option<&mut [f32]>,
+    ) -> Result<(), GpuError> {
+        let (off_mixed, rank, hc, hidden) = self.hc_shape;
+        if self.hcb == 0 || inject.len() != hc || mixed.as_ref().is_some_and(|m| m.len() != hidden)
+        {
+            return Err(GpuError::msg("đọc HC lệch kích thước"));
+        }
+        self.bind()?;
+        self.stream_sync()?;
+        match mixed {
+            Some(mixed) => {
+                let mut all = vec![0f32; off_mixed + hidden - rank];
+                self.dtoh_bytes(
+                    f32_bytes_mut(&mut all),
+                    self.hcb + (rank.saturating_mul(4) as u64),
+                )?;
+                inject.copy_from_slice(&all[..hc]);
+                mixed.copy_from_slice(&all[off_mixed - rank..]);
+            }
+            None => {
+                self.dtoh_bytes(
+                    f32_bytes_mut(inject),
+                    self.hcb + (rank.saturating_mul(4) as u64),
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    /// `R[s] += (src + extra) * gain[s]` trên card, nhân rồi cộng làm tròn riêng như CPU.
+    /// `src` là con trỏ device (0 thì lấy `host` chép lên). Không đợi.
+    pub(crate) fn hc_combine(
+        &mut self,
+        src: u64,
+        host: Option<&[f32]>,
+        extra: Option<&[f32]>,
+        gains: &[f32],
+        hidden: usize,
+    ) -> Result<(), GpuError> {
+        let hc = gains.len();
+        let total = hc.saturating_mul(hidden);
+        if hc == 0
+            || total.saturating_mul(4) > self.res_cap
+            || host.is_some_and(|h| h.len() != hidden)
+            || extra.is_some_and(|e| e.len() != hidden)
+            || (src == 0) == host.is_none()
+        {
+            return Err(GpuError::msg("combine lệch kích thước"));
+        }
+        self.bind()?;
+        // comb = [gain (hc, đệm lên 4)] [host hoặc extra (hidden)]
+        let off_v = hc.next_multiple_of(4);
+        let need = (off_v + hidden).saturating_mul(4);
+        if need > self.comb_cap {
+            let old = self.comb;
+            self.comb = 0;
+            self.comb_cap = 0;
+            self.free_ptr(old);
+            self.comb = self.alloc(need)?;
+            self.comb_cap = need;
+        }
+        let gain_ptr = self.comb;
+        let v_ptr = self.comb + (off_v.saturating_mul(4) as u64);
+        self.htod_bytes(gain_ptr, f32_bytes(gains))?;
+        let (mut psrc, mut pextra) = match (host, extra) {
+            (Some(h), _) => {
+                self.htod_bytes(v_ptr, f32_bytes(h))?;
+                (v_ptr, 0u64)
+            }
+            (None, Some(e)) => {
+                self.htod_bytes(v_ptr, f32_bytes(e))?;
+                (src, v_ptr)
+            }
+            (None, None) => (src, 0u64),
+        };
+        let Some(ptotal) = u32::try_from(total).ok() else {
+            return Err(GpuError::msg("residual quá dài"));
+        };
+        let mut pres = self.res;
+        let mut pgain = gain_ptr;
+        let mut phidden = u32::try_from(hidden).unwrap_or(0);
+        let mut ptot = ptotal;
+        let mut args = [
+            std::ptr::addr_of_mut!(pres).cast::<c_void>(),
+            std::ptr::addr_of_mut!(psrc).cast::<c_void>(),
+            std::ptr::addr_of_mut!(pextra).cast::<c_void>(),
+            std::ptr::addr_of_mut!(pgain).cast::<c_void>(),
+            std::ptr::addr_of_mut!(phidden).cast::<c_void>(),
+            std::ptr::addr_of_mut!(ptot).cast::<c_void>(),
+        ];
+        self.enqueue(
+            self.kernels[K_COMBINE],
+            ptotal.div_ceil(BLOCK),
+            BLOCK,
+            &mut args,
+        )
+    }
+
+    /// GEMV với `x` từ host, kết quả ở lại card (`self.y`). Không đợi.
+    pub(crate) fn gemv_enqueue(&mut self, mat: DevMat, x: &[f32]) -> Result<u64, GpuError> {
+        if x.len() != mat.cols || mat.rows == 0 {
+            return Err(GpuError::msg("GEMV lệch kích thước"));
+        }
+        self.bind()?;
+        self.grow_x(mat.cols.saturating_mul(4))?;
+        self.grow_y(mat.rows.saturating_mul(4))?;
+        self.htod_bytes(self.x, f32_bytes(x))?;
+        self.launch_kind(mat, self.x, self.y)?;
+        Ok(self.y)
     }
 
     pub(crate) fn gdn_heads(&mut self, job: &mut GdnLaunch<'_>) -> Result<(), GpuError> {
@@ -824,6 +1043,7 @@ impl Device {
         qkv: DevMat,
         beta: DevMat,
         x: &[f32],
+        x_dev: u64,
         conv_w: &[f32],
         hist: u64,
         channels: usize,
@@ -833,10 +1053,11 @@ impl Device {
         eps: f32,
         ba: &mut [f32],
     ) -> Result<(), GpuError> {
+        let x_len = if x_dev != 0 { qkv.cols } else { x.len() };
         if k == 0
             || d != 128
-            || x.len() != qkv.cols
-            || x.len() != beta.cols
+            || x_len != qkv.cols
+            || x_len != beta.cols
             || ba.len() != beta.rows
             || conv_w.len() != k.saturating_mul(channels)
             || qkv.rows < channels
@@ -844,15 +1065,21 @@ impl Device {
             return Err(GpuError::msg("DeltaNet phase 1 lệch kích thước"));
         }
         self.bind()?;
-        self.grow_x(x.len().saturating_mul(4))?;
+        self.grow_x(x_len.saturating_mul(4))?;
         self.grow_y(qkv.rows.saturating_mul(4))?;
         let conv_bytes = conv_w.len().saturating_mul(4);
         self.grow_scratch(beta.rows.saturating_mul(4).saturating_add(conv_bytes))?;
-        self.htod_bytes(self.x, f32_bytes(x))?;
+        // `x_dev` khác 0: `x` đã nằm trên card (mixed của HC), không chép lên.
+        let xp = if x_dev != 0 {
+            x_dev
+        } else {
+            self.htod_bytes(self.x, f32_bytes(x))?;
+            self.x
+        };
         let conv_ptr = self.scratch + (beta.rows.saturating_mul(4) as u64);
         self.htod_bytes(conv_ptr, f32_bytes(conv_w))?;
-        self.launch_kind(qkv, self.x, self.y)?;
-        self.launch_kind(beta, self.x, self.scratch)?;
+        self.launch_kind(qkv, xp, self.y)?;
+        self.launch_kind(beta, xp, self.scratch)?;
         self.launch_dwconv(self.y, hist, conv_ptr, self.y, channels, k)?;
         self.launch_silu(self.y, channels)?;
         let q_ptr = self.y;
@@ -876,15 +1103,15 @@ impl Device {
         norm: &[f32],
         g: &[f32],
         beta_h: &[f32],
-        y: &mut [f32],
-    ) -> Result<(), GpuError> {
+        y: Option<&mut [f32]>,
+    ) -> Result<u64, GpuError> {
         if d != 128
             || state == 0
             || g.len() != n_v
             || beta_h.len() != n_v
             || norm.len() != d
             || proj.cols != n_v.saturating_mul(d)
-            || y.len() != proj.rows
+            || y.as_ref().is_some_and(|y| y.len() != proj.rows)
         {
             return Err(GpuError::msg("DeltaNet phase 2 lệch kích thước"));
         }
@@ -903,8 +1130,12 @@ impl Device {
         self.gdn_ptrs(state, q, k, v, z, g, beta_h, norm, n_qk, n_v, d, eps, o)?;
         let y_ptr = self.y;
         self.launch_kind(proj, o, y_ptr)?;
-        self.stream_sync()?;
-        self.dtoh_bytes(f32_bytes_mut(y), y_ptr)
+        // Không có `y`: kết quả ở lại card (`y_ptr`) cho `hc_combine`, không đợi.
+        if let Some(y) = y {
+            self.stream_sync()?;
+            self.dtoh_bytes(f32_bytes_mut(y), y_ptr)?;
+        }
+        Ok(y_ptr)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1546,6 +1777,9 @@ impl Drop for Device {
         }
         self.free_ptr(self.x);
         self.free_ptr(self.y);
+        self.free_ptr(self.res);
+        self.free_ptr(self.hcb);
+        self.free_ptr(self.comb);
         #[cfg(test)]
         self.free_ptr(self.w);
         self.free_ptr(self.scratch);
@@ -1668,7 +1902,7 @@ impl Api {
                 return Err(err);
             }
         };
-        let mut kernels = [0usize; 18];
+        let mut kernels = [0usize; 19];
         for (slot, name) in KERNEL_NAMES.iter().enumerate() {
             match kernel(&self, module, name) {
                 Ok(func) => kernels[slot] = func as usize,
@@ -1707,6 +1941,13 @@ impl Api {
             copy_done: 0,
             compute_done: 0,
             copies_pending: Cell::new(false),
+            res: 0,
+            res_cap: 0,
+            hcb: 0,
+            hcb_cap: 0,
+            hc_shape: (0, 0, 0, 0),
+            comb: 0,
+            comb_cap: 0,
         })
     }
 }
