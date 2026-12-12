@@ -2,7 +2,7 @@ use llmk_core::Session;
 
 use super::ExpError;
 use super::config::ExpConfig;
-use super::rope::imrope;
+use super::rope::{imrope, imrope_apply, imrope_table};
 use super::state::ExpState;
 use super::tensor::{f32_named, gemv_named, gemv_named_many};
 use super::weights::AttnWeights;
@@ -188,23 +188,13 @@ fn core(
         k[h * head..(h + 1) * head].copy_from_slice(&normed);
     }
     let pos = state.tokens.len() as u32;
+    // L10: bảng sin/cos tính một lần cho mọi head q và k (trước đây mỗi head tính lại).
+    let table = imrope_table(head, pos, cfg.rope_dim, cfg.rope_base, cfg.rope_sections);
     for h in 0..cfg.n_q {
-        imrope(
-            &mut q[h * head..(h + 1) * head],
-            pos,
-            cfg.rope_dim,
-            cfg.rope_base,
-            cfg.rope_sections,
-        );
+        imrope_apply(&mut q[h * head..(h + 1) * head], &table);
     }
     for h in 0..cfg.n_kv {
-        imrope(
-            &mut k[h * head..(h + 1) * head],
-            pos,
-            cfg.rope_dim,
-            cfg.rope_base,
-            cfg.rope_sections,
-        );
+        imrope_apply(&mut k[h * head..(h + 1) * head], &table);
     }
     state.k_cache[slot].extend_from_slice(&k);
     let p_new = state.k_cache[slot].len() / kv_dim - 1;

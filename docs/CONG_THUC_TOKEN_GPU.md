@@ -387,3 +387,44 @@ Profile TB/token L8 → L9: hc 1.96 → 2.04, linear 3.95 → 3.98, **attn 5.78 
 **Còn lại trong attn (4.6 ms):** đợi card 1.45 (việc GPU thật), softmax `exp` CRT ≈ 0.5 ms tường (giữ để trùng bit), chuẩn bị 0.38 (tra norm bằng `format!` + RoPE, có thể cache), HtoD/launch 0.34.
 
 **Đòn bẩy #1 tiếp theo:** vẫn là `moe_wait` ≈ 5.3 ms (≈19.4 expert trượt/token chạy CPU). Rẻ trong attention: cache norm/bảng RoPE (≈0.3 ms). Đưa lõi attention lên GPU chỉ đáng làm nếu chấp nhận lệch bit nhỏ (exp/RoPE trên GPU khác CRT).
+
+
+## 15. L10: thử ba hướng, chỉ giữ bảng RoPE dùng chung
+
+**Giữ lại (`exp/rope.rs`, `exp/attn.rs`), trùng bit:** `imrope` tách thành `imrope_table` (sin/cos theo vị trí, chỉ phụ thuộc `pos` và cấu hình) và `imrope_apply`. Lõi attention tính bảng một lần mỗi lớp rồi áp cho mọi head q và k; trước đây mỗi head tính lại `powf` và `sin_cos`. `imrope` cũ gọi đúng hai hàm này nên phép tính không đổi.
+- `attn_core` giảm 2.50 → 2.27 ms/token (đều ở cả 4 cặp), `attn` 4.58 → 4.33 ms.
+
+**Đã thử và bỏ (không cải thiện tok/s):**
+- **Chính sách cache expert:**
+  - `LLMK_GPU_ADMIT=32`: trượt 20.3/token, 39.0 tok/s.
+  - `LLMK_GPU_INSERT=4`: trượt 19.45, 39.7.
+  - LRU cộng thưởng tần suất (`last + hits·W`, W = 8 hoặc 32 token): trượt 19.5 và 19.7, 39.8 và 39.0.
+  - So với mặc định khoảng 19.4 trượt: số trượt đã sát đáy theo dung lượng (2 719 slot ≈ 5.4 GB; VRAM đầy), nên không giữ code thử.
+- **Đo pha route MoE** (đo tạm, không giữ):
+  - route 1.0 ms = softmax + top-k + `gate_dot` 0.65, `with_experts` 0.09, giữ expert 0.22.
+  - enq 1.6 ms đã chỉ còn một HtoD (L7), không có gì rẻ để bớt.
+- **Gộp `mix_sig` vào GEMV up HC:** chưa làm. `mix_sig` cộng qua 4 luồng (hàng `s·hidden+i`, s = 0..3) nên cần một block tính đủ 4 hàng xa nhau. Phải đổi ánh xạ hàng của `q4gemv2` sinh tự động, không vừa đợt này.
+
+**Kiểm tra:**
+- fmt --check, clippy `-D warnings` và `cargo test --workspace --release` (gồm `hc_mix_matches_rms_silu_on_one_stream`, test rope) đều đạt.
+- `gpu_matches_cpu` 44/44, max |Δlogit| 0.00016.
+- Token 656/656 trùng bit (`BB-48-08-02-5A-F8`).
+
+**A/B L9 ↔ L10 (env sạch):**
+
+| Cặp | L9 tok/s | L10 tok/s |
+|---|---:|---:|
+| 1 (L9 trước) | 39.29 | 38.79 |
+| 2 (L10 trước) | 39.13 | 39.83 |
+| 3 (L9 trước, chạy lại) | 39.00 | 39.39 |
+| 4 (L10 trước) | 39.01 | 39.24 |
+| **TB** | **39.11** | **39.31 (+0.5%, trong nhiễu)** |
+
+Cặp 3 lần đầu bị nhiễu máy (L10 33.54, `moe_cpu` 4.1 ms gấp đôi), đã chạy lại. Mốc L9 hôm nay đo được 39.1 tok/s (lần trước 38.74). Một lần L10 đơn lẻ đạt 40.04.
+
+**Phân bổ/token (L10, TB):** ple 1.27, hc 2.02, linear 3.98, attn 4.33 (đợi 1.43, lõi 2.27, out 0.34), moe 11.07 (moe_wait 5.32, route 1.0, enq 1.6, cpu 2.0, ins 0.5), trượt thật 19.4, evict 3.9.
+
+**Đòn bẩy #1 tiếp theo:**
+- `moe_wait` 5.3 ms là thời gian chờ việc GPU thật (attn out/DeltaNet + HC + router).
+- Phần CPU giữa các lần đợi (route + enq + cpu ≈ 4.6 ms/token, GPU rảnh một phần) là khoảng trống lớn nhất: tách luồng xếp kernel (pipeline lớp) hoặc đưa top-k/softmax router lên GPU (lệch bit exp) để bớt quay vòng host.
+- Rẻ hơn: gộp `mix_sig` vào GEMV up (đổi ánh xạ hàng), khoảng −81 launch.
