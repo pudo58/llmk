@@ -11,8 +11,8 @@ use super::pack::pack_f16;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 use super::{
-    DeltaJob, ExpertHold, ExpertJob, GdnJob, GpuError, HcJob, MatSpec, RESERVE, SharedMats, lock,
-    mat_device_bytes, resident_mats, vram_layout,
+    AttnJob, DeltaJob, ExpertHold, ExpertJob, GdnJob, GpuError, HcJob, MatSpec, RESERVE,
+    SharedMats, lock, mat_device_bytes, resident_mats, vram_layout,
 };
 
 const SSM_BUDGET: u64 = 64 * 1024 * 1024;
@@ -650,6 +650,15 @@ pub(crate) fn combine(
         .map_err(|err| GemvError::Device(err.msg))
 }
 
+/// L11: attention decode trên card. `None` khi trọng số không resident.
+pub(crate) fn try_attn_dev(job: &mut AttnJob<'_>) -> Result<Option<u64>, GemvError> {
+    let mut slot = lock();
+    let Some(rt) = slot.as_mut() else {
+        return Ok(None);
+    };
+    rt.attn_dev(job).map_err(|err| GemvError::Device(err.msg))
+}
+
 /// Như `try_gemv_many` nhưng `x` là con trỏ device (`cols` f32).
 pub(crate) fn try_gemv_many_dev(
     weights: &[(&[u8], usize)],
@@ -1115,6 +1124,52 @@ impl Runtime {
             cols: mat.cols,
             kind: mat.kind,
         })
+    }
+
+    fn attn_dev(&mut self, job: &mut AttnJob<'_>) -> Result<Option<u64>, GpuError> {
+        let mut mats = Vec::with_capacity(4);
+        for &(weight, rows) in &job.proj {
+            let Some(mat) = self.resident_mat(weight, rows, job.hidden) else {
+                return Ok(None);
+            };
+            mats.push(mat);
+        }
+        let Some(out) = self.resident_mat(job.out, job.hidden, job.n_q * job.head) else {
+            return Ok(None);
+        };
+        let q_norm = self.pinned_vec(job.q_norm)?;
+        let k_norm = self.pinned_vec(job.k_norm)?;
+        let kv_dim = job.n_kv * job.head;
+        let need = job.k_cache.len() / kv_dim.max(1) + 1;
+        // KV cache cần chỗ: thiếu VRAM thì đẩy expert LRU ra tới khi đủ.
+        loop {
+            match self.dev.attn_kv_reserve(job.slot, need, kv_dim) {
+                Ok(()) => break,
+                Err(err) => {
+                    if !self.evict_one() {
+                        return Err(err);
+                    }
+                }
+            }
+        }
+        self.dev
+            .attn_kv_sync(job.slot, job.k_cache, job.v_cache, kv_dim)?;
+        let y = self.dev.attn_step(&mut super::drv::AttnLaunch {
+            mats: [mats[0], mats[1], mats[2], mats[3]],
+            out,
+            x_dev: job.x_dev,
+            q_norm,
+            k_norm,
+            table: job.table,
+            slot: job.slot,
+            n_q: job.n_q,
+            n_kv: job.n_kv,
+            head: job.head,
+            eps: job.eps,
+            kv_new: job.kv_new,
+            inject: job.inject,
+        })?;
+        Ok(Some(y))
     }
 
     /// Con trỏ device của vector `bytes`; chép lên ở lần đầu thấy con trỏ host này.

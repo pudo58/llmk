@@ -125,6 +125,56 @@ pub fn step_dev(
     if compress > 1 && n_pos > cfg.indexer_topk {
         return Ok(None);
     }
+    if gpu_attn_on() && head == 256 && n_pos <= crate::gpu::ATTN_MAX_POS {
+        // L11: lõi attention trên card; host chỉ nhận k/v/khoá indexer mới để giữ KV cache
+        // host (dùng khi quay về đường CPU, ví dụ ngữ cảnh dài cần indexer).
+        let pos = state.tokens.len() as u32;
+        let table: Vec<f32> =
+            imrope_table(head, pos, cfg.rope_dim, cfg.rope_base, cfg.rope_sections)
+                .into_iter()
+                .flat_map(|(s, c)| [s, c])
+                .collect();
+        let q_norm = session.resident_tensor(&format!("blk.{layer}.attn_q_norm.weight"))?;
+        let k_norm = session.resident_tensor(&format!("blk.{layer}.attn_k_norm.weight"))?;
+        let mut kv_new = vec![0f32; 2 * kv_dim + cfg.indexer_dim];
+        let mut since = std::time::Instant::now();
+        let proj: [(&[u8], usize); 4] = std::array::from_fn(|i| {
+            (
+                session.resident(w.proj[i]),
+                [q_dim, kv_dim, kv_dim, cfg.indexer_dim][i],
+            )
+        });
+        let y = crate::gpu::try_attn_dev(&mut crate::gpu::AttnJob {
+            proj,
+            out: session.resident(w.out),
+            hidden: cfg.hidden,
+            x_dev,
+            q_norm,
+            k_norm,
+            table: &table,
+            slot,
+            n_q: cfg.n_q,
+            n_kv: cfg.n_kv,
+            head,
+            eps: cfg.eps,
+            k_cache: &state.k_cache[slot],
+            v_cache: &state.v_cache[slot],
+            kv_new: &mut kv_new,
+            inject: &mut *inject,
+        })?;
+        if let Some(y) = y {
+            attn_tick(0, &mut since);
+            let (k, rest) = kv_new.split_at(kv_dim);
+            let (v, idx) = rest.split_at(kv_dim);
+            let p_new = state.k_cache[slot].len() / kv_dim;
+            state.k_cache[slot].extend_from_slice(k);
+            state.v_cache[slot].extend_from_slice(v);
+            state.idx_k[slot].extend_from_slice(idx);
+            push_lanes(&mut state.k_lanes[slot], k, p_new, head);
+            attn_tick(2, &mut since);
+            return Ok(Some(y));
+        }
+    }
     let rows = [q_dim, kv_dim, kv_dim, cfg.indexer_dim];
     let weights: [(&[u8], usize); 4] =
         std::array::from_fn(|i| (session.resident(w.proj[i]), rows[i]));
@@ -374,6 +424,12 @@ fn dot(a: &[f32], b: &[f32]) -> f32 {
 }
 
 const DOT_LANES: usize = 8;
+
+/// L11: `LLMK_GPU_ATTN=0` tắt lõi attention trên card (quay về lõi CPU trùng bit).
+fn gpu_attn_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LLMK_GPU_ATTN").map_or(true, |v| v != "0"))
+}
 
 /// Ghi K của vị trí `p` (mọi kv head, `k.len() = n_kv * head`) vào bản xếp làn.
 fn push_lanes(lanes: &mut Vec<f32>, k: &[f32], p: usize, head: usize) {

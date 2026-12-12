@@ -428,3 +428,53 @@ Cặp 3 lần đầu bị nhiễu máy (L10 33.54, `moe_cpu` 4.1 ms gấp đôi)
 - `moe_wait` 5.3 ms là thời gian chờ việc GPU thật (attn out/DeltaNet + HC + router).
 - Phần CPU giữa các lần đợi (route + enq + cpu ≈ 4.6 ms/token, GPU rảnh một phần) là khoảng trống lớn nhất: tách luồng xếp kernel (pipeline lớp) hoặc đưa top-k/softmax router lên GPU (lệch bit exp) để bớt quay vòng host.
 - Rẻ hơn: gộp `mix_sig` vào GEMV up (đổi ánh xạ hàng), khoảng −81 launch.
+
+
+## 16. L11: lõi attention lên GPU (bỏ ràng buộc trùng bit ở attention, vẫn qua `gpu_matches_cpu`)
+
+**KV cache trên card:**
+- Kích thước: n_kv 2 × head 256 = `kv_dim` 512; K+V f32 = 4 KiB mỗi vị trí mỗi lớp.
+- Cấp theo slot, từng nấc 256 vị trí (1 MiB mỗi lớp mỗi nấc). Bài đo (656 vị trí, cap 768) dùng 3 MiB/lớp, tức **30 MiB cho 10 lớp** (≈ 15 slot expert 2 MB, 0.5% của 2 719).
+- Trần của đường GPU là `ATTN_MAX_POS` = 2048 (= indexer top-k): tối đa 80 MiB.
+- Hết VRAM thì đẩy expert LRU (`Runtime::evict_one`) rồi cấp lại.
+- Trượt expert không tăng: `moe_cpu_n` 19.43 → 19.26.
+
+**Thay đổi:**
+- `gpu/gemv.ptx`, kernel mới:
+  - `attn_prep`: một block 256 luồng mỗi head. RMS norm q/k rồi IMRoPE theo bảng (sin, cos) host tính (`imrope_table`); ghi k vào KV cache, chép v.
+  - `attn_dec`: một block mỗi head q. QK theo warp + shuffle, softmax `ex2.approx`, P·V mỗi luồng một chiều, nhân sigmoid(gate).
+- `gpu/drv.rs`:
+  - `AttnLaunch`, `attn_kv_reserve`, `attn_kv_sync` (chép vị trí host có mà card chưa có, ví dụ sau đường CPU).
+  - `attn_step`: GEMV q/k/v/indexer → prep → DtoH sớm (buffer ghim + event) k/v/khoá indexer mới + `inject` → decode → GEMV output vào `self.y`. Chỉ đợi tới event; decode + output chạy tiếp trong lúc host tính gain và `hc_combine` (treo như L8). `bind()` ở đầu nên combine treo được flush đúng thứ tự.
+- `gpu/rt.rs`: `try_attn_dev` / `Runtime::attn_dev`. `gpu/mod.rs`: `AttnJob`, `ATTN_MAX_POS`.
+- `exp/attn.rs`: `step_dev` thử đường GPU trước, rồi nối k/v/khoá indexer nhận về vào KV cache host (cả `k_lanes`), để đường CPU và indexer ngữ cảnh dài vẫn đúng.
+  - `LLMK_GPU_ATTN=0` tắt.
+  - Rơi về CPU khi: head ≠ 256, quá 2048 vị trí, hoặc indexer chọn tập con.
+
+**Kiểm tra:**
+- fmt --check, clippy `-D warnings` và `cargo test --workspace --release` đều đạt.
+- `gpu_matches_cpu` **44/44 top-1, max |Δlogit| 0.00017** (trước 0.00016).
+- **656/656 token ID vẫn trùng** (hash `BB-48-08-02-5A-F8`) ở cả 3 lần L11, dù softmax/sigmoid GPU dùng `ex2.approx`.
+
+**A/B (3 cặp xen kẽ, env sạch):**
+
+| Cặp | L10 tok/s | L11 tok/s |
+|---|---:|---:|
+| 1 (L10 trước) | 39.79 | 42.74 |
+| 2 (L11 trước) | 39.29 | 43.20 |
+| 3 (L10 trước) | 39.29 | 42.73 |
+| **TB** | **39.46** (25.34 ms) | **42.89 (+8.7%, 23.32 ms)** |
+
+**Phân bổ/token (TB, L10 → L11):**
+- attn 4.28 → **1.82** (đợi 1.45 → 1.60, lõi 2.24 → 0.07, out 0.32 → 0).
+- moe 11.06 → 11.67: moe_wait 5.33 → 6.14, vì giờ chờ cả decode GPU.
+- hc 2.00 → 1.89; linear 3.96 → 3.94; ple 1.29.
+
+**kprof L11** (cận trên, TB 256 token):
+- `attn_dec` 0.84 ms (10 lần, 84 µs/lần); `attn_prep` 0.33 ms.
+- Tổng kernel 17.33 ms, span 31.0 ms (có bật đo).
+
+**Đòn bẩy #1 tiếp theo:**
+- `attn_dec` chỉ có 16 block (1 block/head) nên card dùng rất ít. Chia vị trí ra nhiều block (flash-decoding/split-K, gộp bằng kernel thứ hai) có thể 0.84 → ~0.2 ms.
+- Lớn hơn: khoảng CPU của MoE (route 0.9 + enq 1.5 + cpu 2.0 ms/token) và `moe_wait` 6.1 ms.
+- Đưa router softmax/top-k lên card sẽ bỏ được một lần quay vòng host mỗi lớp.

@@ -20,6 +20,8 @@ use llmk_cpu::{GemvDType, GemvError, gemv};
 
 /// Chừa chỗ cho buffer kích hoạt và allocator của driver.
 pub(crate) const RESERVE: u64 = 64 * 1024 * 1024;
+/// L11: số vị trí tối đa của kernel `attn_dec` (mảng điểm trong shared memory).
+pub(crate) const ATTN_MAX_POS: usize = 2048;
 
 static GPU: Mutex<Option<Rt>> = Mutex::new(None);
 
@@ -86,6 +88,28 @@ pub(crate) struct ExpertJob<'a> {
 
 pub(crate) struct ExpertHold {
     key: ExpertKey,
+}
+
+/// L11: attention decode trên card cho một lớp (xem `rt::try_attn_dev`).
+pub(crate) struct AttnJob<'a> {
+    /// q, k, v, khoá indexer: byte trọng số resident và số hàng.
+    pub proj: [(&'a [u8], usize); 4],
+    pub out: &'a [u8],
+    pub hidden: usize,
+    pub x_dev: u64,
+    pub q_norm: &'a [u8],
+    pub k_norm: &'a [u8],
+    pub table: &'a [f32],
+    pub slot: usize,
+    pub n_q: usize,
+    pub n_kv: usize,
+    pub head: usize,
+    pub eps: f32,
+    /// KV cache trên host (mọi vị trí trước vị trí mới).
+    pub k_cache: &'a [f32],
+    pub v_cache: &'a [f32],
+    pub kv_new: &'a mut [f32],
+    pub inject: &'a mut [f32],
 }
 
 pub(crate) struct DeltaJob<'a> {
@@ -413,6 +437,18 @@ pub(crate) fn gemv_enqueue(
     #[cfg(not(windows))]
     {
         let _ = (weight, rows, x);
+        Ok(None)
+    }
+}
+
+pub(crate) fn try_attn_dev(job: &mut AttnJob<'_>) -> Result<Option<u64>, GemvError> {
+    #[cfg(windows)]
+    {
+        rt::try_attn_dev(job)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = job;
         Ok(None)
     }
 }
