@@ -239,6 +239,58 @@ impl Device {
         Ok(y_ptr)
     }
 
+    /// M4: phần còn lại của phase 1 (qkv, conv, silu, L2) rồi phase 2, không readback:
+    /// `beta`/`g` đã tính sẵn cho cả lô. Cùng kernel, cùng thứ tự với phase 1 + 2.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn delta_tail(
+        &mut self,
+        qkv: DevMat,
+        xp: u64,
+        conv_ptr: u64,
+        hist: u64,
+        channels: usize,
+        k: usize,
+        n_qk: usize,
+        d: usize,
+        eps: f32,
+        proj: DevMat,
+        state: u64,
+        n_v: usize,
+        norm: &[f32],
+        g: &[f32],
+        beta_h: &[f32],
+    ) -> Result<u64, GpuError> {
+        if k == 0 || d != 128 || xp == 0 || conv_ptr == 0 || qkv.rows < channels {
+            return Err(GpuError::msg("DeltaNet tail lệch kích thước"));
+        }
+        self.bind()?;
+        self.grow_y(qkv.rows.saturating_mul(4))?;
+        self.launch_kind(qkv, xp, self.y)?;
+        self.launch_dwconv(self.y, hist, conv_ptr, self.y, channels, k)?;
+        self.launch_silu(self.y, channels)?;
+        self.launch_l2(self.y, n_qk.saturating_mul(2), eps)?;
+        self.delta_phase2(proj, state, n_qk, n_v, d, eps, norm, g, beta_h, None)
+    }
+
+    /// GEMV đầu vào/đầu ra đều trên card, không đợi.
+    pub(crate) fn gemv_dev(&mut self, mat: DevMat, x: u64, y: u64) -> Result<(), GpuError> {
+        self.bind()?;
+        self.launch_kind(mat, x, y)
+    }
+
+    /// Con trỏ device của `inject` từ lần HC gần nhất (0 khi chưa có HC).
+    pub(crate) fn hc_inject(&self) -> u64 {
+        if self.hcb == 0 {
+            return 0;
+        }
+        self.hcb + (self.hc_shape.1.saturating_mul(4) as u64)
+    }
+
+    /// Đọc f32 từ card qua buffer ghim (đợi stream).
+    pub(crate) fn read_f32(&mut self, src: u64, out: &mut [f32]) -> Result<(), GpuError> {
+        self.download_staged(src, f32_bytes_mut(out))
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn gdn_ptrs(
         &mut self,

@@ -285,74 +285,170 @@ impl ExpModel {
         // M3: ô device cho kết quả router hoãn của từng token (cấp ở lần route đầu).
         let mut rslots = 0u64;
         let mut rslot_bytes = 0usize;
+        // M4: buffer device của DeltaNet hai lượt: `x`, `ba`, `inject` mỗi token.
+        let nba = cfg.n_v * 2;
+        let hcp = hc.next_multiple_of(4);
+        let mut d2buf = 0u64;
         for layer in 0..cfg.n_layers {
             let lw = &weights.layers[layer];
             let mut routed = Vec::with_capacity(n);
+            // M4: DeltaNet hai lượt. Lượt 1 (mọi token): PLE, HC, `ba = beta·x`; giữ `x` và
+            // `inject` trên card. Một lần đọc cho cả lớp, rồi lượt 2 chạy phần tuần tự.
+            let mut d2: Option<Vec<f32>> = None;
+            let d2w = match &lw.block {
+                BlockWeights::Delta(w)
+                    if super::deltanet::chunk_on()
+                        && super::deltanet::chunk_ready(session, cfg, &self.state, layer, w) =>
+                {
+                    Some(w)
+                }
+                _ => None,
+            };
+            if let Some(w) = d2w {
+                {
+                    if d2buf == 0 {
+                        d2buf = crate::gpu::dev_alloc(n * (hidden + nba + hcp) * 4)?;
+                    }
+                    let bab = d2buf + (n * hidden * 4) as u64;
+                    let ib = bab + (n * nba * 4) as u64;
+                    for t in 0..n {
+                        self.state.tokens.truncate(base);
+                        self.state.tokens.extend_from_slice(&tokens[..t]);
+                        crate::gpu::res_swap(slots[t], bytes)?;
+                        if cfg.ple_layers.contains(&layer) {
+                            let ple = ples[t]
+                                .as_deref()
+                                .ok_or_else(|| ExpError::Layout("thiếu PLE".into()))?;
+                            let tick = profile.then(std::time::Instant::now);
+                            crate::gpu::res_read(&mut self.state.residual)?;
+                            super::ple::apply(session, cfg, &mut self.state, layer, ple)?;
+                            crate::gpu::res_write(&self.state.residual)?;
+                            if let Some(tick) = tick {
+                                ple_t += tick.elapsed();
+                            }
+                        }
+                        let tick = profile.then(std::time::Instant::now);
+                        let x_dev = hc_dev(session, cfg, &lw.hc_attn, true)?
+                            .ok_or_else(|| ExpError::Layout(format!("HC lớp {layer} rời card")))?;
+                        if let Some(tick) = tick {
+                            hc_t += tick.elapsed();
+                        }
+                        let tick = profile.then(std::time::Instant::now);
+                        let xt = d2buf + (t * hidden * 4) as u64;
+                        crate::gpu::dev_copy(xt, x_dev, hidden * 4)?;
+                        let inj = crate::gpu::hc_inject_ptr();
+                        if inj == 0 {
+                            return Err(ExpError::Layout("thiếu inject HC".into()));
+                        }
+                        crate::gpu::dev_copy(ib + (t * hcp * 4) as u64, inj, hc * 4)?;
+                        super::deltanet::chunk_ba(
+                            session,
+                            cfg,
+                            &self.state,
+                            layer,
+                            w,
+                            x_dev,
+                            bab + (t * nba * 4) as u64,
+                        )?;
+                        if let Some(tick) = tick {
+                            linear_t += tick.elapsed();
+                        }
+                    }
+                    let tick = profile.then(std::time::Instant::now);
+                    let mut all = vec![0f32; n * (nba + hcp)];
+                    crate::gpu::dev_read(bab, &mut all)?;
+                    if let Some(tick) = tick {
+                        linear_t += tick.elapsed();
+                    }
+                    d2 = Some(all);
+                }
+            }
             for t in 0..n {
                 self.state.tokens.truncate(base);
                 self.state.tokens.extend_from_slice(&tokens[..t]);
                 crate::gpu::res_swap(slots[t], bytes)?;
-                if cfg.ple_layers.contains(&layer) {
-                    let ple = ples[t]
-                        .as_deref()
-                        .ok_or_else(|| ExpError::Layout("thiếu PLE".into()))?;
+                if let (Some(all), BlockWeights::Delta(w)) = (d2.as_deref(), &lw.block) {
                     let tick = profile.then(std::time::Instant::now);
-                    crate::gpu::res_read(&mut self.state.residual)?;
-                    super::ple::apply(session, cfg, &mut self.state, layer, ple)?;
-                    crate::gpu::res_write(&self.state.residual)?;
-                    if let Some(tick) = tick {
-                        ple_t += tick.elapsed();
-                    }
-                }
-                let tick = profile.then(std::time::Instant::now);
-                let x_dev = hc_dev(session, cfg, &lw.hc_attn, true)?
-                    .ok_or_else(|| ExpError::Layout(format!("HC lớp {layer} rời card")))?;
-                if let Some(tick) = tick {
-                    hc_t += tick.elapsed();
-                }
-                let tick = profile.then(std::time::Instant::now);
-                let queued = match &lw.block {
-                    BlockWeights::Delta(w) => super::deltanet::step_dev(
+                    let xt = d2buf + (t * hidden * 4) as u64;
+                    let y = super::deltanet::chunk_tail(
                         session,
                         cfg,
                         &self.state,
                         layer,
                         w,
-                        x_dev,
-                        &mut inject,
-                    )?,
-                    BlockWeights::Attn(w) => super::attn::step_dev(
-                        session,
-                        cfg,
-                        &mut self.state,
-                        layer,
-                        w,
-                        x_dev,
-                        &mut inject,
-                    )?,
-                };
-                match queued {
-                    Some(y) => {
-                        gains_of(&inject, &mut gains);
-                        crate::gpu::combine(y, None, None, &gains, hidden)?;
-                    }
-                    None => {
-                        let mut x = vec![0f32; hidden];
-                        crate::gpu::mix_read(&mut inject, Some(&mut x))?;
-                        let block = if cfg.recurrent[layer] {
-                            super::deltanet::step(session, cfg, &mut self.state, layer, &x)?
-                        } else {
-                            super::attn::step(session, cfg, &mut self.state, layer, &x)?
-                        };
-                        gains_of(&inject, &mut gains);
-                        crate::gpu::combine(0, Some(&block), None, &gains, hidden)?;
-                    }
-                }
-                if let Some(tick) = tick {
-                    if cfg.recurrent[layer] {
+                        xt,
+                        &all[t * nba..(t + 1) * nba],
+                    )?;
+                    let io = n * nba + t * hcp;
+                    inject.copy_from_slice(&all[io..io + hc]);
+                    gains_of(&inject, &mut gains);
+                    crate::gpu::combine(y, None, None, &gains, hidden)?;
+                    if let Some(tick) = tick {
                         linear_t += tick.elapsed();
-                    } else {
-                        attn_t += tick.elapsed();
+                    }
+                } else {
+                    if cfg.ple_layers.contains(&layer) {
+                        let ple = ples[t]
+                            .as_deref()
+                            .ok_or_else(|| ExpError::Layout("thiếu PLE".into()))?;
+                        let tick = profile.then(std::time::Instant::now);
+                        crate::gpu::res_read(&mut self.state.residual)?;
+                        super::ple::apply(session, cfg, &mut self.state, layer, ple)?;
+                        crate::gpu::res_write(&self.state.residual)?;
+                        if let Some(tick) = tick {
+                            ple_t += tick.elapsed();
+                        }
+                    }
+                    let tick = profile.then(std::time::Instant::now);
+                    let x_dev = hc_dev(session, cfg, &lw.hc_attn, true)?
+                        .ok_or_else(|| ExpError::Layout(format!("HC lớp {layer} rời card")))?;
+                    if let Some(tick) = tick {
+                        hc_t += tick.elapsed();
+                    }
+                    let tick = profile.then(std::time::Instant::now);
+                    let queued = match &lw.block {
+                        BlockWeights::Delta(w) => super::deltanet::step_dev(
+                            session,
+                            cfg,
+                            &self.state,
+                            layer,
+                            w,
+                            x_dev,
+                            &mut inject,
+                        )?,
+                        BlockWeights::Attn(w) => super::attn::step_dev(
+                            session,
+                            cfg,
+                            &mut self.state,
+                            layer,
+                            w,
+                            x_dev,
+                            &mut inject,
+                        )?,
+                    };
+                    match queued {
+                        Some(y) => {
+                            gains_of(&inject, &mut gains);
+                            crate::gpu::combine(y, None, None, &gains, hidden)?;
+                        }
+                        None => {
+                            let mut x = vec![0f32; hidden];
+                            crate::gpu::mix_read(&mut inject, Some(&mut x))?;
+                            let block = if cfg.recurrent[layer] {
+                                super::deltanet::step(session, cfg, &mut self.state, layer, &x)?
+                            } else {
+                                super::attn::step(session, cfg, &mut self.state, layer, &x)?
+                            };
+                            gains_of(&inject, &mut gains);
+                            crate::gpu::combine(0, Some(&block), None, &gains, hidden)?;
+                        }
+                    }
+                    if let Some(tick) = tick {
+                        if cfg.recurrent[layer] {
+                            linear_t += tick.elapsed();
+                        } else {
+                            attn_t += tick.elapsed();
+                        }
                     }
                 }
                 let tick = profile.then(std::time::Instant::now);
@@ -423,6 +519,9 @@ impl ExpModel {
         crate::gpu::res_read(&mut self.state.residual)?;
         if rslots != 0 {
             crate::gpu::dev_free(rslots);
+        }
+        if d2buf != 0 {
+            crate::gpu::dev_free(d2buf);
         }
         drop(starts);
         self.state.tokens.truncate(base);

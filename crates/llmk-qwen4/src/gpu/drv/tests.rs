@@ -781,3 +781,91 @@ fn multi_vector_q4_q6_match_single_gemv_bits() {
         dev.free_ptr(pw);
     }
 }
+
+#[test]
+fn delta_tail_matches_phase1_phase2_bits() {
+    let Some(mut dev) = open_or_skip() else {
+        return;
+    };
+    let (d, n_qk, n_v, k, hidden) = (128usize, 1usize, 2usize, 4usize, 64usize);
+    let channels = (2 * n_qk + n_v) * d;
+    let qkv_rows = channels + n_v * d;
+    let eps = 1e-6f32;
+    let wave = |n: usize, m: usize, s: f32| -> Vec<f32> {
+        (0..n)
+            .map(|i| (((i * 7 + m) % 13) as f32 - 6.0) * s)
+            .collect()
+    };
+    let upload = |dev: &mut Device, v: &[f32], rows: usize, cols: usize| -> DevMat {
+        let ptr = dev.alloc(v.len() * 4).unwrap();
+        dev.upload(ptr, f32_bytes(v)).unwrap();
+        DevMat {
+            ptr,
+            rows,
+            cols,
+            kind: DevKind::F32,
+        }
+    };
+    let qkv = upload(
+        &mut dev,
+        &wave(qkv_rows * hidden, 1, 0.01),
+        qkv_rows,
+        hidden,
+    );
+    let beta = upload(&mut dev, &wave(n_v * 2 * hidden, 2, 0.02), n_v * 2, hidden);
+    let proj = upload(&mut dev, &wave(hidden * n_v * d, 3, 0.01), hidden, n_v * d);
+    let conv = wave(k * channels, 4, 0.05);
+    let conv_ptr = dev.alloc(conv.len() * 4).unwrap();
+    dev.upload(conv_ptr, f32_bytes(&conv)).unwrap();
+    let norm = vec![1f32; d];
+    let state_bytes = n_v * d * d * 4;
+    let hist_bytes = k * channels * 4;
+    let sa = dev.alloc_zero(state_bytes).unwrap();
+    let ha = dev.alloc_zero(hist_bytes).unwrap();
+    let sb = dev.alloc_zero(state_bytes).unwrap();
+    let hb = dev.alloc_zero(hist_bytes).unwrap();
+    let xd = dev.alloc(hidden * 4).unwrap();
+    let bad = dev.alloc(n_v * 2 * 4).unwrap();
+    let gates = |ba: &[f32]| -> (Vec<f32>, Vec<f32>) {
+        let bt = (0..n_v).map(|h| 1.0 / (1.0 + (-ba[h]).exp())).collect();
+        let g = (0..n_v)
+            .map(|h| -(1.0 + ba[n_v + h].exp()).ln() * 0.5)
+            .collect();
+        (bt, g)
+    };
+    let bits = |v: &[f32]| -> Vec<u32> { v.iter().map(|x| x.to_bits()).collect() };
+    for step in 0..4 {
+        let x = wave(hidden, 5 + step, 0.1);
+        // Đường cũ: phase 1 (readback ba) + phase 2.
+        let mut ba_a = vec![0f32; n_v * 2];
+        dev.delta_phase1(
+            qkv, beta, &x, 0, &conv, 0, ha, channels, k, n_qk, d, eps, &mut ba_a, None,
+        )
+        .unwrap();
+        let (bt, g) = gates(&ba_a);
+        let mut ya = vec![0f32; hidden];
+        dev.delta_phase2(proj, sa, n_qk, n_v, d, eps, &norm, &g, &bt, Some(&mut ya))
+            .unwrap();
+        // Đường M4: ba trên card (lượt 1), rồi delta_tail (lượt 2) không readback.
+        dev.upload(xd, f32_bytes(&x)).unwrap();
+        dev.gemv_dev(beta, xd, bad).unwrap();
+        let mut ba_b = vec![0f32; n_v * 2];
+        dev.read_f32(bad, &mut ba_b).unwrap();
+        assert_eq!(bits(&ba_a), bits(&ba_b), "ba lệch ở bước {step}");
+        let (bt, g) = gates(&ba_b);
+        let yp = dev
+            .delta_tail(
+                qkv, xd, conv_ptr, hb, channels, k, n_qk, d, eps, proj, sb, n_v, &norm, &g, &bt,
+            )
+            .unwrap();
+        let mut yb = vec![0f32; hidden];
+        dev.read_f32(yp, &mut yb).unwrap();
+        assert!(ya.iter().any(|v| *v != 0.0), "đầu ra toàn 0 ở bước {step}");
+        assert_eq!(bits(&ya), bits(&yb), "delta_tail lệch bit ở bước {step}");
+    }
+    for ptr in [
+        qkv.ptr, beta.ptr, proj.ptr, conv_ptr, sa, ha, sb, hb, xd, bad,
+    ] {
+        dev.free_ptr(ptr);
+    }
+}

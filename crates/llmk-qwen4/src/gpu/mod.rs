@@ -553,6 +553,65 @@ pub(crate) fn res_swap(ptr: u64, cap: usize) -> Result<(u64, usize), GemvError> 
     }
 }
 
+pub(crate) fn delta_ready(job: &DeltaJob<'_>) -> bool {
+    #[cfg(windows)]
+    {
+        rt::delta_ready(job)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (job);
+        false
+    }
+}
+
+pub(crate) fn delta_ba(job: &DeltaJob<'_>, out: u64) -> Result<bool, GemvError> {
+    #[cfg(windows)]
+    {
+        rt::delta_ba(job, out)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (job, out);
+        Ok(false)
+    }
+}
+
+pub(crate) fn delta_tail(job: &DeltaJob<'_>, ba: &[f32]) -> Result<Option<u64>, GemvError> {
+    #[cfg(windows)]
+    {
+        rt::delta_tail(job, ba)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (job, ba);
+        Ok(None)
+    }
+}
+
+pub(crate) fn hc_inject_ptr() -> u64 {
+    #[cfg(windows)]
+    {
+        rt::hc_inject_ptr()
+    }
+    #[cfg(not(windows))]
+    {
+        0
+    }
+}
+
+pub(crate) fn dev_read(src: u64, out: &mut [f32]) -> Result<(), GemvError> {
+    #[cfg(windows)]
+    {
+        rt::dev_read(src, out)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (src, out);
+        Err(GemvError::Device("không có GPU".into()))
+    }
+}
+
 pub(crate) fn dev_copy(dst: u64, src: u64, bytes: usize) -> Result<(), GemvError> {
     #[cfg(windows)]
     {

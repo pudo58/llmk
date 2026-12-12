@@ -214,6 +214,99 @@ pub fn step_dev(
     .map_err(ExpError::from)
 }
 
+/// M4: đường DeltaNet hai lượt cho prefill theo lô (mặc định tắt, `LLMK_GPU_DELTANET=1` bật: trùng bit nhưng prefill chưa nhanh rõ).
+pub fn chunk_on() -> bool {
+    matches!(std::env::var("LLMK_GPU_DELTANET").as_deref(), Ok("1"))
+}
+
+fn chunk_job<'a>(
+    session: &'a Session,
+    cfg: &ExpConfig,
+    state: &ExpState,
+    layer: usize,
+    w: &'a DeltaWeights,
+    x_dev: u64,
+) -> Option<crate::gpu::DeltaJob<'a>> {
+    let slot = state.linear_slot[layer]?;
+    let d = cfg.ssm_d;
+    if w.norm.len() != d || w.ssm_a.len() != cfg.n_v || w.dt.len() != cfg.n_v || cfg.n_qk == 0 {
+        return None;
+    }
+    Some(crate::gpu::DeltaJob {
+        qkv: session.resident(w.qkv),
+        qkv_rows: cfg.qkv_dim() + cfg.z_dim(),
+        beta: session.resident(w.beta),
+        beta_rows: cfg.n_v * 2,
+        proj: session.resident(w.proj),
+        proj_rows: cfg.hidden,
+        x: &[],
+        conv: &w.conv,
+        conv_k: cfg.ssm_k,
+        channels: cfg.qkv_dim(),
+        norm: &w.norm,
+        dt: &w.dt,
+        ssm_a: &w.ssm_a,
+        n_qk: cfg.n_qk,
+        n_v: cfg.n_v,
+        d,
+        eps: cfg.eps,
+        slot,
+        slots: state.ssm_s.len(),
+        y: &mut [],
+        x_dev,
+        inject: None,
+        stable: true,
+    })
+}
+
+/// M4: lớp này chạy được hai lượt trên card (trọng số đã nằm trên card).
+pub fn chunk_ready(
+    session: &Session,
+    cfg: &ExpConfig,
+    state: &ExpState,
+    layer: usize,
+    w: &DeltaWeights,
+) -> bool {
+    chunk_job(session, cfg, state, layer, w, 1).is_some_and(|job| crate::gpu::delta_ready(&job))
+}
+
+/// M4 lượt 1: `ba` của một token vào `out` trên card, không đợi.
+pub fn chunk_ba(
+    session: &Session,
+    cfg: &ExpConfig,
+    state: &ExpState,
+    layer: usize,
+    w: &DeltaWeights,
+    x_dev: u64,
+    out: u64,
+) -> Result<(), ExpError> {
+    let job = chunk_job(session, cfg, state, layer, w, x_dev)
+        .ok_or_else(|| ExpError::Layout(format!("lớp {layer} không chạy được DeltaNet lô")))?;
+    if !crate::gpu::delta_ba(&job, out)? {
+        return Err(ExpError::Layout(format!(
+            "DeltaNet lô lớp {layer} rời card"
+        )));
+    }
+    Ok(())
+}
+
+/// M4 lượt 2: phần tuần tự của một token từ `ba` đã đọc; trả con trỏ device đầu ra.
+#[allow(clippy::too_many_arguments)]
+pub fn chunk_tail(
+    session: &Session,
+    cfg: &ExpConfig,
+    state: &ExpState,
+    layer: usize,
+    w: &DeltaWeights,
+    x_dev: u64,
+    ba: &[f32],
+) -> Result<u64, ExpError> {
+    let job = chunk_job(session, cfg, state, layer, w, x_dev)
+        .ok_or_else(|| ExpError::Layout(format!("lớp {layer} không chạy được DeltaNet lô")))?;
+    crate::gpu::delta_tail(&job, ba)?
+        .ok_or_else(|| ExpError::Layout(format!("DeltaNet lô lớp {layer} rời card")))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn gpu_gdn(
     slots: usize,

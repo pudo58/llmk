@@ -743,6 +743,124 @@ pub(crate) fn dev_copy(dst: u64, src: u64, bytes: usize) -> Result<(), GemvError
         .map_err(|err| GemvError::Device(err.msg))
 }
 
+fn delta_mats(rt: &Runtime, job: &DeltaJob<'_>) -> Option<(DevMat, DevMat, DevMat)> {
+    if job.d != 128
+        || job.n_qk == 0
+        || job.conv_k == 0
+        || job.x_dev == 0
+        || job.beta_rows != job.n_v.saturating_mul(2)
+        || job.dt.len() != job.n_v
+        || job.ssm_a.len() != job.n_v
+        || rt.gdn_cpu
+    {
+        return None;
+    }
+    let qkv = rt.resident_mat(job.qkv, job.qkv_rows, job.proj_rows)?;
+    let beta = rt.resident_mat(job.beta, job.beta_rows, job.proj_rows)?;
+    let proj = rt.resident_mat(job.proj, job.proj_rows, job.n_v.saturating_mul(job.d))?;
+    Some((qkv, beta, proj))
+}
+
+/// M4: lớp DeltaNet này chạy được đường hai lượt (mọi ma trận đã ở trên card).
+pub(crate) fn delta_ready(job: &DeltaJob<'_>) -> bool {
+    let slot = lock();
+    slot.as_ref()
+        .is_some_and(|rt| delta_mats(rt, job).is_some())
+}
+
+/// M4 lượt 1: `ba = beta · x` của một token, ghi vào `out` trên card, không đợi.
+pub(crate) fn delta_ba(job: &DeltaJob<'_>, out: u64) -> Result<bool, GemvError> {
+    let mut slot = lock();
+    let Some(rt) = slot.as_mut() else {
+        return Ok(false);
+    };
+    let Some((_, beta, _)) = delta_mats(rt, job) else {
+        return Ok(false);
+    };
+    rt.dev
+        .gemv_dev(beta, job.x_dev, out)
+        .map_err(|err| GemvError::Device(err.msg))?;
+    Ok(true)
+}
+
+/// M4 lượt 2: qkv/conv/silu/L2/GDN/proj của một token từ `ba` đã đọc cả lô; đầu ra ở lại card.
+pub(crate) fn delta_tail(job: &DeltaJob<'_>, ba: &[f32]) -> Result<Option<u64>, GemvError> {
+    let mut slot = lock();
+    let Some(rt) = slot.as_mut() else {
+        return Ok(None);
+    };
+    let Some((qkv, _, proj)) = delta_mats(rt, job) else {
+        return Ok(None);
+    };
+    if ba.len() != job.beta_rows {
+        return Err(GemvError::Device("ba lệch kích thước".into()));
+    }
+    if !rt
+        .ensure_ssm(job.slots, job.n_v, job.d)
+        .map_err(|err| GemvError::Device(err.msg))?
+    {
+        return Ok(None);
+    }
+    let hist = rt
+        .ensure_conv(job.slots, job.slot, job.conv_k, job.channels)
+        .map_err(|err| GemvError::Device(err.msg))?;
+    let stride = job
+        .n_v
+        .saturating_mul(job.d)
+        .saturating_mul(job.d)
+        .saturating_mul(4);
+    let off = job.slot.saturating_mul(stride);
+    if job.slot >= job.slots || off.saturating_add(stride) > rt.ssm_bytes {
+        return Err(GemvError::Device("state DeltaNet lệch slot".into()));
+    }
+    let state = rt.ssm + off as u64;
+    let conv_dev = rt
+        .pinned_vec(f32_slice_bytes(job.conv))
+        .map_err(|err| GemvError::Device(err.msg))?;
+    let mut beta_h = vec![0f32; job.n_v];
+    let mut g_h = vec![0f32; job.n_v];
+    for h in 0..job.n_v {
+        beta_h[h] = sigmoid_exact(ba[h]);
+        g_h[h] = softplus_exact(ba[job.n_v + h] + job.dt[h]) * job.ssm_a[h];
+    }
+    let y = rt
+        .dev
+        .delta_tail(
+            qkv,
+            job.x_dev,
+            conv_dev,
+            hist,
+            job.channels,
+            job.conv_k,
+            job.n_qk,
+            job.d,
+            job.eps,
+            proj,
+            state,
+            job.n_v,
+            job.norm,
+            &g_h,
+            &beta_h,
+        )
+        .map_err(|err| GemvError::Device(err.msg))?;
+    Ok(Some(y))
+}
+
+pub(crate) fn hc_inject_ptr() -> u64 {
+    let slot = lock();
+    slot.as_ref().map_or(0, |rt| rt.dev.hc_inject())
+}
+
+pub(crate) fn dev_read(src: u64, out: &mut [f32]) -> Result<(), GemvError> {
+    let mut slot = lock();
+    let Some(rt) = slot.as_mut() else {
+        return Err(GemvError::Device("GPU đã tắt giữa lô".into()));
+    };
+    rt.dev
+        .read_f32(src, out)
+        .map_err(|err| GemvError::Device(err.msg))
+}
+
 pub(crate) fn res_read(out: &mut [f32]) -> Result<(), GemvError> {
     let mut slot = lock();
     let Some(rt) = slot.as_mut() else {
