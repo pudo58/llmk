@@ -137,6 +137,77 @@ impl ExpertCatalog {
         Ok(())
     }
 
+    /// M5: đọc một nhóm expert đã xếp theo (lớp, ID). Expert cùng lớp có ID gần nhau
+    /// (cách tối đa `gap`) gộp thành một lần đọc mỗi phần (gate/up/down), tối đa `run` expert;
+    /// byte của từng expert giống hệt `read_expert`.
+    pub(crate) fn read_sorted<R: RandomRead>(
+        &self,
+        reader: &mut R,
+        items: &mut [&mut (ExpertKey, Vec<u8>)],
+        gap: u32,
+        run: u32,
+    ) -> Result<(), CacheError> {
+        let len = self.per_expert_bytes;
+        for item in items.iter_mut() {
+            if item.1.len() != len {
+                item.1.clear();
+                item.1.resize(len, 0);
+            }
+        }
+        let mut tmp: Vec<u8> = Vec::new();
+        let mut i = 0;
+        while i < items.len() {
+            let layer = items[i].0.layer;
+            let e0 = items[i].0.expert;
+            let mut j = i + 1;
+            while j < items.len()
+                && items[j].0.layer == layer
+                && items[j].0.expert > items[j - 1].0.expert
+                && items[j].0.expert - items[j - 1].0.expert <= gap.max(1)
+                && items[j].0.expert - e0 < run.max(1)
+            {
+                j += 1;
+            }
+            let e1 = items[j - 1].0.expert;
+            if e1 >= self.experts_per_layer {
+                return Err(CacheError::Io(format!(
+                    "expert {e1} vượt {}",
+                    self.experts_per_layer
+                )));
+            }
+            let slices = self
+                .by_layer
+                .get(&layer)
+                .ok_or_else(|| CacheError::Io(format!("không có expert ở lớp {layer}")))?;
+            let span = (e1 - e0 + 1) as usize;
+            let mut at = 0;
+            for (_, base, slice) in &slices.parts {
+                let slice = *slice;
+                if at + slice > len {
+                    return Err(CacheError::Io("expert vượt buffer".into()));
+                }
+                let bytes = span.checked_mul(slice).ok_or(CacheError::Overflow)?;
+                if tmp.len() < bytes {
+                    tmp.resize(bytes, 0);
+                }
+                let offset = base
+                    .checked_add(e0 as u64 * slice as u64)
+                    .ok_or(CacheError::Overflow)?;
+                reader.read_at(offset, &mut tmp[..bytes])?;
+                for item in items[i..j].iter_mut() {
+                    let k = (item.0.expert - e0) as usize;
+                    item.1[at..at + slice].copy_from_slice(&tmp[k * slice..(k + 1) * slice]);
+                }
+                at += slice;
+            }
+            for item in items[i..j].iter_mut() {
+                item.1[at..].fill(0);
+            }
+            i = j;
+        }
+        Ok(())
+    }
+
     /// Đọc từng tensor expert một mạch rồi xếp vào cache. Khóa đã có thì không đọc lại.
     pub(crate) fn preload<R: RandomRead>(
         &self,

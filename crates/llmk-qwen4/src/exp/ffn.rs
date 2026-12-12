@@ -560,6 +560,34 @@ pub(crate) fn chunk_cpu(
         }
         plans.push(Some((at, ids, weights)));
     }
+    if std::env::var_os("LLMK_PROFILE").is_some() && !unique.is_empty() {
+        // M5: số token dùng mỗi expert trượt của lớp (k=1, 2, 3, 4..8, >8).
+        let mut users = vec![0usize; unique.len()];
+        for plan in plans.iter().flatten() {
+            for &index in &plan.0 {
+                users[index] += 1;
+            }
+        }
+        let mut hist = [0usize; 5];
+        for &k in &users {
+            hist[match k {
+                0 | 1 => 0,
+                2 => 1,
+                3 => 2,
+                4..=8 => 3,
+                _ => 4,
+            }] += 1;
+        }
+        eprintln!(
+            "LLMK_PROFILE moe_hist layer={layer} experts={} k1={} k2={} k3={} k4_8={} gt8={}",
+            unique.len(),
+            hist[0],
+            hist[1],
+            hist[2],
+            hist[3],
+            hist[4]
+        );
+    }
     if unique.is_empty() {
         moe_tick(3, &mut since);
         moe_tick(4, &mut since);

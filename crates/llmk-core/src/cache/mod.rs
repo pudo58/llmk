@@ -194,6 +194,83 @@ impl<R: RandomRead> ExpertCache<R> {
         Ok(slot)
     }
 
+    /// M5: giữ cả lô khóa (không trùng nhau) đến khi `release`, trả slot đúng thứ tự `keys`.
+    /// Slot và thứ tự LRU giống hệt gọi `acquire_fill` lần lượt; khác ở chỗ mọi expert trượt
+    /// được đưa cho `fill` một lần (buffer có thể rỗng hoặc sai cỡ: `fill` tự cấp đủ `len`),
+    /// để đọc song song. Lỗi: trả slot đã lấy, không giữ gì.
+    pub fn acquire_batch(
+        &mut self,
+        keys: &[ExpertKey],
+        len: usize,
+        fill: impl FnOnce(&mut R, &mut [(ExpertKey, Vec<u8>)]) -> Result<(), CacheError>,
+    ) -> Result<Vec<usize>, CacheError> {
+        let mut slots = Vec::with_capacity(keys.len());
+        let mut hits = Vec::new();
+        let mut pend: Vec<(usize, u64)> = Vec::new();
+        let mut bufs: Vec<(ExpertKey, Vec<u8>)> = Vec::new();
+        let mut failed = None;
+        for &key in keys {
+            if self.index.contains_key(&key) {
+                match self.acquire_fill(key, len, |_, _| Err(CacheError::BadSlot)) {
+                    Ok(slot) => {
+                        hits.push(slot);
+                        slots.push(slot);
+                    }
+                    Err(err) => {
+                        failed = Some(err);
+                        break;
+                    }
+                }
+                continue;
+            }
+            let t = self.profile.then(Instant::now);
+            let (slot, recycled) = match self.take_slot() {
+                Ok(taken) => taken,
+                Err(err) => {
+                    failed = Some(err);
+                    break;
+                }
+            };
+            self.stats.evict_ns += elapsed_ns(t);
+            self.reads += 1;
+            self.stats.misses += 1;
+            self.stats.read_bytes += len as u64;
+            let last_used = self.tick();
+            slots.push(slot);
+            pend.push((slot, last_used));
+            bufs.push((key, recycled.unwrap_or_default()));
+        }
+        if failed.is_none() && !bufs.is_empty() {
+            let t = self.profile.then(Instant::now);
+            if let Err(err) = fill(&mut self.reader, &mut bufs) {
+                failed = Some(err);
+            }
+            self.stats.io_ns += elapsed_ns(t);
+        }
+        if failed.is_none() && bufs.iter().any(|(_, data)| data.len() != len) {
+            failed = Some(CacheError::Io("buffer expert thiếu byte".into()));
+        }
+        if let Some(err) = failed {
+            for (slot, _) in pend {
+                self.free.push(slot);
+            }
+            for slot in hits {
+                let _ = self.release(slot);
+            }
+            return Err(err);
+        }
+        for ((slot, last_used), (key, data)) in pend.into_iter().zip(bufs) {
+            self.slots[slot] = Some(Slot {
+                key,
+                data,
+                users: 1,
+                last_used,
+            });
+            self.index.insert(key, slot);
+        }
+        Ok(slots)
+    }
+
     /// Giữ expert đến khi `release`. Hai lần giữ cùng khóa chỉ đọc đĩa một lần.
     pub fn acquire(
         &mut self,
@@ -289,6 +366,44 @@ mod tests {
             dst.copy_from_slice(src);
             Ok(())
         }
+    }
+
+    #[test]
+    fn acquire_batch_matches_sequential_acquire() {
+        let mut seq = ExpertCache::new(reader(), 3);
+        let mut bat = ExpertCache::new(reader(), 3);
+        let key = |expert| ExpertKey { layer: 0, expert };
+        let rounds: [&[u32]; 3] = [&[1, 2], &[2, 5, 6], &[7, 1]];
+        for keys in rounds {
+            let keys: Vec<ExpertKey> = keys.iter().map(|&e| key(e)).collect();
+            let a: Vec<usize> = keys
+                .iter()
+                .map(|k| seq.acquire(*k, k.expert as u64 * 16, 16).unwrap())
+                .collect();
+            let b = bat
+                .acquire_batch(&keys, 16, |r, bufs| {
+                    for (k, buf) in bufs.iter_mut() {
+                        buf.resize(16, 0);
+                        r.read_at(k.expert as u64 * 16, buf)?;
+                    }
+                    Ok(())
+                })
+                .unwrap();
+            assert_eq!(a, b);
+            for (&sa, &sb) in a.iter().zip(&b) {
+                assert_eq!(seq.bytes(sa).unwrap(), bat.bytes(sb).unwrap());
+            }
+            for (&sa, &sb) in a.iter().zip(&b) {
+                seq.release(sa).unwrap();
+                bat.release(sb).unwrap();
+            }
+            assert_eq!(seq.take_stats().misses, bat.take_stats().misses);
+            assert_eq!(seq.idle, bat.idle);
+        }
+        // Không đủ slot: lỗi và không giữ gì.
+        let keys: Vec<ExpertKey> = (0..4).map(key).collect();
+        assert!(bat.acquire_batch(&keys, 16, |_, _| Ok(())).is_err());
+        assert_eq!(bat.idle.len() + bat.free.len(), 3);
     }
 
     fn reader() -> MemReader {

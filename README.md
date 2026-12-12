@@ -76,6 +76,8 @@ Mặc định là cấu hình nhanh nhất đã đo; các biến dưới đây d
 | `LLMK_PREFILL_GEMM` | tắt | `1`: prefill theo lô gom các token dùng cùng một expert trượt rồi chạy kernel nhiều vector `q4gemm8`/`q6gemm8` (mỗi khối lượng tử đọc một lần cho 8 token, từng vector trùng từng bit với `q4gemv2`/`q6gemv2`) một lần mỗi expert. Trên RTX 4060 chậm hơn 2–5% vì prefill bị giới hạn bởi việc chép expert lên card qua PCIe, nên mặc định tắt |
 | `LLMK_PREFILL_DEFER` | bật | Prefill theo lô: router MoE của từng token không đợi card; kết quả router + HC chép sang ô trên card và đọc một lần mỗi lớp. `0`: đợi từng token như trước. Token sinh ra giống hệt |
 | `LLMK_GPU_DELTANET` | tắt | Prefill theo lô: DeltaNet hai lượt trên card. Lượt 1 tính HC + `ba` cho cả lô, đọc `ba`/`inject` một lần mỗi lớp; lượt 2 chạy qkv/conv/L2/GDN/proj từng token không readback. `1`: bật. Token sinh ra giống hệt; `linear_ms` giảm ~1.94 s → ~0.73 s/chunk nhưng phần chờ chuyển sang MoE (card đã bận), nên prefill chưa nhanh hơn rõ |
+| `LLMK_PAR_READ` | 4 | Số luồng (mỗi luồng một handle) đọc song song các expert trượt RAM của một lô (`with_experts`). `1`: đọc tuần tự như cũ. Cùng byte, cùng slot LRU, token sinh ra giống hệt |
+| `LLMK_READ_GAP` / `LLMK_READ_RUN` | 1 / 16 | Khi đọc lô: xếp expert theo (lớp, ID), gộp expert có ID liền nhau (cách tối đa `GAP`, tối đa `RUN` expert) thành một lần đọc mỗi phần gate/up/down |
 | `LLMK_GPU_KERNEL_PROFILE` | tắt | `1`: đo thời gian GPU từng kernel bằng cặp cuEvent (thêm đồng bộ, không dùng khi đo tốc độ) |
 | `LLMK_GGUF` | — | Đường dẫn GGUF cho các test `#[ignore]` (`gpu_matches_cpu`, `llamacpp_greedy_128`) |
 | `LLMK_QWEN4_GGUF` | — | Như `LLMK_GGUF`, được ưu tiên trong `llamacpp_greedy_128` và test cấu hình `exp` |
@@ -98,6 +100,7 @@ Máy đo: i5-13400F, RAM 32 GB (31,8 GiB dùng được), RTX 4060 8 GB (PCIe Ge
 - "Logic" là byte tiến trình `llmk` đọc (`ReadTransferCount`), "SSD thật" là byte đọc của đĩa vật lý (`Win32_PerfRawData_PerfDisk_PhysicalDisk`). Chênh lệch là phần được phục vụ từ page cache của Windows.
 - VRAM cache expert là LRU (2.817 slot theo planner, thực tế 2.719), ghim 1,52 GiB; profile GPU gần như không đổi theo `--ram`: khoảng 19 expert miss VRAM mỗi token chạy trên CPU, `moe_wait` khoảng 5,9 ms. Chỉ `moe_cpu_ms` đổi: 2,2 ms ở Preload, 4,9–6,3 ms ở LRU.
 - Phần lớn lượt đọc SSD nằm ở prefill: khoảng 10,7–13 GiB trong 399 token prompt khi cache LRU được lấp dần, nên prefill giảm từ ~36 xuống 15–21 tok/s.
+- Đọc song song + gộp expert liền nhau (`LLMK_PAR_READ`, 2026-12-12, Direct I/O, prefill theo lô): 16 GiB 18,23 → **22,41** tok/s, 8 GiB 15,87 → **17,50** tok/s; 24 GiB (Preload) không đổi (~38,3). `ram_io_ms` mỗi chunk 271 token 8,9 s → 7,0–7,5 s, bỏ hẳn ~1,3–2,3 s cấp buffer tuần tự.
 
 ### So với llama.cpp
 

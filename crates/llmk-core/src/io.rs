@@ -1,6 +1,6 @@
 use std::fs::File;
 use std::io::{self, ErrorKind};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::cache::{CacheError, RandomRead};
 
@@ -15,6 +15,9 @@ use crate::cache::{CacheError, RandomRead};
 pub struct FileReader {
     file: File,
     direct: Option<DirectFile>,
+    path: PathBuf,
+    /// M5: reader phụ (mỗi cái một handle) cho đọc song song một lô expert.
+    pool: Vec<FileReader>,
 }
 
 /// Bội số căn lề cho offset, độ dài và địa chỉ buffer khi đọc không đệm. 4096 phủ cả ổ
@@ -29,7 +32,35 @@ impl FileReader {
         Ok(Self {
             file: File::open(path)?,
             direct: None,
+            path: path.to_path_buf(),
+            pool: Vec::new(),
         })
+    }
+
+    /// Số luồng đọc song song khi một lô expert trượt RAM (`LLMK_PAR_READ`, mặc định 4;
+    /// `1` tắt). Đo trên NVMe MSI M450 với đọc không đệm 2 MiB: 1 luồng 1.87 GB/s,
+    /// 2-8 luồng ~2.6 GB/s.
+    pub fn par_reads() -> usize {
+        use std::sync::OnceLock;
+        static N: OnceLock<usize> = OnceLock::new();
+        *N.get_or_init(|| {
+            std::env::var("LLMK_PAR_READ")
+                .ok()
+                .and_then(|v| v.trim().parse::<usize>().ok())
+                .map_or(4, |n| n.clamp(1, 16))
+        })
+    }
+
+    /// `n` reader phụ cùng chế độ (đệm / không đệm), mở dần và dùng lại.
+    pub(crate) fn workers(&mut self, n: usize) -> io::Result<&mut [FileReader]> {
+        while self.pool.len() < n {
+            let mut reader = FileReader::open(&self.path)?;
+            if self.direct.is_some() {
+                reader.enable_direct(&self.path)?;
+            }
+            self.pool.push(reader);
+        }
+        Ok(&mut self.pool[..n])
     }
 
     /// Bật đọc không đệm cho các lần đọc sau. `Ok(false)` khi hệ điều hành chưa hỗ trợ.
@@ -41,6 +72,7 @@ impl FileReader {
             file,
             buf: Vec::new(),
         });
+        self.pool.clear();
         Ok(true)
     }
 

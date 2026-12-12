@@ -26,6 +26,66 @@ fn direct_io_wanted() -> bool {
     std::env::var("LLMK_DIRECT_IO").map_or(true, |v| v != "0")
 }
 
+/// `LLMK_READ_GAP` (mặc định 1) và `LLMK_READ_RUN` (mặc định 16): gộp expert cách nhau tối đa
+/// `gap` ID, tối đa `run` ID mỗi lần đọc.
+fn read_gap_run() -> (u32, u32) {
+    use std::sync::OnceLock;
+    static V: OnceLock<(u32, u32)> = OnceLock::new();
+    *V.get_or_init(|| {
+        let get = |name: &str, default: u32| {
+            std::env::var(name)
+                .ok()
+                .and_then(|v| v.trim().parse::<u32>().ok())
+                .map_or(default, |v| v.clamp(1, 256))
+        };
+        (get("LLMK_READ_GAP", 1), get("LLMK_READ_RUN", 16))
+    })
+}
+
+/// M5: đọc các expert trượt bằng tối đa `par` reader phụ, mỗi luồng một đoạn liền của lô.
+fn read_batch(
+    catalog: &ExpertCatalog,
+    reader: &mut FileReader,
+    bufs: &mut [(ExpertKey, Vec<u8>)],
+    len: usize,
+    par: usize,
+) -> Result<(), crate::cache::CacheError> {
+    use crate::cache::CacheError;
+    let _ = len;
+    let (gap, run) = read_gap_run();
+    // Xếp theo (lớp, ID) để expert kề nhau trong file gộp thành một lần đọc lớn.
+    let mut items: Vec<&mut (ExpertKey, Vec<u8>)> = bufs.iter_mut().collect();
+    items.sort_by_key(|item| item.0);
+    let fill = |r: &mut FileReader,
+                part: &mut [&mut (ExpertKey, Vec<u8>)]|
+     -> Result<(), CacheError> { catalog.read_sorted(r, part, gap, run) };
+    let n = par.min(items.len());
+    if n < 2 {
+        return fill(reader, &mut items);
+    }
+    let workers = reader
+        .workers(n)
+        .map_err(|err| CacheError::Io(err.to_string()))?;
+    let per = items.len().div_ceil(n);
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = items
+            .chunks_mut(per)
+            .zip(workers.iter_mut())
+            .map(|(part, r)| scope.spawn(move || fill(r, part)))
+            .collect();
+        let mut out = Ok(());
+        for handle in handles {
+            let got = handle
+                .join()
+                .unwrap_or_else(|_| Err(CacheError::Io("luồng đọc expert dừng bất thường".into())));
+            if out.is_ok() {
+                out = got;
+            }
+        }
+        out
+    })
+}
+
 /// Runtime một model: reader đĩa, cache expert theo `plan`, chỉ mục tensor.
 pub struct Session {
     index: GgufIndex,
@@ -184,14 +244,29 @@ impl Session {
         let len = catalog.per_expert_bytes;
         let mut held = Vec::with_capacity(keys.len());
         let mut failure = None;
-        for &key in keys {
-            match self.expert_cache.acquire_fill(key, len, |reader, buf| {
-                catalog.read_expert(reader, key, buf)
+        // M5: expert trượt RAM của cả lô đọc song song bằng nhiều handle (cùng byte, cùng slot).
+        let par = FileReader::par_reads();
+        let batch = par > 1 && keys.len() > 1 && {
+            let mut seen = std::collections::HashSet::with_capacity(keys.len());
+            keys.iter().all(|k| seen.insert(*k))
+        };
+        if batch {
+            match self.expert_cache.acquire_batch(keys, len, |reader, bufs| {
+                read_batch(catalog, reader, bufs, len, par)
             }) {
-                Ok(slot) => held.push(slot),
-                Err(err) => {
-                    failure = Some(SessionError::from(err));
-                    break;
+                Ok(slots) => held = slots,
+                Err(err) => failure = Some(SessionError::from(err)),
+            }
+        } else {
+            for &key in keys {
+                match self.expert_cache.acquire_fill(key, len, |reader, buf| {
+                    catalog.read_expert(reader, key, buf)
+                }) {
+                    Ok(slot) => held.push(slot),
+                    Err(err) => {
+                        failure = Some(SessionError::from(err));
+                        break;
+                    }
                 }
             }
         }
