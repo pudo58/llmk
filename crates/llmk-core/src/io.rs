@@ -5,22 +5,125 @@ use std::path::Path;
 use crate::cache::{CacheError, RandomRead};
 
 /// Đọc theo offset, không phụ thuộc con trỏ hiện tại của file.
+///
+/// Mặc định đọc qua page cache của hệ điều hành. `enable_direct` mở thêm các handle
+/// không đệm (Windows: `FILE_FLAG_NO_BUFFERING`), để expert đọc từ đĩa không nằm thêm một
+/// bản trong Standby List và `--ram` là trần RAM thật.
+///
+/// Đọc song song 3 phần (gate/up/down) bằng 3 handle, hoặc 8 luồng mẩu 256 KiB, đều không
+/// nhanh hơn đọc tuần tự một handle trên RTX 4060 + NVMe đo ngày 2026-12-12, nên giữ một handle.
 pub struct FileReader {
     file: File,
+    direct: Option<DirectFile>,
 }
+
+/// Bội số căn lề cho offset, độ dài và địa chỉ buffer khi đọc không đệm. 4096 phủ cả ổ
+/// sector 512 byte lẫn 4 KiB.
+pub const DIRECT_ALIGN: usize = 4096;
+
+/// Mỗi lần đọc không đệm tối đa chừng này byte, để buffer căn lề không phình theo tensor.
+const DIRECT_CHUNK: usize = 4 << 20;
 
 impl FileReader {
     pub fn open(path: &Path) -> io::Result<Self> {
         Ok(Self {
             file: File::open(path)?,
+            direct: None,
         })
+    }
+
+    /// Bật đọc không đệm cho các lần đọc sau. `Ok(false)` khi hệ điều hành chưa hỗ trợ.
+    pub fn enable_direct(&mut self, path: &Path) -> io::Result<bool> {
+        let Some(file) = open_direct(path)? else {
+            return Ok(false);
+        };
+        self.direct = Some(DirectFile {
+            file,
+            buf: Vec::new(),
+        });
+        Ok(true)
+    }
+
+    pub fn is_direct(&self) -> bool {
+        self.direct.is_some()
     }
 }
 
 impl RandomRead for FileReader {
     fn read_at(&mut self, offset: u64, dst: &mut [u8]) -> Result<(), CacheError> {
-        read_exact_at(&self.file, offset, dst).map_err(|err| CacheError::Io(err.to_string()))
+        match self.direct.as_mut() {
+            Some(direct) => direct.read(offset, dst),
+            None => read_exact_at(&self.file, offset, dst),
+        }
+        .map_err(|err| CacheError::Io(err.to_string()))
     }
+}
+
+/// Một handle không đệm cùng buffer căn lề dùng lại giữa các lần đọc.
+struct DirectFile {
+    file: File,
+    buf: Vec<u8>,
+}
+
+impl DirectFile {
+    /// Đọc `dst.len()` byte tại `offset`: đọc đoạn căn lề `DIRECT_ALIGN` bao quanh vào buffer
+    /// căn lề, rồi chép đúng phần cần.
+    fn read(&mut self, mut offset: u64, dst: &mut [u8]) -> io::Result<()> {
+        let align = DIRECT_ALIGN as u64;
+        let mut done = 0;
+        while done < dst.len() {
+            let want = (dst.len() - done).min(DIRECT_CHUNK);
+            let start = offset - offset % align;
+            let head = (offset - start) as usize;
+            let need = head + want;
+            let span = need.div_ceil(DIRECT_ALIGN) * DIRECT_ALIGN;
+            if self.buf.len() < span + DIRECT_ALIGN {
+                self.buf.resize(span + DIRECT_ALIGN, 0);
+            }
+            let pad = self.buf.as_ptr().align_offset(DIRECT_ALIGN);
+            if pad >= DIRECT_ALIGN {
+                return Err(io::Error::other("không căn lề được buffer đọc không đệm"));
+            }
+            let window = &mut self.buf[pad..pad + span];
+            // Đoạn cuối file có thể ngắn hơn `span`: chỉ cần đủ `need` byte.
+            let mut got = 0;
+            while got < need {
+                let n = read_some(&self.file, start + got as u64, &mut window[got..])?;
+                if n == 0 {
+                    return Err(io::Error::new(ErrorKind::UnexpectedEof, "đọc thiếu byte"));
+                }
+                got += n;
+                if got % DIRECT_ALIGN != 0 {
+                    // Lần đọc ngắn không căn lề chỉ xảy ra ở cuối file.
+                    break;
+                }
+            }
+            if got < need {
+                return Err(io::Error::new(ErrorKind::UnexpectedEof, "đọc thiếu byte"));
+            }
+            dst[done..done + want].copy_from_slice(&window[head..need]);
+            done += want;
+            offset += want as u64;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(windows)]
+fn open_direct(path: &Path) -> io::Result<Option<File>> {
+    use std::os::windows::fs::OpenOptionsExt;
+    /// `FILE_FLAG_NO_BUFFERING` trong WinBase.h.
+    const FILE_FLAG_NO_BUFFERING: u32 = 0x2000_0000;
+    std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(FILE_FLAG_NO_BUFFERING)
+        .open(path)
+        .map(Some)
+}
+
+#[cfg(not(windows))]
+fn open_direct(_path: &Path) -> io::Result<Option<File>> {
+    Ok(None)
 }
 
 fn read_exact_at(file: &File, mut offset: u64, dst: &mut [u8]) -> io::Result<()> {
@@ -54,4 +157,36 @@ fn read_some(_file: &File, _offset: u64, _dst: &mut [u8]) -> io::Result<usize> {
         ErrorKind::Unsupported,
         "hệ điều hành này chưa có đọc theo offset",
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn direct_reads_match_buffered_at_unaligned_offsets() {
+        let path = std::env::temp_dir().join(format!("llmk-direct-{}.bin", std::process::id()));
+        let data: Vec<u8> = (0..(3 * DIRECT_ALIGN + 777))
+            .map(|i| (i * 31 % 251) as u8)
+            .collect();
+        std::fs::write(&path, &data).unwrap();
+        let mut reader = FileReader::open(&path).unwrap();
+        let direct = reader.enable_direct(&path).unwrap();
+        assert_eq!(direct, cfg!(windows));
+        for (offset, len) in [
+            (0usize, 10usize),
+            (5, 4096),
+            (4095, 2),
+            (100, data.len() - 100),
+            (data.len() - 3, 3),
+        ] {
+            let mut got = vec![0u8; len];
+            reader.read_at(offset as u64, &mut got).unwrap();
+            assert_eq!(got, data[offset..offset + len], "offset {offset} len {len}");
+        }
+        let mut past = vec![0u8; 8];
+        assert!(reader.read_at(data.len() as u64 - 4, &mut past).is_err());
+        drop(reader);
+        let _ = std::fs::remove_file(&path);
+    }
 }

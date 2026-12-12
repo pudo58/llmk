@@ -62,7 +62,8 @@ Mặc định là cấu hình nhanh nhất đã đo; các biến dưới đây d
 | Biến | Mặc định | Tác dụng |
 | --- | --- | --- |
 | `LLMK_THREADS` | 3/4 số luồng logic | Số luồng decode CPU (cũng dùng cho `examples/gemv_bench`) |
-| `LLMK_PROFILE` | tắt | Đặt (giá trị bất kỳ) để in thời gian từng phần mỗi token |
+| `LLMK_PROFILE` | tắt | Đặt (giá trị bất kỳ) để in thời gian từng phần mỗi token, kèm bộ đếm cache expert RAM (`ram_hit`, `ram_miss`, `ram_read_mib`, `ram_io_ms`, `ram_alloc_ms`, `ram_evict_ms`) |
+| `LLMK_DIRECT_IO` | bật | Chỉ có tác dụng ở chế độ LRU: đọc expert không đệm (Windows `FILE_FLAG_NO_BUFFERING`, căn lề 4096 byte), để page cache không giữ thêm một bản expert ngoài `--ram`. `0`: đọc qua page cache như trước. Linux chưa hỗ trợ, luôn đọc có đệm |
 | `LLMK_ACT_F32` | tắt | `1`: bỏ lượng tử hoá activation Q8_K, dùng f32 (chậm hơn; dùng để so hai bản build, bắt buộc cho `gpu_matches_cpu`) |
 | `LLMK_FORCE_SCALAR` | tắt | `1`: tắt AVX2/FMA trên x86-64, chạy đường scalar |
 | `LLMK_GPU_ROUTE` | bật | `0`: tắt route MoE trên card (L16), quay về chọn expert trên host |
@@ -113,6 +114,7 @@ llama.cpp bản dựng sẵn **b13171** (commit `88405c1af`, CUDA 12.4) vì bả
 
 ### Giới hạn hiện tại của nhánh thiếu RAM
 
+- Từ bản có `LLMK_DIRECT_IO` (mặc định bật), lần chạy `--ram 8GiB` lạnh giữ Standby List gần như không đổi (0,56 → 0,47 GiB, đỉnh 2,03 GiB), đổi lại decode 36,55 tok/s vì không còn page cache đỡ. Các bảng ở trên là số đo trước thay đổi đó.
 - **Page cache Windows làm RAM dùng thật lớn hơn `--ram`.** Ở lần chạy 8 GiB lạnh, tiến trình `llmk` giữ tối đa 7,98 GiB, nhưng Standby List tăng từ 0,78 lên **13,73 GiB**, tức tổng khoảng 21 GiB. Khoảng một nửa số lần đọc decode (4,97 logic so với 2,46 SSD thật MiB/tok) được phục vụ từ cache đó. Muốn `--ram` là trần thật trên máy 16 GB cần `FILE_FLAG_NO_BUFFERING`, dự kiến làm cùng đọc bất đồng bộ (IOCP).
 - **Decode LRU chậm hơn Preload khoảng 4 ms/tok, phần lớn không phải do chờ SSD.** Lần 8 GiB ấm gần như không đọc SSD (0,21 MiB/tok) vẫn chỉ đạt 40,31 tok/s, so với 38,36 lạnh và 45,4–46,1 ở Preload. Ước tính khoảng 1,3 ms là do SSD thật, còn khoảng 3 ms là overhead của đường LRU (`ReadFile` đồng bộ, sao chép, tra bảng).
 

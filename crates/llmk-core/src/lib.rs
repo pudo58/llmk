@@ -12,8 +12,8 @@ mod session;
 mod transfer;
 
 pub use cache::{
-    CacheError, ExpertCache, ExpertKey, RandomRead, RowCache, RowKey, gather_rows_cached,
-    sum_in_id_order,
+    CacheError, CacheStats, ExpertCache, ExpertKey, RandomRead, RowCache, RowKey,
+    gather_rows_cached, sum_in_id_order,
 };
 pub use gguf::{
     GgmlType, GgufError, GgufIndex, MetaValue, OutValue, TensorClass, TensorInfo, TensorOut,

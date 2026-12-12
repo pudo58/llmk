@@ -1,8 +1,9 @@
 mod order;
 mod row_cache;
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::fmt;
+use std::time::Instant;
 
 pub use order::sum_in_id_order;
 pub use row_cache::{RowCache, RowKey, gather_rows_cached};
@@ -39,6 +40,45 @@ pub trait RandomRead {
     fn read_at(&mut self, offset: u64, dst: &mut [u8]) -> Result<(), CacheError>;
 }
 
+/// Bộ đếm cache expert RAM, cộng dồn tới lần `take_stats` kế. Số lần và byte luôn đếm;
+/// thời gian chỉ đo khi `LLMK_PROFILE` bật lúc tạo cache.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CacheStats {
+    /// Lần giữ expert đã có trong RAM.
+    pub hits: u64,
+    /// Lần giữ phải đọc đĩa.
+    pub misses: u64,
+    /// Byte expert đọc từ file.
+    pub read_bytes: u64,
+    /// Thời gian chọn slot và thu hồi expert cũ (ns).
+    pub evict_ns: u64,
+    /// Thời gian cấp buffer cho slot (ns).
+    pub alloc_ns: u64,
+    /// Thời gian đọc file (ns).
+    pub io_ns: u64,
+}
+
+impl CacheStats {
+    /// `ram_hit=.. ram_miss=.. ram_read_mib=.. ram_evict_ms=.. ram_alloc_ms=.. ram_io_ms=..`
+    pub fn note(&self) -> String {
+        format!(
+            "ram_hit={} ram_miss={} ram_read_mib={:.2} ram_evict_ms={:.2} ram_alloc_ms={:.2} ram_io_ms={:.2}",
+            self.hits,
+            self.misses,
+            self.read_bytes as f64 / (1024.0 * 1024.0),
+            self.evict_ns as f64 / 1e6,
+            self.alloc_ns as f64 / 1e6,
+            self.io_ns as f64 / 1e6
+        )
+    }
+}
+
+fn elapsed_ns(start: Option<Instant>) -> u64 {
+    start.map_or(0, |t| {
+        u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX)
+    })
+}
+
 struct Slot {
     key: ExpertKey,
     data: Vec<u8>,
@@ -47,12 +87,20 @@ struct Slot {
 }
 
 /// LRU nguyên expert. Slot có `users > 0` không bị thu hồi.
+///
+/// `idle` giữ `(last_used, slot)` của mọi slot có dữ liệu và `users == 0`, nên chọn nạn
+/// nhân là `pop_first` thay vì quét mọi slot; thứ tự thu hồi giống hệt quét tuyến tính.
+/// Buffer của expert bị thu hồi được dùng lại cho expert mới (không cấp/trả 2 MB mỗi lần trượt).
 pub struct ExpertCache<R> {
     reader: R,
     slots: Vec<Option<Slot>>,
     index: HashMap<ExpertKey, usize>,
+    idle: BTreeSet<(u64, usize)>,
+    free: Vec<usize>,
     clock: u64,
     reads: u64,
+    stats: CacheStats,
+    profile: bool,
 }
 
 impl<R: RandomRead> ExpertCache<R> {
@@ -61,9 +109,22 @@ impl<R: RandomRead> ExpertCache<R> {
             reader,
             slots: (0..capacity).map(|_| None).collect(),
             index: HashMap::new(),
+            idle: BTreeSet::new(),
+            free: (0..capacity).rev().collect(),
             clock: 0,
             reads: 0,
+            stats: CacheStats::default(),
+            profile: std::env::var_os("LLMK_PROFILE").is_some(),
         }
+    }
+
+    /// Lấy bộ đếm từ lần gọi trước rồi đặt lại.
+    pub fn take_stats(&mut self) -> CacheStats {
+        std::mem::take(&mut self.stats)
+    }
+
+    pub fn reader(&self) -> &R {
+        &self.reader
     }
 
     pub fn read_count(&self) -> u64 {
@@ -86,21 +147,42 @@ impl<R: RandomRead> ExpertCache<R> {
         fill: impl FnOnce(&mut R, &mut [u8]) -> Result<(), CacheError>,
     ) -> Result<usize, CacheError> {
         if let Some(&slot) = self.index.get(&key) {
-            let users = self.slots[slot]
-                .as_ref()
-                .expect("index trỏ tới slot sống")
-                .users;
-            let users = users.checked_add(1).ok_or(CacheError::Overflow)?;
+            let (users, old_used) = {
+                let held = self.slots[slot].as_ref().expect("index trỏ tới slot sống");
+                (held.users, held.last_used)
+            };
+            let new_users = users.checked_add(1).ok_or(CacheError::Overflow)?;
+            if users == 0 {
+                self.idle.remove(&(old_used, slot));
+            }
             let last_used = self.tick();
             let held = self.slots[slot].as_mut().expect("index trỏ tới slot sống");
-            held.users = users;
+            held.users = new_users;
             held.last_used = last_used;
+            self.stats.hits += 1;
             return Ok(slot);
         }
-        let slot = self.take_slot()?;
-        let mut data = vec![0u8; len];
+        let t = self.profile.then(Instant::now);
+        let (slot, recycled) = self.take_slot()?;
+        self.stats.evict_ns += elapsed_ns(t);
+        let t = self.profile.then(Instant::now);
+        let mut data = recycled.unwrap_or_default();
+        // `fill` ghi đủ `len` byte, nên buffer dùng lại không cần xoá về 0 khi đã đúng cỡ.
+        if data.len() != len {
+            data.clear();
+            data.resize(len, 0);
+        }
+        self.stats.alloc_ns += elapsed_ns(t);
         self.reads += 1;
-        fill(&mut self.reader, &mut data)?;
+        self.stats.misses += 1;
+        self.stats.read_bytes += len as u64;
+        let t = self.profile.then(Instant::now);
+        let filled = fill(&mut self.reader, &mut data);
+        self.stats.io_ns += elapsed_ns(t);
+        if let Err(err) = filled {
+            self.free.push(slot);
+            return Err(err);
+        }
         let last_used = self.tick();
         self.slots[slot] = Some(Slot {
             key,
@@ -135,7 +217,7 @@ impl<R: RandomRead> ExpertCache<R> {
         if self.index.contains_key(&key) {
             return Ok(false);
         }
-        let slot = self.take_slot()?;
+        let (slot, _) = self.take_slot()?;
         let last_used = self.tick();
         self.reads += 1;
         self.slots[slot] = Some(Slot {
@@ -145,6 +227,7 @@ impl<R: RandomRead> ExpertCache<R> {
             last_used,
         });
         self.index.insert(key, slot);
+        self.idle.insert((last_used, slot));
         Ok(true)
     }
 
@@ -162,6 +245,9 @@ impl<R: RandomRead> ExpertCache<R> {
         let held = self.slots[slot].as_mut().expect("slot vừa kiểm tra");
         held.users = users - 1;
         held.last_used = last_used;
+        if users == 1 {
+            self.idle.insert((last_used, slot));
+        }
         Ok(())
     }
 
@@ -170,29 +256,17 @@ impl<R: RandomRead> ExpertCache<R> {
         self.clock
     }
 
-    fn take_slot(&mut self) -> Result<usize, CacheError> {
-        if let Some(slot) = self.slots.iter().position(|s| s.is_none()) {
-            return Ok(slot);
+    /// Slot trống, hoặc thu hồi slot rảnh dùng lâu nhất; trả kèm buffer của expert bị thu hồi.
+    fn take_slot(&mut self) -> Result<(usize, Option<Vec<u8>>), CacheError> {
+        while let Some(slot) = self.free.pop() {
+            if self.slots[slot].is_none() {
+                return Ok((slot, None));
+            }
         }
-        let victim = self
-            .slots
-            .iter()
-            .enumerate()
-            .filter_map(|(i, slot)| {
-                slot.as_ref()
-                    .filter(|s| s.users == 0)
-                    .map(|s| (s.last_used, i))
-            })
-            .min_by_key(|(used, index)| (*used, *index))
-            .map(|(_, index)| index)
-            .ok_or(CacheError::NoFreeSlot)?;
-        let key = self.slots[victim]
-            .as_ref()
-            .expect("victim đang có dữ liệu")
-            .key;
-        self.index.remove(&key);
-        self.slots[victim] = None;
-        Ok(victim)
+        let (_, victim) = self.idle.pop_first().ok_or(CacheError::NoFreeSlot)?;
+        let old = self.slots[victim].take().expect("victim đang có dữ liệu");
+        self.index.remove(&old.key);
+        Ok((victim, Some(old.data)))
     }
 }
 

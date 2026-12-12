@@ -21,6 +21,11 @@ pub struct SessionPlan {
     pub file: FilePlan,
 }
 
+/// `LLMK_DIRECT_IO=0` tắt đọc không đệm cho cache expert LRU (mặc định bật).
+fn direct_io_wanted() -> bool {
+    std::env::var("LLMK_DIRECT_IO").map_or(true, |v| v != "0")
+}
+
 /// Runtime một model: reader đĩa, cache expert theo `plan`, chỉ mục tensor.
 pub struct Session {
     index: GgufIndex,
@@ -50,6 +55,15 @@ impl Session {
             .map_err(|_| SessionError::ExpertLayout("quá nhiều slot cache expert".into()))?;
         let mut reader = FileReader::open(path)?;
         let hot_pool = HotPool::load(&mut reader, &index)?;
+        // LRU đọc expert từ đĩa trong lúc decode: đọc không đệm để page cache của hệ điều
+        // hành không giữ thêm một bản expert ngoài ngân sách `--ram`. Preload đọc một lần
+        // rồi giữ trong RAM nên vẫn đọc qua page cache.
+        if file.decision.mode == ExpertMode::Lru
+            && direct_io_wanted()
+            && reader.enable_direct(path)?
+        {
+            eprintln!("llmk: cache expert LRU đọc không đệm (LLMK_DIRECT_IO=0 để tắt)");
+        }
         let expert_cache = ExpertCache::new(reader, slots);
         let row_cache = RowCache::new(file.decision.ngram_cache_bytes);
         Ok(Self {
