@@ -1,0 +1,329 @@
+//! MoE trên card: expert gộp, route trên GPU (L16/L17), SwiGLU và trộn expert.
+
+use super::*;
+
+pub(crate) struct MoeLaunch<'a> {
+    pub gates: &'a [DevMat],
+    pub ups: &'a [DevMat],
+    pub downs: &'a [DevMat],
+    pub weights: &'a [f32],
+    /// `(gate, up, down)` của expert dùng chung, cộng thêm với `shared_gain`.
+    pub shared: Option<(DevMat, DevMat, DevMat)>,
+    pub shared_gain: f32,
+    pub x: &'a [f32],
+    /// `x` đã nằm trên card (căn 16 byte) thì khỏi chép lên; 0 là chép `x`.
+    pub x_dev: u64,
+    pub hidden: usize,
+    pub intermediate: usize,
+}
+
+impl Device {
+    #[cfg(test)]
+    pub(super) fn moe(&mut self, job: &MoeLaunch<'_>, y: &mut [f32]) -> Result<(), GpuError> {
+        if y.len() != job.hidden {
+            return Err(GpuError::msg("MoE lệch kích thước"));
+        }
+        let y_ptr = self.moe_enqueue(job)?;
+        self.finish_into(y_ptr, y)
+    }
+
+    /// Xếp MoE (expert routed trên card và shared) lên stream, không đợi.
+    /// Trả con trỏ device của `y`; đọc bằng `finish_into` trước lần dùng scratch kế.
+    pub(crate) fn moe_enqueue(&mut self, job: &MoeLaunch<'_>) -> Result<u64, GpuError> {
+        let routed = job.weights.len();
+        if (routed == 0 && job.shared.is_none())
+            || job.gates.len() != routed
+            || job.ups.len() != routed
+            || job.downs.len() != routed
+            || job.x.len() != job.hidden
+        {
+            return Err(GpuError::msg("MoE lệch kích thước"));
+        }
+        let mut gates = job.gates.to_vec();
+        let mut ups = job.ups.to_vec();
+        let mut downs = job.downs.to_vec();
+        let mut weights = job.weights.to_vec();
+        if let Some((gate, up, down)) = job.shared {
+            gates.push(gate);
+            ups.push(up);
+            downs.push(down);
+            weights.push(job.shared_gain);
+        }
+        let n = weights.len();
+        let inter = job.intermediate;
+        let hid = job.hidden;
+        let off_gate = 0usize;
+        let off_up = off_gate + n * inter;
+        let off_h = off_up + n * inter;
+        let off_down = off_h + n * inter;
+        let off_y = off_down + n * hid;
+        let off_a = off_y + hid;
+        // Bảng con trỏ cho kernel batched: 3 u64 mỗi ma trận, căn 8 byte.
+        let off_tab = (off_a + n).next_multiple_of(2);
+        let need = off_tab + 2 * 3 * 3 * n;
+        self.bind()?;
+        self.grow_scratch(need.saturating_mul(4))?;
+        // L6: `x` của MoE chính là `mixed` HC đã nằm trên card; dùng thẳng, bỏ một HtoD.
+        let x_ptr = if job.x_dev != 0 && job.x_dev.is_multiple_of(16) {
+            job.x_dev
+        } else {
+            self.grow_x(hid.saturating_mul(4))?;
+            self.htod_bytes(self.x, f32_bytes(job.x))?;
+            self.x
+        };
+        let mut first = Vec::with_capacity(2 * n);
+        for i in 0..n {
+            let gate = gates[i];
+            let up = ups[i];
+            if gate.rows != inter || gate.cols != hid || up.rows != inter || up.cols != hid {
+                return Err(GpuError::msg("gate/up lệch hidden"));
+            }
+            first.push((gate, x_ptr, self.at(off_gate + i * inter)));
+            first.push((up, x_ptr, self.at(off_up + i * inter)));
+        }
+        let mut second = Vec::with_capacity(n);
+        for (i, down) in downs.iter().copied().enumerate() {
+            if down.rows != hid || down.cols != inter {
+                return Err(GpuError::msg("down lệch hidden"));
+            }
+            second.push((
+                down,
+                self.at(off_h + i * inter),
+                self.at(off_down + i * hid),
+            ));
+        }
+        // L7: hệ số expert và bảng con trỏ đi chung một HtoD.
+        let plan = self.batch_tables(&[&first, &second], off_tab, Some((off_a, &weights)))?;
+        self.wait_copies()?;
+        self.launch_batches(&first, &plan[0])?;
+        self.launch_swiglu(
+            self.at(off_gate),
+            self.at(off_up),
+            self.at(off_h),
+            n * inter,
+        )?;
+        self.launch_batches(&second, &plan[1])?;
+        self.launch_mix_experts(self.at(off_down), self.at(off_a), self.at(off_y), hid, n)?;
+        Ok(self.at(off_y))
+    }
+
+    /// L16: MoE chọn expert trên card. Router GEMV, `moe_route` (softmax, top-8, gain, tra bảng
+    /// expert `tab_row`, dựng bảng con trỏ batched), rồi gate/up/swiglu/down/mix của expert
+    /// trúng + shared xếp luôn, không đợi host. Host chỉ đợi event đọc sớm (ID, trọng số, cờ
+    /// trúng, `inject`, `mixed`). `pending`: các ô bảng (địa chỉ, 4 u64) cần ghi trước, sau
+    /// khi stream tính đợi copy expert. Trả con trỏ `y` (cộng của expert trúng + shared).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn moe_gpu(
+        &mut self,
+        router: DevMat,
+        x_dev: u64,
+        tab_row: u64,
+        sgate: u64,
+        kinds: [DevKind; 2],
+        shared: (DevMat, DevMat, DevMat),
+        inter: usize,
+        pending: &[(u64, [u64; 4])],
+        inject: &mut [f32],
+        mixed: &mut [f32],
+        rb: &mut [u32; 25],
+    ) -> Result<u64, GpuError> {
+        let (off_mixed, rank, hc, hidden) = self.hc_shape;
+        let (sg, su, sd) = shared;
+        if self.hcb == 0
+            || inject.len() != hc
+            || mixed.len() != hidden
+            || router.rows != 256
+            || router.cols != hidden
+            || !x_dev.is_multiple_of(16)
+            || !hidden.is_multiple_of(256)
+            || !inter.is_multiple_of(256)
+            || sg.rows != inter
+            || su.rows != inter
+            || sd.rows != hidden
+        {
+            return Err(GpuError::msg("MoE GPU route lệch kích thước"));
+        }
+        self.bind()?;
+        if !pending.is_empty() {
+            self.wait_copies()?;
+            for (addr, entry) in pending {
+                let bytes: Vec<u8> = entry.iter().flat_map(|v| v.to_le_bytes()).collect();
+                self.htod_bytes(*addr, &bytes)?;
+            }
+        }
+        let i9 = 9 * inter;
+        let off_g = 0usize;
+        let off_u = i9;
+        let off_h = 2 * i9;
+        let off_d = 3 * i9;
+        let off_y = off_d + 9 * hidden;
+        let off_a = off_y + hidden;
+        let off_tg = off_a + 16;
+        let off_td = off_tg + 108;
+        let off_rb = off_td + 54;
+        let need = off_rb + 32;
+        self.grow_scratch(need.saturating_mul(4))?;
+        self.grow_y(256 * 4)?;
+        let logits = self.y;
+        self.launch_kind(router, x_dev, logits)?;
+        let (g, u, h, d) = (
+            self.at(off_g),
+            self.at(off_u),
+            self.at(off_h),
+            self.at(off_d),
+        );
+        let (y, a, tg, td, rbd) = (
+            self.at(off_y),
+            self.at(off_a),
+            self.at(off_tg),
+            self.at(off_td),
+            self.at(off_rb),
+        );
+        // L17: shared vào ô 8 của bảng batched khi cùng kiểu và hình dạng với routed.
+        let batched_shared = sg.kind as u32 == kinds[0] as u32
+            && su.kind as u32 == kinds[0] as u32
+            && sd.kind as u32 == kinds[1] as u32
+            && sg.cols == hidden
+            && su.cols == hidden
+            && sd.cols == inter;
+        let (mut psg, mut psu, mut psd) = if batched_shared {
+            (sg.ptr, su.ptr, sd.ptr)
+        } else {
+            (0u64, 0u64, 0u64)
+        };
+        let mut p = [logits, tab_row, sgate, x_dev, g, u, h, d, tg, td, a, rbd];
+        let mut phid = u32::try_from(hidden).map_err(|_| GpuError::msg("hidden quá lớn"))?;
+        let mut pint = u32::try_from(inter).map_err(|_| GpuError::msg("inter quá lớn"))?;
+        {
+            let [p0, p1, p2, p3, p4, p5, p6, p7, p8, p9, p10, p11] = &mut p;
+            let mut args = [
+                std::ptr::addr_of_mut!(*p0).cast::<c_void>(),
+                std::ptr::addr_of_mut!(*p1).cast::<c_void>(),
+                std::ptr::addr_of_mut!(*p2).cast::<c_void>(),
+                std::ptr::addr_of_mut!(*p3).cast::<c_void>(),
+                std::ptr::addr_of_mut!(*p4).cast::<c_void>(),
+                std::ptr::addr_of_mut!(*p5).cast::<c_void>(),
+                std::ptr::addr_of_mut!(*p6).cast::<c_void>(),
+                std::ptr::addr_of_mut!(*p7).cast::<c_void>(),
+                std::ptr::addr_of_mut!(*p8).cast::<c_void>(),
+                std::ptr::addr_of_mut!(*p9).cast::<c_void>(),
+                std::ptr::addr_of_mut!(*p10).cast::<c_void>(),
+                std::ptr::addr_of_mut!(*p11).cast::<c_void>(),
+                std::ptr::addr_of_mut!(phid).cast::<c_void>(),
+                std::ptr::addr_of_mut!(pint).cast::<c_void>(),
+                std::ptr::addr_of_mut!(psg).cast::<c_void>(),
+                std::ptr::addr_of_mut!(psu).cast::<c_void>(),
+                std::ptr::addr_of_mut!(psd).cast::<c_void>(),
+            ];
+            self.enqueue(self.kernels[K_MOE_ROUTE], 1, 32, &mut args)?;
+        }
+        let hc_floats = off_mixed + hidden - rank;
+        self.ensure_readback(128 + hc_floats.saturating_mul(4))?;
+        let stream = self.stream as *mut c_void;
+        // SAFETY: rb_host ghim, đủ chỗ; nguồn là bộ nhớ device của context; cùng stream.
+        self.check(unsafe {
+            (self.api.dtoh_async)(self.rb_host as *mut c_void, rbd, 100, stream)
+        })?;
+        // SAFETY: rb_host ghim đủ chỗ từ offset 128 (ensure_readback phía trên); nguồn nằm trong hcb của context; cùng stream.
+        self.check(unsafe {
+            (self.api.dtoh_async)(
+                (self.rb_host + 128) as *mut c_void,
+                self.hcb + (rank.saturating_mul(4) as u64),
+                hc_floats.saturating_mul(4),
+                stream,
+            )
+        })?;
+        // SAFETY: event do ensure_readback tạo.
+        self.check(unsafe { (self.api.event_record)(self.rb_event as *mut c_void, stream) })?;
+        let gu = DevMat {
+            ptr: 0,
+            rows: inter,
+            cols: hidden,
+            kind: kinds[0],
+        };
+        let dm = DevMat {
+            ptr: 0,
+            rows: hidden,
+            cols: inter,
+            kind: kinds[1],
+        };
+        if batched_shared {
+            self.launch_q2_batch(gu, tg, tg + 144, tg + 288, 18)?;
+        } else {
+            self.launch_q2_batch(gu, tg, tg + 144, tg + 288, 16)?;
+            self.launch_kind(sg, x_dev, g + (8 * inter * 4) as u64)?;
+            self.launch_kind(su, x_dev, u + (8 * inter * 4) as u64)?;
+        }
+        self.launch_swiglu(g, u, h, i9)?;
+        if batched_shared {
+            self.launch_q2_batch(dm, td, td + 72, td + 144, 9)?;
+        } else {
+            self.launch_q2_batch(dm, td, td + 72, td + 144, 8)?;
+            self.launch_kind(sd, h + (8 * inter * 4) as u64, d + (8 * hidden * 4) as u64)?;
+        }
+        self.launch_mix_experts(d, a, y, hidden, 9)?;
+        // SAFETY: event vừa ghi trên stream này.
+        self.check(unsafe { (self.api.event_sync)(self.rb_event as *mut c_void) })?;
+        // SAFETY: DtoH trước event đã xong; rb_host đủ 128 byte + `hc_floats` f32.
+        let words = unsafe { std::slice::from_raw_parts(self.rb_host as *const u32, 25) };
+        rb.copy_from_slice(words);
+        // SAFETY: như trên.
+        let hcv =
+            unsafe { std::slice::from_raw_parts((self.rb_host + 128) as *const f32, hc_floats) };
+        inject.copy_from_slice(&hcv[..hc]);
+        mixed.copy_from_slice(&hcv[off_mixed - rank..off_mixed - rank + hidden]);
+        Ok(y)
+    }
+
+    pub(super) fn launch_swiglu(
+        &self,
+        gate: u64,
+        up: u64,
+        h: u64,
+        n: usize,
+    ) -> Result<(), GpuError> {
+        let Some(count) = u32::try_from(n).ok() else {
+            return Err(GpuError::msg("SwiGLU quá dài"));
+        };
+        let mut pg = gate;
+        let mut pu = up;
+        let mut ph = h;
+        let mut pn = count;
+        let mut args = [
+            std::ptr::addr_of_mut!(pg).cast::<c_void>(),
+            std::ptr::addr_of_mut!(pu).cast::<c_void>(),
+            std::ptr::addr_of_mut!(ph).cast::<c_void>(),
+            std::ptr::addr_of_mut!(pn).cast::<c_void>(),
+        ];
+        self.enqueue(self.kernels[K_SWIGLU], count.div_ceil(VEC), VEC, &mut args)
+    }
+
+    pub(super) fn launch_mix_experts(
+        &self,
+        down: u64,
+        weights: u64,
+        y: u64,
+        hidden: usize,
+        n: usize,
+    ) -> Result<(), GpuError> {
+        let Some(hid) = u32::try_from(hidden).ok() else {
+            return Err(GpuError::msg("hidden quá dài"));
+        };
+        let Some(count) = u32::try_from(n).ok() else {
+            return Err(GpuError::msg("quá nhiều expert"));
+        };
+        let mut pdown = down;
+        let mut pa = weights;
+        let mut py = y;
+        let mut phidden = hid;
+        let mut pn = count;
+        let mut args = [
+            std::ptr::addr_of_mut!(pdown).cast::<c_void>(),
+            std::ptr::addr_of_mut!(pa).cast::<c_void>(),
+            std::ptr::addr_of_mut!(py).cast::<c_void>(),
+            std::ptr::addr_of_mut!(phidden).cast::<c_void>(),
+            std::ptr::addr_of_mut!(pn).cast::<c_void>(),
+        ];
+        self.enqueue(self.kernels[K_MOE], hid.div_ceil(VEC), VEC, &mut args)
+    }
+}

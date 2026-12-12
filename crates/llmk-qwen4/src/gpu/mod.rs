@@ -30,18 +30,47 @@ type Rt = rt::Runtime;
 #[cfg(not(windows))]
 struct Rt;
 
+/// Loại lỗi GPU có cấu trúc, để test và caller không phải so chuỗi thông báo.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum GpuErrorKind {
+    /// Máy không chạy được CUDA: thiếu `nvcuda.dll`, thiếu hàm driver, `cuInit` lỗi hoặc không có GPU.
+    Unavailable,
+    /// Lỗi driver CUDA hoặc lỗi kiểm tra kích thước của runtime.
+    Other,
+}
+
 #[derive(Debug)]
 pub(crate) struct GpuError {
+    pub kind: GpuErrorKind,
     pub code: i32,
     pub msg: String,
 }
 
 impl GpuError {
     fn msg(text: impl Into<String>) -> Self {
+        Self::cuda(0, text)
+    }
+
+    fn cuda(code: i32, text: impl Into<String>) -> Self {
         Self {
-            code: 0,
+            kind: GpuErrorKind::Other,
+            code,
             msg: text.into(),
         }
+    }
+
+    fn unavailable(code: i32, text: impl Into<String>) -> Self {
+        Self {
+            kind: GpuErrorKind::Unavailable,
+            code,
+            msg: text.into(),
+        }
+    }
+
+    /// Máy không có CUDA dùng được (test GPU tự bỏ qua thay vì panic).
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn is_unavailable(&self) -> bool {
+        self.kind == GpuErrorKind::Unavailable
     }
 }
 

@@ -1,0 +1,716 @@
+use super::*;
+
+/// Đo kernel và độ trễ: `cargo test --release -p llmk-qwen4 gpu_timing -- --ignored --nocapture`.
+#[test]
+#[ignore = "đo trên GPU thật"]
+fn gpu_timing() {
+    let mut dev = Device::open().unwrap();
+    let mut seed = 0x1234_5678u32;
+    let mut rand_bytes = |n: usize, bb: usize, d_at: usize| {
+        let mut v = vec![0u8; n];
+        for b in &mut v {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            *b = seed as u8;
+        }
+        for blk in v.chunks_mut(bb) {
+            blk[d_at..d_at + 2].copy_from_slice(&0x2c00u16.to_le_bytes());
+            if bb == 144 {
+                // dmin của Q4_K cũng phải là f16 hữu hạn.
+                blk[2..4].copy_from_slice(&0x2800u16.to_le_bytes());
+            }
+        }
+        v
+    };
+    let cases = [
+        ("hc_down q4", DevKind::Q4, 260usize, 8192usize),
+        ("hc_up q4", DevKind::Q4, 8192, 256),
+        ("qkv q6", DevKind::Q6, 12288, 2048),
+        ("ssm_out q4", DevKind::Q4, 2048, 4096),
+        ("shexp gate q4", DevKind::Q4, 512, 2048),
+        ("lm_head q6", DevKind::Q6, 248320, 2048),
+    ];
+    dev.grow_x(64 * 1024).unwrap();
+    dev.grow_y(248320 * 4).unwrap();
+    for (name, kind, rows, cols) in cases {
+        let (bb, d_at) = if matches!(kind, DevKind::Q4) {
+            (144, 0)
+        } else {
+            (210, 208)
+        };
+        let bytes = rand_bytes(rows * cols / 256 * bb, bb, d_at);
+        let ptr = dev.alloc(bytes.len()).unwrap();
+        dev.upload(ptr, &bytes).unwrap();
+        let x = vec![0.5f32; cols];
+        dev.htod_bytes(dev.x, f32_bytes(&x)).unwrap();
+        let mat = DevMat {
+            ptr,
+            rows,
+            cols,
+            kind,
+        };
+        for _ in 0..5 {
+            dev.launch_kind(mat, dev.x, dev.y).unwrap();
+        }
+        dev.stream_sync().unwrap();
+        let n = 200;
+        let t = std::time::Instant::now();
+        for _ in 0..n {
+            dev.launch_kind(mat, dev.x, dev.y).unwrap();
+        }
+        dev.stream_sync().unwrap();
+        let us = t.elapsed().as_secs_f64() * 1e6 / n as f64;
+        eprintln!(
+            "{name:<14} {rows:>6}x{cols:<5} {us:>8.1} us  {:>6.1} GB/s",
+            bytes.len() as f64 / us / 1e3
+        );
+        dev.free_ptr(ptr);
+    }
+    for (name, kind, rows, cols) in cases {
+        let (bb, d_at) = if matches!(kind, DevKind::Q4) {
+            (144, 0)
+        } else {
+            (210, 208)
+        };
+        let bytes = rand_bytes(rows * cols / 256 * bb, bb, d_at);
+        let ptr = dev.alloc(bytes.len()).unwrap();
+        dev.upload(ptr, &bytes).unwrap();
+        let x: Vec<f32> = (0..cols)
+            .map(|i| ((i * 37 % 101) as f32 - 50.0) / 25.0)
+            .collect();
+        dev.htod_bytes(dev.x, f32_bytes(&x)).unwrap();
+        let mat = DevMat {
+            ptr,
+            rows,
+            cols,
+            kind,
+        };
+        let mut want = vec![0f32; rows];
+        // x lệch 4 byte để đi đường v1.
+        dev.htod_bytes(dev.x + 4, f32_bytes(&x)).unwrap();
+        dev.launch_kind(mat, dev.x + 4, dev.y).unwrap();
+        dev.stream_sync().unwrap();
+        dev.dtoh_bytes(f32_bytes_mut(&mut want), dev.y).unwrap();
+        dev.htod_bytes(dev.x, f32_bytes(&x)).unwrap();
+        for split in [1u32, 2, 4] {
+            let mut got = vec![0f32; rows];
+            dev.memset_zero(dev.y, rows * 4).unwrap();
+            dev.launch_q2(mat, dev.x, dev.y, split).unwrap();
+            dev.stream_sync().unwrap();
+            dev.dtoh_bytes(f32_bytes_mut(&mut got), dev.y).unwrap();
+            let num: f64 = got
+                .iter()
+                .zip(&want)
+                .map(|(a, b)| ((a - b) as f64).powi(2))
+                .sum();
+            let den: f64 = want.iter().map(|b| (*b as f64).powi(2)).sum();
+            let rel = (num / den.max(1e-30)).sqrt();
+            let n = 200;
+            let t = std::time::Instant::now();
+            for _ in 0..n {
+                dev.launch_q2(mat, dev.x, dev.y, split).unwrap();
+            }
+            dev.stream_sync().unwrap();
+            let us = t.elapsed().as_secs_f64() * 1e6 / n as f64;
+            eprintln!(
+                "v2 {name:<14} split={split} {us:>8.1} us {:>6.1} GB/s  lệch v1 {rel:.2e}",
+                bytes.len() as f64 / us / 1e3
+            );
+            assert!(rel < 1e-5, "{name} split {split}: lệch {rel}");
+        }
+        dev.free_ptr(ptr);
+    }
+    let n = 2000;
+    let t = std::time::Instant::now();
+    for _ in 0..n {
+        dev.stream_sync().unwrap();
+    }
+    eprintln!(
+        "sync rỗng            {:>8.1} us",
+        t.elapsed().as_secs_f64() * 1e6 / n as f64
+    );
+    let mut back = vec![0f32; 2048];
+    let up = vec![1f32; 2048];
+    let t = std::time::Instant::now();
+    for _ in 0..n {
+        dev.htod_bytes(dev.x, f32_bytes(&up)).unwrap();
+        dev.launch_silu(dev.x, 2048).unwrap();
+        dev.stream_sync().unwrap();
+        dev.dtoh_bytes(f32_bytes_mut(&mut back), dev.x).unwrap();
+    }
+    eprintln!(
+        "lên 8KB+kernel+về 8KB {:>8.1} us",
+        t.elapsed().as_secs_f64() * 1e6 / n as f64
+    );
+    let t = std::time::Instant::now();
+    for _ in 0..n {
+        dev.launch_silu(dev.x, 2048).unwrap();
+    }
+    dev.stream_sync().unwrap();
+    eprintln!(
+        "launch kernel nhỏ     {:>8.1} us",
+        t.elapsed().as_secs_f64() * 1e6 / n as f64
+    );
+}
+
+#[test]
+fn gemv_matches_exact_f32_sums_when_a_device_is_present() {
+    let mut dev = match Device::open() {
+        Ok(dev) => dev,
+        Err(err) if err.is_unavailable() => return,
+        Err(err) => panic!("{err}"),
+    };
+    let mut y = [0f32; 2];
+    let w16 = [1.0f32, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 2.0].map(llmk_cpu::f32_to_f16);
+    // SAFETY: w16 là u16 đã khởi tạo; đọc đúng w16.len() * 2 byte, u8 không cần căn.
+    let bytes = unsafe { std::slice::from_raw_parts(w16.as_ptr().cast::<u8>(), w16.len() * 2) };
+    let x = [1.0f32, 2.0, 3.0, 4.0];
+    run(&mut dev, bytes, 2, 4, 2, &x, &mut y).unwrap();
+    assert_eq!(y, [1.0, 8.0], "f16 hàng riêng");
+
+    let ones = vec![llmk_cpu::f32_to_f16(1.0); 130];
+    // SAFETY: ones là u16 đã khởi tạo; đọc đúng ones.len() * 2 byte, u8 không cần căn.
+    let raw = unsafe { std::slice::from_raw_parts(ones.as_ptr().cast::<u8>(), ones.len() * 2) };
+    let mut y1 = [0f32; 1];
+    let x1 = vec![1.0f32; 130];
+    run(&mut dev, raw, 1, 130, 2, &x1, &mut y1).unwrap();
+    assert_eq!(y1[0], 130.0, "f16 đuôi không chia hết 128");
+
+    let wide = vec![llmk_cpu::f32_to_f16(1.0); 2048];
+    // SAFETY: wide là u16 đã khởi tạo; đọc đúng wide.len() * 2 byte, u8 không cần căn.
+    let raw = unsafe { std::slice::from_raw_parts(wide.as_ptr().cast::<u8>(), wide.len() * 2) };
+    let xw = vec![1.0f32; 2048];
+    run(&mut dev, raw, 1, 2048, 2, &xw, &mut y1).unwrap();
+    assert_eq!(y1[0], 2048.0, "f16 2048 cột");
+
+    let w32 = [3.0f32, 0.0, 0.0, 4.0];
+    // SAFETY: w32 là 4 f32 đã khởi tạo = 16 byte, u8 không cần căn.
+    let raw = unsafe { std::slice::from_raw_parts(w32.as_ptr().cast::<u8>(), 16) };
+    let mut y2 = [0f32; 2];
+    run(&mut dev, raw, 2, 2, 4, &[1.0, 1.0], &mut y2).unwrap();
+    assert_eq!(y2, [3.0, 4.0], "f32");
+}
+
+#[test]
+fn dequant_q4_and_q6_match_cpu_f16_bits() {
+    let mut dev = match Device::open() {
+        Ok(dev) => dev,
+        Err(err) if err.is_unavailable() => return,
+        Err(err) => panic!("{err}"),
+    };
+    check_kind(&mut dev, 0, 144, |block, out| {
+        llmk_cpu::dequant_block_q4_k(block, out).unwrap();
+    });
+    check_kind(&mut dev, 1, 210, |block, out| {
+        llmk_cpu::dequant_block_q6_k(block, out).unwrap();
+    });
+}
+
+fn check_kind(dev: &mut Device, kind: u32, block_bytes: usize, cpu: fn(&[u8], &mut [f32])) {
+    let mut raw = Vec::new();
+    for seed in [3u8, 9] {
+        let mut block: Vec<u8> = (0..block_bytes)
+            .map(|i| seed.wrapping_mul(17).wrapping_add(i as u8))
+            .collect();
+        block[0] = 0x00;
+        block[1] = 0x3c;
+        if kind == 0 {
+            block[2] = 0x00;
+            block[3] = 0x38;
+        } else {
+            let d = block_bytes - 2;
+            block[d] = 0x00;
+            block[d + 1] = 0x3c;
+        }
+        raw.extend_from_slice(&block);
+    }
+    let mut expect = Vec::new();
+    for block in raw.chunks(block_bytes) {
+        let mut row = [0f32; 256];
+        cpu(block, &mut row);
+        expect.extend(row.map(llmk_cpu::f32_to_f16));
+    }
+    let src = dev.alloc(raw.len()).unwrap();
+    dev.upload(src, &raw).unwrap();
+    let dst = dev.quant_f16(src, 2, 256, kind).unwrap();
+    let mut got = vec![0u8; expect.len() * 2];
+    dev.read_device(dst, &mut got).unwrap();
+    let got_u16 = got.as_chunks::<2>().0;
+    for (i, (want, bytes)) in expect.iter().zip(got_u16).enumerate() {
+        let have = u16::from_le_bytes(*bytes);
+        assert_eq!(have, *want, "kind {kind} phần tử {i}");
+    }
+    dev.free_ptr(src);
+}
+
+fn run(
+    dev: &mut Device,
+    weight: &[u8],
+    rows: usize,
+    cols: usize,
+    esz: u32,
+    x: &[f32],
+    y: &mut [f32],
+) -> Result<(), GpuError> {
+    let ptr = dev.alloc(weight.len())?;
+    let result = (|| {
+        dev.upload(ptr, weight)?;
+        let kind = if esz == 2 { DevKind::F16 } else { DevKind::F32 };
+        dev.gemv_kind(
+            DevMat {
+                ptr,
+                rows,
+                cols,
+                kind,
+            },
+            x,
+            y,
+        )
+    })();
+    dev.free_ptr(ptr);
+    result
+}
+
+fn open_or_skip() -> Option<Device> {
+    match Device::open() {
+        Ok(dev) => Some(dev),
+        Err(err) if err.is_unavailable() => None,
+        Err(err) => panic!("{err}"),
+    }
+}
+
+#[test]
+fn qgemv_matches_dequant_dot() {
+    let Some(mut dev) = open_or_skip() else {
+        return;
+    };
+    check_quant(&mut dev, 0, 144, |block, out| {
+        llmk_cpu::dequant_block_q4_k(block, out).unwrap();
+    });
+    check_quant(&mut dev, 1, 210, |block, out| {
+        llmk_cpu::dequant_block_q6_k(block, out).unwrap();
+    });
+}
+
+fn check_quant(dev: &mut Device, kind: u32, block_bytes: usize, cpu: fn(&[u8], &mut [f32])) {
+    let rows = 2usize;
+    let blocks = 2usize;
+    let cols = blocks * 256;
+    let mut raw = Vec::new();
+    for row in 0..rows {
+        for block_i in 0..blocks {
+            let mut block: Vec<u8> = (0..block_bytes)
+                .map(|i| {
+                    (row as u8)
+                        .wrapping_mul(13)
+                        .wrapping_add(block_i as u8)
+                        .wrapping_mul(17)
+                        .wrapping_add(i as u8)
+                })
+                .collect();
+            if kind == 0 {
+                block[0] = 0x00;
+                block[1] = 0x3c;
+                block[2] = 0x00;
+                block[3] = 0x38;
+            } else {
+                let d = block_bytes - 2;
+                block[d] = 0x00;
+                block[d + 1] = 0x3c;
+            }
+            raw.extend_from_slice(&block);
+        }
+    }
+    let x: Vec<f32> = (0..cols)
+        .map(|i| ((i * 3) % 17) as f32 / 8.0 - 1.0)
+        .collect();
+    let row_bytes = blocks * block_bytes;
+    let mut expect = vec![0f32; rows];
+    for row in 0..rows {
+        let mut acc = 0f32;
+        for block_i in 0..blocks {
+            let block = &raw[row * row_bytes + block_i * block_bytes
+                ..row * row_bytes + (block_i + 1) * block_bytes];
+            let mut w = [0f32; 256];
+            cpu(block, &mut w);
+            for (i, weight) in w.iter().enumerate() {
+                acc += weight * x[block_i * 256 + i];
+            }
+        }
+        expect[row] = acc;
+    }
+    let ptr = dev.alloc(raw.len()).unwrap();
+    dev.upload(ptr, &raw).unwrap();
+    let mut got = vec![0f32; rows];
+    let dev_kind = if kind == 0 { DevKind::Q4 } else { DevKind::Q6 };
+    dev.gemv_kind(
+        DevMat {
+            ptr,
+            rows,
+            cols,
+            kind: dev_kind,
+        },
+        &x,
+        &mut got,
+    )
+    .unwrap();
+    dev.free_ptr(ptr);
+    for (row, (want, have)) in expect.iter().zip(&got).enumerate() {
+        let denom = want.abs().max(1.0);
+        assert!(
+            (want - have).abs() / denom < 1e-3,
+            "kind {kind} hàng {row}: {have} khác {want}"
+        );
+    }
+}
+
+#[test]
+fn fused_moe_matches_silu_on_identity() {
+    let Some(mut dev) = open_or_skip() else {
+        return;
+    };
+    let hidden = 2usize;
+    let ident = [1f32, 0.0, 0.0, 1.0];
+    let raw = f32_bytes(&ident);
+    let ptr = dev.alloc(raw.len()).unwrap();
+    dev.upload(ptr, raw).unwrap();
+    let mat = DevMat {
+        ptr,
+        rows: hidden,
+        cols: hidden,
+        kind: DevKind::F32,
+    };
+    let x = [0.5f32, -0.25];
+    let mut y = [0f32; 2];
+    dev.moe(
+        &MoeLaunch {
+            gates: &[mat],
+            ups: &[mat],
+            downs: &[mat],
+            weights: &[1.0],
+            shared: None,
+            shared_gain: 0.0,
+            x: &x,
+            x_dev: 0,
+            hidden,
+            intermediate: hidden,
+        },
+        &mut y,
+    )
+    .unwrap();
+    dev.free_ptr(ptr);
+    for i in 0..2 {
+        let want = x[i] * crate::exp::sigmoid(x[i]) * x[i];
+        assert!((y[i] - want).abs() < 1e-3, "moe {i}: {} khác {want}", y[i]);
+    }
+}
+
+/// MoE dùng kernel batched cho gate/up (Q4_K) và down (Q6_K); so với từng GEMV riêng.
+#[test]
+fn batched_moe_matches_single_gemvs() {
+    let Some(mut dev) = open_or_skip() else {
+        return;
+    };
+    let (hidden, inter, routed) = (512usize, 256usize, 3usize);
+    let mut seed = 0x9e37_79b9u32;
+    let mut quant = |rows: usize, cols: usize, kind: DevKind| -> Vec<u8> {
+        let (bb, d_at) = if matches!(kind, DevKind::Q4) {
+            (144, 0)
+        } else {
+            (210, 208)
+        };
+        let mut v = vec![0u8; rows * cols / 256 * bb];
+        for b in &mut v {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            *b = seed as u8;
+        }
+        for blk in v.chunks_mut(bb) {
+            blk[d_at..d_at + 2].copy_from_slice(&0x2400u16.to_le_bytes());
+            if bb == 144 {
+                blk[2..4].copy_from_slice(&0x2000u16.to_le_bytes());
+            }
+        }
+        v
+    };
+    let mut ptrs = Vec::new();
+    let mut upload = |dev: &mut Device, bytes: Vec<u8>, rows, cols, kind| {
+        let ptr = dev.alloc(bytes.len()).unwrap();
+        dev.upload(ptr, &bytes).unwrap();
+        ptrs.push(ptr);
+        DevMat {
+            ptr,
+            rows,
+            cols,
+            kind,
+        }
+    };
+    let mut gates = Vec::new();
+    let mut ups = Vec::new();
+    let mut downs = Vec::new();
+    for _ in 0..=routed {
+        gates.push(upload(
+            &mut dev,
+            quant(inter, hidden, DevKind::Q4),
+            inter,
+            hidden,
+            DevKind::Q4,
+        ));
+        ups.push(upload(
+            &mut dev,
+            quant(inter, hidden, DevKind::Q4),
+            inter,
+            hidden,
+            DevKind::Q4,
+        ));
+        downs.push(upload(
+            &mut dev,
+            quant(hidden, inter, DevKind::Q6),
+            hidden,
+            inter,
+            DevKind::Q6,
+        ));
+    }
+    let x: Vec<f32> = (0..hidden)
+        .map(|i| ((i % 13) as f32 - 6.0) * 0.05)
+        .collect();
+    let weights = [0.5f32, 0.3, 0.2];
+    let gain = 0.7f32;
+    let mut have = vec![0f32; hidden];
+    dev.moe(
+        &MoeLaunch {
+            gates: &gates[..routed],
+            ups: &ups[..routed],
+            downs: &downs[..routed],
+            weights: &weights,
+            shared: Some((gates[routed], ups[routed], downs[routed])),
+            shared_gain: gain,
+            x: &x,
+            x_dev: 0,
+            hidden,
+            intermediate: inter,
+        },
+        &mut have,
+    )
+    .unwrap();
+    // Tham chiếu: từng GEMV một, SwiGLU và cộng trên host.
+    dev.grow_x(hidden * 4).unwrap();
+    dev.grow_y(hidden * 4).unwrap();
+    let gemv = |dev: &mut Device, mat: DevMat, input: &[f32], rows: usize| -> Vec<f32> {
+        dev.htod_bytes(dev.x, f32_bytes(input)).unwrap();
+        dev.launch_kind(mat, dev.x, dev.y).unwrap();
+        dev.stream_sync().unwrap();
+        let mut out = vec![0f32; rows];
+        dev.dtoh_bytes(f32_bytes_mut(&mut out), dev.y).unwrap();
+        out
+    };
+    let mut want = vec![0f32; hidden];
+    for e in 0..=routed {
+        let g = gemv(&mut dev, gates[e], &x, inter);
+        let u = gemv(&mut dev, ups[e], &x, inter);
+        let h: Vec<f32> = g
+            .iter()
+            .zip(&u)
+            .map(|(g, u)| g * crate::exp::sigmoid(*g) * u)
+            .collect();
+        let y = gemv(&mut dev, downs[e], &h, hidden);
+        let w = if e < routed { weights[e] } else { gain };
+        for (acc, v) in want.iter_mut().zip(&y) {
+            *acc += w * v;
+        }
+    }
+    for ptr in ptrs {
+        dev.free_ptr(ptr);
+    }
+    let scale = want.iter().fold(0f32, |m, v| m.max(v.abs())).max(1e-6);
+    for (i, (w, h)) in want.iter().zip(&have).enumerate() {
+        assert!((w - h).abs() / scale < 1e-4, "moe {i}: {h} khác {w}");
+    }
+}
+
+#[test]
+fn gdn_matches_the_cpu_delta_rule() {
+    let Some(mut dev) = open_or_skip() else {
+        return;
+    };
+    let d = 128usize;
+    let n_qk = 2usize;
+    let n_v = 2usize;
+    let wave = |n: usize, scale: f32| -> Vec<f32> {
+        (0..n).map(|i| ((i % 9) as f32 - 4.0) * scale).collect()
+    };
+    let q = wave(n_qk * d, 0.02);
+    let k = wave(n_qk * d, 0.03);
+    let v = wave(n_v * d, 0.04);
+    let z = wave(n_v * d, 0.1);
+    let g = vec![-0.2f32, -0.05];
+    let beta = vec![0.4f32, 0.7];
+    let norm = vec![1f32; d];
+    let bytes = n_v * d * d * 4;
+    let state = dev.alloc_zero(bytes).unwrap();
+    let mut cpu_s = vec![0f32; n_v * d * d];
+    let mut gpu_o = vec![0f32; n_v * d];
+    for _ in 0..2 {
+        dev.gdn_heads(&mut GdnLaunch {
+            state,
+            q: &q,
+            k: &k,
+            v: &v,
+            z: &z,
+            g: &g,
+            beta: &beta,
+            norm: &norm,
+            n_qk,
+            d,
+            eps: 1e-6,
+            out: &mut gpu_o,
+        })
+        .unwrap();
+        let mut cpu_o = vec![0f32; n_v * d];
+        for h in 0..n_v {
+            let qk = h % n_qk;
+            crate::exp::gdn(
+                &q[qk * d..(qk + 1) * d],
+                &k[qk * d..(qk + 1) * d],
+                &v[h * d..(h + 1) * d],
+                g[h],
+                beta[h],
+                &mut cpu_s[h * d * d..(h + 1) * d * d],
+                &mut cpu_o[h * d..(h + 1) * d],
+            );
+            let mut normed = vec![0f32; d];
+            crate::norm::rms_norm(&cpu_o[h * d..(h + 1) * d], &norm, 1e-6, &mut normed).unwrap();
+            for i in 0..d {
+                cpu_o[h * d + i] = normed[i] * crate::exp::sigmoid(z[h * d + i]);
+            }
+        }
+        for (i, (want, have)) in cpu_o.iter().zip(&gpu_o).enumerate() {
+            let denom = want.abs().max(1e-3);
+            assert!(
+                (want - have).abs() / denom < 2e-2,
+                "gdn [{i}]: {have} khác {want}"
+            );
+        }
+    }
+    dev.free_ptr(state);
+}
+
+#[test]
+fn hc_mix_matches_rms_silu_on_one_stream() {
+    let Some(mut dev) = open_or_skip() else {
+        return;
+    };
+    let hidden = 4usize;
+    let mut ident = vec![0f32; hidden * hidden];
+    for i in 0..hidden {
+        ident[i * hidden + i] = 1.0;
+    }
+    let raw = f32_bytes(&ident);
+    let ptr = dev.alloc(raw.len()).unwrap();
+    dev.upload(ptr, raw).unwrap();
+    let mat = DevMat {
+        ptr,
+        rows: hidden,
+        cols: hidden,
+        kind: DevKind::F32,
+    };
+    let residual = [1.0f32, 0.0, 0.0, 0.0];
+    let norm = [1.0f32; 4];
+    let mut mixed = [0f32; 4];
+    dev.hc(&mut HcLaunch {
+        residual: &residual,
+        norm: &norm,
+        norm_dev: 0,
+        down: mat,
+        up: mat,
+        hc: 1,
+        hidden,
+        rank: hidden,
+        with_inject: false,
+        eps: 1e-6,
+        mixed: &mut mixed,
+        inject: &mut [],
+    })
+    .unwrap();
+    dev.free_ptr(ptr);
+    let mut xn = [0f32; 4];
+    crate::norm::rms_norm(&residual, &norm, 1e-6, &mut xn).unwrap();
+    let mut gate = xn;
+    for value in &mut gate {
+        *value *= crate::exp::sigmoid(*value);
+    }
+    for i in 0..4 {
+        let want = xn[i] * crate::exp::sigmoid(gate[i]);
+        assert!(
+            (mixed[i] - want).abs() < 1e-2,
+            "hc {i}: {} khác {want}",
+            mixed[i]
+        );
+    }
+}
+
+#[test]
+fn hc_inject_stays_linear_while_rank_is_silu() {
+    let Some(mut dev) = open_or_skip() else {
+        return;
+    };
+    let hidden = 2usize;
+    let rank = 2usize;
+    let hc = 1usize;
+    let down_rows = rank + hc;
+    let mut down_w = vec![0f32; down_rows * hidden];
+    down_w[0] = 1.0;
+    down_w[3] = 1.0;
+    down_w[4] = 1.0;
+    let mut up_w = vec![0f32; hidden * rank];
+    up_w[0] = 1.0;
+    up_w[3] = 1.0;
+    let down_raw = f32_bytes(&down_w);
+    let up_raw = f32_bytes(&up_w);
+    let down_ptr = dev.alloc(down_raw.len()).unwrap();
+    let up_ptr = dev.alloc(up_raw.len()).unwrap();
+    dev.upload(down_ptr, down_raw).unwrap();
+    dev.upload(up_ptr, up_raw).unwrap();
+    let residual = [3.0f32, 4.0];
+    let norm = [1.0f32, 1.0];
+    let mut mixed = [0f32; 2];
+    let mut inject = [0f32; 1];
+    dev.hc(&mut HcLaunch {
+        residual: &residual,
+        norm: &norm,
+        norm_dev: 0,
+        down: DevMat {
+            ptr: down_ptr,
+            rows: down_rows,
+            cols: hidden,
+            kind: DevKind::F32,
+        },
+        up: DevMat {
+            ptr: up_ptr,
+            rows: hidden,
+            cols: rank,
+            kind: DevKind::F32,
+        },
+        hc,
+        hidden,
+        rank,
+        with_inject: true,
+        eps: 1e-6,
+        mixed: &mut mixed,
+        inject: &mut inject,
+    })
+    .unwrap();
+    dev.free_ptr(down_ptr);
+    dev.free_ptr(up_ptr);
+    let mut xn = [0f32; 2];
+    crate::norm::rms_norm(&residual, &norm, 1e-6, &mut xn).unwrap();
+    let y0 = xn[0] * crate::exp::sigmoid(xn[0]);
+    let y1 = xn[1] * crate::exp::sigmoid(xn[1]);
+    let want0 = xn[0] * crate::exp::sigmoid(y0);
+    let want1 = xn[1] * crate::exp::sigmoid(y1);
+    assert!((inject[0] - xn[0]).abs() < 1e-3, "inject {}", inject[0]);
+    assert!((mixed[0] - want0).abs() < 1e-2, "mix0 {}", mixed[0]);
+    assert!((mixed[1] - want1).abs() < 1e-2, "mix1 {}", mixed[1]);
+}

@@ -1,0 +1,345 @@
+//! Driver CUDA qua `nvcuda.dll`. Không link cudart, không cần toolkit.
+
+#![deny(clippy::undocumented_unsafe_blocks)]
+
+mod attn;
+mod ffi;
+mod gdn;
+mod gemv;
+mod hc;
+mod launch;
+mod mem;
+mod moe;
+#[cfg(test)]
+mod tests;
+
+use std::cell::Cell;
+use std::ffi::{CStr, c_void};
+
+use super::GpuError;
+
+pub(crate) use attn::AttnLaunch;
+pub(crate) use gdn::GdnLaunch;
+pub(crate) use hc::HcLaunch;
+pub(crate) use moe::MoeLaunch;
+
+use ffi::*;
+use gemv::*;
+use launch::*;
+
+const BLOCK: u32 = 128;
+
+const WARP: u32 = 32;
+
+const COPY_SLOTS: usize = 8;
+
+#[cfg(test)]
+const DEQUANT_BLOCK: u32 = 256;
+
+const VEC: u32 = 256;
+
+pub(crate) const CUDA_OOM: i32 = 2;
+
+const K_GEMV: usize = 0;
+
+#[cfg(test)]
+const K_DEQUANT: usize = 1;
+
+const K_Q4: usize = 2;
+
+const K_Q6: usize = 3;
+
+const K_SWIGLU: usize = 4;
+
+const K_MOE: usize = 5;
+
+const K_RMS: usize = 6;
+
+const K_SCALE: usize = 7;
+
+const K_MIX: usize = 8;
+
+const K_GDN: usize = 9;
+
+const K_DWCONV: usize = 10;
+
+const K_SILU: usize = 11;
+
+const K_L2: usize = 12;
+
+const K_Q4V2: usize = 13;
+
+const K_Q6V2: usize = 14;
+
+const K_Q4V2B: usize = 15;
+
+const K_Q6V2B: usize = 16;
+
+const K_GDN2: usize = 17;
+
+const K_COMBINE: usize = 18;
+
+const K_Q4V2SS: usize = 19;
+
+const K_Q6V2SS: usize = 20;
+
+const K_COMB_RMS: usize = 21;
+
+const K_ATTN_PREP: usize = 22;
+
+const K_ATTN_DEC: usize = 23;
+
+const K_ATTN_PART: usize = 24;
+
+const K_ATTN_MERGE: usize = 25;
+
+const K_MOE_ROUTE: usize = 26;
+
+/// `hc_combine` treo: `(src, extra, gain, hidden, total)` (con trỏ device + kích thước).
+type PendingComb = (u64, u64, u64, u32, u32);
+
+const KERNEL_NAMES: [&CStr; 27] = [
+    c"gemv",
+    c"dequant",
+    c"q4gemv",
+    c"q6gemv",
+    c"swiglu",
+    c"moe_mix",
+    c"rms_rows",
+    c"scale_silu",
+    c"mix_sig",
+    c"gdn",
+    c"dwconv",
+    c"silu_vec",
+    c"l2_heads",
+    c"q4gemv2",
+    c"q6gemv2",
+    c"q4gemv2b",
+    c"q6gemv2b",
+    c"gdn2",
+    c"hc_combine",
+    c"q4gemv2ss",
+    c"q6gemv2ss",
+    c"comb_rms",
+    c"attn_prep",
+    c"attn_dec",
+    c"attn_part",
+    c"attn_merge",
+    c"moe_route",
+];
+
+#[derive(Clone, Copy)]
+pub(crate) enum DevKind {
+    F16,
+    F32,
+    Q4,
+    Q6,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct DevMat {
+    pub ptr: u64,
+    pub rows: usize,
+    pub cols: usize,
+    pub kind: DevKind,
+}
+
+pub(crate) struct Device {
+    api: Api,
+    ctx: usize,
+    device: i32,
+    module: usize,
+    kernels: [usize; 27],
+    /// `LLMK_GPU_KERNEL_PROFILE=1`: đo thời gian GPU từng kernel bằng cặp cuEvent.
+    kprof: Option<std::cell::RefCell<KernelProfile>>,
+    /// Hình dạng GEMV của lần launch kế (rows, cols, số ma trận, byte trọng số) cho profiler.
+    kshape: Cell<(u32, u32, u32, u64)>,
+    stream: usize,
+    x: u64,
+    x_cap: usize,
+    y: u64,
+    y_cap: usize,
+    #[cfg(test)]
+    w: u64,
+    #[cfg(test)]
+    w_cap: usize,
+    scratch: u64,
+    scratch_cap: usize,
+    stage: usize,
+    stage_cap: usize,
+    copy_buf: [usize; COPY_SLOTS],
+    copy_cap: [usize; COPY_SLOTS],
+    copy_at: Cell<usize>,
+    copy_inflight: Cell<usize>,
+    /// Stream riêng cho copy expert, để DMA chạy song song với kernel trên `stream`.
+    cstream: usize,
+    /// Ghi trên `cstream` sau mỗi copy expert; `stream` đợi nó trước MoE kế.
+    copy_done: usize,
+    /// Ghi trên `stream` trước mỗi copy: copy đè slot cũ chỉ chạy sau kernel đã xếp.
+    compute_done: usize,
+    copies_pending: Cell<bool>,
+    /// Buffer ghim + event cho lần đọc sớm `ba`/`inject` của DeltaNet phase 1 (L2).
+    rb_host: usize,
+    rb_cap: usize,
+    rb_event: usize,
+    /// Residual HC sống trên card qua mọi lớp của một token (`hc * hidden` f32).
+    res: u64,
+    res_cap: usize,
+    /// Đầu ra HC trên card: `y` (down_rows, inject = `y[rank..]`) rồi `mixed` căn 16 byte.
+    hcb: u64,
+    hcb_cap: usize,
+    /// Offset f32 của `mixed` trong `hcb` và `rank`, `hc`, `hidden` của lần HC gần nhất.
+    hc_shape: (usize, usize, usize, usize),
+    /// Buffer cho khối và gain do host đẩy lên trước `hc_combine`.
+    comb: u64,
+    comb_cap: usize,
+    /// L8: `hc_combine` đã chép gain/extra nhưng chưa launch: `(src, extra, gain, hidden, total)`.
+    /// `hc_res` kế tiếp gộp vào `comb_rms`; mọi lệnh khác (qua `bind`) launch nó trước.
+    comb_pending: Cell<Option<PendingComb>>,
+    /// L11: KV cache attention trên card theo slot: `(ptr, cap vị trí, số vị trí đã có)`.
+    /// K ở `ptr`, V ở `ptr + cap * kv_dim * 4`; hàng `kv_dim` f32.
+    attn_kv: Vec<(u64, usize, usize)>,
+}
+
+impl Drop for Device {
+    fn drop(&mut self) {
+        let _ = self.bind();
+        if self.cstream != 0 {
+            // SAFETY: stream và event do ensure_copy_stream tạo; đợi DMA xong rồi huỷ.
+            unsafe {
+                (self.api.stream_sync)(self.cstream as *mut c_void);
+                (self.api.stream_destroy)(self.cstream as *mut c_void);
+            }
+        }
+        if self.rb_host != 0 {
+            // SAFETY: buffer ghim do ensure_readback cấp; stream đã sync phía trên.
+            unsafe { (self.api.host_free)(self.rb_host as *mut c_void) };
+        }
+        if let Some(prof) = self.kprof.take() {
+            for (start, end) in prof.into_inner().events {
+                // SAFETY: event do kprof_begin tạo; stream đã sync phía trên.
+                unsafe {
+                    (self.api.event_destroy)(start as *mut c_void);
+                    (self.api.event_destroy)(end as *mut c_void);
+                }
+            }
+        }
+        for event in [self.copy_done, self.compute_done, self.rb_event] {
+            if event != 0 {
+                // SAFETY: event do ensure_copy_stream tạo.
+                unsafe { (self.api.event_destroy)(event as *mut c_void) };
+            }
+        }
+        if self.stream != 0 {
+            // Copy bất đồng bộ phải xong trước khi giải phóng bộ nhớ device.
+            // SAFETY: stream do open tạo và chưa huỷ; context đã bind phía trên.
+            unsafe { (self.api.stream_sync)(self.stream as *mut c_void) };
+        }
+        self.free_ptr(self.x);
+        self.free_ptr(self.y);
+        self.free_ptr(self.res);
+        self.free_ptr(self.hcb);
+        self.free_ptr(self.comb);
+        #[cfg(test)]
+        self.free_ptr(self.w);
+        self.free_ptr(self.scratch);
+        if self.stage != 0 {
+            // SAFETY: stage do cuMemAllocHost của context này.
+            unsafe { (self.api.host_free)(self.stage as *mut c_void) };
+        }
+        for buf in self.copy_buf {
+            if buf != 0 {
+                // SAFETY: buffer ghim của cụm copy, stream đã sync phía trên.
+                unsafe { (self.api.host_free)(buf as *mut c_void) };
+            }
+        }
+        if self.stream != 0 {
+            // SAFETY: stream do open tạo, mọi kernel đã sync trước khi drop.
+            unsafe { (self.api.stream_destroy)(self.stream as *mut c_void) };
+        }
+        if self.module != 0 {
+            // SAFETY: module do cuModuleLoadDataEx của context này.
+            unsafe { (self.api.unload)(self.module as *mut c_void) };
+        }
+        // SAFETY: mỗi open một lần retain.
+        unsafe { (self.api.release)(self.device) };
+    }
+}
+
+fn f32_bytes(src: &[f32]) -> &[u8] {
+    // SAFETY: f32 đã khởi tạo; đọc đúng số byte của slice.
+    unsafe { std::slice::from_raw_parts(src.as_ptr().cast(), std::mem::size_of_val(src)) }
+}
+
+fn f32_bytes_mut(dst: &mut [f32]) -> &mut [u8] {
+    // SAFETY: ghi đúng số byte của slice f32, không tạo tham chiếu alias.
+    unsafe { std::slice::from_raw_parts_mut(dst.as_mut_ptr().cast(), std::mem::size_of_val(dst)) }
+}
+
+impl Device {
+    pub(crate) fn open() -> Result<Self, GpuError> {
+        let api = Api::load()?;
+        // SAFETY: nvcuda vừa nạp; các con trỏ hàm trỏ vào DLL còn nằm trong tiến trình.
+        unsafe { api.open_device() }
+    }
+
+    pub(crate) fn name(&self) -> Result<String, GpuError> {
+        self.bind()?;
+        let mut buf = [0u8; 128];
+        // SAFETY: buffer 128 byte, device id vừa retain.
+        self.check(unsafe {
+            (self.api.device_name)(buf.as_mut_ptr(), buf.len() as i32, self.device)
+        })?;
+        let end = buf.iter().position(|b| *b == 0).unwrap_or(buf.len());
+        Ok(String::from_utf8_lossy(&buf[..end]).trim().to_string())
+    }
+
+    pub(crate) fn mem_info(&self) -> Result<(u64, u64), GpuError> {
+        self.bind()?;
+        let mut free = 0usize;
+        let mut total = 0usize;
+        // SAFETY: hai usize là size_t trên máy 64-bit; context đang current.
+        self.check(unsafe { (self.api.mem_info)(&mut free, &mut total) })?;
+        Ok((free as u64, total as u64))
+    }
+
+    pub(crate) fn sync_copies(&self) -> Result<(), GpuError> {
+        self.copy_sync()?;
+        self.stream_sync()
+    }
+
+    fn stream_sync(&self) -> Result<(), GpuError> {
+        // SAFETY: stream do open tạo và chưa destroy.
+        self.check(unsafe { (self.api.stream_sync)(self.stream as *mut c_void) })?;
+        Ok(())
+    }
+
+    fn bind(&self) -> Result<(), GpuError> {
+        // SAFETY: ctx là primary context đã retain.
+        self.check(unsafe { (self.api.set_current)(self.ctx as *mut c_void) })?;
+        // Combine đang treo phải chạy trước mọi lệnh khác dùng scratch/`self.y`/residual.
+        self.flush_combine()
+    }
+
+    fn check(&self, code: i32) -> Result<(), GpuError> {
+        if code == 0 {
+            Ok(())
+        } else {
+            Err(GpuError::cuda(code, self.describe(code)))
+        }
+    }
+
+    fn describe(&self, code: i32) -> String {
+        let mut ptr: *const i8 = std::ptr::null();
+        // SAFETY: err_name ghi con trỏ chuỗi tĩnh của driver khi thành công.
+        let rc = unsafe { (self.api.err_name)(code, &mut ptr) };
+        if rc == 0 && !ptr.is_null() {
+            // SAFETY: rc == 0 và ptr khác null: driver trả chuỗi tĩnh kết thúc bằng NUL, sống suốt tiến trình.
+            let text = unsafe { CStr::from_ptr(ptr) };
+            if let Ok(name) = text.to_str() {
+                return format!("{name} ({code})");
+            }
+        }
+        format!("CUDA {code}")
+    }
+}
