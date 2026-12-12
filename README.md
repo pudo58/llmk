@@ -74,6 +74,48 @@ Mặc định là cấu hình nhanh nhất đã đo; các biến dưới đây d
 | `LLMK_QWEN4_GGUF` | — | Như `LLMK_GGUF`, được ưu tiên trong `llamacpp_greedy_128` và test cấu hình `exp` |
 | `LLMK_RAM` | 24 GiB | Ngân sách RAM (byte) cho các test model thật |
 
+## Hiệu năng
+
+Máy đo: i5-13400F, RAM 32 GB (31,8 GiB dùng được), RTX 4060 8 GB (PCIe Gen4 x8), Windows 11 Pro. Model `Qwen4-35B-A3B-Q4_K_M.gguf` nặng 36.078.191.840 byte (33,60 GiB), **lớn hơn RAM vật lý**. Lệnh `llmk`: `bench --ctx 4096 --max-new 256 --gpu`, prompt 399 token + sinh 256 token, xoá mọi biến `LLMK_*` rồi đặt `LLMK_PROFILE=1`. Mọi lần chạy `llmk` đều ra 656 token trùng từng byte (hash `BB-48-08-02-5A-F8`). Đo ngày 2026-12-12.
+
+### `llmk` với ngân sách RAM nhỏ hơn model
+
+| `--ram` | Chế độ planner (slot expert RAM) | Prefill tok/s | Decode tok/s | Đọc decode: logic / SSD thật (MiB/tok) | Trạng thái page cache lúc bắt đầu |
+| --- | --- | ---: | ---: | ---: | --- |
+| 24 GiB | Preload, 10.240 expert = 19,45 GiB | 35,55 / 36,63 | **45,40 / 46,05** | 0 / 0 | lạnh |
+| 16 GiB | LRU, 7.493 | 15,24 | **38,89** | 2,50 / 2,59 | lạnh, đọc SSD thật |
+| 12 GiB | LRU, 5.387 | 16,75 | **39,11** | 3,26 / 2,88 | ấm một phần |
+| 8 GiB | LRU, 3.282 | 20,98 | **40,31** | 4,98 / **0,21** | ấm, gần như toàn bộ từ page cache |
+| 8 GiB | LRU, 3.282 | 14,98 | **38,36** | 4,97 / 2,46 | lạnh (chạy ngay sau lần preload 24 GiB), đọc 13,0 GiB SSD thật |
+
+- "Logic" là byte tiến trình `llmk` đọc (`ReadTransferCount`), "SSD thật" là byte đọc của đĩa vật lý (`Win32_PerfRawData_PerfDisk_PhysicalDisk`). Chênh lệch là phần được phục vụ từ page cache của Windows.
+- VRAM cache expert là LRU (2.817 slot theo planner, thực tế 2.719), ghim 1,52 GiB; profile GPU gần như không đổi theo `--ram`: khoảng 19 expert miss VRAM mỗi token chạy trên CPU, `moe_wait` khoảng 5,9 ms. Chỉ `moe_cpu_ms` đổi: 2,2 ms ở Preload, 4,9–6,3 ms ở LRU.
+- Phần lớn lượt đọc SSD nằm ở prefill: khoảng 10,7–13 GiB trong 399 token prompt khi cache LRU được lấp dần, nên prefill giảm từ ~36 xuống 15–21 tok/s.
+
+### So với llama.cpp
+
+llama.cpp bản dựng sẵn **b13171** (commit `88405c1af`, CUDA 12.4) vì bản `d521ac5` có sẵn trên máy chỉ dựng cho CPU. Lệnh: `llama-bench -m <cùng file GGUF> -p 400 -n 256 -ngl 99`, chế độ nạp mặc định (mmap).
+
+| Cấu hình | Prefill tok/s | Decode tok/s |
+| --- | ---: | ---: |
+| `-ot exps=CPU -t 6` | 146,00 | 26,86 |
+| `-ncmoe 36 -t 6` | 248,77 | 29,82 |
+| `-ncmoe 32 -t 6` | 303,19 | 33,41 |
+| **`-ncmoe 28 -t 10`** | 106,32 | **35,91** |
+| `-ncmoe 28 -t 10 -lm none` / `-lm dio` | 124,62 / 126,12 | 34,61 / 35,78 |
+| **`-ncmoe 28 -t 10 -p 0 -n 256 -d 400`** (decode sau prompt 400 token, tương đương `llmk`) | — | **29,14** |
+| `-ncmoe 27` / `26` / `25` / `22` / `20`, `-t 6` | 42–58 | 16,62 / 19,56 / 17,35 / 13,70 / 11,52 |
+
+- Với `-ncmoe <= 27`, VRAM 8 GB tràn sang RAM hệ thống và tốc độ sụt mạnh. Ở `-ncmoe 28`, prefill dao động 106–305 tok/s vì nằm sát trần VRAM; decode ở 28–30 ổn định.
+- So decode sau prompt: `llmk` 45,4–46,1 tok/s ở 24 GiB (**+57%**) và 38,36 tok/s ở 8 GiB lạnh (**+32%**), so với llama.cpp 29,14 tok/s. So với llama.cpp decode từ context rỗng (35,91 tok/s), `llmk` ở 24 GiB nhanh hơn khoảng 27%.
+- **llama.cpp thắng rõ ở prefill** (106–305 tok/s theo batch, so với 15–36 tok/s của `llmk` vì prefill từng token một).
+- Lưu ý khi so: `llama-bench` đặt context bằng độ dài bài test chứ không phải 4096; llama.cpp không có trần RAM, dùng mmap dựa vào page cache; định dạng lượng tử activation khác nhau.
+
+### Giới hạn hiện tại của nhánh thiếu RAM
+
+- **Page cache Windows làm RAM dùng thật lớn hơn `--ram`.** Ở lần chạy 8 GiB lạnh, tiến trình `llmk` giữ tối đa 7,98 GiB, nhưng Standby List tăng từ 0,78 lên **13,73 GiB**, tức tổng khoảng 21 GiB. Khoảng một nửa số lần đọc decode (4,97 logic so với 2,46 SSD thật MiB/tok) được phục vụ từ cache đó. Muốn `--ram` là trần thật trên máy 16 GB cần `FILE_FLAG_NO_BUFFERING`, dự kiến làm cùng đọc bất đồng bộ (IOCP).
+- **Decode LRU chậm hơn Preload khoảng 4 ms/tok, phần lớn không phải do chờ SSD.** Lần 8 GiB ấm gần như không đọc SSD (0,21 MiB/tok) vẫn chỉ đạt 40,31 tok/s, so với 38,36 lạnh và 45,4–46,1 ở Preload. Ước tính khoảng 1,3 ms là do SSD thật, còn khoảng 3 ms là overhead của đường LRU (`ReadFile` đồng bộ, sao chép, tra bảng).
+
 ## Tài liệu
 
 - Hiện hành: [`docs/CONG_THUC_TOKEN_GPU.md`](docs/CONG_THUC_TOKEN_GPU.md) (đường GPU, nhật ký tối ưu L1–L17), [`docs/KE_HOACH_KERNEL_RUST.md`](docs/KE_HOACH_KERNEL_RUST.md), [`docs/KE_HOACH_FORWARD.md`](docs/KE_HOACH_FORWARD.md), các định lý `docs/DINH_LY_*.md`.
