@@ -96,32 +96,113 @@ pub fn apply(
     layer: usize,
     ple: &[f32],
 ) -> Result<(), ExpError> {
-    let hidden = cfg.hidden;
-    let hc = cfg.hc;
-    let width = hc * hidden;
-    let mut key = vec![0f32; width];
+    let mut key = vec![0f32; cfg.hc * cfg.hidden];
     gemv_named(
         session,
         &format!("blk.{layer}.ple_key.weight"),
         ple,
         &mut key,
     )?;
-    let key_norm = f32_named(session, &format!("blk.{layer}.ple_norm_key.weight"))?;
+    let mut value = vec![0f32; cfg.hidden];
+    gemv_named(
+        session,
+        &format!("blk.{layer}.ple_value.weight"),
+        ple,
+        &mut value,
+    )?;
+    apply_kv(session, cfg, state, layer, &key, &value)
+}
+
+/// Key (`[n, hc * hidden]`) và value (`[n, hidden]`) PLE của cả lô.
+pub type PleKv = (Vec<f32>, Vec<f32>);
+
+/// Bước 7: key/value PLE (`ple_key`, `ple_value`) của cả lô prefill trong hai GEMM trên
+/// card (`q4gemm8`/`q6gemm8`, từng vector trùng bit với GEMV). `None` khi thiếu PLE của
+/// token nào đó hoặc ma trận không ở card (caller dùng `apply` từng token).
+pub fn batch_kv(
+    session: &Session,
+    cfg: &ExpConfig,
+    layer: usize,
+    ples: &[Option<Vec<f32>>],
+) -> Result<Option<PleKv>, ExpError> {
+    let Some(cols) = ples.first().and_then(|p| p.as_ref()).map(Vec::len) else {
+        return Ok(None);
+    };
+    let mut xs = Vec::with_capacity(ples.len() * cols);
+    for p in ples {
+        match p {
+            Some(p) if p.len() == cols => xs.extend_from_slice(p),
+            _ => return Ok(None),
+        }
+    }
+    let width = cfg.hc * cfg.hidden;
+    let key_w = session.resident_tensor(&format!("blk.{layer}.ple_key.weight"))?;
+    let value_w = session.resident_tensor(&format!("blk.{layer}.ple_value.weight"))?;
+    let mut keys = vec![0f32; ples.len() * width];
+    let mut values = vec![0f32; ples.len() * cfg.hidden];
+    if !crate::gpu::try_gemm_host(
+        &[(key_w, width), (value_w, cfg.hidden)],
+        cols,
+        &xs,
+        &mut [&mut keys, &mut values],
+    )? {
+        return Ok(None);
+    }
+    Ok(Some((keys, values)))
+}
+
+/// Norm của PLE lớp `layer`: (key, query, conv).
+struct PleNorms {
+    key: Vec<f32>,
+    query: Vec<f32>,
+    conv: Vec<f32>,
+}
+
+impl PleNorms {
+    fn load(session: &Session, layer: usize) -> Result<Self, ExpError> {
+        Ok(Self {
+            key: f32_named(session, &format!("blk.{layer}.ple_norm_key.weight"))?,
+            query: f32_named(session, &format!("blk.{layer}.ple_norm_query.weight"))?,
+            conv: f32_named(session, &format!("blk.{layer}.ple_norm_conv.weight"))?,
+        })
+    }
+}
+
+/// Phần PLE chỉ phụ thuộc token này: gate theo residual, `gated` và `normed` (trước conv).
+fn pre_conv(
+    cfg: &ExpConfig,
+    norms: &PleNorms,
+    residual: &[f32],
+    key: &[f32],
+    value: &[f32],
+    gated: &mut [f32],
+    normed: &mut [f32],
+) -> Result<(), ExpError> {
+    let hidden = cfg.hidden;
+    let hc = cfg.hc;
+    let width = hc * hidden;
+    if key.len() != width
+        || value.len() != hidden
+        || residual.len() != width
+        || gated.len() != width
+        || normed.len() != width
+    {
+        return Err(ExpError::Layout("PLE key/value lệch kích thước".into()));
+    }
     let mut key_n = vec![0f32; width];
     for s in 0..hc {
         rms_norm(
             &key[s * hidden..(s + 1) * hidden],
-            &key_norm[s * hidden..(s + 1) * hidden],
+            &norms.key[s * hidden..(s + 1) * hidden],
             cfg.eps,
             &mut key_n[s * hidden..(s + 1) * hidden],
         )?;
     }
-    let query_norm = f32_named(session, &format!("blk.{layer}.ple_norm_query.weight"))?;
     let mut query = vec![0f32; width];
     for s in 0..hc {
         rms_norm(
-            &state.residual[s * hidden..(s + 1) * hidden],
-            &query_norm[s * hidden..(s + 1) * hidden],
+            &residual[s * hidden..(s + 1) * hidden],
+            &norms.query[s * hidden..(s + 1) * hidden],
             cfg.eps,
             &mut query[s * hidden..(s + 1) * hidden],
         )?;
@@ -137,29 +218,32 @@ pub fn apply(
         let mag = score.abs().max(1e-6).sqrt();
         gates[s] = sigmoid(score.signum() * mag);
     }
-    let mut value = vec![0f32; hidden];
-    gemv_named(
-        session,
-        &format!("blk.{layer}.ple_value.weight"),
-        ple,
-        &mut value,
-    )?;
-    let mut gated = vec![0f32; width];
     for s in 0..hc {
         for i in 0..hidden {
             gated[s * hidden + i] = value[i] * gates[s];
         }
     }
-    let conv_norm = f32_named(session, &format!("blk.{layer}.ple_norm_conv.weight"))?;
-    let mut normed = vec![0f32; width];
     for s in 0..hc {
         rms_norm(
             &gated[s * hidden..(s + 1) * hidden],
-            &conv_norm[s * hidden..(s + 1) * hidden],
+            &norms.conv[s * hidden..(s + 1) * hidden],
             cfg.eps,
             &mut normed[s * hidden..(s + 1) * hidden],
         )?;
     }
+    Ok(())
+}
+
+/// Phần PLE theo thứ tự token: conv nhân quả (lịch sử PLE), SiLU, cộng vào `residual`.
+fn conv_add(
+    session: &Session,
+    cfg: &ExpConfig,
+    state: &mut ExpState,
+    layer: usize,
+    residual: &mut [f32],
+    gated: &[f32],
+    normed: &mut [f32],
+) -> Result<(), ExpError> {
     let ple_slot = cfg
         .ple_layers
         .iter()
@@ -169,21 +253,162 @@ pub fn apply(
         session,
         &format!("blk.{layer}.ple_conv1d.weight"),
         &mut state.ple_hist[ple_slot],
-        &mut normed,
+        normed,
         cfg.ple.conv_k,
         cfg.ple.ngram,
         true,
     )?;
-    for v in &mut normed {
+    for v in normed.iter_mut() {
         *v = super::math::silu(*v);
     }
-    for (slot, (g, c)) in state
-        .residual
-        .iter_mut()
-        .zip(gated.iter().zip(normed.iter()))
-    {
+    for (slot, (g, c)) in residual.iter_mut().zip(gated.iter().zip(normed.iter())) {
         *slot += g + c;
     }
+    Ok(())
+}
+
+/// Phần PLE sau hai GEMV: gate theo residual, conv nhân quả, cộng vào residual.
+pub fn apply_kv(
+    session: &Session,
+    cfg: &ExpConfig,
+    state: &mut ExpState,
+    layer: usize,
+    key: &[f32],
+    value: &[f32],
+) -> Result<(), ExpError> {
+    let width = cfg.hc * cfg.hidden;
+    let norms = PleNorms::load(session, layer)?;
+    let mut gated = vec![0f32; width];
+    let mut normed = vec![0f32; width];
+    pre_conv(
+        cfg,
+        &norms,
+        &state.residual,
+        key,
+        value,
+        &mut gated,
+        &mut normed,
+    )?;
+    let mut residual = std::mem::take(&mut state.residual);
+    let done = conv_add(
+        session,
+        cfg,
+        state,
+        layer,
+        &mut residual,
+        &gated,
+        &mut normed,
+    );
+    state.residual = residual;
+    done
+}
+
+/// Bước 7: PLE của cả lô. `residuals` là `n` residual liền nhau (`hc * hidden` mỗi token,
+/// sửa tại chỗ); phần riêng từng token chạy song song trên pool, conv nhân quả theo thứ tự
+/// token. Cùng phép tính với `apply_kv` từng token.
+pub fn apply_batch(
+    session: &Session,
+    cfg: &ExpConfig,
+    state: &mut ExpState,
+    layer: usize,
+    keys: &[f32],
+    values: &[f32],
+    residuals: &mut [f32],
+) -> Result<(), ExpError> {
+    let hidden = cfg.hidden;
+    let width = cfg.hc * hidden;
+    let n = residuals.len() / width.max(1);
+    if residuals.len() != n * width || keys.len() != n * width || values.len() != n * hidden {
+        return Err(ExpError::Layout("PLE lô lệch kích thước".into()));
+    }
+    let norms = PleNorms::load(session, layer)?;
+    let mut gated = vec![0f32; n * width];
+    let mut normed = vec![0f32; n * width];
+    let gated_ptr = super::ffn::OutPtr(gated.as_mut_ptr());
+    let normed_ptr = super::ffn::OutPtr(normed.as_mut_ptr());
+    let failed = std::sync::atomic::AtomicBool::new(false);
+    let res: &[f32] = residuals;
+    llmk_cpu::parallel_for(n, &|start, end| {
+        for t in start..end {
+            // SAFETY: token `t` chỉ ghi `gated`/`normed` đoạn `[t * width, (t + 1) * width)`;
+            // các phần của pool không chồng nhau, hai buffer sống tới hết `parallel_for`.
+            let (g, m) = unsafe {
+                (
+                    std::slice::from_raw_parts_mut(gated_ptr.get().add(t * width), width),
+                    std::slice::from_raw_parts_mut(normed_ptr.get().add(t * width), width),
+                )
+            };
+            let done = pre_conv(
+                cfg,
+                &norms,
+                &res[t * width..(t + 1) * width],
+                &keys[t * width..(t + 1) * width],
+                &values[t * hidden..(t + 1) * hidden],
+                g,
+                m,
+            );
+            if done.is_err() {
+                failed.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+    });
+    if failed.load(std::sync::atomic::Ordering::Relaxed) {
+        return Err(ExpError::Layout("PLE lô lỗi norm".into()));
+    }
+    // Conv nhân quả chỉ đọc `normed` của token cũ hơn (hoặc lịch sử trước lô), nên mọi token
+    // tính song song; cùng thứ tự cộng với `causal_conv`.
+    let ple_slot = cfg
+        .ple_layers
+        .iter()
+        .position(|id| *id == layer)
+        .ok_or_else(|| ExpError::Layout(format!("lớp {layer} không có PLE")))?;
+    let kernel = cfg.ple.conv_k;
+    let dil = cfg.ple.ngram.max(1);
+    let hist = kernel.saturating_sub(1) * dil;
+    let init = state.ple_hist[ple_slot].clone();
+    let raw = session.resident_tensor(&format!("blk.{layer}.ple_conv1d.weight"))?;
+    if kernel == 0 || init.len() != hist * width || raw.len() < kernel * width * 2 {
+        return Err(ExpError::Layout("PLE conv lô lệch kích thước".into()));
+    }
+    let w: Vec<f32> = raw[..kernel * width * 2]
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|b| llmk_cpu::f16_to_f32(u16::from_le_bytes(*b)))
+        .collect();
+    let normed_ref: &[f32] = &normed;
+    let res_ptr = super::ffn::OutPtr(residuals.as_mut_ptr());
+    llmk_cpu::parallel_for(n, &|start, end| {
+        for t in start..end {
+            // SAFETY: token `t` chỉ ghi residual đoạn `[t * width, (t + 1) * width)`; các phần
+            // của pool không chồng nhau, `residuals` sống tới hết `parallel_for`.
+            let res =
+                unsafe { std::slice::from_raw_parts_mut(res_ptr.get().add(t * width), width) };
+            for c in 0..width {
+                let mut sum = 0.0f32;
+                for k in 0..kernel {
+                    let lag = (kernel - 1 - k) * dil;
+                    let sample = if lag <= t {
+                        normed_ref[(t - lag) * width + c]
+                    } else {
+                        init[(hist + t - lag) * width + c]
+                    };
+                    sum += w[k + kernel * c] * sample;
+                }
+                res[c] += gated[t * width + c] + super::math::silu(sum);
+            }
+        }
+    });
+    let mut next = vec![0f32; hist * width];
+    for j in 0..hist {
+        let row = if n + j >= hist {
+            &normed[(n + j - hist) * width..(n + j - hist + 1) * width]
+        } else {
+            &init[(n + j) * width..(n + j + 1) * width]
+        };
+        next[j * width..(j + 1) * width].copy_from_slice(row);
+    }
+    state.ple_hist[ple_slot] = next;
     Ok(())
 }
 

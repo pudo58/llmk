@@ -401,6 +401,60 @@ impl Device {
         self.enqueue(func, rows.div_ceil(rows_per_block), 128, &mut args)
     }
 
+    /// Bước 7: `ys[i] = mats[i] · xs` cho `m = xs.len() / cols` vector host (Q4_K/Q6_K,
+    /// `q4gemm8`/`q6gemm8`), đợi card rồi đọc kết quả. Buffer riêng, giải phóng trước khi trả.
+    pub(crate) fn gemm_host(
+        &mut self,
+        mats: &[DevMat],
+        xs: &[f32],
+        ys: &mut [&mut [f32]],
+    ) -> Result<(), GpuError> {
+        let Some(cols) = mats.first().map(|mat| mat.cols) else {
+            return Ok(());
+        };
+        if cols == 0 || !xs.len().is_multiple_of(cols) || mats.len() != ys.len() {
+            return Err(GpuError::msg("GEMM host lệch kích thước"));
+        }
+        let m = xs.len() / cols;
+        for (mat, y) in mats.iter().zip(ys.iter()) {
+            if mat.cols != cols || y.len() != m * mat.rows {
+                return Err(GpuError::msg("GEMM host lệch kích thước"));
+            }
+        }
+        self.bind()?;
+        let pad = |n: usize| (n * 4).next_multiple_of(256);
+        let total = pad(xs.len()) + ys.iter().map(|y| pad(y.len())).sum::<usize>();
+        let buf = self.alloc(total)?;
+        let run = self.gemm_host_in(buf, mats, xs, m, ys);
+        self.free_ptr(buf);
+        run
+    }
+
+    fn gemm_host_in(
+        &self,
+        buf: u64,
+        mats: &[DevMat],
+        xs: &[f32],
+        m: usize,
+        ys: &mut [&mut [f32]],
+    ) -> Result<(), GpuError> {
+        let pad = |n: usize| (n * 4).next_multiple_of(256) as u64;
+        self.htod_bytes(buf, f32_bytes(xs))?;
+        let mut off = pad(xs.len());
+        for (mat, y) in mats.iter().zip(ys.iter()) {
+            self.launch_q2_multi(*mat, buf, buf + off, m)?;
+            off += pad(y.len());
+        }
+        self.stream_sync()?;
+        let mut off = pad(xs.len());
+        for y in ys.iter_mut() {
+            let len = y.len();
+            self.dtoh_bytes(f32_bytes_mut(y), buf + off)?;
+            off += pad(len);
+        }
+        Ok(())
+    }
+
     /// Q4_K/Q6_K nhân `m` vector một lần (`q4gemm8`/`q6gemm8`): x `[m, cols]`, y `[m, rows]`.
     /// Mỗi khối lượng tử đọc một lần cho 8 vector; từng vector trùng từng bit với `launch_q2`.
     pub(super) fn launch_q2_multi(

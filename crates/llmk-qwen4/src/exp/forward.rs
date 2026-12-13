@@ -373,6 +373,47 @@ impl ExpModel {
             // M4: DeltaNet hai lượt. Lượt 1 (mọi token): PLE, HC, `ba = beta·x`; giữ `x` và
             // `inject` trên card. Một lần đọc cho cả lớp, rồi lượt 2 chạy phần tuần tự.
             let mut d2: Option<Vec<f32>> = None;
+            // Bước 7: GEMV key/value PLE chỉ phụ thuộc token, nên cả lô gộp thành GEMM.
+            let ple_kv = if cfg.ple_layers.contains(&layer) && dense_gemm_on() {
+                let tick = profile.then(std::time::Instant::now);
+                let kv = super::ple::batch_kv(session, cfg, layer, &ples)?;
+                if let Some(tick) = tick {
+                    ple_t += tick.elapsed();
+                }
+                kv
+            } else {
+                None
+            };
+            // Có key/value của cả lô thì PLE chạy hết các token trước vòng token (residual từng
+            // token độc lập, lịch sử conv PLE vẫn theo thứ tự token), nên chỉ đợi card một lần.
+            let ple_done = if let Some((keys, values)) = &ple_kv {
+                let tick = profile.then(std::time::Instant::now);
+                let width = hc * hidden;
+                let mut residuals = vec![0f32; n * width];
+                for t in 0..n {
+                    crate::gpu::res_swap(slots[t], bytes)?;
+                    crate::gpu::res_read(&mut residuals[t * width..(t + 1) * width])?;
+                }
+                super::ple::apply_batch(
+                    session,
+                    cfg,
+                    &mut self.state,
+                    layer,
+                    keys,
+                    values,
+                    &mut residuals,
+                )?;
+                for t in 0..n {
+                    crate::gpu::res_swap(slots[t], bytes)?;
+                    crate::gpu::res_write(&residuals[t * width..(t + 1) * width])?;
+                }
+                if let Some(tick) = tick {
+                    ple_t += tick.elapsed();
+                }
+                true
+            } else {
+                false
+            };
             let d2w = match &lw.block {
                 BlockWeights::Delta(w)
                     if super::deltanet::chunk_on()
@@ -393,7 +434,7 @@ impl ExpModel {
                         self.state.tokens.truncate(base);
                         self.state.tokens.extend_from_slice(&tokens[..t]);
                         crate::gpu::res_swap(slots[t], bytes)?;
-                        if cfg.ple_layers.contains(&layer) {
+                        if !ple_done && cfg.ple_layers.contains(&layer) {
                             let ple = ples[t]
                                 .as_deref()
                                 .ok_or_else(|| ExpError::Layout("thiếu PLE".into()))?;
@@ -465,7 +506,7 @@ impl ExpModel {
                         linear_t += tick.elapsed();
                     }
                 } else {
-                    if cfg.ple_layers.contains(&layer) {
+                    if !ple_done && cfg.ple_layers.contains(&layer) {
                         let ple = ples[t]
                             .as_deref()
                             .ok_or_else(|| ExpError::Layout("thiếu PLE".into()))?;
@@ -821,6 +862,13 @@ fn gains_of(inject: &[f32], gains: &mut [f32]) {
     for (gain, inj) in gains.iter_mut().zip(inject) {
         *gain = 2.0 * super::math::sigmoid(*inj);
     }
+}
+
+/// Bước 7: `LLMK_GPU_DENSE_GEMM=0` tắt GEMM theo lô cho key/value PLE khi prefill.
+fn dense_gemm_on() -> bool {
+    use std::sync::OnceLock;
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LLMK_GPU_DENSE_GEMM").map_or(true, |v| v != "0"))
 }
 
 fn profile_enabled() -> bool {

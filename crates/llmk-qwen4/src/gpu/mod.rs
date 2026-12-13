@@ -709,6 +709,23 @@ pub(crate) fn try_gemv_many_dev(
     }
 }
 
+pub(crate) fn try_gemm_host(
+    weights: &[(&[u8], usize)],
+    cols: usize,
+    xs: &[f32],
+    ys: &mut [&mut [f32]],
+) -> Result<bool, GemvError> {
+    #[cfg(windows)]
+    {
+        rt::try_gemm_host(weights, cols, xs, ys)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (weights, cols, xs, ys);
+        Ok(false)
+    }
+}
+
 pub(crate) fn gemv_enqueue(
     weight: &[u8],
     rows: usize,
