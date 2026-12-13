@@ -988,6 +988,41 @@ pub(crate) fn hc_batch(
     }
 }
 
+/// Bước 9: xem `Device::gemv_rows_dev`.
+pub(crate) fn try_gemv_rows_dev(
+    weights: &[(&[u8], usize)],
+    cols: usize,
+    x: (u64, usize, usize),
+    ys: &mut [&mut [f32]],
+) -> Result<bool, GemvError> {
+    let mut slot = lock();
+    let Some(rt) = slot.as_mut() else {
+        return Ok(false);
+    };
+    let mut mats = Vec::with_capacity(weights.len());
+    for &(weight, rows) in weights {
+        let Some(mat) = rt.resident_mat(weight, rows, cols) else {
+            return Ok(false);
+        };
+        mats.push(mat);
+    }
+    loop {
+        match rt.dev.gemv_rows_dev(&mats, x, ys) {
+            Ok(()) => break,
+            Err(err) if err.code == CUDA_OOM => {
+                if !rt.evict_one() {
+                    return Ok(false);
+                }
+                rt.full = true;
+                rt.shrunk = true;
+            }
+            Err(err) => return Err(GemvError::Device(err.msg)),
+        }
+    }
+    GEMV_N.fetch_add((mats.len() * x.2) as u64, Relaxed);
+    Ok(true)
+}
+
 /// Đợi card, đọc `inject` và (nếu cần) `mixed` của lần `hc_res` gần nhất.
 pub(crate) fn mix_read(inject: &mut [f32], mixed: Option<&mut [f32]>) -> Result<(), GemvError> {
     let mut slot = lock();

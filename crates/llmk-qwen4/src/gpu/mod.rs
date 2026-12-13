@@ -680,6 +680,25 @@ pub(crate) fn hc_batch(
     }
 }
 
+/// Bước 9: GEMV resident cho `m` vector đã ở card (`x = (base, stride, m)`, bước theo f32),
+/// `ys[i]` là `[m, rows_i]`; một lần đợi card. `false` khi ma trận không ở card.
+pub(crate) fn try_gemv_rows_dev(
+    weights: &[(&[u8], usize)],
+    cols: usize,
+    x: (u64, usize, usize),
+    ys: &mut [&mut [f32]],
+) -> Result<bool, GemvError> {
+    #[cfg(windows)]
+    {
+        rt::try_gemv_rows_dev(weights, cols, x, ys)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (weights, cols, x, ys);
+        Ok(false)
+    }
+}
+
 pub(crate) fn mix_read(inject: &mut [f32], mixed: Option<&mut [f32]>) -> Result<(), GemvError> {
     #[cfg(windows)]
     {

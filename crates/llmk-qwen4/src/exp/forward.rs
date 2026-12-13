@@ -505,6 +505,53 @@ impl ExpModel {
                     d2 = Some(all);
                 }
             }
+            // Bước 9: lớp không đi DeltaNet hai lượt (attention): HC trước khối của cả lô theo lô;
+            // attention có indexer thì q/khoá indexer của các token quá `indexer_topk` vị trí
+            // cũng tính trước cả lô (một lần đợi card).
+            let bw = hc + hidden;
+            let blk_hc = if d2.is_none()
+                && hc_batch_on()
+                && (ple_done || !cfg.ple_layers.contains(&layer))
+            {
+                if ffbuf == 0 {
+                    ffbuf = crate::gpu::dev_alloc(n * bw * 4)?;
+                }
+                let tick = profile.then(std::time::Instant::now);
+                let ok = crate::gpu::hc_batch(
+                    &hc_job(session, cfg, &lw.hc_attn, true),
+                    slots,
+                    (ffbuf + (hc * 4) as u64, bw, ffbuf, bw),
+                )?;
+                if let Some(tick) = tick {
+                    hc_t += tick.elapsed();
+                }
+                ok
+            } else {
+                false
+            };
+            let mut idx_pre: Option<(usize, super::attn::IdxPre)> = None;
+            if let (true, true, BlockWeights::Attn(w)) = (blk_hc, idx_batch_on(), &lw.block) {
+                let compress = cfg.compress.get(layer).copied().unwrap_or(0).max(0) as usize;
+                let t0 = cfg.indexer_topk.saturating_sub(base);
+                if compress > 1 && t0 < n {
+                    let tick = profile.then(std::time::Instant::now);
+                    idx_pre = super::attn::indexer_batch(
+                        session,
+                        cfg,
+                        layer,
+                        w,
+                        ffbuf + ((t0 * bw + hc) * 4) as u64,
+                        bw,
+                        n - t0,
+                    )?
+                    .map(|kv| (t0, kv));
+                    if let Some(tick) = tick {
+                        attn_t += tick.elapsed();
+                    }
+                }
+            }
+            let qd = cfg.indexer_heads * cfg.indexer_dim;
+            let kd = cfg.indexer_dim;
             for t in 0..n {
                 self.state.tokens.truncate(base);
                 self.state.tokens.extend_from_slice(&tokens[..t]);
@@ -542,11 +589,24 @@ impl ExpModel {
                         }
                     }
                     let tick = profile.then(std::time::Instant::now);
-                    let x_dev = hc_dev(session, cfg, &lw.hc_attn, true)?
-                        .ok_or_else(|| ExpError::Layout(format!("HC lớp {layer} rời card")))?;
+                    let x_dev = if blk_hc {
+                        let dst = crate::gpu::hc_inject_ptr();
+                        if dst == 0 {
+                            return Err(ExpError::Layout("thiếu chỗ HC trên card".into()));
+                        }
+                        crate::gpu::dev_copy(dst, ffbuf + (t * bw * 4) as u64, bw * 4)?;
+                        dst + (hc * 4) as u64
+                    } else {
+                        hc_dev(session, cfg, &lw.hc_attn, true)?
+                            .ok_or_else(|| ExpError::Layout(format!("HC lớp {layer} rời card")))?
+                    };
                     if let Some(tick) = tick {
                         hc_t += tick.elapsed();
                     }
+                    let pre = idx_pre.as_ref().and_then(|(t0, (q, k))| {
+                        let i = t.checked_sub(*t0)?;
+                        Some((&q[i * qd..(i + 1) * qd], &k[i * kd..(i + 1) * kd]))
+                    });
                     let tick = profile.then(std::time::Instant::now);
                     let queued = match &lw.block {
                         BlockWeights::Delta(w) => super::deltanet::step_dev(
@@ -558,7 +618,7 @@ impl ExpModel {
                             x_dev,
                             &mut inject,
                         )?,
-                        BlockWeights::Attn(w) => super::attn::step_dev(
+                        BlockWeights::Attn(w) => super::attn::step_dev_pre(
                             session,
                             cfg,
                             &mut self.state,
@@ -566,6 +626,7 @@ impl ExpModel {
                             w,
                             x_dev,
                             &mut inject,
+                            pre,
                         )?,
                     };
                     match queued {
@@ -913,6 +974,13 @@ fn hc_job<'a>(
         with_inject,
         eps: cfg.eps,
     }
+}
+
+/// Bước 9: `LLMK_GPU_IDX_BATCH=0` tắt tính trước q/khoá indexer của cả lô khi prefill.
+fn idx_batch_on() -> bool {
+    use std::sync::OnceLock;
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LLMK_GPU_IDX_BATCH").map_or(true, |v| v != "0"))
 }
 
 /// Bước 8: `LLMK_GPU_HC_BATCH=0` tắt HC theo lô khi prefill (quay về HC từng token).

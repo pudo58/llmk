@@ -401,6 +401,65 @@ impl Device {
         self.enqueue(func, rows.div_ceil(rows_per_block), 128, &mut args)
     }
 
+    /// Bước 9: `ys[i]` (`[m, rows_i]`) = `mats[i]` nhân từng vector `x` đã ở card (vector
+    /// `t` ở `base + t * stride` f32, căn 16 byte), cùng kernel GEMV như `gemv_many` nên
+    /// trùng từng bit; đợi card một lần rồi đọc về. Buffer riêng, giải phóng trước khi trả.
+    pub(crate) fn gemv_rows_dev(
+        &mut self,
+        mats: &[DevMat],
+        (base, stride, m): (u64, usize, usize),
+        ys: &mut [&mut [f32]],
+    ) -> Result<(), GpuError> {
+        let Some(cols) = mats.first().map(|mat| mat.cols) else {
+            return Ok(());
+        };
+        if m == 0
+            || mats.len() != ys.len()
+            || !base.is_multiple_of(16)
+            || !(stride * 4).is_multiple_of(16)
+            || mats
+                .iter()
+                .zip(ys.iter())
+                .any(|(mat, y)| mat.cols != cols || y.len() != m * mat.rows)
+        {
+            return Err(GpuError::msg("GEMV theo hàng lệch kích thước"));
+        }
+        self.bind()?;
+        let pad = |n: usize| (n * 4).next_multiple_of(256);
+        let total: usize = ys.iter().map(|y| pad(y.len())).sum();
+        let buf = self.alloc(total)?;
+        let run = self.gemv_rows_in(buf, mats, (base, stride, m), ys);
+        let synced = self.stream_sync();
+        self.free_ptr(buf);
+        run.and(synced)
+    }
+
+    fn gemv_rows_in(
+        &self,
+        buf: u64,
+        mats: &[DevMat],
+        (base, stride, m): (u64, usize, usize),
+        ys: &mut [&mut [f32]],
+    ) -> Result<(), GpuError> {
+        let pad = |n: usize| (n * 4).next_multiple_of(256) as u64;
+        for t in 0..m {
+            let x = base + (t * stride * 4) as u64;
+            let mut off = 0u64;
+            for (mat, y) in mats.iter().zip(ys.iter()) {
+                self.launch_kind(*mat, x, buf + off + (t * mat.rows * 4) as u64)?;
+                off += pad(y.len());
+            }
+        }
+        self.stream_sync()?;
+        let mut off = 0u64;
+        for y in ys.iter_mut() {
+            let len = y.len();
+            self.dtoh_bytes(f32_bytes_mut(y), buf + off)?;
+            off += pad(len);
+        }
+        Ok(())
+    }
+
     /// Bước 7: `ys[i] = mats[i] · xs` cho `m = xs.len() / cols` vector host (Q4_K/Q6_K,
     /// `q4gemm8`/`q6gemm8`), đợi card rồi đọc kết quả. Buffer riêng, giải phóng trước khi trả.
     pub(crate) fn gemm_host(

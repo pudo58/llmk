@@ -115,6 +115,56 @@ pub fn step_dev(
     x_dev: u64,
     inject: &mut [f32],
 ) -> Result<Option<u64>, ExpError> {
+    step_dev_pre(session, cfg, state, layer, w, x_dev, inject, None)
+}
+
+/// q indexer thô (`[m, indexer_heads * indexer_dim]`) và khoá indexer mới (`[m, indexer_dim]`).
+pub type IdxPre = (Vec<f32>, Vec<f32>);
+
+/// Bước 9: q indexer thô và khoá indexer mới của `m` token liên tiếp có `x` trên card (token
+/// `i` ở `x_base + i * stride` f32): mỗi token một lượt GEMV, cả lô một lần đợi card.
+/// `None` khi ma trận không ở card.
+#[allow(clippy::too_many_arguments)]
+pub fn indexer_batch(
+    session: &Session,
+    cfg: &ExpConfig,
+    layer: usize,
+    w: &AttnWeights,
+    x_base: u64,
+    stride: usize,
+    m: usize,
+) -> Result<Option<IdxPre>, ExpError> {
+    let since = std::time::Instant::now();
+    let qd = cfg.indexer_heads * cfg.indexer_dim;
+    let qp = session.resident_tensor(&format!("blk.{layer}.indexer.q_proj.weight"))?;
+    let mut q = vec![0f32; m * qd];
+    let mut k = vec![0f32; m * cfg.indexer_dim];
+    let ok = crate::gpu::try_gemv_rows_dev(
+        &[(qp, qd), (session.resident(w.proj[3]), cfg.indexer_dim)],
+        cfg.hidden,
+        (x_base, stride, m),
+        &mut [&mut q, &mut k],
+    )?;
+    IDX_US.fetch_add(
+        since.elapsed().as_micros() as u64,
+        std::sync::atomic::Ordering::Relaxed,
+    );
+    Ok(ok.then_some((q, k)))
+}
+
+/// Như `step_dev`; `pre` là (q indexer thô, khoá indexer mới) của token này đã tính trước
+/// (`indexer_batch`), dùng khi vượt `indexer_topk` vị trí.
+#[allow(clippy::too_many_arguments)]
+pub fn step_dev_pre(
+    session: &Session,
+    cfg: &ExpConfig,
+    state: &mut ExpState,
+    layer: usize,
+    w: &AttnWeights,
+    x_dev: u64,
+    inject: &mut [f32],
+    pre: Option<(&[f32], &[f32])>,
+) -> Result<Option<u64>, ExpError> {
     let slot = state.attn_slot[layer]
         .ok_or_else(|| ExpError::Layout(format!("lớp {layer} không phải attention")))?;
     let head = cfg.head_dim;
@@ -137,7 +187,12 @@ pub fn step_dev(
             let qp = session.resident_tensor(&format!("blk.{layer}.indexer.q_proj.weight"))?;
             let mut q_raw = vec![0f32; heads_dim];
             let mut idx_new = vec![0f32; cfg.indexer_dim];
-            if !crate::gpu::try_gemv_many_dev(
+            if let Some((q, k)) =
+                pre.filter(|(q, k)| q.len() == heads_dim && k.len() == idx_new.len())
+            {
+                q_raw.copy_from_slice(q);
+                idx_new.copy_from_slice(k);
+            } else if !crate::gpu::try_gemv_many_dev(
                 &[
                     (qp, heads_dim),
                     (session.resident(w.proj[3]), cfg.indexer_dim),
