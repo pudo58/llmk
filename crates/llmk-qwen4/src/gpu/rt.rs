@@ -937,6 +937,57 @@ pub(crate) fn hc_res(job: &super::HcResJob<'_>) -> Result<Option<u64>, GemvError
     Ok(Some(mixed))
 }
 
+/// Bước 8: `HC_MIX` theo lô cho prefill (xem `Device::hc_batch`). `false` khi trọng số
+/// không ở card, không phải Q4_K/Q6_K hoặc không cấp được bộ nhớ.
+pub(crate) fn hc_batch(
+    job: &super::HcResJob<'_>,
+    res: &[u64],
+    out: (u64, usize, u64, usize),
+) -> Result<bool, GemvError> {
+    let mut slot = lock();
+    let Some(rt) = slot.as_mut() else {
+        return Ok(false);
+    };
+    let width = job.hc.saturating_mul(job.hidden);
+    if !job.with_inject
+        || !(job.rank + job.hc).is_multiple_of(4)
+        || job.norm_raw.len() != width.saturating_mul(4)
+        || !width.is_multiple_of(256)
+        || !job.rank.is_multiple_of(256)
+    {
+        return Ok(false);
+    }
+    let Some(down) = rt.resident_mat(job.down, job.rank + job.hc, width) else {
+        return Ok(false);
+    };
+    let Some(up) = rt.resident_mat(job.up, width, job.rank) else {
+        return Ok(false);
+    };
+    if !matches!(down.kind, DevKind::Q4 | DevKind::Q6)
+        || !matches!(up.kind, DevKind::Q4 | DevKind::Q6)
+    {
+        return Ok(false);
+    }
+    let norm_dev = rt
+        .pinned_vec(job.norm_raw)
+        .map_err(|err| GemvError::Device(err.msg))?;
+    loop {
+        match rt.dev.hc_batch(
+            res, norm_dev, down, up, job.hc, job.hidden, job.rank, job.eps, out,
+        ) {
+            Ok(()) => return Ok(true),
+            Err(err) if err.code == CUDA_OOM => {
+                if !rt.evict_one() {
+                    return Ok(false);
+                }
+                rt.full = true;
+                rt.shrunk = true;
+            }
+            Err(err) => return Err(GemvError::Device(err.msg)),
+        }
+    }
+}
+
 /// Đợi card, đọc `inject` và (nếu cần) `mixed` của lần `hc_res` gần nhất.
 pub(crate) fn mix_read(inject: &mut [f32], mixed: Option<&mut [f32]>) -> Result<(), GemvError> {
     let mut slot = lock();

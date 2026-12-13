@@ -2,6 +2,9 @@
 
 use super::*;
 
+/// Bước 8: số token mỗi khối của `hc_batch` (buffer tạm ~17 MB với HC 4 × 2048).
+const HC_BATCH_TILE: usize = 256;
+
 pub(crate) struct HcLaunch<'a> {
     pub residual: &'a [f32],
     pub norm: &'a [f32],
@@ -383,6 +386,170 @@ impl Device {
             std::ptr::addr_of_mut!(pscale).cast::<c_void>(),
         ];
         self.enqueue(self.kernels[K_MIX], len.div_ceil(VEC), VEC, &mut args)
+    }
+
+    /// Bước 8: `HC_MIX` cho nhiều token một lần (prefill theo lô). Residual token `t` ở
+    /// `res[t]`; `out = (x, x_stride, inj, inj_stride)`: `mixed` của token `t` ghi vào
+    /// `x + t * x_stride` f32, inject vào `inj + t * inj_stride` f32. Mỗi khối
+    /// `HC_BATCH_TILE` token: `hcb_rms`, GEMM down, `hcb_ss`, GEMM up, `hcb_mix`. Đợi card
+    /// trước khi trả (buffer tạm được giải phóng).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn hc_batch(
+        &mut self,
+        res: &[u64],
+        norm_dev: u64,
+        down: DevMat,
+        up: DevMat,
+        hc: usize,
+        hidden: usize,
+        rank: usize,
+        eps: f32,
+        out: (u64, usize, u64, usize),
+    ) -> Result<(), GpuError> {
+        let width = hc.saturating_mul(hidden);
+        let drows = rank + hc;
+        if res.is_empty()
+            || hidden == 0
+            || hc == 0
+            || norm_dev == 0
+            || down.cols != width
+            || down.rows != drows
+            || up.cols != rank
+            || up.rows != width
+            || !matches!(down.kind, DevKind::Q4 | DevKind::Q6)
+            || !matches!(up.kind, DevKind::Q4 | DevKind::Q6)
+            || u32::try_from(res.len().saturating_mul(width.max(out.1).max(out.3))).is_err()
+        {
+            return Err(GpuError::msg("HC theo lô lệch kích thước"));
+        }
+        self.bind()?;
+        // Chỗ HC thường (`hcb`, `hc_shape`) như sau `hc_res`: caller chép [inject | mixed]
+        // của từng token vào đó cho router.
+        let off_mixed = drows.next_multiple_of(4);
+        let hcb_need = (off_mixed + hidden).saturating_mul(4);
+        if hcb_need > self.hcb_cap {
+            let old = self.hcb;
+            self.hcb = 0;
+            self.hcb_cap = 0;
+            self.free_ptr(old);
+            self.hcb = self.alloc(hcb_need)?;
+            self.hcb_cap = hcb_need;
+        }
+        self.hc_shape = (off_mixed, rank, hc, hidden);
+        let chunk = res.len().min(HC_BATCH_TILE);
+        let pad = |n: usize| (n * 4).next_multiple_of(256);
+        let off_xn = pad(chunk * 2);
+        let off_y = off_xn + pad(chunk * width);
+        let off_pack = off_y + pad(chunk * drows);
+        let off_gate = off_pack + pad(chunk * rank);
+        let total = off_gate + pad(chunk * width);
+        let buf = self.alloc(total)?;
+        let run = self.hc_batch_in(
+            buf,
+            [off_xn, off_y, off_pack, off_gate],
+            res,
+            norm_dev,
+            (down, up),
+            (hc, hidden, rank),
+            eps,
+            out,
+        );
+        let synced = self.stream_sync();
+        self.free_ptr(buf);
+        run.and(synced)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn hc_batch_in(
+        &self,
+        buf: u64,
+        offs: [usize; 4],
+        res: &[u64],
+        norm_dev: u64,
+        (down, up): (DevMat, DevMat),
+        (hc, hidden, rank): (usize, usize, usize),
+        eps: f32,
+        (x_out, x_stride, inj_out, inj_stride): (u64, usize, u64, usize),
+    ) -> Result<(), GpuError> {
+        let width = hc * hidden;
+        let drows = rank + hc;
+        let scale = 1.0 / hc as f32;
+        let [xn, y, pack, gate] = offs.map(|o| buf + o as u64);
+        for (ci, part) in res.chunks(HC_BATCH_TILE).enumerate() {
+            let t0 = ci * HC_BATCH_TILE;
+            let m = part.len();
+            let tab: Vec<u8> = part.iter().flat_map(|p| p.to_le_bytes()).collect();
+            self.htod_bytes(buf, &tab)?;
+            {
+                let mut ptab = buf;
+                let mut pw = norm_dev;
+                let mut pout = xn;
+                let mut plen = hidden as u32;
+                let mut peps = eps;
+                let mut pwidth = width as u32;
+                let mut args = [
+                    std::ptr::addr_of_mut!(ptab).cast::<c_void>(),
+                    std::ptr::addr_of_mut!(pw).cast::<c_void>(),
+                    std::ptr::addr_of_mut!(pout).cast::<c_void>(),
+                    std::ptr::addr_of_mut!(plen).cast::<c_void>(),
+                    std::ptr::addr_of_mut!(peps).cast::<c_void>(),
+                    std::ptr::addr_of_mut!(pwidth).cast::<c_void>(),
+                ];
+                self.enqueue_2d(self.kernels[K_HCB_RMS], hc as u32, m as u32, 256, &mut args)?;
+            }
+            self.launch_q2_multi(down, xn, y, m)?;
+            {
+                let total = (m * drows) as u32;
+                let mut py = y;
+                let mut ppack = pack;
+                let mut pinj = inj_out + (t0 * inj_stride * 4) as u64;
+                let mut pdrows = drows as u32;
+                let mut prank = rank as u32;
+                let mut pinjs = inj_stride as u32;
+                let mut ptotal = total;
+                let mut pscale = scale;
+                let mut args = [
+                    std::ptr::addr_of_mut!(py).cast::<c_void>(),
+                    std::ptr::addr_of_mut!(ppack).cast::<c_void>(),
+                    std::ptr::addr_of_mut!(pinj).cast::<c_void>(),
+                    std::ptr::addr_of_mut!(pdrows).cast::<c_void>(),
+                    std::ptr::addr_of_mut!(prank).cast::<c_void>(),
+                    std::ptr::addr_of_mut!(pinjs).cast::<c_void>(),
+                    std::ptr::addr_of_mut!(ptotal).cast::<c_void>(),
+                    std::ptr::addr_of_mut!(pscale).cast::<c_void>(),
+                ];
+                self.enqueue(self.kernels[K_HCB_SS], total.div_ceil(256), 256, &mut args)?;
+            }
+            self.launch_q2_multi(up, pack, gate, m)?;
+            {
+                let mut pxn = xn;
+                let mut pgate = gate;
+                let mut pout = x_out + (t0 * x_stride * 4) as u64;
+                let mut phidden = hidden as u32;
+                let mut phc = hc as u32;
+                let mut pscale = scale;
+                let mut pwidth = width as u32;
+                let mut postride = x_stride as u32;
+                let mut args = [
+                    std::ptr::addr_of_mut!(pxn).cast::<c_void>(),
+                    std::ptr::addr_of_mut!(pgate).cast::<c_void>(),
+                    std::ptr::addr_of_mut!(pout).cast::<c_void>(),
+                    std::ptr::addr_of_mut!(phidden).cast::<c_void>(),
+                    std::ptr::addr_of_mut!(phc).cast::<c_void>(),
+                    std::ptr::addr_of_mut!(pscale).cast::<c_void>(),
+                    std::ptr::addr_of_mut!(pwidth).cast::<c_void>(),
+                    std::ptr::addr_of_mut!(postride).cast::<c_void>(),
+                ];
+                self.enqueue_2d(
+                    self.kernels[K_HCB_MIX],
+                    (hidden as u32).div_ceil(256),
+                    m as u32,
+                    256,
+                    &mut args,
+                )?;
+            }
+        }
+        Ok(())
     }
 
     /// Launch `hc_combine` đang treo (nếu có) như bình thường.

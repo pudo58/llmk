@@ -356,6 +356,8 @@ impl ExpModel {
         // M3: ô device cho kết quả router hoãn của từng token (cấp ở lần route đầu).
         let mut rslots = 0u64;
         let mut rslot_bytes = 0usize;
+        // Bước 8: [inject | mixed] của HC trước FFN theo lô, mỗi token.
+        let mut ffbuf = 0u64;
         // M4: buffer device của DeltaNet hai lượt: `x`, `ba`, `inject` mỗi token.
         let nba = cfg.n_v * 2;
         let hcp = hc.next_multiple_of(4);
@@ -430,43 +432,64 @@ impl ExpModel {
                     }
                     let bab = d2buf + (n * hidden * 4) as u64;
                     let ib = bab + (n * nba * 4) as u64;
+                    // Bước 8: HC attention của cả lô trong vài launch (residual các token độc lập,
+                    // PLE của lớp đã chạy trước vòng token).
+                    let hc_done = if hc_batch_on() && (ple_done || !cfg.ple_layers.contains(&layer))
+                    {
+                        let tick = profile.then(std::time::Instant::now);
+                        let ok = crate::gpu::hc_batch(
+                            &hc_job(session, cfg, &lw.hc_attn, true),
+                            slots,
+                            (d2buf, hidden, ib, hcp),
+                        )?;
+                        if let Some(tick) = tick {
+                            hc_t += tick.elapsed();
+                        }
+                        ok
+                    } else {
+                        false
+                    };
                     for t in 0..n {
                         self.state.tokens.truncate(base);
                         self.state.tokens.extend_from_slice(&tokens[..t]);
                         crate::gpu::res_swap(slots[t], bytes)?;
-                        if !ple_done && cfg.ple_layers.contains(&layer) {
-                            let ple = ples[t]
-                                .as_deref()
-                                .ok_or_else(|| ExpError::Layout("thiếu PLE".into()))?;
-                            let tick = profile.then(std::time::Instant::now);
-                            crate::gpu::res_read(&mut self.state.residual)?;
-                            super::ple::apply(session, cfg, &mut self.state, layer, ple)?;
-                            crate::gpu::res_write(&self.state.residual)?;
-                            if let Some(tick) = tick {
-                                ple_t += tick.elapsed();
-                            }
-                        }
-                        let tick = profile.then(std::time::Instant::now);
-                        let x_dev = hc_dev(session, cfg, &lw.hc_attn, true)?
-                            .ok_or_else(|| ExpError::Layout(format!("HC lớp {layer} rời card")))?;
-                        if let Some(tick) = tick {
-                            hc_t += tick.elapsed();
-                        }
-                        let tick = profile.then(std::time::Instant::now);
                         let xt = d2buf + (t * hidden * 4) as u64;
-                        crate::gpu::dev_copy(xt, x_dev, hidden * 4)?;
-                        let inj = crate::gpu::hc_inject_ptr();
-                        if inj == 0 {
-                            return Err(ExpError::Layout("thiếu inject HC".into()));
+                        if !hc_done {
+                            if !ple_done && cfg.ple_layers.contains(&layer) {
+                                let ple = ples[t]
+                                    .as_deref()
+                                    .ok_or_else(|| ExpError::Layout("thiếu PLE".into()))?;
+                                let tick = profile.then(std::time::Instant::now);
+                                crate::gpu::res_read(&mut self.state.residual)?;
+                                super::ple::apply(session, cfg, &mut self.state, layer, ple)?;
+                                crate::gpu::res_write(&self.state.residual)?;
+                                if let Some(tick) = tick {
+                                    ple_t += tick.elapsed();
+                                }
+                            }
+                            let tick = profile.then(std::time::Instant::now);
+                            let x_dev =
+                                hc_dev(session, cfg, &lw.hc_attn, true)?.ok_or_else(|| {
+                                    ExpError::Layout(format!("HC lớp {layer} rời card"))
+                                })?;
+                            if let Some(tick) = tick {
+                                hc_t += tick.elapsed();
+                            }
+                            crate::gpu::dev_copy(xt, x_dev, hidden * 4)?;
+                            let inj = crate::gpu::hc_inject_ptr();
+                            if inj == 0 {
+                                return Err(ExpError::Layout("thiếu inject HC".into()));
+                            }
+                            crate::gpu::dev_copy(ib + (t * hcp * 4) as u64, inj, hc * 4)?;
                         }
-                        crate::gpu::dev_copy(ib + (t * hcp * 4) as u64, inj, hc * 4)?;
+                        let tick = profile.then(std::time::Instant::now);
                         super::deltanet::chunk_ba(
                             session,
                             cfg,
                             &self.state,
                             layer,
                             w,
-                            x_dev,
+                            xt,
                             bab + (t * nba * 4) as u64,
                         )?;
                         if let Some(tick) = tick {
@@ -570,9 +593,41 @@ impl ExpModel {
                         }
                     }
                 }
+            }
+            // Bước 8: HC trước FFN của cả lô trong vài launch. Token `t` ghi [inject | mixed]
+            // liền nhau ở `ffbuf`, chép vào chỗ của HC thường để router đọc như cũ.
+            let ffw = hc + hidden;
+            let ffn_hc = if hc_batch_on() {
+                if ffbuf == 0 {
+                    ffbuf = crate::gpu::dev_alloc(n * ffw * 4)?;
+                }
                 let tick = profile.then(std::time::Instant::now);
-                let x_dev = hc_dev(session, cfg, &lw.hc_ffn, true)?
-                    .ok_or_else(|| ExpError::Layout(format!("HC ffn lớp {layer} rời card")))?;
+                let ok = crate::gpu::hc_batch(
+                    &hc_job(session, cfg, &lw.hc_ffn, true),
+                    slots,
+                    (ffbuf + (hc * 4) as u64, ffw, ffbuf, ffw),
+                )?;
+                if let Some(tick) = tick {
+                    hc_t += tick.elapsed();
+                }
+                ok
+            } else {
+                false
+            };
+            for t in 0..n {
+                crate::gpu::res_swap(slots[t], bytes)?;
+                let tick = profile.then(std::time::Instant::now);
+                let x_dev = if ffn_hc {
+                    let dst = crate::gpu::hc_inject_ptr();
+                    if dst == 0 {
+                        return Err(ExpError::Layout("thiếu chỗ HC trên card".into()));
+                    }
+                    crate::gpu::dev_copy(dst, ffbuf + (t * ffw * 4) as u64, ffw * 4)?;
+                    dst + (hc * 4) as u64
+                } else {
+                    hc_dev(session, cfg, &lw.hc_ffn, true)?
+                        .ok_or_else(|| ExpError::Layout(format!("HC ffn lớp {layer} rời card")))?
+                };
                 if let Some(tick) = tick {
                     hc_t += tick.elapsed();
                 }
@@ -654,6 +709,9 @@ impl ExpModel {
         }
         if d2buf != 0 {
             crate::gpu::dev_free(d2buf);
+        }
+        if ffbuf != 0 {
+            crate::gpu::dev_free(ffbuf);
         }
         drop(starts);
         self.state.tokens.truncate(base);
@@ -836,6 +894,32 @@ impl ExpModel {
         }
         Ok(Some(mixed))
     }
+}
+
+/// Job HC trên card với trọng số `w`.
+fn hc_job<'a>(
+    session: &'a Session,
+    cfg: &ExpConfig,
+    w: &HcWeights,
+    with_inject: bool,
+) -> crate::gpu::HcResJob<'a> {
+    crate::gpu::HcResJob {
+        norm_raw: session.resident(w.norm),
+        down: session.resident(w.down),
+        up: session.resident(w.up),
+        hc: cfg.hc,
+        hidden: cfg.hidden,
+        rank: cfg.rank,
+        with_inject,
+        eps: cfg.eps,
+    }
+}
+
+/// Bước 8: `LLMK_GPU_HC_BATCH=0` tắt HC theo lô khi prefill (quay về HC từng token).
+fn hc_batch_on() -> bool {
+    use std::sync::OnceLock;
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LLMK_GPU_HC_BATCH").map_or(true, |v| v != "0"))
 }
 
 /// Xếp `HC_MIX` với trọng số `w` lên card, không đợi. `Some(con trỏ mixed)` khi đã xếp.

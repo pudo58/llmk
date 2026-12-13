@@ -662,6 +662,24 @@ pub(crate) fn hc_res(job: &HcResJob<'_>) -> Result<Option<u64>, GemvError> {
     }
 }
 
+/// Bước 8: `HC_MIX` theo lô: residual token `t` ở `res[t]`; `out = (x, x_stride, inj,
+/// inj_stride)` (con trỏ device, bước theo f32). `false` khi không chạy được trên card.
+pub(crate) fn hc_batch(
+    job: &HcResJob<'_>,
+    res: &[u64],
+    out: (u64, usize, u64, usize),
+) -> Result<bool, GemvError> {
+    #[cfg(windows)]
+    {
+        rt::hc_batch(job, res, out)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (job, res, out);
+        Ok(false)
+    }
+}
+
 pub(crate) fn mix_read(inject: &mut [f32], mixed: Option<&mut [f32]>) -> Result<(), GemvError> {
     #[cfg(windows)]
     {
