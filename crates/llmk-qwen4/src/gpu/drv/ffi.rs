@@ -211,6 +211,9 @@ impl Api {
             comb_cap: 0,
             comb_pending: Cell::new(None),
             attn_kv: Vec::new(),
+            mma: 0,
+            mma_cap: 0,
+            mma_host: Vec::new(),
         })
     }
 }

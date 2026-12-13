@@ -634,3 +634,181 @@ impl Device {
         self.enqueue(self.kernels[K_MOE], hid.div_ceil(VEC), VEC, &mut args)
     }
 }
+
+/// Bước B: một expert nóng của lô cho `mma_layer`: (gate, up, down) trên card, hàng token
+/// (duy nhất trong expert) và trọng số router của từng hàng.
+pub(crate) struct MmaJob<'a> {
+    pub mats: [DevMat; 3],
+    pub toks: &'a [u32],
+    pub wts: &'a [f32],
+}
+
+impl Device {
+    /// Bước B: đặt `bytes` byte về 0 trên stream tính.
+    pub(crate) fn zero_dev(&mut self, ptr: u64, bytes: usize) -> Result<(), GpuError> {
+        self.memset_zero(ptr, bytes)
+    }
+
+    fn launch_dequant(&self, src: u64, dst: u64, blocks: u32, kind: u32) -> Result<(), GpuError> {
+        let mut psrc = src;
+        let mut pdst = dst;
+        let mut pkind = kind;
+        let mut args = [
+            std::ptr::addr_of_mut!(psrc).cast::<c_void>(),
+            std::ptr::addr_of_mut!(pdst).cast::<c_void>(),
+            std::ptr::addr_of_mut!(pkind).cast::<c_void>(),
+        ];
+        self.enqueue(self.kernels[K_DEQUANT], blocks, DEQUANT_BLOCK, &mut args)
+    }
+
+    /// Bước B: expert nóng của một lớp trên FP16 Tensor Core. Mỗi expert: giải Q4_K/Q6_K ra
+    /// scratch f16 (`dequant`), gom hàng `x` (f32 `[n, hidden]`) của token sang f16 (`mma_gath`),
+    /// `mma_gu` (gate/up + SiLU, `mma.sync.m16n8k16`, cộng FP32) rồi `mma_dn` cộng
+    /// `w * y` vào hàng token của `out` (`[n, hidden]`). Token trong một expert không trùng và các
+    /// expert chạy nối tiếp trên một stream nên không cần atomic: kết quả tất định. Không đợi.
+    pub(crate) fn mma_layer(
+        &mut self,
+        jobs: &[MmaJob<'_>],
+        x: u64,
+        out: u64,
+        hidden: usize,
+        inter: usize,
+    ) -> Result<(), GpuError> {
+        if jobs.is_empty() {
+            return Ok(());
+        }
+        let bad = |msg: &str| GpuError::msg(format!("MoE MMA: {msg}"));
+        if !hidden.is_multiple_of(256) || !inter.is_multiple_of(128) || x == 0 || out == 0 {
+            return Err(bad("lệch kích thước"));
+        }
+        for job in jobs {
+            let [g, u, d] = job.mats;
+            let ok = g.rows == inter
+                && g.cols == hidden
+                && u.rows == inter
+                && u.cols == hidden
+                && d.rows == hidden
+                && d.cols == inter
+                && !job.toks.is_empty()
+                && job.toks.len() == job.wts.len();
+            if !ok {
+                return Err(bad("expert lệch kích thước"));
+            }
+        }
+        let max_m = jobs.iter().map(|job| job.toks.len()).max().unwrap_or(0);
+        let m_pad = max_m.next_multiple_of(16);
+        let total: usize = jobs.iter().map(|job| job.toks.len()).sum();
+        let wbytes = hidden * inter * 2;
+        let off_xh = 3 * wbytes;
+        let off_h = off_xh + m_pad * hidden * 2;
+        let off_meta = off_h + m_pad * inter * 2;
+        let need = off_meta + total * 8;
+        self.bind()?;
+        if need > self.mma_cap {
+            let old = self.mma;
+            self.mma = 0;
+            self.mma_cap = 0;
+            self.free_ptr(old);
+            self.mma = self.alloc(need)?;
+            self.mma_cap = need;
+        }
+        let base = self.mma;
+        let mut host = std::mem::take(&mut self.mma_host);
+        host.clear();
+        for job in jobs {
+            host.extend(job.toks.iter().map(|&t| f32::from_bits(t)));
+        }
+        for job in jobs {
+            host.extend_from_slice(job.wts);
+        }
+        self.htod_bytes(base + off_meta as u64, f32_bytes(&host))?;
+        // Giữ bản host tới lần gọi kế (caller đợi card giữa hai lớp).
+        self.mma_host = host;
+        self.wait_copies()?;
+        let hid32 = u32::try_from(hidden).map_err(|_| bad("hidden quá lớn"))?;
+        let int32 = u32::try_from(inter).map_err(|_| bad("inter quá lớn"))?;
+        let xh = base + off_xh as u64;
+        let hbuf = base + off_h as u64;
+        let mut at = 0usize;
+        for job in jobs {
+            let m = job.toks.len();
+            let mp = m.next_multiple_of(16);
+            let mut w = [0u64; 3];
+            for (i, mat) in job.mats.iter().enumerate() {
+                w[i] = match mat.kind {
+                    DevKind::F16 => mat.ptr,
+                    DevKind::Q4 | DevKind::Q6 => {
+                        let dst = base + (i * wbytes) as u64;
+                        let blocks = u32::try_from(mat.rows * mat.cols / 256)
+                            .map_err(|_| bad("quá nhiều khối"))?;
+                        let kind = u32::from(matches!(mat.kind, DevKind::Q6));
+                        self.launch_dequant(mat.ptr, dst, blocks, kind)?;
+                        dst
+                    }
+                    DevKind::F32 => return Err(bad("kiểu trọng số")),
+                };
+            }
+            let mut pidx = base + (off_meta + at * 4) as u64;
+            let mut pwt = base + (off_meta + (total + at) * 4) as u64;
+            at += m;
+            let mut pm = u32::try_from(m).map_err(|_| bad("quá nhiều token"))?;
+            let mp32 = u32::try_from(mp).map_err(|_| bad("quá nhiều token"))?;
+            let mut px = x;
+            let mut pxh = xh;
+            let mut phid = hid32;
+            {
+                let mut args = [
+                    std::ptr::addr_of_mut!(px).cast::<c_void>(),
+                    std::ptr::addr_of_mut!(pidx).cast::<c_void>(),
+                    std::ptr::addr_of_mut!(pxh).cast::<c_void>(),
+                    std::ptr::addr_of_mut!(pm).cast::<c_void>(),
+                    std::ptr::addr_of_mut!(phid).cast::<c_void>(),
+                ];
+                self.enqueue(self.kernels[K_MMA_GATH], mp32, 256, &mut args)?;
+            }
+            let mut pg = w[0];
+            let mut pu = w[1];
+            let mut ph = hbuf;
+            let mut pint = int32;
+            {
+                let mut args = [
+                    std::ptr::addr_of_mut!(pxh).cast::<c_void>(),
+                    std::ptr::addr_of_mut!(pg).cast::<c_void>(),
+                    std::ptr::addr_of_mut!(pu).cast::<c_void>(),
+                    std::ptr::addr_of_mut!(ph).cast::<c_void>(),
+                    std::ptr::addr_of_mut!(phid).cast::<c_void>(),
+                    std::ptr::addr_of_mut!(pint).cast::<c_void>(),
+                ];
+                self.enqueue_2d(
+                    self.kernels[K_MMA_GU],
+                    int32 / 128,
+                    mp32 / 16,
+                    128,
+                    &mut args,
+                )?;
+            }
+            let mut pd = w[2];
+            let mut pout = out;
+            {
+                let mut args = [
+                    std::ptr::addr_of_mut!(ph).cast::<c_void>(),
+                    std::ptr::addr_of_mut!(pd).cast::<c_void>(),
+                    std::ptr::addr_of_mut!(pidx).cast::<c_void>(),
+                    std::ptr::addr_of_mut!(pwt).cast::<c_void>(),
+                    std::ptr::addr_of_mut!(pout).cast::<c_void>(),
+                    std::ptr::addr_of_mut!(pint).cast::<c_void>(),
+                    std::ptr::addr_of_mut!(phid).cast::<c_void>(),
+                    std::ptr::addr_of_mut!(pm).cast::<c_void>(),
+                ];
+                self.enqueue_2d(
+                    self.kernels[K_MMA_DN],
+                    hid32 / 256,
+                    mp32 / 16,
+                    128,
+                    &mut args,
+                )?;
+            }
+        }
+        Ok(())
+    }
+}

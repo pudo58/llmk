@@ -867,6 +867,38 @@ pub(crate) fn chunk_cpu(
             }
         }
         drop(xs);
+        // Bước B: expert trượt có từ `mma_min()` token trở lên chạy GEMM FP16 Tensor Core
+        // trên card (`moe_mma`), cộng thẳng vào `gbuf`; đường từng token chỉ còn expert nguội.
+        let xbase = toks.first().map_or(0, |tok| tok.xd);
+        let mut hot = vec![false; unique.len()];
+        let mut hot_jobs: Vec<(ExpertKey, Vec<u32>, Vec<f32>)> = Vec::new();
+        let min = mma_min();
+        let contiguous = xbase != 0
+            && toks
+                .iter()
+                .enumerate()
+                .all(|(t, tok)| tok.xd == xbase + (t * hidden * 4) as u64);
+        if gpu_miss && !gemm && min > 0 && contiguous {
+            let mut lists: Vec<(Vec<u32>, Vec<f32>)> = vec![(Vec::new(), Vec::new()); unique.len()];
+            for (t, plan) in plans.iter().enumerate() {
+                if let Some((at, ids, weights)) = plan {
+                    for (pos, &index) in at.iter().enumerate() {
+                        lists[index].0.push(t as u32);
+                        lists[index].1.push(weights[ids[pos] as usize]);
+                    }
+                }
+            }
+            for (index, (list, wts)) in lists.into_iter().enumerate() {
+                if on_card[index] && list.len() >= min {
+                    hot[index] = true;
+                    hot_jobs.push((unique[index], list, wts));
+                }
+            }
+            if !hot_jobs.is_empty() {
+                crate::gpu::dev_zero(gbuf, toks.len() * hidden * 4)
+                    .map_err(|err| SessionError::ExpertLayout(err.to_string()))?;
+            }
+        }
         let mut on_dev = vec![false; toks.len()];
         for (t, (tok, plan)) in toks.iter().zip(&plans).enumerate() {
             let Some((at, ids, weights)) = plan else {
@@ -878,8 +910,15 @@ pub(crate) fn chunk_cpu(
                 continue;
             }
             if gpu_miss && at.iter().all(|&index| on_card[index]) {
-                let keys: Vec<ExpertKey> = at.iter().map(|&index| unique[index]).collect();
-                let scales: Vec<f32> = ids.iter().map(|&id| weights[id as usize]).collect();
+                // Bước B: expert nóng đã xếp vào `gbuf` qua `moe_mma`; ở đây chỉ expert nguội.
+                let cold: Vec<usize> = (0..at.len()).filter(|&pos| !hot[at[pos]]).collect();
+                if cold.is_empty() {
+                    on_dev[t] = true;
+                    outs.push(Some(Vec::new()));
+                    continue;
+                }
+                let keys: Vec<ExpertKey> = cold.iter().map(|&pos| unique[at[pos]]).collect();
+                let scales: Vec<f32> = cold.iter().map(|&pos| weights[ids[pos] as usize]).collect();
                 let queued = crate::gpu::moe_routed_begin(
                     &keys,
                     &scales,
@@ -914,6 +953,15 @@ pub(crate) fn chunk_cpu(
             .map_err(|err| SessionError::ExpertLayout(err.to_string()))?;
             computed += ids.len() as u64;
             outs.push(Some(out));
+        }
+        if !hot_jobs.is_empty() {
+            let ran = crate::gpu::moe_mma(&hot_jobs, xbase, gbuf, hidden, intermediate)
+                .map_err(|err| SessionError::ExpertLayout(err.to_string()))?;
+            if !ran {
+                return Err(SessionError::ExpertLayout(
+                    "moe_mma: expert rời card giữa lô".into(),
+                ));
+            }
         }
         // Bước A (`dev_out`): đầu ra trượt ở lại `gbuf` trên card cho combine theo lô, không đọc
         // về rồi chép lên lại. Caller đợi card (trong `combine_batch`) trước khi lớp kế chép
@@ -999,6 +1047,23 @@ fn chunk_gemm_on() -> bool {
     use std::sync::OnceLock;
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var("LLMK_PREFILL_GEMM").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// Bước B: `LLMK_GPU_MOE_MMA` (mặc định bật; `0` về đường từng token của Bước A2) và
+/// `LLMK_GPU_MOE_MMA_MIN` (mặc định 16, đo trên RTX 4060): expert trượt có từ ngần ấy token của lô chạy GEMM FP16
+/// Tensor Core trên card. 0 là tắt.
+fn mma_min() -> usize {
+    use std::sync::OnceLock;
+    static MIN: OnceLock<usize> = OnceLock::new();
+    *MIN.get_or_init(|| {
+        if std::env::var("LLMK_GPU_MOE_MMA").is_ok_and(|v| v.trim() == "0") {
+            return 0;
+        }
+        std::env::var("LLMK_GPU_MOE_MMA_MIN")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(16)
+    })
 }
 
 /// `LLMK_PREFILL_GPU` (mặc định bật): prefill theo lô tính expert trượt trên card.

@@ -869,3 +869,116 @@ fn delta_tail_matches_phase1_phase2_bits() {
         dev.free_ptr(ptr);
     }
 }
+
+/// Bước B: `mma_layer` (gather f16, `mma_gu`, `mma_dn`) khớp phép nhân FP32 trên CPU trong sai số FP16.
+#[test]
+fn mma_expert_matches_f32_reference() {
+    let Some(mut dev) = open_or_skip() else {
+        return;
+    };
+    let (hidden, inter, n) = (256usize, 128usize, 40usize);
+    // Giá trị k/2^j nhỏ: biểu diễn đúng trong f16, chỉ phép nhân/cộng còn sai số.
+    let val = |seed: usize, span: usize, div: f32| -> f32 {
+        let h = seed.wrapping_mul(2_654_435_761) >> 7;
+        ((h % (2 * span + 1)) as f32 - span as f32) / div
+    };
+    let f16b = |v: f32| -> u16 {
+        if v == 0.0 {
+            return 0;
+        }
+        let b = v.to_bits();
+        let sign = (b >> 16) & 0x8000;
+        let exp = ((b >> 23) & 0xff) - 127 + 15;
+        let man = (b >> 13) & 0x3ff;
+        (sign | (exp << 10) | man) as u16
+    };
+    let x: Vec<f32> = (0..n * hidden).map(|i| val(i, 32, 16.0)).collect();
+    let wg: Vec<f32> = (0..inter * hidden)
+        .map(|i| val(i + 1_000_003, 16, 64.0))
+        .collect();
+    let wu: Vec<f32> = (0..inter * hidden)
+        .map(|i| val(i + 2_000_003, 16, 64.0))
+        .collect();
+    let wd: Vec<f32> = (0..hidden * inter)
+        .map(|i| val(i + 3_000_017, 16, 64.0))
+        .collect();
+    let out0: Vec<f32> = (0..n * hidden)
+        .map(|i| val(i + 5_000_011, 8, 8.0))
+        .collect();
+    let toks: Vec<u32> = (0..n as u32).filter(|t| t % 7 != 3).collect();
+    let wts: Vec<f32> = toks.iter().map(|&t| 0.25 + t as f32 / 64.0).collect();
+    let bytes16 =
+        |v: &[f32]| -> Vec<u8> { v.iter().flat_map(|&f| f16b(f).to_le_bytes()).collect() };
+    let xd = dev.alloc(n * hidden * 4).unwrap();
+    dev.upload(xd, f32_bytes(&x)).unwrap();
+    let od = dev.alloc(n * hidden * 4).unwrap();
+    dev.upload(od, f32_bytes(&out0)).unwrap();
+    let mut mats = Vec::new();
+    for (w, rows, cols) in [
+        (&wg, inter, hidden),
+        (&wu, inter, hidden),
+        (&wd, hidden, inter),
+    ] {
+        let ptr = dev.alloc(rows * cols * 2).unwrap();
+        dev.upload(ptr, &bytes16(w)).unwrap();
+        mats.push(DevMat {
+            ptr,
+            rows,
+            cols,
+            kind: DevKind::F16,
+        });
+    }
+    let job = MmaJob {
+        mats: [mats[0], mats[1], mats[2]],
+        toks: &toks,
+        wts: &wts,
+    };
+    dev.mma_layer(&[job], xd, od, hidden, inter).unwrap();
+    let mut got = vec![0f32; n * hidden];
+    dev.finish_into(od, &mut got).unwrap();
+    let mut want = out0.clone();
+    for (r, &t) in toks.iter().enumerate() {
+        let t = t as usize;
+        let xr = &x[t * hidden..(t + 1) * hidden];
+        let h: Vec<f32> = (0..inter)
+            .map(|j| {
+                let g: f32 = (0..hidden).map(|k| xr[k] * wg[j * hidden + k]).sum();
+                let u: f32 = (0..hidden).map(|k| xr[k] * wu[j * hidden + k]).sum();
+                g / (1.0 + (-g).exp()) * u
+            })
+            .collect();
+        for c in 0..hidden {
+            let y: f32 = (0..inter).map(|j| h[j] * wd[c * inter + j]).sum();
+            want[t * hidden + c] += wts[r] * y;
+        }
+    }
+    let scale = want
+        .iter()
+        .zip(&out0)
+        .map(|(w, o)| (w - o).abs())
+        .fold(0f32, f32::max);
+    let max_d = got
+        .iter()
+        .zip(&want)
+        .map(|(g, w)| (g - w).abs())
+        .fold(0f32, f32::max);
+    assert!(scale > 0.1, "phép thử suy biến: scale {scale}");
+    assert!(
+        max_d <= 4e-3 * scale + 1e-3,
+        "max |Δ| {max_d} vượt sai số FP16 (scale {scale})"
+    );
+    for (t, row) in got.chunks(hidden).enumerate() {
+        if t % 7 == 3 {
+            assert_eq!(
+                row,
+                &out0[t * hidden..(t + 1) * hidden],
+                "hàng token ngoài expert bị ghi"
+            );
+        }
+    }
+    for m in mats {
+        dev.free_ptr(m.ptr);
+    }
+    dev.free_ptr(xd);
+    dev.free_ptr(od);
+}

@@ -21,7 +21,7 @@ use super::GpuError;
 pub(crate) use attn::AttnLaunch;
 pub(crate) use gdn::GdnLaunch;
 pub(crate) use hc::HcLaunch;
-pub(crate) use moe::MoeLaunch;
+pub(crate) use moe::{MmaJob, MoeLaunch};
 
 use ffi::*;
 use gemv::*;
@@ -33,7 +33,6 @@ const WARP: u32 = 32;
 
 const COPY_SLOTS: usize = 16;
 
-#[cfg(test)]
 const DEQUANT_BLOCK: u32 = 256;
 
 const VEC: u32 = 256;
@@ -42,7 +41,6 @@ pub(crate) const CUDA_OOM: i32 = 2;
 
 const K_GEMV: usize = 0;
 
-#[cfg(test)]
 const K_DEQUANT: usize = 1;
 
 const K_Q4: usize = 2;
@@ -115,13 +113,19 @@ const K_MOE_ROUTE_B: usize = 35;
 
 const K_MOE_GAIN_B: usize = 36;
 
+const K_MMA_GATH: usize = 37;
+
+const K_MMA_GU: usize = 38;
+
+const K_MMA_DN: usize = 39;
+
 /// Số vector mỗi khối của `q4gemm8`/`q6gemm8` (`gen_gemv2.py`).
 const MULTI_TILE: u32 = 8;
 
 /// `hc_combine` treo: `(src, extra, gain, hidden, total)` (con trỏ device + kích thước).
 type PendingComb = (u64, u64, u64, u32, u32);
 
-const KERNEL_NAMES: [&CStr; 37] = [
+const KERNEL_NAMES: [&CStr; 40] = [
     c"gemv",
     c"dequant",
     c"q4gemv",
@@ -159,6 +163,9 @@ const KERNEL_NAMES: [&CStr; 37] = [
     c"gemv_rows",
     c"moe_route_b",
     c"moe_gain_b",
+    c"mma_gath",
+    c"mma_gu",
+    c"mma_dn",
 ];
 
 #[derive(Clone, Copy)]
@@ -239,6 +246,11 @@ pub(crate) struct Device {
     /// L11: KV cache attention trên card theo slot: `(ptr, cap vị trí, số vị trí đã có)`.
     /// K ở `ptr`, V ở `ptr + cap * kv_dim * 4`; hàng `kv_dim` f32.
     attn_kv: Vec<(u64, usize, usize)>,
+    /// Bước B: scratch của `mma_layer` (trọng số f16, activation f16, hàng/trọng số token).
+    mma: u64,
+    mma_cap: usize,
+    /// Bước B: bản host của hàng/trọng số token vừa chép lên (sống tới lần gọi kế).
+    mma_host: Vec<f32>,
 }
 
 impl Drop for Device {
@@ -283,6 +295,7 @@ impl Drop for Device {
         self.free_ptr(self.res);
         self.free_ptr(self.hcb);
         self.free_ptr(self.comb);
+        self.free_ptr(self.mma);
         #[cfg(test)]
         self.free_ptr(self.w);
         self.free_ptr(self.scratch);

@@ -6,7 +6,7 @@ use std::io::Write;
 use llmk_core::{ExpertKey, GgmlType, Session};
 use llmk_cpu::{GemvDType, GemvError};
 
-use super::drv::{CUDA_OOM, DevKind, DevMat, Device, GdnLaunch, HcLaunch, MoeLaunch};
+use super::drv::{CUDA_OOM, DevKind, DevMat, Device, GdnLaunch, HcLaunch, MmaJob, MoeLaunch};
 use super::pack::pack_f16;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
@@ -1961,4 +1961,69 @@ fn f32_slice_bytes(src: &[f32]) -> &[u8] {
 fn u16_bytes(src: &[u16]) -> &[u8] {
     // SAFETY: slice u16 đã khởi tạo; copy nguyên byte little-endian lên device.
     unsafe { std::slice::from_raw_parts(src.as_ptr().cast(), src.len().saturating_mul(2)) }
+}
+
+/// Bước B: đặt `bytes` byte của `ptr` về 0 trên stream tính.
+pub(crate) fn dev_zero(ptr: u64, bytes: usize) -> Result<(), GemvError> {
+    let mut slot = lock();
+    let Some(rt) = slot.as_mut() else {
+        return Err(GemvError::Device("GPU đã tắt giữa lô".into()));
+    };
+    rt.dev
+        .zero_dev(ptr, bytes)
+        .map_err(|err| GemvError::Device(err.msg))
+}
+
+/// Bước B: xếp expert nóng `(khóa, token, trọng số)` của lớp lên FP16 Tensor Core, cộng vào
+/// `out` (xem `Device::mma_layer`). `false` khi có expert không ở card hoặc kiểu khác Q4_K/Q6_K.
+pub(crate) fn moe_mma(
+    jobs: &[(ExpertKey, Vec<u32>, Vec<f32>)],
+    x: u64,
+    out: u64,
+    hidden: usize,
+    inter: usize,
+) -> Result<bool, GemvError> {
+    let mut slot = lock();
+    let Some(rt) = slot.as_mut() else {
+        return Ok(false);
+    };
+    let mut list = Vec::with_capacity(jobs.len());
+    for (key, toks, wts) in jobs {
+        let Some(expert) = rt.experts.get(key) else {
+            return Ok(false);
+        };
+        let base_ptr = expert.ptr;
+        let parts = expert.parts;
+        let mut mats = [DevMat {
+            ptr: 0,
+            rows: 0,
+            cols: 0,
+            kind: DevKind::Q4,
+        }; 3];
+        for (index, dest) in mats.iter_mut().enumerate() {
+            let part = parts[index];
+            let kind = match part.kind {
+                0 => DevKind::Q4,
+                1 => DevKind::Q6,
+                _ => return Ok(false),
+            };
+            *dest = DevMat {
+                ptr: base_ptr.saturating_add(part.offset as u64),
+                rows: part.rows,
+                cols: part.cols,
+                kind,
+            };
+        }
+        list.push(MmaJob {
+            mats,
+            toks: toks.as_slice(),
+            wts: wts.as_slice(),
+        });
+    }
+    let started = std::time::Instant::now();
+    rt.dev
+        .mma_layer(&list, x, out, hidden, inter)
+        .map_err(|err| GemvError::Device(err.msg))?;
+    GEMV_US.fetch_add(started.elapsed().as_micros() as u64, Relaxed);
+    Ok(true)
 }

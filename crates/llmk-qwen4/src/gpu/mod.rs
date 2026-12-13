@@ -570,6 +570,38 @@ pub(crate) fn dev_alloc(bytes: usize) -> Result<u64, GemvError> {
     }
 }
 
+/// Bước B: xem `rt::moe_mma`.
+pub(crate) fn moe_mma(
+    jobs: &[(ExpertKey, Vec<u32>, Vec<f32>)],
+    x: u64,
+    out: u64,
+    hidden: usize,
+    inter: usize,
+) -> Result<bool, GemvError> {
+    #[cfg(windows)]
+    {
+        rt::moe_mma(jobs, x, out, hidden, inter)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (jobs, x, out, hidden, inter);
+        Ok(false)
+    }
+}
+
+/// Bước B: xem `rt::dev_zero`.
+pub(crate) fn dev_zero(ptr: u64, bytes: usize) -> Result<(), GemvError> {
+    #[cfg(windows)]
+    {
+        rt::dev_zero(ptr, bytes)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (ptr, bytes);
+        Err(GemvError::Device("GPU cần Windows".into()))
+    }
+}
+
 pub(crate) fn dev_free(ptr: u64) {
     #[cfg(windows)]
     rt::dev_free(ptr);
