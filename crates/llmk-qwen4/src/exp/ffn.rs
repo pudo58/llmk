@@ -409,6 +409,8 @@ pub(crate) struct ChunkTok {
     pub y: u64,
     rb: [u32; 25],
     x: Vec<f32>,
+    /// Bước A2: `x` đã nằm trên card (căn 16 byte) cho expert trượt; 0 là chép từ `x`.
+    xd: u64,
 }
 
 impl ChunkTok {
@@ -544,6 +546,7 @@ pub(crate) fn chunk_route(
             y,
             rb,
             x: Vec::new(),
+            xd: 0,
         });
     }
     let hits: Vec<ExpertKey> = (0..8)
@@ -556,7 +559,62 @@ pub(crate) fn chunk_route(
     crate::gpu::touch_experts(&hits);
     moe_tick(1, &mut since);
     moe_tick(2, &mut since);
-    Ok(ChunkTok { y, rb, x })
+    Ok(ChunkTok { y, rb, x, xd: 0 })
+}
+
+/// Bước A2: `LLMK_GPU_MOE_ROUTE_BATCH` (mặc định bật): router + shared expert của cả lô prefill
+/// chạy theo lô trên card thay cho vòng `chunk_route` từng token. `0` về đường từng token.
+pub(crate) fn route_batch_on() -> bool {
+    use std::sync::OnceLock;
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LLMK_GPU_MOE_ROUTE_BATCH").map_or(true, |v| v.trim() != "0"))
+}
+
+/// Bước A2: pha 1 của MoE cho cả lô một lần. `bufs = (x, inj, ys)` trên card: `x` là
+/// `[n, hidden]` (mixed của HC), `inj` là `[n, hc]`, `ys` (`[n, hidden]`) nhận đầu ra
+/// shared đã nhân gain. Mọi expert routed báo trượt nên `chunk_cpu` tính hết (prefill ở
+/// 24 GiB vốn không có expert trúng). `inject` (`[n, hc]`) cho combine. `None` khi card
+/// không chạy được; caller về `chunk_route` từng token.
+pub(crate) fn chunk_route_batch(
+    session: &mut Session,
+    cfg: &ExpConfig,
+    layer: usize,
+    w: &FfnWeights,
+    (x, inj, ys): (u64, u64, u64),
+    n: usize,
+    inject: &mut [f32],
+) -> Result<Option<Vec<ChunkTok>>, ExpError> {
+    let hidden = cfg.hidden;
+    let intermediate = cfg.ffn;
+    let mut since = std::time::Instant::now();
+    let shared = {
+        let [gate, up, down] = w.shared.map(|id| session.resident(id));
+        crate::gpu::lookup_shared(gate, up, down, intermediate, hidden)
+    }
+    .ok_or_else(|| ExpError::Layout(format!("shared expert lớp {layer} không ở card")))?;
+    let router = session.resident(w.router);
+    let mut rbs = vec![[0u32; 25]; n];
+    if !crate::gpu::moe_route_batch(router, x, hidden, shared, &w.shared_gate, ys, &mut rbs)? {
+        return Ok(None);
+    }
+    if layer == 0 {
+        ADMIT_CLOCK.fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
+    }
+    let mut mixed = vec![0f32; n * hidden];
+    crate::gpu::dev_read(x, &mut mixed)?;
+    crate::gpu::dev_read(inj, inject)?;
+    let toks = rbs
+        .into_iter()
+        .enumerate()
+        .map(|(t, rb)| ChunkTok {
+            y: ys + (t * hidden * 4) as u64,
+            rb,
+            x: mixed[t * hidden..(t + 1) * hidden].to_vec(),
+            xd: x + (t * hidden * 4) as u64,
+        })
+        .collect();
+    moe_tick(0, &mut since);
+    Ok(Some(toks))
 }
 
 /// M3: `LLMK_PREFILL_DEFER` (mặc định bật): prefill theo lô không đợi router từng token.
@@ -826,7 +884,7 @@ pub(crate) fn chunk_cpu(
                     &keys,
                     &scales,
                     &tok.x,
-                    0,
+                    tok.xd,
                     hidden,
                     intermediate,
                     None,

@@ -358,6 +358,10 @@ impl ExpModel {
         let mut rslot_bytes = 0usize;
         // Bước 8: [inject | mixed] của HC trước FFN theo lô, mỗi token.
         let mut ffbuf = 0u64;
+        // Bước A2: mixed (`[n, hidden]`) và inject (`[n, hc]`) của HC trước FFN cho router theo lô.
+        let mut xbuf = 0u64;
+        let mut injbuf = 0u64;
+        let mut tok_inj = vec![0f32; n * hc];
         // M4: buffer device của DeltaNet hai lượt: `x`, `ba`, `inject` mỗi token.
         let nba = cfg.n_v * 2;
         let hcp = hc.next_multiple_of(4);
@@ -657,84 +661,130 @@ impl ExpModel {
             }
             // Bước 8: HC trước FFN của cả lô trong vài launch. Token `t` ghi [inject | mixed]
             // liền nhau ở `ffbuf`, chép vào chỗ của HC thường để router đọc như cũ.
-            let ffw = hc + hidden;
-            let ffn_hc = if hc_batch_on() {
-                if ffbuf == 0 {
-                    ffbuf = crate::gpu::dev_alloc(n * ffw * 4)?;
+            // Bước A2: router + shared expert của cả lô trên card, một lần đợi mỗi lớp.
+            let mut route_b = false;
+            if hc_batch_on() && super::ffn::route_batch_on() {
+                if xbuf == 0 {
+                    xbuf = crate::gpu::dev_alloc(n * hidden * 4)?;
+                    injbuf = crate::gpu::dev_alloc((n * hc).next_multiple_of(4) * 4)?;
                 }
                 let tick = profile.then(std::time::Instant::now);
                 let ok = crate::gpu::hc_batch(
                     &hc_job(session, cfg, &lw.hc_ffn, true),
                     slots,
-                    (ffbuf + (hc * 4) as u64, ffw, ffbuf, ffw),
+                    (xbuf, hidden, injbuf, hc),
                 )?;
                 if let Some(tick) = tick {
                     hc_t += tick.elapsed();
                 }
-                ok
-            } else {
-                false
-            };
-            for t in 0..n {
-                crate::gpu::res_swap(slots[t], bytes)?;
-                let tick = profile.then(std::time::Instant::now);
-                let x_dev = if ffn_hc {
-                    let dst = crate::gpu::hc_inject_ptr();
-                    if dst == 0 {
-                        return Err(ExpError::Layout("thiếu chỗ HC trên card".into()));
+                if ok {
+                    let tick = profile.then(std::time::Instant::now);
+                    if let Some(toks) = super::ffn::chunk_route_batch(
+                        session,
+                        cfg,
+                        layer,
+                        &lw.ffn,
+                        (xbuf, injbuf, ys),
+                        n,
+                        &mut tok_inj,
+                    )? {
+                        for t in 0..n {
+                            gains_of(
+                                &tok_inj[t * hc..(t + 1) * hc],
+                                &mut tok_gains[t * hc..(t + 1) * hc],
+                            );
+                        }
+                        routed = toks;
+                        // Như vòng từng token: residual đang dùng là của token cuối.
+                        crate::gpu::res_swap(slots[n - 1], bytes)?;
+                        route_b = true;
                     }
-                    crate::gpu::dev_copy(dst, ffbuf + (t * ffw * 4) as u64, ffw * 4)?;
-                    dst + (hc * 4) as u64
-                } else {
-                    hc_dev(session, cfg, &lw.hc_ffn, true)?
-                        .ok_or_else(|| ExpError::Layout(format!("HC ffn lớp {layer} rời card")))?
-                };
-                if let Some(tick) = tick {
-                    hc_t += tick.elapsed();
-                }
-                let tick = profile.then(std::time::Instant::now);
-                if rslots == 0 && super::ffn::chunk_defer_on() {
-                    // Kích thước ô router chỉ biết sau HC đầu tiên trên card.
-                    rslot_bytes = crate::gpu::route_slot_bytes();
-                    if rslot_bytes > 128 {
-                        rslots = crate::gpu::dev_alloc(n * rslot_bytes)?;
+                    if let Some(tick) = tick {
+                        moe_t += tick.elapsed();
                     }
                 }
-                let defer = if rslots != 0 {
-                    rslots + (t * rslot_bytes) as u64
+            }
+            if !route_b {
+                let ffw = hc + hidden;
+                let ffn_hc = if hc_batch_on() {
+                    if ffbuf == 0 {
+                        ffbuf = crate::gpu::dev_alloc(n * ffw * 4)?;
+                    }
+                    let tick = profile.then(std::time::Instant::now);
+                    let ok = crate::gpu::hc_batch(
+                        &hc_job(session, cfg, &lw.hc_ffn, true),
+                        slots,
+                        (ffbuf + (hc * 4) as u64, ffw, ffbuf, ffw),
+                    )?;
+                    if let Some(tick) = tick {
+                        hc_t += tick.elapsed();
+                    }
+                    ok
                 } else {
-                    0
+                    false
                 };
-                let tok = super::ffn::chunk_route(
-                    session,
-                    cfg,
-                    layer,
-                    &lw.ffn,
-                    x_dev,
-                    &mut inject,
-                    defer,
-                )?;
-                // Scratch đầu ra MoE bị token kế ghi đè: giữ bản sao của token này.
-                crate::gpu::dev_copy(ys + (t * hidden * 4) as u64, tok.y, hidden * 4)?;
-                if defer == 0 {
-                    gains_of(&inject, &mut tok_gains[t * hc..(t + 1) * hc]);
+                for t in 0..n {
+                    crate::gpu::res_swap(slots[t], bytes)?;
+                    let tick = profile.then(std::time::Instant::now);
+                    let x_dev = if ffn_hc {
+                        let dst = crate::gpu::hc_inject_ptr();
+                        if dst == 0 {
+                            return Err(ExpError::Layout("thiếu chỗ HC trên card".into()));
+                        }
+                        crate::gpu::dev_copy(dst, ffbuf + (t * ffw * 4) as u64, ffw * 4)?;
+                        dst + (hc * 4) as u64
+                    } else {
+                        hc_dev(session, cfg, &lw.hc_ffn, true)?.ok_or_else(|| {
+                            ExpError::Layout(format!("HC ffn lớp {layer} rời card"))
+                        })?
+                    };
+                    if let Some(tick) = tick {
+                        hc_t += tick.elapsed();
+                    }
+                    let tick = profile.then(std::time::Instant::now);
+                    if rslots == 0 && super::ffn::chunk_defer_on() {
+                        // Kích thước ô router chỉ biết sau HC đầu tiên trên card.
+                        rslot_bytes = crate::gpu::route_slot_bytes();
+                        if rslot_bytes > 128 {
+                            rslots = crate::gpu::dev_alloc(n * rslot_bytes)?;
+                        }
+                    }
+                    let defer = if rslots != 0 {
+                        rslots + (t * rslot_bytes) as u64
+                    } else {
+                        0
+                    };
+                    let tok = super::ffn::chunk_route(
+                        session,
+                        cfg,
+                        layer,
+                        &lw.ffn,
+                        x_dev,
+                        &mut inject,
+                        defer,
+                    )?;
+                    // Scratch đầu ra MoE bị token kế ghi đè: giữ bản sao của token này.
+                    crate::gpu::dev_copy(ys + (t * hidden * 4) as u64, tok.y, hidden * 4)?;
+                    if defer == 0 {
+                        gains_of(&inject, &mut tok_gains[t * hc..(t + 1) * hc]);
+                    }
+                    routed.push(tok);
+                    if let Some(tick) = tick {
+                        moe_t += tick.elapsed();
+                    }
                 }
-                routed.push(tok);
-                if let Some(tick) = tick {
-                    moe_t += tick.elapsed();
+                if rslots != 0 {
+                    let mut injects = vec![0f32; n * hc];
+                    super::ffn::chunk_collect(cfg, layer, &mut routed, rslots, &mut injects)?;
+                    for t in 0..n {
+                        gains_of(
+                            &injects[t * hc..(t + 1) * hc],
+                            &mut tok_gains[t * hc..(t + 1) * hc],
+                        );
+                    }
                 }
             }
             let tick = profile.then(std::time::Instant::now);
-            if rslots != 0 {
-                let mut injects = vec![0f32; n * hc];
-                super::ffn::chunk_collect(cfg, layer, &mut routed, rslots, &mut injects)?;
-                for t in 0..n {
-                    gains_of(
-                        &injects[t * hc..(t + 1) * hc],
-                        &mut tok_gains[t * hc..(t + 1) * hc],
-                    );
-                }
-            }
             if warm > 0 {
                 for (t, tok) in routed.iter().enumerate().skip(warm_from) {
                     for &id in tok.ids() {
@@ -799,6 +849,12 @@ impl ExpModel {
         }
         if ffbuf != 0 {
             crate::gpu::dev_free(ffbuf);
+        }
+        if xbuf != 0 {
+            crate::gpu::dev_free(xbuf);
+        }
+        if injbuf != 0 {
+            crate::gpu::dev_free(injbuf);
         }
         drop(starts);
         self.state.tokens.truncate(base);

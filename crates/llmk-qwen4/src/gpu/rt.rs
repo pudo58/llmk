@@ -1861,6 +1861,51 @@ pub(crate) fn moe_gpu_dev(
     Ok(Some((y, rb)))
 }
 
+/// Bước A2: router + shared expert của cả lô prefill (`Device::moe_route_batch`). `false` khi
+/// không áp dụng được (router không ở card hoặc khác F16/F32, shared không phải Q4_K/Q6_K);
+/// caller về đường từng token.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn moe_route_batch(
+    router: &[u8],
+    x: u64,
+    hidden: usize,
+    shared: SharedMats,
+    sgate: &[f32],
+    ys: u64,
+    rbs: &mut [[u32; 25]],
+) -> Result<bool, GemvError> {
+    let mut slot = lock();
+    let Some(rt) = slot.as_mut() else {
+        return Ok(false);
+    };
+    if sgate.len() != hidden {
+        return Ok(false);
+    }
+    let Some(mat) = rt.resident_mat(router, 256, hidden) else {
+        return Ok(false);
+    };
+    let quant = |m: &DevMat| matches!(m.kind, DevKind::Q4 | DevKind::Q6);
+    if !matches!(mat.kind, DevKind::F16 | DevKind::F32)
+        || !quant(&shared.0)
+        || !quant(&shared.1)
+        || !quant(&shared.2)
+    {
+        return Ok(false);
+    }
+    let err = |e: GpuError| GemvError::Device(e.msg);
+    // SAFETY: đọc lại vùng nhớ của `sgate` dưới dạng byte; f32 không có padding.
+    let sg_bytes = unsafe {
+        std::slice::from_raw_parts(sgate.as_ptr().cast::<u8>(), std::mem::size_of_val(sgate))
+    };
+    let sg = rt.pinned_vec(sg_bytes).map_err(err)?;
+    let started = std::time::Instant::now();
+    rt.dev
+        .moe_route_batch(mat, sg, shared, x, hidden, ys, rbs)
+        .map_err(err)?;
+    WAIT_US.fetch_add(started.elapsed().as_micros() as u64, Relaxed);
+    Ok(true)
+}
+
 /// L16: cập nhật LRU cho expert trúng mà card đã chọn (như `rebind_hit`, không giữ).
 pub(crate) fn touch_experts(keys: &[ExpertKey]) {
     let mut slot = lock();

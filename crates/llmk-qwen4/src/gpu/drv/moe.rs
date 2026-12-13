@@ -2,6 +2,9 @@
 
 use super::*;
 
+/// Bước A2: số token mỗi khối của `moe_route_batch` (buffer tạm ~3 MB với shared 512).
+const ROUTE_BATCH_TILE: usize = 256;
+
 pub(crate) struct MoeLaunch<'a> {
     pub gates: &'a [DevMat],
     pub ups: &'a [DevMat],
@@ -287,6 +290,166 @@ impl Device {
         inject.copy_from_slice(&hcv[..hc]);
         mixed.copy_from_slice(&hcv[off_mixed - rank..off_mixed - rank + hidden]);
         Ok(y)
+    }
+
+    /// Bước A2: router + shared expert của cả lô prefill trên card, theo khối
+    /// `ROUTE_BATCH_TILE` token. `x` là `[n, hidden]` (mixed của HC, căn 16 byte). Mỗi khối:
+    /// GEMV router từng token (`gemv_rows`, cùng phép cộng với `gemv`), `moe_route_b` (cùng
+    /// softmax/top-8/gain với `moe_route`, mọi expert routed báo trượt), GEMM gate/up của
+    /// shared (`q4gemm8`/`q6gemm8`), SwiGLU, GEMM down thẳng vào `ys` (`[n, hidden]`), rồi
+    /// `moe_gain_b` nhân gain tại chỗ. Đợi card một lần, đọc `rbs` rồi trả buffer tạm.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn moe_route_batch(
+        &mut self,
+        router: DevMat,
+        sgate: u64,
+        shared: (DevMat, DevMat, DevMat),
+        x: u64,
+        hidden: usize,
+        ys: u64,
+        rbs: &mut [[u32; 25]],
+    ) -> Result<(), GpuError> {
+        let n = rbs.len();
+        let (sg, su, sd) = shared;
+        let inter = sg.rows;
+        let quant = |m: &DevMat| matches!(m.kind, DevKind::Q4 | DevKind::Q6);
+        if n == 0
+            || router.rows != 256
+            || router.cols != hidden
+            || !matches!(router.kind, DevKind::F16 | DevKind::F32)
+            || !quant(&sg)
+            || !quant(&su)
+            || !quant(&sd)
+            || sg.cols != hidden
+            || su.cols != hidden
+            || su.rows != inter
+            || sd.rows != hidden
+            || sd.cols != inter
+            || !x.is_multiple_of(16)
+            || !ys.is_multiple_of(16)
+            || !hidden.is_multiple_of(256)
+            || !inter.is_multiple_of(256)
+            || u32::try_from(n.saturating_mul(hidden.max(inter))).is_err()
+        {
+            return Err(GpuError::msg("router theo lô lệch kích thước"));
+        }
+        self.bind()?;
+        let tile = n.min(ROUTE_BATCH_TILE);
+        let pad = |b: usize| b.next_multiple_of(256);
+        let off_gain = pad(tile * 256 * 4);
+        let off_g = off_gain + pad(tile * 4);
+        let off_u = off_g + pad(tile * inter * 4);
+        let off_h = off_u + pad(tile * inter * 4);
+        let off_rb = off_h + pad(tile * inter * 4);
+        let total = off_rb + n * 128;
+        let buf = self.alloc(total)?;
+        let run = self.moe_route_batch_in(
+            buf,
+            [off_gain, off_g, off_u, off_h, off_rb],
+            router,
+            sgate,
+            shared,
+            (x, hidden, ys, n),
+        );
+        let read = run.and_then(|()| {
+            let mut host = vec![0u8; n * 128];
+            self.download_staged(buf + off_rb as u64, &mut host)?;
+            for (t, rb) in rbs.iter_mut().enumerate() {
+                for (i, w) in rb.iter_mut().enumerate() {
+                    let at = t * 128 + 4 * i;
+                    *w = u32::from_le_bytes([host[at], host[at + 1], host[at + 2], host[at + 3]]);
+                }
+            }
+            Ok(())
+        });
+        let synced = self.stream_sync();
+        self.free_ptr(buf);
+        read.and(synced)
+    }
+
+    fn moe_route_batch_in(
+        &self,
+        buf: u64,
+        offs: [usize; 5],
+        router: DevMat,
+        sgate: u64,
+        (sg, su, sd): (DevMat, DevMat, DevMat),
+        (x, hidden, ys, n): (u64, usize, u64, usize),
+    ) -> Result<(), GpuError> {
+        let inter = sg.rows;
+        let logits = buf;
+        let [gain, g, u, h, rb] = offs.map(|o| buf + o as u64);
+        let mut t0 = 0usize;
+        while t0 < n {
+            let m = (n - t0).min(ROUTE_BATCH_TILE);
+            let xt = x + (t0 * hidden * 4) as u64;
+            let yt = ys + (t0 * hidden * 4) as u64;
+            {
+                let mut pw = router.ptr;
+                let mut px = xt;
+                let mut py = logits;
+                let mut pcols = hidden as u32;
+                let mut pesz = if matches!(router.kind, DevKind::F16) {
+                    2u32
+                } else {
+                    4
+                };
+                let mut pxs = hidden as u32;
+                let mut pys = 256u32;
+                let mut args = [
+                    std::ptr::addr_of_mut!(pw).cast::<c_void>(),
+                    std::ptr::addr_of_mut!(px).cast::<c_void>(),
+                    std::ptr::addr_of_mut!(py).cast::<c_void>(),
+                    std::ptr::addr_of_mut!(pcols).cast::<c_void>(),
+                    std::ptr::addr_of_mut!(pesz).cast::<c_void>(),
+                    std::ptr::addr_of_mut!(pxs).cast::<c_void>(),
+                    std::ptr::addr_of_mut!(pys).cast::<c_void>(),
+                ];
+                self.enqueue_2d(self.kernels[K_GEMV_ROWS], 256, m as u32, BLOCK, &mut args)?;
+            }
+            {
+                let mut plog = logits;
+                let mut psg = sgate;
+                let mut px = xt;
+                let mut prb = rb + (t0 * 128) as u64;
+                let mut pgain = gain;
+                let mut phid = hidden as u32;
+                let mut pxs = hidden as u32;
+                let mut args = [
+                    std::ptr::addr_of_mut!(plog).cast::<c_void>(),
+                    std::ptr::addr_of_mut!(psg).cast::<c_void>(),
+                    std::ptr::addr_of_mut!(px).cast::<c_void>(),
+                    std::ptr::addr_of_mut!(prb).cast::<c_void>(),
+                    std::ptr::addr_of_mut!(pgain).cast::<c_void>(),
+                    std::ptr::addr_of_mut!(phid).cast::<c_void>(),
+                    std::ptr::addr_of_mut!(pxs).cast::<c_void>(),
+                ];
+                self.enqueue(self.kernels[K_MOE_ROUTE_B], m as u32, WARP, &mut args)?;
+            }
+            self.launch_q2_multi(sg, xt, g, m)?;
+            self.launch_q2_multi(su, xt, u, m)?;
+            self.launch_swiglu(g, u, h, m * inter)?;
+            self.launch_q2_multi(sd, h, yt, m)?;
+            {
+                let mut py = yt;
+                let mut pg = gain;
+                let mut phidden = hidden as u32;
+                let mut args = [
+                    std::ptr::addr_of_mut!(py).cast::<c_void>(),
+                    std::ptr::addr_of_mut!(pg).cast::<c_void>(),
+                    std::ptr::addr_of_mut!(phidden).cast::<c_void>(),
+                ];
+                self.enqueue_2d(
+                    self.kernels[K_MOE_GAIN_B],
+                    (hidden as u32).div_ceil(VEC),
+                    m as u32,
+                    VEC,
+                    &mut args,
+                )?;
+            }
+            t0 += m;
+        }
+        Ok(())
     }
 
     /// M3: số byte một ô kết quả router hoãn (`route_defer`): 128 byte router + HC.

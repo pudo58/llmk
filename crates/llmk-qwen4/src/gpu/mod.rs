@@ -356,6 +356,28 @@ pub(crate) fn moe_gpu_dev(
     }
 }
 
+/// Bước A2: router + shared expert của cả lô prefill trên card. Xem `rt::moe_route_batch`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn moe_route_batch(
+    router: &[u8],
+    x: u64,
+    hidden: usize,
+    shared: SharedMats,
+    sgate: &[f32],
+    ys: u64,
+    rbs: &mut [[u32; 25]],
+) -> Result<bool, GemvError> {
+    #[cfg(windows)]
+    {
+        rt::moe_route_batch(router, x, hidden, shared, sgate, ys, rbs)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (router, x, hidden, shared, sgate, ys, rbs);
+        Ok(false)
+    }
+}
+
 /// L16: cập nhật LRU cho expert trúng do card chọn.
 pub(crate) fn touch_experts(keys: &[ExpertKey]) {
     #[cfg(windows)]

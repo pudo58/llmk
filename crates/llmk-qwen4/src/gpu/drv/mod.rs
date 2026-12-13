@@ -109,13 +109,19 @@ const K_HCB_MIX: usize = 32;
 
 const K_HCB_COMB: usize = 33;
 
+const K_GEMV_ROWS: usize = 34;
+
+const K_MOE_ROUTE_B: usize = 35;
+
+const K_MOE_GAIN_B: usize = 36;
+
 /// Số vector mỗi khối của `q4gemm8`/`q6gemm8` (`gen_gemv2.py`).
 const MULTI_TILE: u32 = 8;
 
 /// `hc_combine` treo: `(src, extra, gain, hidden, total)` (con trỏ device + kích thước).
 type PendingComb = (u64, u64, u64, u32, u32);
 
-const KERNEL_NAMES: [&CStr; 34] = [
+const KERNEL_NAMES: [&CStr; 37] = [
     c"gemv",
     c"dequant",
     c"q4gemv",
@@ -150,6 +156,9 @@ const KERNEL_NAMES: [&CStr; 34] = [
     c"hcb_ss",
     c"hcb_mix",
     c"hcb_comb",
+    c"gemv_rows",
+    c"moe_route_b",
+    c"moe_gain_b",
 ];
 
 #[derive(Clone, Copy)]
