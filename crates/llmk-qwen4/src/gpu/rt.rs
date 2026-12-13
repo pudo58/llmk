@@ -1051,6 +1051,39 @@ pub(crate) fn combine(
         .map_err(|err| GemvError::Device(err.msg))
 }
 
+/// Bước A: combine của cả lô prefill trong một launch (xem `Device::hcb_combine`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn combine_batch(
+    res: &[u64],
+    src: u64,
+    extra: u64,
+    flags: &[u32],
+    host: &[(usize, &[f32])],
+    gains: &[f32],
+    hidden: usize,
+) -> Result<(), GemvError> {
+    let mut slot = lock();
+    let Some(rt) = slot.as_mut() else {
+        return Err(GemvError::Device("GPU đã tắt giữa lô".into()));
+    };
+    loop {
+        match rt
+            .dev
+            .hcb_combine(res, src, extra, flags, host, gains, hidden)
+        {
+            Ok(()) => return Ok(()),
+            Err(err) if err.code == CUDA_OOM => {
+                if !rt.evict_one() {
+                    return Err(GemvError::Device(err.msg));
+                }
+                rt.full = true;
+                rt.shrunk = true;
+            }
+            Err(err) => return Err(GemvError::Device(err.msg)),
+        }
+    }
+}
+
 /// L11: attention decode trên card. `None` khi trọng số không resident.
 pub(crate) fn try_attn_dev(job: &mut AttnJob<'_>) -> Result<Option<u64>, GemvError> {
     let mut slot = lock();

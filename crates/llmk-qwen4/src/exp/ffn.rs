@@ -599,6 +599,9 @@ pub(crate) fn chunk_collect(
 /// Expert trượt của một token: (chỉ số trong `unique`, ID theo thứ tự trượt, trọng số theo ID).
 type MissPlan = (Vec<usize>, Vec<u32>, Vec<f32>);
 
+/// Bước A: đầu ra phần trượt của từng token và buffer card giữ chúng (0 khi ở host).
+type ChunkMoe = (Vec<Option<Vec<f32>>>, u64);
+
 /// Pha 2 của MoE theo lô: gom expert trượt của mọi token theo expert, lấy mỗi expert từ cache
 /// RAM một lần, rồi tính phần CPU của từng token đúng như `gpu_route_rest` (cùng thứ tự cộng,
 /// nên bit-identical). Chép expert mới lên card theo thứ tự token, mỗi expert nhiều nhất một lần.
@@ -608,7 +611,8 @@ pub(crate) fn chunk_cpu(
     layer: usize,
     w: &FfnWeights,
     toks: &[ChunkTok],
-) -> Result<Vec<Option<Vec<f32>>>, ExpError> {
+    dev_out: bool,
+) -> Result<ChunkMoe, ExpError> {
     let hidden = cfg.hidden;
     let intermediate = cfg.ffn;
     let mut since = std::time::Instant::now();
@@ -677,7 +681,7 @@ pub(crate) fn chunk_cpu(
     if unique.is_empty() {
         moe_tick(3, &mut since);
         moe_tick(4, &mut since);
-        return Ok(vec![None; toks.len()]);
+        return Ok((vec![None; toks.len()], 0));
     }
     let part_lens = w.part_lens.as_slice();
     let types = w.types;
@@ -853,7 +857,10 @@ pub(crate) fn chunk_cpu(
             computed += ids.len() as u64;
             outs.push(Some(out));
         }
-        if on_dev.iter().any(|&d| d) {
+        // Bước A (`dev_out`): đầu ra trượt ở lại `gbuf` trên card cho combine theo lô, không đọc
+        // về rồi chép lên lại. Caller đợi card (trong `combine_batch`) trước khi lớp kế chép
+        // expert mới, nên thả `holds` ở đây vẫn an toàn.
+        if !dev_out && on_dev.iter().any(|&d| d) {
             let mut all = vec![0f32; toks.len() * hidden];
             crate::gpu::moe_routed_finish(gbuf, &mut all)
                 .map_err(|err| SessionError::ExpertLayout(err.to_string()))?;
@@ -908,10 +915,23 @@ pub(crate) fn chunk_cpu(
         moe_tick(4, &mut since);
         Ok(outs)
     });
-    if gbuf != 0 {
-        crate::gpu::dev_free(gbuf);
+    match out {
+        Ok(outs) if dev_out && gbuf != 0 => Ok((outs, gbuf)),
+        out => {
+            if gbuf != 0 {
+                crate::gpu::dev_free(gbuf);
+            }
+            Ok((out?, 0))
+        }
     }
-    Ok(out?)
+}
+
+/// Bước A: `LLMK_GPU_MOE_COMB_BATCH` (mặc định bật): combine MoE vào residual của cả lô prefill
+/// trong một launch, đầu ra expert trượt dùng thẳng trên card. `0` về combine từng token.
+pub(crate) fn comb_batch_on() -> bool {
+    use std::sync::OnceLock;
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LLMK_GPU_MOE_COMB_BATCH").map_or(true, |v| v.trim() != "0"))
 }
 
 /// `LLMK_PREFILL_GEMM=1` (mặc định tắt): expert trượt của lô chạy GEMM nhiều vector theo expert.

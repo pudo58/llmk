@@ -552,6 +552,105 @@ impl Device {
         Ok(())
     }
 
+    /// Bước A: `hc_combine` của cả lô prefill trong một launch (`hcb_comb`). Token `t`:
+    /// `R_t[s] += (src[t] (+ extra[t] khi flags[t] != 0)) * gains[t * hc + s]`, cùng thứ tự làm
+    /// tròn như `hc_combine` nên trùng từng bit. `host`: hàng `extra` tính trên CPU, chép vào
+    /// `extra + t * hidden` trước kernel. Đợi card trước khi trả (buffer tạm được giải phóng).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn hcb_combine(
+        &mut self,
+        res: &[u64],
+        src: u64,
+        extra: u64,
+        flags: &[u32],
+        host: &[(usize, &[f32])],
+        gains: &[f32],
+        hidden: usize,
+    ) -> Result<(), GpuError> {
+        let n = res.len();
+        let hc = gains.len().checked_div(n).unwrap_or(0);
+        let total = hc.saturating_mul(hidden);
+        if n == 0
+            || hc == 0
+            || src == 0
+            || gains.len() != n * hc
+            || flags.len() != n
+            || total.saturating_mul(4) > self.res_cap
+            || (extra == 0 && (flags.iter().any(|&f| f != 0) || !host.is_empty()))
+            || host.iter().any(|(t, row)| *t >= n || row.len() != hidden)
+            || u32::try_from(n.saturating_mul(total)).is_err()
+        {
+            return Err(GpuError::msg("combine theo lô lệch kích thước"));
+        }
+        self.bind()?;
+        let pad = |b: usize| b.next_multiple_of(256);
+        let off_flag = pad(n * 8);
+        let off_gain = off_flag + pad(n * 4);
+        let bytes = off_gain + pad(n * hc * 4);
+        let mut table = vec![0u8; bytes];
+        for (t, p) in res.iter().enumerate() {
+            table[t * 8..t * 8 + 8].copy_from_slice(&p.to_le_bytes());
+        }
+        for (t, f) in flags.iter().enumerate() {
+            let at = off_flag + t * 4;
+            table[at..at + 4].copy_from_slice(&f.to_le_bytes());
+        }
+        for (i, g) in gains.iter().enumerate() {
+            let at = off_gain + i * 4;
+            table[at..at + 4].copy_from_slice(&g.to_le_bytes());
+        }
+        let buf = self.alloc(bytes)?;
+        let run = self.hcb_combine_in(
+            buf,
+            &table,
+            (off_flag, off_gain),
+            (src, extra),
+            host,
+            (hidden, total, n),
+        );
+        let synced = self.stream_sync();
+        self.free_ptr(buf);
+        run.and(synced)
+    }
+
+    fn hcb_combine_in(
+        &self,
+        buf: u64,
+        table: &[u8],
+        (off_flag, off_gain): (usize, usize),
+        (src, extra): (u64, u64),
+        host: &[(usize, &[f32])],
+        (hidden, total, n): (usize, usize, usize),
+    ) -> Result<(), GpuError> {
+        self.htod_bytes(buf, table)?;
+        for &(t, row) in host {
+            self.htod_bytes(extra + (t * hidden * 4) as u64, f32_bytes(row))?;
+        }
+        let mut ptab = buf;
+        let mut psrc = src;
+        let mut pextra = extra;
+        let mut pflag = buf + off_flag as u64;
+        let mut pgain = buf + off_gain as u64;
+        let mut phidden = hidden as u32;
+        let mut ptotal = total as u32;
+        let mut args = [
+            std::ptr::addr_of_mut!(ptab).cast::<c_void>(),
+            std::ptr::addr_of_mut!(psrc).cast::<c_void>(),
+            std::ptr::addr_of_mut!(pextra).cast::<c_void>(),
+            std::ptr::addr_of_mut!(pflag).cast::<c_void>(),
+            std::ptr::addr_of_mut!(pgain).cast::<c_void>(),
+            std::ptr::addr_of_mut!(phidden).cast::<c_void>(),
+            std::ptr::addr_of_mut!(ptotal).cast::<c_void>(),
+        ];
+        self.enqueue_2d(
+            self.kernels[K_HCB_COMB],
+            (total as u32).div_ceil(128),
+            n as u32,
+            128,
+            &mut args,
+        )
+    }
+
     /// Launch `hc_combine` đang treo (nếu có) như bình thường.
     pub(super) fn flush_combine(&self) -> Result<(), GpuError> {
         let Some((src, extra, gain, hidden, total)) = self.comb_pending.take() else {

@@ -729,6 +729,28 @@ pub(crate) fn combine(
     }
 }
 
+/// Bước A: combine của cả lô prefill (xem `rt::combine_batch`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn combine_batch(
+    res: &[u64],
+    src: u64,
+    extra: u64,
+    flags: &[u32],
+    host: &[(usize, &[f32])],
+    gains: &[f32],
+    hidden: usize,
+) -> Result<(), GemvError> {
+    #[cfg(windows)]
+    {
+        rt::combine_batch(res, src, extra, flags, host, gains, hidden)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (res, src, extra, flags, host, gains, hidden);
+        Err(GemvError::Device("GPU cần Windows".into()))
+    }
+}
+
 pub(crate) fn try_gemv_many_dev(
     weights: &[(&[u8], usize)],
     x_dev: u64,

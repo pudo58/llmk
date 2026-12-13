@@ -7025,3 +7025,71 @@ hmx_store:
 hmx_done:
     ret;
 }
+
+// Step A: hc_combine for a whole prefill batch in one launch. ctaid.y = token t:
+// R_t[s*hidden+i] += (src[t*hidden+i] (+ extra[t*hidden+i] when flag[t] != 0)) * gain[t*hc+s].
+// Same add/mul/add rounding as hc_combine, so it is bit-identical per token.
+.visible .entry hcb_comb(
+    .param .u64 ptab,
+    .param .u64 psrc,
+    .param .u64 pextra,
+    .param .u64 pflag,
+    .param .u64 pgain,
+    .param .u32 phidden,
+    .param .u32 ptotal
+)
+{
+    .reg .pred %p, %q;
+    .reg .f32 %v, %e, %g, %r;
+    .reg .u32 %idx, %total, %hidden, %s, %i, %cta, %tx, %t, %hc, %fl;
+    .reg .u64 %tab, %res, %src, %extra, %flag, %gain, %a, %off;
+
+    ld.param.u64 %tab, [ptab];
+    ld.param.u64 %src, [psrc];
+    ld.param.u64 %extra, [pextra];
+    ld.param.u64 %flag, [pflag];
+    ld.param.u64 %gain, [pgain];
+    ld.param.u32 %hidden, [phidden];
+    ld.param.u32 %total, [ptotal];
+    mov.u32 %cta, %ctaid.x;
+    mov.u32 %tx, %tid.x;
+    mad.lo.u32 %idx, %cta, 128, %tx;
+    setp.ge.u32 %p, %idx, %total;
+    @%p bra hcbc_done;
+    mov.u32 %t, %ctaid.y;
+    mul.wide.u32 %a, %t, 8;
+    add.u64 %a, %tab, %a;
+    ld.global.u64 %res, [%a];
+    mul.wide.u32 %off, %t, %hidden;
+    shl.b64 %off, %off, 2;
+    add.u64 %src, %src, %off;
+    div.u32 %s, %idx, %hidden;
+    rem.u32 %i, %idx, %hidden;
+    mul.wide.u32 %a, %i, 4;
+    add.u64 %a, %src, %a;
+    ld.global.f32 %v, [%a];
+    mul.wide.u32 %a, %t, 4;
+    add.u64 %a, %flag, %a;
+    ld.global.u32 %fl, [%a];
+    setp.eq.u32 %q, %fl, 0;
+    @%q bra hcbc_scale;
+    add.u64 %extra, %extra, %off;
+    mul.wide.u32 %a, %i, 4;
+    add.u64 %a, %extra, %a;
+    ld.global.f32 %e, [%a];
+    add.rn.f32 %v, %v, %e;
+hcbc_scale:
+    div.u32 %hc, %total, %hidden;
+    mad.lo.u32 %fl, %t, %hc, %s;
+    mul.wide.u32 %a, %fl, 4;
+    add.u64 %a, %gain, %a;
+    ld.global.f32 %g, [%a];
+    mul.rn.f32 %v, %v, %g;
+    mul.wide.u32 %a, %idx, 4;
+    add.u64 %a, %res, %a;
+    ld.global.f32 %r, [%a];
+    add.rn.f32 %r, %r, %v;
+    st.global.f32 [%a], %r;
+hcbc_done:
+    ret;
+}

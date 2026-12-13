@@ -748,16 +748,42 @@ impl ExpModel {
                     }
                 }
             }
-            let cpu = super::ffn::chunk_cpu(session, cfg, layer, &lw.ffn, &routed)?;
-            for (t, extra) in cpu.iter().enumerate() {
-                crate::gpu::res_swap(slots[t], bytes)?;
-                crate::gpu::combine(
-                    ys + (t * hidden * 4) as u64,
-                    None,
-                    extra.as_deref(),
-                    &tok_gains[t * hc..(t + 1) * hc],
-                    hidden,
-                )?;
+            let (cpu, cbuf) = super::ffn::chunk_cpu(
+                session,
+                cfg,
+                layer,
+                &lw.ffn,
+                &routed,
+                super::ffn::comb_batch_on(),
+            )?;
+            if cbuf != 0 {
+                // Bước A: `Some(rỗng)` = đầu ra trượt đã ở hàng `t` của `cbuf`; `Some(v)` = tính
+                // trên CPU, chép vào hàng đó; `None` = không có expert trượt.
+                let mut flags = vec![0u32; n];
+                let mut host: Vec<(usize, &[f32])> = Vec::new();
+                for (t, extra) in cpu.iter().enumerate() {
+                    if let Some(v) = extra {
+                        flags[t] = 1;
+                        if !v.is_empty() {
+                            host.push((t, v.as_slice()));
+                        }
+                    }
+                }
+                let run =
+                    crate::gpu::combine_batch(slots, ys, cbuf, &flags, &host, &tok_gains, hidden);
+                crate::gpu::dev_free(cbuf);
+                run?;
+            } else {
+                for (t, extra) in cpu.iter().enumerate() {
+                    crate::gpu::res_swap(slots[t], bytes)?;
+                    crate::gpu::combine(
+                        ys + (t * hidden * 4) as u64,
+                        None,
+                        extra.as_deref(),
+                        &tok_gains[t * hc..(t + 1) * hc],
+                        hidden,
+                    )?;
+                }
             }
             if let Some(tick) = tick {
                 moe_t += tick.elapsed();
