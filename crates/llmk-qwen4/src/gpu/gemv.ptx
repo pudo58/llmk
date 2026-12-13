@@ -6739,3 +6739,54 @@ MW_Z:
 MW_END:
     ret;
 }
+
+// Step 3B: gather the K/V rows picked by the indexer into compact buffers.
+// One 256-thread block per picked position i: dk[i*kvd+c] = k[sel[i]*kvd+c] (same for v).
+.visible .entry attn_gather(
+    .param .u64 ag_k,
+    .param .u64 ag_v,
+    .param .u64 ag_sel,
+    .param .u64 ag_dk,
+    .param .u64 ag_dv,
+    .param .u32 ag_kvd
+)
+{
+    .reg .pred %p;
+    .reg .f32 %f;
+    .reg .u32 %c, %i, %row, %kvd;
+    .reg .u64 %k, %v, %sel, %dk, %dv, %a, %src, %dst, %t, %so, %do;
+
+    ld.param.u64 %k, [ag_k];
+    ld.param.u64 %v, [ag_v];
+    ld.param.u64 %sel, [ag_sel];
+    ld.param.u64 %dk, [ag_dk];
+    ld.param.u64 %dv, [ag_dv];
+    ld.param.u32 %kvd, [ag_kvd];
+    mov.u32 %i, %ctaid.x;
+    mov.u32 %c, %tid.x;
+    mul.wide.u32 %a, %i, 4;
+    add.u64 %a, %sel, %a;
+    ld.global.u32 %row, [%a];
+    mul.wide.u32 %so, %row, %kvd;
+    mul.wide.u32 %do, %i, %kvd;
+AG_LOOP:
+    setp.ge.u32 %p, %c, %kvd;
+    @%p bra AG_END;
+    cvt.u64.u32 %t, %c;
+    add.u64 %src, %so, %t;
+    shl.b64 %src, %src, 2;
+    add.u64 %dst, %do, %t;
+    shl.b64 %dst, %dst, 2;
+    add.u64 %a, %k, %src;
+    ld.global.f32 %f, [%a];
+    add.u64 %a, %dk, %dst;
+    st.global.f32 [%a], %f;
+    add.u64 %a, %v, %src;
+    ld.global.f32 %f, [%a];
+    add.u64 %a, %dv, %dst;
+    st.global.f32 [%a], %f;
+    add.u32 %c, %c, 256;
+    bra AG_LOOP;
+AG_END:
+    ret;
+}

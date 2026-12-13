@@ -1486,6 +1486,7 @@ impl Runtime {
             eps: job.eps,
             kv_new: job.kv_new,
             inject: job.inject,
+            sel: job.sel,
         })?;
         Ok(Some(y))
     }

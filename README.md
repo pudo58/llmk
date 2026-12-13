@@ -68,6 +68,7 @@ Mặc định là cấu hình nhanh nhất đã đo; các biến dưới đây d
 | `LLMK_FORCE_SCALAR` | tắt | `1`: tắt AVX2/FMA trên x86-64, chạy đường scalar |
 | `LLMK_GPU_ROUTE` | bật | `0`: tắt route MoE trên card (L16), quay về chọn expert trên host |
 | `LLMK_GPU_ATTN` | bật | `0`: tắt attention decode trên card (L11), quay về lõi CPU trùng bit |
+| `LLMK_GPU_ATTN_SPARSE` | bật | Bước 3B: attention có indexer (> 2.048 vị trí) trên card: q/khoá indexer chạy GEMV trên card, host chọn khối, kernel `attn_gather` gom K/V được chọn rồi chạy `attn_part`/`attn_merge`. `0`: về lõi CPU. 4.000 token, 24 GiB: `attn_ms` 30,7 s → 14,2 s, prefill 98,2 s → 82,7 s (token sinh ra giống hệt; logits lệch nhẹ so với lõi CPU, KL ≤ 4e-4) |
 | `LLMK_GPU_INSERT` | `2` | Số expert miss mỗi lớp được chép lên VRAM mỗi token |
 | `LLMK_GPU_ADMIT` | `16` | Cửa sổ (token) của bộ lọc nhận expert: expert miss chỉ được chép lên card nếu đã miss trong N token gần nhất; `0` nhận mọi expert miss |
 | `LLMK_PREFILL_BATCH` | `4096` | Prefill theo lớp: mỗi lô tối đa N token prompt đi qua từng lớp (HC, DeltaNet/attention vẫn theo thứ tự token), expert trượt của cả lô gom theo expert, mỗi expert đọc từ cache RAM và chép lên card nhiều nhất một lần mỗi lớp. Mặc định cả prompt (tới 4096 token) là một lô; activation lô lớn thiếu VRAM thì tạm gỡ expert LRU trên card, trả lại sức chứa khi giải phóng. `0`/`1`: nạp từng token như trước. Token sinh ra giống hệt (hash 656 token không đổi) |

@@ -139,6 +139,8 @@ pub(crate) struct AttnJob<'a> {
     pub v_cache: &'a [f32],
     pub kv_new: &'a mut [f32],
     pub inject: &'a mut [f32],
+    /// Bước 3B: vị trí được indexer chọn (tăng dần, gồm vị trí mới); rỗng = mọi vị trí.
+    pub sel: &'a [u32],
 }
 
 pub(crate) struct DeltaJob<'a> {

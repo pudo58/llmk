@@ -122,10 +122,41 @@ pub fn step_dev(
     let kv_dim = cfg.n_kv * head;
     let compress = cfg.compress.get(layer).copied().unwrap_or(0).max(0) as usize;
     let n_pos = state.k_cache[slot].len() / kv_dim.max(1) + 1;
-    if compress > 1 && n_pos > cfg.indexer_topk {
+    let sparse = compress > 1 && n_pos > cfg.indexer_topk;
+    if sparse && !(gpu_attn_on() && gpu_sparse_on() && head == 256) {
         return Ok(None);
     }
-    if gpu_attn_on() && head == 256 && n_pos <= crate::gpu::ATTN_MAX_POS {
+    if gpu_attn_on() && head == 256 && (sparse || n_pos <= crate::gpu::ATTN_MAX_POS) {
+        // Bước 3B: quá `indexer_topk` vị trí thì q indexer + khoá indexer mới chạy GEMV trên
+        // card, host chọn khối (`positions_q`, cùng phép tính với lõi CPU), card gom K/V
+        // của các vị trí được chọn rồi chạy `attn_part`/`attn_merge` như ngữ cảnh ngắn.
+        let mut sel: Vec<u32> = Vec::new();
+        if sparse {
+            let since = std::time::Instant::now();
+            let heads_dim = cfg.indexer_heads * cfg.indexer_dim;
+            let qp = session.resident_tensor(&format!("blk.{layer}.indexer.q_proj.weight"))?;
+            let mut q_raw = vec![0f32; heads_dim];
+            let mut idx_new = vec![0f32; cfg.indexer_dim];
+            if !crate::gpu::try_gemv_many_dev(
+                &[
+                    (qp, heads_dim),
+                    (session.resident(w.proj[3]), cfg.indexer_dim),
+                ],
+                x_dev,
+                cfg.hidden,
+                &mut [&mut q_raw, &mut idx_new],
+            )? {
+                return Ok(None);
+            }
+            state.idx_k[slot].extend_from_slice(&idx_new);
+            let pos = state.tokens.len() as u32;
+            let picked = positions_q(session, cfg, state, layer, slot, q_raw, pos, n_pos)?;
+            sel = picked.into_iter().map(|p| p as u32).collect();
+            IDX_US.fetch_add(
+                since.elapsed().as_micros() as u64,
+                std::sync::atomic::Ordering::Relaxed,
+            );
+        }
         // L11: lõi attention trên card; host chỉ nhận k/v/khoá indexer mới để giữ KV cache
         // host (dùng khi quay về đường CPU, ví dụ ngữ cảnh dài cần indexer).
         let pos = state.tokens.len() as u32;
@@ -161,7 +192,14 @@ pub fn step_dev(
             v_cache: &state.v_cache[slot],
             kv_new: &mut kv_new,
             inject: &mut *inject,
+            sel: &sel,
         })?;
+        if y.is_none() && sparse {
+            // Card từ chối: bỏ khoá indexer vừa đẩy để đường CPU tự đẩy lại.
+            let keep = state.idx_k[slot].len() - cfg.indexer_dim;
+            state.idx_k[slot].truncate(keep);
+            return Ok(None);
+        }
         if let Some(y) = y {
             attn_tick(0, &mut since);
             let (k, rest) = kv_new.split_at(kv_dim);
@@ -169,7 +207,9 @@ pub fn step_dev(
             let p_new = state.k_cache[slot].len() / kv_dim;
             state.k_cache[slot].extend_from_slice(k);
             state.v_cache[slot].extend_from_slice(v);
-            state.idx_k[slot].extend_from_slice(idx);
+            if !sparse {
+                state.idx_k[slot].extend_from_slice(idx);
+            }
             push_lanes(&mut state.k_lanes[slot], k, p_new, head);
             attn_tick(2, &mut since);
             return Ok(Some(y));
@@ -401,17 +441,33 @@ fn positions(
     if compress <= 1 || n_pos <= cfg.indexer_topk {
         return Ok((0..n_pos).collect());
     }
-    let n_blocks = n_pos / compress;
-    let dim = cfg.indexer_dim;
-    let k_norm = f32_named(session, &format!("blk.{layer}.indexer.k_norm.weight"))?;
-    let q_norm = f32_named(session, &format!("blk.{layer}.indexer.q_norm.weight"))?;
-    let mut q = vec![0f32; cfg.indexer_heads * dim];
+    let mut q = vec![0f32; cfg.indexer_heads * cfg.indexer_dim];
     gemv_named(
         session,
         &format!("blk.{layer}.indexer.q_proj.weight"),
         x,
         &mut q,
     )?;
+    positions_q(session, cfg, state, layer, slot, q, pos, n_pos)
+}
+
+/// Như `positions` nhưng q indexer thô (`indexer_heads * indexer_dim`) đã có sẵn.
+#[allow(clippy::too_many_arguments)]
+fn positions_q(
+    session: &Session,
+    cfg: &ExpConfig,
+    state: &mut ExpState,
+    layer: usize,
+    slot: usize,
+    mut q: Vec<f32>,
+    pos: u32,
+    n_pos: usize,
+) -> Result<Vec<usize>, ExpError> {
+    let compress = cfg.compress.get(layer).copied().unwrap_or(0).max(0) as usize;
+    let n_blocks = n_pos / compress.max(1);
+    let dim = cfg.indexer_dim;
+    let k_norm = f32_named(session, &format!("blk.{layer}.indexer.k_norm.weight"))?;
+    let q_norm = f32_named(session, &format!("blk.{layer}.indexer.q_norm.weight"))?;
     for h in 0..cfg.indexer_heads {
         let mut normed = vec![0f32; dim];
         rms_norm(&q[h * dim..(h + 1) * dim], &q_norm, cfg.eps, &mut normed)?;
@@ -482,6 +538,12 @@ const DOT_LANES: usize = 8;
 fn gpu_attn_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("LLMK_GPU_ATTN").map_or(true, |v| v != "0"))
+}
+
+/// Bước 3B: `LLMK_GPU_ATTN_SPARSE=0` trả attention có indexer (> `indexer_topk` vị trí) về CPU.
+fn gpu_sparse_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LLMK_GPU_ATTN_SPARSE").map_or(true, |v| v != "0"))
 }
 
 /// Ghi K của vị trí `p` (mọi kv head, `k.len() = n_kv * head`) vào bản xếp làn.

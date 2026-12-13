@@ -26,6 +26,8 @@ pub(crate) struct AttnLaunch<'a> {
     /// Nhận về: k (đã norm + RoPE), v, khoá indexer của vị trí mới.
     pub kv_new: &'a mut [f32],
     pub inject: &'a mut [f32],
+    /// Bước 3B: vị trí được chọn (gồm vị trí mới); rỗng = mọi vị trí `0..=have`.
+    pub sel: &'a [u32],
 }
 
 impl Device {
@@ -98,7 +100,9 @@ impl Device {
             || !j.n_q.is_multiple_of(j.n_kv)
             || kv_ptr == 0
             || n_pos > cap
-            || n_pos > crate::gpu::ATTN_MAX_POS
+            || (j.sel.is_empty() && n_pos > crate::gpu::ATTN_MAX_POS)
+            || j.sel.len() > ATTN_SPLIT_MAX * crate::gpu::ATTN_MAX_POS
+            || j.sel.iter().any(|&p| p as usize >= n_pos)
             || mq.rows != j.n_q * head * 2
             || mk.rows != kv_dim
             || mv.rows != kv_dim
@@ -121,13 +125,25 @@ impl Device {
         let off_att = off_qn + j.n_q * head;
         let off_tab = off_att + j.n_q * head;
         // L12: split-K khi đủ vị trí; mỗi (head, phần) ghi (max, sum, pad, pad, acc[256]).
-        let splits = n_pos.div_ceil(ATTN_SPLIT_POS).clamp(1, ATTN_SPLIT_MAX);
+        // Bước 3B: có `sel` thì lõi chạy trên bản K/V gom gọn `n_att` hàng.
+        let n_att = if j.sel.is_empty() { n_pos } else { j.sel.len() };
+        let splits = n_att
+            .div_ceil(ATTN_SPLIT_POS)
+            .clamp(1, ATTN_SPLIT_MAX)
+            .max(n_att.div_ceil(crate::gpu::ATTN_MAX_POS));
         let off_part = off_tab + r4(j.table.len().max(4));
-        let total = off_part + j.n_q * splits * 260;
+        let off_sel = off_part + j.n_q * splits * 260;
+        let off_gk = off_sel + r4(j.sel.len());
+        let off_gv = off_gk + j.sel.len() * kv_dim;
+        let total = off_gv + j.sel.len() * kv_dim;
         self.grow_scratch(total.saturating_mul(4))?;
         self.grow_y(j.out.rows.saturating_mul(4))?;
         if !j.table.is_empty() {
             self.htod_bytes(self.at(off_tab), f32_bytes(j.table))?;
+        }
+        let sel_bits: Vec<f32> = j.sel.iter().map(|&p| f32::from_bits(p)).collect();
+        if !sel_bits.is_empty() {
+            self.htod_bytes(self.at(off_sel), f32_bytes(&sel_bits))?;
         }
         let xp = j.x_dev;
         self.launch_kind(mq, xp, self.at(off_qg))?;
@@ -135,10 +151,10 @@ impl Device {
         self.launch_kind(mv, xp, self.at(off_v))?;
         self.launch_kind(mi, xp, self.at(off_i))?;
         let row = kv_dim.saturating_mul(4) as u64;
-        let kc = kv_ptr;
-        let vc = kv_ptr + cap as u64 * row;
-        let kc_pos = kc + have as u64 * row;
-        let vc_pos = vc + have as u64 * row;
+        let kc_all = kv_ptr;
+        let vc_all = kv_ptr + cap as u64 * row;
+        let kc_pos = kc_all + have as u64 * row;
+        let vc_pos = vc_all + have as u64 * row;
         {
             let mut pqg = self.at(off_qg);
             let mut pk = self.at(off_k);
@@ -195,13 +211,38 @@ impl Device {
         }
         // SAFETY: event do ensure_readback tạo.
         self.check(unsafe { (self.api.event_record)(self.rb_event as *mut c_void, stream) })?;
+        let (kc, vc) = if j.sel.is_empty() {
+            (kc_all, vc_all)
+        } else {
+            let mut pk = kc_all;
+            let mut pv = vc_all;
+            let mut psel = self.at(off_sel);
+            let mut pdk = self.at(off_gk);
+            let mut pdv = self.at(off_gv);
+            let mut pkvd = kv_dim as u32;
+            let mut args = [
+                std::ptr::addr_of_mut!(pk).cast::<c_void>(),
+                std::ptr::addr_of_mut!(pv).cast::<c_void>(),
+                std::ptr::addr_of_mut!(psel).cast::<c_void>(),
+                std::ptr::addr_of_mut!(pdk).cast::<c_void>(),
+                std::ptr::addr_of_mut!(pdv).cast::<c_void>(),
+                std::ptr::addr_of_mut!(pkvd).cast::<c_void>(),
+            ];
+            self.enqueue(
+                self.kernels[K_ATTN_GATHER],
+                j.sel.len() as u32,
+                256,
+                &mut args,
+            )?;
+            (self.at(off_gk), self.at(off_gv))
+        };
         {
             let mut pq = self.at(off_qn);
             let mut pk = kc;
             let mut pv = vc;
             let mut pg = self.at(off_qg);
             let mut po = self.at(off_att);
-            let mut pnpos = n_pos as u32;
+            let mut pnpos = n_att as u32;
             let mut pkvd = kv_dim as u32;
             let mut pgroup = (j.n_q / j.n_kv) as u32;
             let mut pscale = 1.0 / (head as f32).sqrt();
@@ -225,11 +266,11 @@ impl Device {
             let mut pk = kc;
             let mut pv = vc;
             let mut ppart = self.at(off_part);
-            let mut pnpos = n_pos as u32;
+            let mut pnpos = n_att as u32;
             let mut pkvd = kv_dim as u32;
             let mut pgroup = (j.n_q / j.n_kv) as u32;
             let mut pscale = 1.0 / (head as f32).sqrt();
-            let mut pchunk = n_pos.div_ceil(splits) as u32;
+            let mut pchunk = n_att.div_ceil(splits) as u32;
             let mut args = [
                 std::ptr::addr_of_mut!(pq).cast::<c_void>(),
                 std::ptr::addr_of_mut!(pk).cast::<c_void>(),
