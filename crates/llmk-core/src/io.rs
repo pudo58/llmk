@@ -44,9 +44,8 @@ impl FileReader {
         use std::sync::OnceLock;
         static N: OnceLock<usize> = OnceLock::new();
         *N.get_or_init(|| {
-            std::env::var("LLMK_PAR_READ")
-                .ok()
-                .and_then(|v| v.trim().parse::<usize>().ok())
+            llmk_env::PAR_READ
+                .parse::<usize>()
                 .map_or(4, |n| n.clamp(1, 16))
         })
     }

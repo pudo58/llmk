@@ -26,13 +26,13 @@ pub struct SessionPlan {
 
 /// `LLMK_DIRECT_IO=0` tắt đọc không đệm cho cache expert LRU (mặc định bật).
 fn direct_io_wanted() -> bool {
-    std::env::var("LLMK_DIRECT_IO").map_or(true, |v| v != "0")
+    llmk_env::DIRECT_IO.on()
 }
 
 /// `LLMK_PREFILL_STREAM` (mặc định bật): `with_experts_stream` tính trong lúc còn đọc.
 fn stream_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("LLMK_PREFILL_STREAM").map_or(true, |v| v.trim() != "0"))
+    *ON.get_or_init(|| llmk_env::PREFILL_STREAM.on())
 }
 
 /// Một lần đọc của `with_experts_stream`: (chỉ số trượt, khóa, buffer) mỗi expert.
@@ -134,13 +134,10 @@ fn read_gap_run() -> (u32, u32) {
     use std::sync::OnceLock;
     static V: OnceLock<(u32, u32)> = OnceLock::new();
     *V.get_or_init(|| {
-        let get = |name: &str, default: u32| {
-            std::env::var(name)
-                .ok()
-                .and_then(|v| v.trim().parse::<u32>().ok())
-                .map_or(default, |v| v.clamp(1, 256))
+        let get = |var: &llmk_env::Var, default: u32| {
+            var.parse::<u32>().map_or(default, |v| v.clamp(1, 256))
         };
-        (get("LLMK_READ_GAP", 1), get("LLMK_READ_RUN", 16))
+        (get(&llmk_env::READ_GAP, 1), get(&llmk_env::READ_RUN, 16))
     })
 }
 
@@ -186,6 +183,24 @@ fn read_batch(
         }
         out
     })
+}
+
+/// Địa chỉ bảng gather cố định, chỉ dùng với Session đã tạo nó.
+#[derive(Clone, Copy)]
+pub struct GatherPlan {
+    base: u64,
+    rows: u64,
+    row_bytes: usize,
+    ty: crate::GgmlType,
+}
+
+impl GatherPlan {
+    pub fn row_bytes(self) -> usize {
+        self.row_bytes
+    }
+    pub fn ty(self) -> crate::GgmlType {
+        self.ty
+    }
 }
 
 /// Runtime một model: reader đĩa, cache expert theo `plan`, chỉ mục tensor.
@@ -564,6 +579,11 @@ impl Session {
         row_indices: &[u32],
         dst: &mut [u8],
     ) -> Result<u64, SessionError> {
+        let table = self.gather_plan(name)?;
+        self.gather_rows(table, row_indices, dst)
+    }
+
+    pub fn gather_plan(&self, name: &str) -> Result<GatherPlan, SessionError> {
         let tensor = self
             .tensor_named(name)?
             .ok_or_else(|| SessionError::ExpertLayout(format!("không thấy tensor {name}")))?;
@@ -591,11 +611,37 @@ impl Session {
             .data_start
             .checked_add(tensor.offset)
             .ok_or_else(|| SessionError::ExpertLayout("offset tensor tràn".into()))?;
+        if !tensor.nbytes.is_multiple_of(axis) || row_bytes == 0 {
+            return Err(SessionError::ExpertLayout(format!(
+                "kích thước hàng {name} không hợp lệ"
+            )));
+        }
+        Ok(GatherPlan {
+            base,
+            rows: axis,
+            row_bytes: usize::try_from(row_bytes)
+                .map_err(|_| SessionError::ExpertLayout("hàng quá lớn".into()))?,
+            ty: tensor.ty,
+        })
+    }
+
+    /// Dùng cùng cache với gather_tensor_rows, không dò tên trong chỉ mục.
+    pub fn gather_rows(
+        &mut self,
+        table: GatherPlan,
+        row_indices: &[u32],
+        dst: &mut [u8],
+    ) -> Result<u64, SessionError> {
+        if row_indices.iter().any(|&row| u64::from(row) >= table.rows) {
+            return Err(SessionError::ExpertLayout(
+                "hàng vượt kích thước bảng".into(),
+            ));
+        }
         let moved = gather_rows_cached(
             &mut self.row_cache,
             self.expert_cache.reader_mut(),
-            base,
-            row_bytes,
+            table.base,
+            table.row_bytes as u64,
             row_indices,
             dst,
         )?;
@@ -757,9 +803,13 @@ mod tests {
             .unwrap();
         assert_eq!(moved, 16);
         assert_eq!(buf[0], 2);
-        let moved_again = session
-            .gather_tensor_rows("token_embd.weight", &[2], &mut buf)
-            .unwrap();
+        let table = session.gather_plan("token_embd.weight").unwrap();
+        assert_eq!(table.row_bytes(), 16);
+        assert_eq!(table.ty(), GgmlType::F32);
+        assert!(session.gather_rows(table, &[4], &mut buf).is_err());
+        buf.fill(0);
+        let moved_again = session.gather_rows(table, &[2], &mut buf).unwrap();
+        assert_eq!(buf[0], 2);
         assert_eq!(moved_again, 0);
         let _ = std::fs::remove_file(&path);
     }

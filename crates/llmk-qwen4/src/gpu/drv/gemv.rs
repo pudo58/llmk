@@ -72,6 +72,119 @@ impl Device {
         self.stream_sync()
     }
 
+    pub(crate) fn greedy(
+        &mut self,
+        mat: DevMat,
+        x: &[f32],
+        prepare: impl FnOnce(),
+    ) -> Result<Option<u32>, GpuError> {
+        if x.len() != mat.cols || mat.rows == 0 || mat.rows > (u32::MAX - 1024) as usize {
+            return Ok(None);
+        }
+        let mut n = mat.rows as u32;
+        let tiles = n.div_ceil(1024);
+        self.bind()?;
+        self.grow_x(x.len() * 4)?;
+        let offset = (mat.rows * 4).next_multiple_of(8);
+        self.grow_y(offset + tiles as usize * 8)?;
+        self.htod_bytes(self.x, f32_bytes(x))?;
+        self.launch_kind(mat, self.x, self.y)?;
+        let mut src = self.y;
+        let mut dst = src + offset as u64;
+        let mut args = [
+            (&mut src as *mut u64).cast(),
+            (&mut dst as *mut u64).cast(),
+            (&mut n as *mut u32).cast(),
+        ];
+        self.enqueue(self.kernels[K_GREEDY], tiles, 32, &mut args)?;
+        prepare();
+        self.stream_sync()?;
+        let mut data = vec![0u8; tiles as usize * 8];
+        self.dtoh_bytes(&mut data, dst)?;
+        let key = data
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|b| u64::from_le_bytes(*b))
+            .max()
+            .unwrap();
+        Ok((key >> 32 != u32::MAX as u64).then_some(key as u32))
+    }
+
+    /// D5: argmax của `mat · x` cho `m = xs.len() / cols` vector host bằng một GEMM và `m` lượt
+    /// `greedy_tile`; chỉ tải về khoá thắng của từng tile. `None`: kiểu ma trận không có GEMM,
+    /// thiếu VRAM cho buffer tạm, hoặc có NaN (caller dùng đường từng vector).
+    pub(crate) fn greedy_many(
+        &mut self,
+        mat: DevMat,
+        xs: &[f32],
+    ) -> Result<Option<Vec<u32>>, GpuError> {
+        if mat.cols == 0
+            || mat.rows == 0
+            || mat.rows > (u32::MAX - 1024) as usize
+            || !xs.len().is_multiple_of(mat.cols)
+            || !mat.cols.is_multiple_of(256)
+            // GEMM ghi `[m, rows]` liền nhau; `greedy_tile` ghi khoá u64 nên hàng phải chẵn.
+            || !mat.rows.is_multiple_of(2)
+            || !matches!(mat.kind, DevKind::Q4 | DevKind::Q6)
+        {
+            return Ok(None);
+        }
+        let m = xs.len() / mat.cols;
+        let mut n = mat.rows as u32;
+        let tiles = n.div_ceil(1024) as usize;
+        let x_bytes = (xs.len() * 4).next_multiple_of(256);
+        let row = mat.rows * 4;
+        self.bind()?;
+        let buf = match self.alloc(x_bytes + m * row + m * tiles * 8) {
+            Ok(buf) => buf,
+            Err(err) if err.code == CUDA_OOM => return Ok(None),
+            Err(err) => return Err(err),
+        };
+        let scores = buf + x_bytes as u64;
+        let winners = scores + (m * row) as u64;
+        let mut data = vec![0u8; m * tiles * 8];
+        let run = (|| {
+            self.htod_bytes(buf, f32_bytes(xs))?;
+            self.launch_q2_multi(mat, buf, scores, m)?;
+            for t in 0..m {
+                let mut src = scores + (t * row) as u64;
+                let mut dst = winners + (t * tiles * 8) as u64;
+                let mut args = [
+                    (&mut src as *mut u64).cast(),
+                    (&mut dst as *mut u64).cast(),
+                    (&mut n as *mut u32).cast(),
+                ];
+                self.enqueue(self.kernels[K_GREEDY], tiles as u32, 32, &mut args)?;
+            }
+            self.stream_sync()?;
+            self.dtoh_bytes(&mut data, winners)
+        })();
+        // Lỗi giữa chừng: kernel đã xếp còn đọc `buf`, đợi xong rồi mới trả.
+        let synced = if run.is_err() {
+            self.stream_sync()
+        } else {
+            Ok(())
+        };
+        self.free_ptr(buf);
+        run.and(synced)?;
+        let mut out = Vec::with_capacity(m);
+        for keys in data.chunks_exact(tiles * 8) {
+            let key = keys
+                .as_chunks::<8>()
+                .0
+                .iter()
+                .map(|b| u64::from_le_bytes(*b))
+                .max()
+                .unwrap_or(u64::MAX);
+            if key >> 32 == u32::MAX as u64 {
+                return Ok(None);
+            }
+            out.push(key as u32);
+        }
+        Ok(Some(out))
+    }
+
     pub(crate) fn gemv_kind(
         &mut self,
         mat: DevMat,
@@ -442,13 +555,42 @@ impl Device {
         ys: &mut [&mut [f32]],
     ) -> Result<(), GpuError> {
         let pad = |n: usize| (n * 4).next_multiple_of(256) as u64;
-        for t in 0..m {
-            let x = base + (t * stride * 4) as u64;
-            let mut off = 0u64;
-            for (mat, y) in mats.iter().zip(ys.iter()) {
-                self.launch_kind(*mat, x, buf + off + (t * mat.rows * 4) as u64)?;
-                off += pad(y.len());
+        let mut off = 0u64;
+        for (mat, y) in mats.iter().zip(ys.iter()) {
+            if matches!(mat.kind, DevKind::F16 | DevKind::F32)
+                && super::super::dense_stage() >= 5
+                && m <= 65535
+                && u32::try_from(stride * m).is_ok()
+                && u32::try_from(y.len()).is_ok()
+            {
+                let mut w = mat.ptr;
+                let mut x = base;
+                let mut dst = buf + off;
+                let mut cols = mat.cols as u32;
+                let mut size = if matches!(mat.kind, DevKind::F16) {
+                    2u32
+                } else {
+                    4u32
+                };
+                let mut xs = stride as u32;
+                let mut rows = mat.rows as u32;
+                let mut args = [
+                    std::ptr::addr_of_mut!(w).cast::<c_void>(),
+                    std::ptr::addr_of_mut!(x).cast::<c_void>(),
+                    std::ptr::addr_of_mut!(dst).cast::<c_void>(),
+                    std::ptr::addr_of_mut!(cols).cast::<c_void>(),
+                    std::ptr::addr_of_mut!(size).cast::<c_void>(),
+                    std::ptr::addr_of_mut!(xs).cast::<c_void>(),
+                    std::ptr::addr_of_mut!(rows).cast::<c_void>(),
+                ];
+                self.enqueue_2d(self.kernels[K_GEMV_ROWS], rows, m as u32, BLOCK, &mut args)?;
+            } else {
+                for t in 0..m {
+                    let x = base + (t * stride * 4) as u64;
+                    self.launch_kind(*mat, x, buf + off + (t * mat.rows * 4) as u64)?;
+                }
             }
+            off += pad(y.len());
         }
         self.stream_sync()?;
         let mut off = 0u64;

@@ -28,7 +28,7 @@ pub enum ActMode {
 #[cfg(target_arch = "x86_64")]
 fn force_scalar() -> bool {
     static FLAG: OnceLock<bool> = OnceLock::new();
-    *FLAG.get_or_init(|| std::env::var_os("LLMK_FORCE_SCALAR").is_some_and(|v| v == "1"))
+    *FLAG.get_or_init(|| llmk_env::FORCE_SCALAR.on())
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -44,7 +44,7 @@ pub(crate) fn use_avx() -> bool {
 fn default_mode() -> ActMode {
     static MODE: std::sync::OnceLock<ActMode> = std::sync::OnceLock::new();
     *MODE.get_or_init(|| {
-        if std::env::var_os("LLMK_ACT_F32").is_some_and(|v| v == "1") {
+        if llmk_env::ACT_F32.on() {
             ActMode::F32
         } else {
             ActMode::LlamaCompat

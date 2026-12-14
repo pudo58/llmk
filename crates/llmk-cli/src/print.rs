@@ -224,7 +224,12 @@ Runtime suy luận Qwen4 MoE (GGUF). Planner, cache expert, greedy decode (mốc
   llmk tensors --model MODEL
   llmk plan --model MODEL --ram 24GiB [--state 256MiB] [--ssd-file-mib 1024] [--gpu]
   llmk run --model MODEL --ids-file IDS --ctx 4096 --max-new 128 --ram 24GiB [--state 256MiB] [--gpu]
-  llmk bench --model MODEL --ids-file IDS --ctx 4096 --max-new 128 --ram 24GiB [--state 256MiB] [--gpu] [--json]"
+  llmk bench --model MODEL --ids-file IDS --ctx 4096 --max-new 128 --ram 24GiB [--state 256MiB] [--gpu] [--json]
+  llmk tune --model MODEL --ids-file IDS --ctx 4096 --max-new 128 --ram 24GiB [--gpu] [--repeats 3] [--min-gain 3] [--try TÊN=GIÁ_TRỊ] [--tune-file FILE]
+  llmk serve --model MODEL --ctx 4096 --ram 24GiB [--state 256MiB] [--gpu]
+
+run, bench và serve nhận thêm [--tuned] [--tune-file FILE] để dùng cấu hình đã lưu bởi tune.
+serve đọc từng dòng stdin: `gen MAX_NEW ID ID ...`, `stop`, `quit`."
     );
 }
 

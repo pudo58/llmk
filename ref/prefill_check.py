@@ -11,8 +11,12 @@ import sys
 
 def load(path, vocab):
     data = open(path, "rb").read()
+    if vocab <= 0 or not data or len(data) % (4 * vocab):
+        raise ValueError(f"{path}: kích thước logits không hợp lệ")
     n = len(data) // 4
     vals = struct.unpack("<%df" % n, data)
+    if not all(map(math.isfinite, vals)):
+        raise ValueError(f"{path}: logits có NaN/Inf")
     return [vals[i * vocab:(i + 1) * vocab] for i in range(n // vocab)]
 
 
@@ -23,10 +27,15 @@ def main():
     ids_b = [int(x) for x in ids_b.split(",") if x]
     ea = load(exact_path, vocab)
     eb = load(opt_path, vocab)
-    steps = min(len(ea), len(eb))
+    if len(ea) != len(eb) or len(ids_a) < len(ea) or len(ids_b) < len(eb):
+        raise ValueError("số bước hoặc ID không khớp")
+    steps = len(ea)
+    max_allowed_kl = float(sys.argv[6]) if len(sys.argv) > 6 else math.inf
     top1 = 0
     max_d = 0.0
     max_kl = 0.0
+    peak_step = 1
+    first_over = None
     used = 0
     for s in range(steps):
         a, b = ea[s], eb[s]
@@ -42,14 +51,19 @@ def main():
             pa = math.exp(x - ma) / za
             if pa > 0.0:
                 kl += pa * ((x - ma - math.log(za)) - (y - mb - math.log(zb)))
-        max_kl = max(max_kl, kl)
+        if kl > max_kl:
+            max_kl, peak_step = kl, s + 1
+        if kl > max_allowed_kl and first_over is None:
+            first_over = s + 1
         used += 1
         if ia != ib:
             break
     same = ids_a == ids_b
-    print("steps=%d top1=%d/%d max_dlogit=%.6g max_kl=%.3g greedy_same=%s" % (
-        used, top1, used, max_d, max_kl, same))
-    sys.exit(0 if same and top1 == used else 1)
+    first_id = next((i + 1 for i, (a, b) in enumerate(zip(ids_a, ids_b)) if a != b), None)
+    print(f"steps={used} top1={top1}/{used} max_dlogit={max_d:.6g} max_kl={max_kl:.7g} "
+          f"greedy_same={same} peak_step={peak_step} first_over={first_over} "
+          f"first_id_diff={first_id} first_top1_diff={used if top1 != used else None}")
+    sys.exit(0 if same and top1 == steps and max_kl <= max_allowed_kl else 1)
 
 
 if __name__ == "__main__":

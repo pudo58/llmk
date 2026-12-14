@@ -1,0 +1,9 @@
+[package]
+name = "llmk-env"
+version = "0.1.0"
+edition = "2024"
+license.workspace = true
+publish = false
+description = "Registry of the LLMK_* environment variables"
+
+[dependencies]

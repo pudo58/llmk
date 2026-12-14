@@ -4,7 +4,6 @@ use super::ExpError;
 use super::config::ExpConfig;
 use super::math::{l2_norm, sigmoid, softplus};
 use super::state::ExpState;
-use super::tensor::{f32_named, gemv_named};
 use super::weights::DeltaWeights;
 use crate::norm::rms_norm;
 
@@ -13,6 +12,7 @@ pub fn step(
     cfg: &ExpConfig,
     state: &mut ExpState,
     layer: usize,
+    w: &DeltaWeights,
     x: &[f32],
 ) -> Result<Vec<f32>, ExpError> {
     let slot = state.linear_slot[layer]
@@ -20,77 +20,61 @@ pub fn step(
     let d = cfg.ssm_d;
     let qkv_dim = cfg.qkv_dim();
     let z_dim = cfg.z_dim();
-    if crate::gpu::gpu_on() {
+    if w.device && crate::gpu::gpu_on() {
         let mut out = vec![0f32; cfg.hidden];
-        let qkv_w = session.resident_tensor(&format!("blk.{layer}.attn_qkv_gate.weight"))?;
-        let beta_w = session.resident_tensor(&format!("blk.{layer}.ssm_beta_alpha.weight"))?;
-        let proj_w = session.resident_tensor(&format!("blk.{layer}.ssm_out.weight"))?;
-        let conv = f32_named(session, &format!("blk.{layer}.ssm_conv1d.weight"))?;
-        let norm_w = f32_named(session, &format!("blk.{layer}.ssm_norm.weight"))?;
-        let ssm_a = f32_named(session, &format!("blk.{layer}.ssm_a"))?;
-        let dt = f32_named(session, &format!("blk.{layer}.ssm_dt.bias"))?;
-        if norm_w.len() == d
-            && ssm_a.len() == cfg.n_v
-            && dt.len() == cfg.n_v
-            && cfg.n_qk > 0
-            && crate::gpu::try_delta(&mut crate::gpu::DeltaJob {
-                qkv: qkv_w,
-                qkv_rows: qkv_dim + z_dim,
-                beta: beta_w,
-                beta_rows: cfg.n_v * 2,
-                proj: proj_w,
-                proj_rows: cfg.hidden,
-                x,
-                conv: &conv,
-                conv_k: cfg.ssm_k,
-                channels: qkv_dim,
-                norm: &norm_w,
-                dt: &dt,
-                ssm_a: &ssm_a,
-                n_qk: cfg.n_qk,
-                n_v: cfg.n_v,
-                d,
-                eps: cfg.eps,
-                slot,
-                slots: state.ssm_s.len(),
-                y: &mut out,
-                x_dev: 0,
-                inject: None,
-                stable: false,
-            })?
-        {
+        let qkv_w = w.qkv.bytes(session);
+        let beta_w = w.beta.bytes(session);
+        let proj_w = w.proj.bytes(session);
+        let DeltaWeights {
+            conv,
+            norm: norm_w,
+            ssm_a,
+            dt,
+            ..
+        } = w;
+        if crate::gpu::try_delta(&mut crate::gpu::DeltaJob {
+            qkv: qkv_w,
+            qkv_rows: qkv_dim + z_dim,
+            beta: beta_w,
+            beta_rows: cfg.n_v * 2,
+            proj: proj_w,
+            proj_rows: cfg.hidden,
+            x,
+            conv,
+            conv_k: cfg.ssm_k,
+            channels: qkv_dim,
+            norm: norm_w,
+            dt,
+            ssm_a,
+            n_qk: cfg.n_qk,
+            n_v: cfg.n_v,
+            d,
+            eps: cfg.eps,
+            slot,
+            slots: state.ssm_s.len(),
+            y: &mut out,
+            x_dev: 0,
+            inject: None,
+            stable: false,
+        })? {
             return Ok(out);
         }
     }
     let mut qkvz = vec![0f32; qkv_dim + z_dim];
-    gemv_named(
-        session,
-        &format!("blk.{layer}.attn_qkv_gate.weight"),
-        x,
-        &mut qkvz,
-    )?;
+    w.qkv.gemv(session, x, &mut qkvz)?;
     let mut ba = vec![0f32; cfg.n_v * 2];
-    gemv_named(
-        session,
-        &format!("blk.{layer}.ssm_beta_alpha.weight"),
-        x,
-        &mut ba,
-    )?;
-    let ssm_a = f32_named(session, &format!("blk.{layer}.ssm_a"))?;
-    let dt = f32_named(session, &format!("blk.{layer}.ssm_dt.bias"))?;
+    w.beta.gemv(session, x, &mut ba)?;
+    let DeltaWeights {
+        norm: norm_w,
+        ssm_a,
+        dt,
+        ..
+    } = w;
     if ssm_a.len() != cfg.n_v || dt.len() != cfg.n_v {
         return Err(ExpError::Layout(format!("ssm_a/dt lớp {layer}")));
     }
     let mut qkv = qkvz[..qkv_dim].to_vec();
-    causal_conv(
-        session,
-        &format!("blk.{layer}.ssm_conv1d.weight"),
-        &mut state.ssm_conv[slot],
-        &mut qkv,
-        cfg.ssm_k,
-        1,
-        false,
-    )?;
+    causal_conv(&w.conv, &mut state.ssm_conv[slot], &mut qkv, cfg.ssm_k, 1)?;
     llmk_cpu::silu_inplace(&mut qkv);
     let q_end = cfg.n_qk * d;
     let k_end = q_end + cfg.n_qk * d;
@@ -98,7 +82,6 @@ pub fn step(
         l2_norm(&mut qkv[h * d..(h + 1) * d], cfg.eps);
         l2_norm(&mut qkv[q_end + h * d..q_end + (h + 1) * d], cfg.eps);
     }
-    let norm_w = f32_named(session, &format!("blk.{layer}.ssm_norm.weight"))?;
     if norm_w.len() != d {
         return Err(ExpError::Layout(format!("ssm_norm lớp {layer}")));
     }
@@ -120,9 +103,9 @@ pub fn step(
         &qkv,
         z,
         &ba,
-        &dt,
-        &ssm_a,
-        &norm_w,
+        dt,
+        ssm_a,
+        norm_w,
         &mut core,
     )?;
     let s_ptr = WriteF32(state.ssm_s[slot].as_mut_ptr());
@@ -157,12 +140,7 @@ pub fn step(
         });
     }
     let mut out = vec![0f32; cfg.hidden];
-    gemv_named(
-        session,
-        &format!("blk.{layer}.ssm_out.weight"),
-        &core,
-        &mut out,
-    )?;
+    w.proj.gemv(session, &core, &mut out)?;
     Ok(out)
 }
 
@@ -183,15 +161,15 @@ pub fn step_dev(
     let d = cfg.ssm_d;
     let qkv_dim = cfg.qkv_dim();
     let z_dim = cfg.z_dim();
-    if w.norm.len() != d || w.ssm_a.len() != cfg.n_v || w.dt.len() != cfg.n_v || cfg.n_qk == 0 {
+    if !w.device {
         return Ok(None);
     }
     crate::gpu::try_delta_dev(&mut crate::gpu::DeltaJob {
-        qkv: session.resident(w.qkv),
+        qkv: w.qkv.bytes(session),
         qkv_rows: qkv_dim + z_dim,
-        beta: session.resident(w.beta),
+        beta: w.beta.bytes(session),
         beta_rows: cfg.n_v * 2,
-        proj: session.resident(w.proj),
+        proj: w.proj.bytes(session),
         proj_rows: cfg.hidden,
         x: &[],
         conv: &w.conv,
@@ -218,10 +196,10 @@ pub fn step_dev(
 /// một lô (`linear_ms` 2,85 s → 1,02 s ở 400 token, 28,6 s → 10,3 s ở 4.000 token; token sinh ra
 /// không đổi). `LLMK_GPU_DELTANET=0` tắt.
 pub fn chunk_on() -> bool {
-    std::env::var("LLMK_GPU_DELTANET").map_or(true, |v| v.trim() != "0")
+    llmk_env::GPU_DELTANET.on()
 }
 
-fn chunk_job<'a>(
+pub(super) fn chunk_job<'a>(
     session: &'a Session,
     cfg: &ExpConfig,
     state: &ExpState,
@@ -231,15 +209,15 @@ fn chunk_job<'a>(
 ) -> Option<crate::gpu::DeltaJob<'a>> {
     let slot = state.linear_slot[layer]?;
     let d = cfg.ssm_d;
-    if w.norm.len() != d || w.ssm_a.len() != cfg.n_v || w.dt.len() != cfg.n_v || cfg.n_qk == 0 {
+    if !w.device {
         return None;
     }
     Some(crate::gpu::DeltaJob {
-        qkv: session.resident(w.qkv),
+        qkv: w.qkv.bytes(session),
         qkv_rows: cfg.qkv_dim() + cfg.z_dim(),
-        beta: session.resident(w.beta),
+        beta: w.beta.bytes(session),
         beta_rows: cfg.n_v * 2,
-        proj: session.resident(w.proj),
+        proj: w.proj.bytes(session),
         proj_rows: cfg.hidden,
         x: &[],
         conv: &w.conv,
@@ -292,6 +270,28 @@ pub fn chunk_ba(
     Ok(())
 }
 
+/// D5: lượt 1 của cả lô bằng GEMM: `ba` vào `ba_out`, `qkv` vào `qkv_out`, không đợi. `x_dev`
+/// là `[n, hidden]` liền nhau. `false`: lớp này không có GEMM, caller chạy `chunk_ba` từng token.
+pub fn chunk_pre(
+    session: &Session,
+    cfg: &ExpConfig,
+    state: &ExpState,
+    layer: usize,
+    w: &DeltaWeights,
+    (x_dev, n): (u64, usize),
+    (ba_out, qkv_out): (u64, u64),
+) -> Result<bool, ExpError> {
+    let Some(job) = chunk_job(session, cfg, state, layer, w, x_dev) else {
+        return Ok(false);
+    };
+    Ok(crate::gpu::delta_pre(&job, n, ba_out, qkv_out)?)
+}
+
+/// Số hàng của `qkv · x` mỗi token (`chunk_pre`).
+pub fn qkv_rows(cfg: &ExpConfig) -> usize {
+    cfg.qkv_dim() + cfg.z_dim()
+}
+
 /// M4 lượt 2: phần tuần tự của một token từ `ba` đã đọc; trả con trỏ device đầu ra.
 #[allow(clippy::too_many_arguments)]
 pub fn chunk_tail(
@@ -302,11 +302,72 @@ pub fn chunk_tail(
     w: &DeltaWeights,
     x_dev: u64,
     ba: &[f32],
+    qkv_pre: u64,
+    o_out: u64,
 ) -> Result<u64, ExpError> {
     let job = chunk_job(session, cfg, state, layer, w, x_dev)
         .ok_or_else(|| ExpError::Layout(format!("lớp {layer} không chạy được DeltaNet lô")))?;
-    crate::gpu::delta_tail(&job, ba)?
+    crate::gpu::delta_tail(&job, ba, qkv_pre, o_out)?
         .ok_or_else(|| ExpError::Layout(format!("DeltaNet lô lớp {layer} rời card")))
+}
+
+/// D5: phần tuần tự của cả lô trong một lần gọi, `proj` hoãn cho `chunk_proj`. `ba` là
+/// `[n, 2·n_v]`, `qkv_pre` do `chunk_pre` ghi, đầu vào `proj` của từng token vào `o`.
+#[allow(clippy::too_many_arguments)]
+pub fn chunk_tails(
+    session: &Session,
+    cfg: &ExpConfig,
+    state: &ExpState,
+    layer: usize,
+    w: &DeltaWeights,
+    ba: &[f32],
+    n: usize,
+    (qkv_pre, o): (u64, u64),
+) -> Result<(), ExpError> {
+    let run = chunk_job(session, cfg, state, layer, w, qkv_pre)
+        .map(|job| crate::gpu::delta_tails(&job, ba, n, qkv_pre, o))
+        .transpose()?;
+    if run != Some(true) {
+        return Err(ExpError::Layout(format!(
+            "DeltaNet lô lớp {layer} rời card"
+        )));
+    }
+    Ok(())
+}
+
+/// D5: `proj` của lớp chạy được một GEMM cho cả lô (`chunk_proj`).
+pub fn chunk_proj_ready(
+    session: &Session,
+    cfg: &ExpConfig,
+    state: &ExpState,
+    layer: usize,
+    w: &DeltaWeights,
+) -> bool {
+    chunk_job(session, cfg, state, layer, w, 1)
+        .is_some_and(|job| crate::gpu::delta_proj_ready(&job))
+}
+
+/// D5: `proj` của cả lô sau vòng token: `o` (`[n, n_v·d]`, do `chunk_tail` ghi khi nhận
+/// `o_out`) thành `ys` (`[n, hidden]`), không đợi.
+#[allow(clippy::too_many_arguments)]
+pub fn chunk_proj(
+    session: &Session,
+    cfg: &ExpConfig,
+    state: &ExpState,
+    layer: usize,
+    w: &DeltaWeights,
+    n: usize,
+    (o, ys): (u64, u64),
+) -> Result<(), ExpError> {
+    let run = chunk_job(session, cfg, state, layer, w, o)
+        .map(|job| crate::gpu::delta_proj(&job, n, o, ys))
+        .transpose()?;
+    if run != Some(true) {
+        return Err(ExpError::Layout(format!(
+            "proj DeltaNet lô lớp {layer} rời card"
+        )));
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -443,23 +504,19 @@ fn apply_head(
 }
 
 pub fn causal_conv(
-    session: &Session,
-    name: &str,
+    weight: &[f32],
     history: &mut [f32],
     current: &mut [f32],
     kernel: usize,
     dilation: usize,
-    f16: bool,
 ) -> Result<(), ExpError> {
     let channels = current.len();
     let hist = kernel.saturating_sub(1).saturating_mul(dilation.max(1));
     if history.len() != hist * channels || kernel == 0 {
-        return Err(ExpError::Layout(format!("{name} state conv")));
+        return Err(ExpError::Layout("state conv".into()));
     }
-    let weight = session.resident_tensor(name)?;
-    let elem = if f16 { 2 } else { 4 };
-    if weight.len() < kernel * channels * elem {
-        return Err(ExpError::Layout(format!("{name} ngắn hơn kernel")));
+    if weight.len() < kernel * channels {
+        return Err(ExpError::Layout("conv ngắn hơn kernel".into()));
     }
     let mut out = vec![0f32; channels];
     for c in 0..channels {
@@ -471,7 +528,7 @@ pub fn causal_conv(
             } else {
                 history[(hist - lag) * channels + c]
             };
-            sum += weight_at(weight, k + kernel * c, f16) * sample;
+            sum += weight[k + kernel * c] * sample;
         }
         out[c] = sum;
     }
@@ -482,18 +539,6 @@ pub fn causal_conv(
     }
     current.copy_from_slice(&out);
     Ok(())
-}
-
-fn weight_at(bytes: &[u8], index: usize, f16: bool) -> f32 {
-    if f16 {
-        let off = index * 2;
-        llmk_cpu::f16_to_f32(u16::from_le_bytes([bytes[off], bytes[off + 1]]))
-    } else {
-        let off = index * 4;
-        let mut buf = [0u8; 4];
-        buf.copy_from_slice(&bytes[off..off + 4]);
-        f32::from_le_bytes(buf)
-    }
 }
 
 #[cfg(test)]

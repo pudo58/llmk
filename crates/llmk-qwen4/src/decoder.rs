@@ -1,7 +1,6 @@
 //! Greedy decode: embed → (nhóm lớp)×N → LM head (mốc 7).
 
 use std::path::Path;
-use std::sync::Arc;
 
 use llmk_core::{ExpertMode, GgmlType, Session, SessionError};
 use llmk_cpu::{GemvDType, GemvError, WorkerPool};
@@ -11,8 +10,8 @@ use crate::block_group::{
     BlockGroupError, BlockGroupState, block_group_step, merged_hidden_from_branches,
 };
 use crate::block_group_load::{BlockGroupHeap, block_group_enabled, block_group_moe_enabled};
-use crate::embedding::{EmbedError, gather_embedding_f32};
-use crate::exp::{ExpModel, runtime_state_bytes};
+use crate::embedding::{EmbedError, gather_bound};
+use crate::exp::{ExpModel, ExpSequence, runtime_state_bytes};
 use crate::model::{ModelError, QwenStackConfig, stack_config_from_index};
 use crate::moe::ggml_gemv_dtype;
 use crate::norm::{NormError, rms_norm};
@@ -130,25 +129,46 @@ impl BlockGroupRunner {
     }
 }
 
+pub(crate) struct Prepared {
+    embed: Vec<f32>,
+    ple: Option<Vec<f32>>,
+}
+
 pub struct GreedyDecoder {
+    // Rust drops fields in declaration order. Release CUDA before its host keys.
+    runtime: DecoderRuntime,
+    model: DecoderModel,
+    sequence: Sequence,
+}
+
+struct DecoderRuntime {
+    gpu: Option<crate::gpu::Owner>,
+    pool: WorkerPool,
+}
+
+struct Sequence {
+    tokens_seen: u32,
+    exp: Option<ExpSequence>,
+}
+
+struct DecoderModel {
+    embed: llmk_core::GatherPlan,
+    output: llmk_core::ResidentId,
     session: Session,
     cfg: QwenStackConfig,
     output_ty: GemvDType,
     output_rows: usize,
     output_cols: usize,
     norm_weight: Option<Vec<f32>>,
-    tokens_seen: u32,
     group: Option<BlockGroupRunner>,
     exp: Option<ExpModel>,
-    pool: Arc<WorkerPool>,
-    use_gpu: bool,
 }
 
-impl Drop for GreedyDecoder {
-    fn drop(&mut self) {
-        if self.use_gpu {
-            crate::gpu::clear();
-            self.use_gpu = false;
+impl DecoderModel {
+    fn sequence(&self) -> Sequence {
+        Sequence {
+            tokens_seen: 0,
+            exp: self.exp.as_ref().map(ExpModel::sequence),
         }
     }
 }
@@ -164,6 +184,10 @@ impl GreedyDecoder {
         state_bytes: u64,
         use_gpu: bool,
     ) -> Result<Self, DecoderError> {
+        let mut gpu = use_gpu
+            .then(crate::gpu::Owner::reserve)
+            .transpose()
+            .map_err(DecoderError::Layout)?;
         let peek = llmk_core::open(path).map_err(|err| DecoderError::Layout(err.to_string()))?;
         let state_bytes = state_bytes.max(runtime_state_bytes(&peek, 4096));
         let session = Session::open(path, ram_bytes, state_bytes)?;
@@ -190,7 +214,7 @@ impl GreedyDecoder {
             .filter(|w| w.len() == cfg.hidden);
 
         let exp = if session.index().meta_str("general.architecture") == Some("qwen4exp") {
-            let model = ExpModel::load(session.index())
+            let model = ExpModel::load(&session, use_gpu)
                 .map_err(|err| DecoderError::Layout(err.to_string()))?;
             if model.vocab() != cfg.vocab {
                 return Err(DecoderError::Layout(format!(
@@ -205,18 +229,17 @@ impl GreedyDecoder {
         };
         let norm_weight = if exp.is_some() { None } else { norm_weight };
 
-        let mut dec = Self {
+        let mut dec = DecoderModel {
+            embed: session.gather_plan(&cfg.embed_tensor)?,
+            output: session.resident_id(&cfg.output_tensor)?,
             session,
             cfg,
             output_ty,
             output_rows,
             output_cols,
             norm_weight,
-            tokens_seen: 0,
             group: None,
             exp,
-            pool: Arc::new(WorkerPool::new(decode_threads())),
-            use_gpu: false,
         };
         if dec.exp.is_none() && block_group_enabled(dec.session.index()) {
             let heap0 = BlockGroupHeap::load(&dec.session, 0)?;
@@ -262,35 +285,79 @@ impl GreedyDecoder {
                 let _ = std::io::Write::flush(&mut std::io::stderr());
             }
         }
-        if use_gpu {
-            crate::gpu::attach(&dec.session).map_err(DecoderError::Layout)?;
-            dec.use_gpu = true;
+        if let Some(owner) = &mut gpu {
+            owner.attach(&dec.session).map_err(DecoderError::Layout)?;
+            owner.install(|| crate::gpu::mem_report("open"));
         }
-        Ok(dec)
+        Ok(Self {
+            runtime: DecoderRuntime {
+                gpu,
+                pool: WorkerPool::new(decode_threads()),
+            },
+            sequence: dec.sequence(),
+            model: dec,
+        })
+    }
+
+    /// Bắt đầu chuỗi trống, giữ model, worker và cache trọng số RAM/VRAM.
+    /// Nếu đồng bộ GPU thất bại, bỏ decoder thay vì tiếp tục từ trạng thái dở dang.
+    pub fn reset(&mut self) -> Result<(), DecoderError> {
+        if let Some(gpu) = &mut self.runtime.gpu {
+            gpu.reset().map_err(DecoderError::Layout)?;
+            gpu.install(|| crate::gpu::mem_report("reset"));
+        }
+        if let Some(group) = &mut self.model.group {
+            let qsa = &group.state.qsa;
+            group.state = BlockGroupState::new(qsa.hidden, qsa.capacity);
+            group.moe_logits.fill(0.);
+            group.moe_scratch.fill(0.);
+        }
+        self.sequence = self.model.sequence();
+        Ok(())
+    }
+
+    fn run<T>(&mut self, f: impl FnOnce(&mut DecoderModel, &mut Sequence) -> T) -> T {
+        let call = || f(&mut self.model, &mut self.sequence);
+        self.runtime.pool.install(|| match &mut self.runtime.gpu {
+            Some(gpu) => gpu.install(call),
+            None => call(),
+        })
+    }
+
+    /// D3: bộ nhớ GPU của decoder này. `None` khi chạy CPU. Đọc xong thì đỉnh tính lại.
+    pub fn gpu_memory(&mut self) -> Option<crate::gpu::GpuMemory> {
+        self.runtime.gpu.as_mut()?.install(crate::gpu::mem_stats)
+    }
+
+    /// D3: in dòng `LLMK_GPU_MEM` cho mốc `phase` khi bật `LLMK_GPU_MEM=1`.
+    pub fn gpu_memory_report(&mut self, phase: &str) {
+        if let Some(gpu) = &mut self.runtime.gpu {
+            gpu.install(|| crate::gpu::mem_report(phase));
+        }
     }
 
     pub fn attach_block_group(&mut self, runner: BlockGroupRunner) {
-        self.group = Some(runner);
+        self.model.group = Some(runner);
     }
 
     pub fn config(&self) -> &QwenStackConfig {
-        &self.cfg
+        &self.model.cfg
     }
 
     pub fn tokens_seen(&self) -> u32 {
-        self.tokens_seen
+        self.sequence.tokens_seen
     }
 
     pub fn has_block_group(&self) -> bool {
-        self.group.is_some()
+        self.model.group.is_some()
     }
 
     pub fn session(&self) -> &Session {
-        &self.session
+        &self.model.session
     }
 
     pub fn session_mut(&mut self) -> &mut Session {
-        &mut self.session
+        &mut self.model.session
     }
 
     /// Prompt (`generate == false`) hoặc greedy một token (`generate == true`).
@@ -299,88 +366,240 @@ impl GreedyDecoder {
         token_id: u32,
         generate: bool,
     ) -> Result<Option<u32>, DecoderError> {
-        let pool = Arc::clone(&self.pool);
-        pool.install(|| {
-            if generate {
-                Ok(Some(self.generate_next(token_id)?))
-            } else {
-                self.prefill(token_id)?;
-                Ok(None)
-            }
+        self.run(|model, seq| {
+            let hidden = model.forward_prepared(seq, token_id, None)?;
+            generate.then(|| model.select(&hidden)).transpose()
         })
     }
 
     /// Nạp `token_id` rồi trả logits cho token kế tiếp. Dùng cho so sánh teacher-forced.
     pub fn next_logits(&mut self, token_id: u32) -> Result<Vec<f32>, DecoderError> {
-        let pool = Arc::clone(&self.pool);
-        pool.install(|| {
-            let hidden = self.forward_hidden(token_id)?;
-            self.lm_head(&hidden)
+        self.run(|model, seq| {
+            let hidden = model.forward_prepared(seq, token_id, None)?;
+            model.lm_head(&hidden)
         })
     }
 
     /// Prefill cả lô `token_ids` theo lớp (`ExpModel::prefill_chunk`). `false` khi model hoặc
     /// đường card không hỗ trợ: chưa nạp token nào, caller chạy từng token.
     pub fn prefill_batch(&mut self, token_ids: &[u32]) -> Result<bool, DecoderError> {
-        if token_ids.len() < 2 || self.exp.is_none() {
+        if token_ids.len() < 2 || self.model.exp.is_none() {
             return Ok(false);
         }
-        if let Some(&bad) = token_ids.iter().find(|&&t| t as usize >= self.cfg.vocab) {
+        if let Some(&bad) = token_ids
+            .iter()
+            .find(|&&t| t as usize >= self.model.cfg.vocab)
+        {
             return Err(DecoderError::Layout(format!(
                 "token {bad} vượt vocab {}",
-                self.cfg.vocab
+                self.model.cfg.vocab
             )));
         }
-        let pool = Arc::clone(&self.pool);
-        pool.install(|| {
+        self.run(|model, seq| {
             let mut embeds = Vec::with_capacity(token_ids.len());
             for &token_id in token_ids {
-                let mut embed = vec![0f32; self.cfg.hidden];
-                gather_embedding_f32(
-                    &mut self.session,
-                    &self.cfg.embed_tensor,
+                let mut embed = vec![0f32; model.cfg.hidden];
+                gather_bound(
+                    &mut model.session,
+                    model.embed,
                     token_id,
-                    self.cfg.hidden,
+                    model.cfg.hidden,
                     &mut embed,
                 )?;
                 embeds.push(embed);
             }
-            let mut exp = self.exp.take().expect("qwen4exp");
-            let result = exp
-                .prefill_chunk(&mut self.session, &embeds, token_ids)
-                .map_err(|err| DecoderError::Layout(err.to_string()));
-            self.exp = Some(exp);
-            let done = result?;
+            let exp = model.exp.as_ref().expect("qwen4exp");
+            let done = exp
+                .prefill_chunk(
+                    seq.exp.as_mut().expect("qwen4exp"),
+                    &mut model.session,
+                    &embeds,
+                    token_ids,
+                )
+                .map_err(|err| DecoderError::Layout(err.to_string()))?;
             if done {
-                self.tokens_seen += token_ids.len() as u32;
+                seq.tokens_seen += token_ids.len() as u32;
             }
             Ok(done)
         })
     }
 
+    /// D5: chạy `token` cùng các token đoán `draft` trong một lượt theo lô rồi kiểm từng vị trí
+    /// bằng LM head. Trả các token greedy mới, ít nhất một: `draft[i]` được nhận khi trùng token
+    /// greedy thứ `i`. Gặp token đoán sai thì khôi phục chuỗi về trước lượt và nạp lại phần đúng
+    /// bằng đường từng token, nên sau lệnh chuỗi đã nạp đúng `token` và mọi token trả về trừ
+    /// token cuối. Không kiểm được (CPU, model khác, thiếu VRAM) thì chạy một bước thường.
+    pub fn generate_verified(
+        &mut self,
+        token: u32,
+        draft: &[u32],
+    ) -> Result<Vec<u32>, DecoderError> {
+        if draft.is_empty() || self.model.exp.is_none() || self.runtime.gpu.is_none() {
+            return Ok(vec![self.generate_next(token)?]);
+        }
+        let chunk: Vec<u32> = std::iter::once(token)
+            .chain(draft.iter().copied())
+            .collect();
+        if let Some(&bad) = chunk.iter().find(|&&t| t as usize >= self.model.cfg.vocab) {
+            return Err(DecoderError::Layout(format!(
+                "token {bad} vượt vocab {}",
+                self.model.cfg.vocab
+            )));
+        }
+        let tick = llmk_env::PROFILE.on().then(std::time::Instant::now);
+        let checked = self.run(
+            |model, seq| -> Result<Option<(Vec<u32>, bool)>, DecoderError> {
+                let mut embeds = Vec::with_capacity(chunk.len());
+                for &id in &chunk {
+                    let mut embed = vec![0f32; model.cfg.hidden];
+                    gather_bound(
+                        &mut model.session,
+                        model.embed,
+                        id,
+                        model.cfg.hidden,
+                        &mut embed,
+                    )?;
+                    embeds.push(embed);
+                }
+                let layout = |err: crate::exp::ExpError| DecoderError::Layout(err.to_string());
+                let exp = model.exp.as_ref().expect("qwen4exp");
+                let state = seq.exp.as_mut().expect("qwen4exp");
+                let Some((mark, heads)) = exp
+                    .verify_chunk(state, &mut model.session, &embeds, &chunk)
+                    .map_err(layout)?
+                else {
+                    return Ok(None);
+                };
+                // `heads[i]` chỉ có nghĩa khi mọi token đoán trước nó đều đúng.
+                let mut out = Vec::with_capacity(chunk.len());
+                let lm = tick.map(|tick| tick.elapsed());
+                for (i, id) in model.select_many(&heads)?.into_iter().enumerate() {
+                    out.push(id);
+                    if draft.get(i).is_some_and(|&guess| guess != id) {
+                        break;
+                    }
+                }
+                if let (Some(tick), Some(lm)) = (tick, lm) {
+                    let ms = |d: std::time::Duration| d.as_secs_f64() * 1000.0;
+                    eprintln!(
+                        "LLMK_PROFILE verify_pass={} accepted={} chunk_ms={:.1} lm_ms={:.1}",
+                        chunk.len(),
+                        out.len(),
+                        ms(lm),
+                        ms(tick.elapsed() - lm)
+                    );
+                }
+                if out.len() == chunk.len() {
+                    seq.tokens_seen += chunk.len() as u32;
+                    return Ok(Some((out, true)));
+                }
+                exp.rewind(state, mark).map_err(layout)?;
+                Ok(Some((out, false)))
+            },
+        )?;
+        match checked {
+            None => Ok(vec![self.generate_next(token)?]),
+            Some((out, true)) => Ok(out),
+            Some((out, false)) => {
+                // Phần đúng đã kiểm xong: nạp lại một lượt theo lô, không cần LM head.
+                let keep = &chunk[..out.len()];
+                let replayed = self.run(|model, seq| -> Result<bool, DecoderError> {
+                    let mut embeds = Vec::with_capacity(keep.len());
+                    for &id in keep {
+                        let mut embed = vec![0f32; model.cfg.hidden];
+                        gather_bound(
+                            &mut model.session,
+                            model.embed,
+                            id,
+                            model.cfg.hidden,
+                            &mut embed,
+                        )?;
+                        embeds.push(embed);
+                    }
+                    let exp = model.exp.as_ref().expect("qwen4exp");
+                    let state = seq.exp.as_mut().expect("qwen4exp");
+                    let ran = exp
+                        .replay_chunk(state, &mut model.session, &embeds, keep)
+                        .map_err(|err| DecoderError::Layout(err.to_string()))?;
+                    if ran {
+                        seq.tokens_seen += keep.len() as u32;
+                    }
+                    Ok(ran)
+                })?;
+                if !replayed {
+                    for &id in keep {
+                        self.step_token(id, false)?;
+                    }
+                }
+                Ok(out)
+            }
+        }
+    }
+
     /// Bước 1: làm nóng cache expert trên card sau lô prefill cuối (`ExpModel::prefill_warm`).
     pub fn prefill_warm(&mut self) -> Result<(), DecoderError> {
-        let Some(mut exp) = self.exp.take() else {
-            return Ok(());
-        };
-        let pool = Arc::clone(&self.pool);
-        let result = pool.install(|| {
-            exp.prefill_warm(&mut self.session)
-                .map_err(|err| DecoderError::Layout(err.to_string()))
-        });
-        self.exp = Some(exp);
-        result
+        self.run(|model, seq| {
+            if let (Some(exp), Some(state)) = (&model.exp, &mut seq.exp) {
+                exp.prefill_warm(state, &mut model.session)
+                    .map_err(|err| DecoderError::Layout(err.to_string()))?;
+            }
+            Ok(())
+        })
     }
 
     pub fn prefill(&mut self, token_id: u32) -> Result<(), DecoderError> {
-        let _ = self.forward_hidden(token_id)?;
-        Ok(())
+        self.step_token(token_id, false).map(|_| ())
     }
 
     pub fn generate_next(&mut self, token_id: u32) -> Result<u32, DecoderError> {
-        let hidden = self.forward_hidden(token_id)?;
-        let logits = self.lm_head(&hidden)?;
-        dump_logits(&logits);
+        Ok(self.step_token(token_id, true)?.expect("generate"))
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn generate_g4(
+        &mut self,
+        token: u32,
+        prepared: &mut Option<Prepared>,
+        draft: Option<u32>,
+    ) -> Result<u32, DecoderError> {
+        self.run(|model, seq| {
+            let hidden = model.forward_prepared(seq, token, prepared.take())?;
+            let x = model.normalize_output(&hidden)?;
+            let cfg = &model.cfg;
+            let mut candidate = None;
+            let best = crate::gpu::try_greedy(
+                &mut model.session,
+                model.output,
+                model.output_rows,
+                &x,
+                |session| {
+                    let (Some(id), Some(exp)) = (draft, model.exp.as_ref()) else {
+                        return;
+                    };
+                    let mut embed = vec![0.; cfg.hidden];
+                    if gather_bound(session, model.embed, id, cfg.hidden, &mut embed).is_ok()
+                        && let Ok(ple) =
+                            exp.gather_ple(seq.exp.as_ref().expect("qwen4exp"), session, id)
+                    {
+                        candidate = Some(Prepared { embed, ple });
+                    }
+                },
+            )?;
+            let Some(best) = best else {
+                return model.select(&hidden);
+            };
+            if Some(best) == draft {
+                *prepared = candidate;
+            }
+            Ok(best)
+        })
+    }
+}
+
+impl DecoderModel {
+    fn select(&self, hidden: &[f32]) -> Result<u32, DecoderError> {
+        let logits = self.lm_head(hidden)?;
+        dump_logits(&logits)?;
         let best = argmax_greedy(&logits);
         if profile_enabled() {
             let top = logits[best as usize];
@@ -399,7 +618,36 @@ impl GreedyDecoder {
         Ok(best)
     }
 
-    fn forward_hidden(&mut self, token_id: u32) -> Result<Vec<f32>, DecoderError> {
+    /// D5: token greedy của từng hàng `hiddens`. LM head Q4_K/Q6_K trên card chạy một GEMM
+    /// cho cả loạt (từng hàng trùng bit với GEMV đơn); trường hợp khác gọi `select` từng hàng.
+    fn select_many(&self, hiddens: &[Vec<f32>]) -> Result<Vec<u32>, DecoderError> {
+        let each = |this: &Self| hiddens.iter().map(|h| this.select(h)).collect();
+        if hiddens.len() < 2 || llmk_env::LOGITS_DUMP.is_set() {
+            return each(self);
+        }
+        let mut xs = Vec::with_capacity(hiddens.len() * self.output_cols);
+        for hidden in hiddens {
+            xs.extend_from_slice(&self.normalize_output(hidden)?);
+        }
+        #[cfg(windows)]
+        if let Some(ids) = crate::gpu::try_greedy_many(
+            &self.session,
+            self.output,
+            self.output_rows,
+            self.output_cols,
+            &xs,
+        )? {
+            return Ok(ids);
+        }
+        each(self)
+    }
+
+    fn forward_prepared(
+        &mut self,
+        seq: &mut Sequence,
+        token_id: u32,
+        prepared: Option<Prepared>,
+    ) -> Result<Vec<f32>, DecoderError> {
         if token_id as usize >= self.cfg.vocab {
             return Err(DecoderError::Layout(format!(
                 "token {token_id} vượt vocab {}",
@@ -408,14 +656,19 @@ impl GreedyDecoder {
         }
         let profile = profile_enabled();
         let tick = profile.then(std::time::Instant::now);
-        let mut embed = vec![0f32; self.cfg.hidden];
-        gather_embedding_f32(
-            &mut self.session,
-            &self.cfg.embed_tensor,
-            token_id,
-            self.cfg.hidden,
-            &mut embed,
-        )?;
+        let Prepared { embed, ple } = if let Some(input) = prepared {
+            input
+        } else {
+            let mut embed = vec![0f32; self.cfg.hidden];
+            gather_bound(
+                &mut self.session,
+                self.embed,
+                token_id,
+                self.cfg.hidden,
+                &mut embed,
+            )?;
+            Prepared { embed, ple: None }
+        };
         if let Some(tick) = tick {
             eprintln!(
                 "LLMK_PROFILE embed_ms={:.1}",
@@ -423,35 +676,39 @@ impl GreedyDecoder {
             );
         }
 
-        let hidden = if self.exp.is_some() {
-            let mut exp = self.exp.take().expect("qwen4exp");
-            let result = exp
-                .step(&mut self.session, &embed, token_id)
-                .map_err(|err| DecoderError::Layout(err.to_string()));
-            self.exp = Some(exp);
-            result?
+        let hidden = if let Some(exp) = &self.exp {
+            exp.step_prepared(
+                seq.exp.as_mut().expect("qwen4exp"),
+                &mut self.session,
+                &embed,
+                token_id,
+                ple,
+            )
+            .map_err(|err| DecoderError::Layout(err.to_string()))?
         } else if let Some(group) = &mut self.group {
             run_group_stack(&mut self.session, group, &self.cfg, token_id, &embed)?
         } else {
             embed
         };
-        self.tokens_seen += 1;
+        seq.tokens_seen += 1;
         Ok(hidden)
     }
 
-    fn lm_head(&self, hidden: &[f32]) -> Result<Vec<f32>, DecoderError> {
-        let profile = profile_enabled();
-        let tick = profile.then(std::time::Instant::now);
-        let weight = self
-            .session
-            .resident_tensor(&self.cfg.output_tensor)
-            .map_err(DecoderError::from)?;
+    fn normalize_output(&self, hidden: &[f32]) -> Result<Vec<f32>, DecoderError> {
         let mut normed = hidden.to_vec();
         if let Some(w) = &self.norm_weight {
             let mut tmp = vec![0f32; hidden.len()];
             rms_norm(hidden, w, 1e-6, &mut tmp)?;
             normed = tmp;
         }
+        Ok(normed)
+    }
+
+    fn lm_head(&self, hidden: &[f32]) -> Result<Vec<f32>, DecoderError> {
+        let profile = profile_enabled();
+        let tick = profile.then(std::time::Instant::now);
+        let weight = self.session.resident(self.output);
+        let normed = self.normalize_output(hidden)?;
         let mut logits = vec![0f32; self.output_rows];
         crate::gpu::gemv_or_cpu(
             self.output_ty,
@@ -475,9 +732,8 @@ impl GreedyDecoder {
 /// Worker quay chờ giữa các GEMV; để trống vài luồng logic thì luồng gọi không phải chia
 /// nhân với một worker đang quay. Trên i5-13400F (16 luồng), 12 nhanh hơn 16 khoảng 15%.
 fn decode_threads() -> usize {
-    std::env::var("LLMK_THREADS")
-        .ok()
-        .and_then(|v| v.parse::<usize>().ok())
+    llmk_env::THREADS
+        .parse::<usize>()
         .filter(|n| *n > 0)
         .unwrap_or_else(|| {
             let logical = std::thread::available_parallelism()
@@ -490,7 +746,7 @@ fn decode_threads() -> usize {
 fn profile_enabled() -> bool {
     use std::sync::OnceLock;
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("LLMK_PROFILE").is_some())
+    *ON.get_or_init(|| llmk_env::PROFILE.on())
 }
 
 fn run_group_stack(
@@ -614,18 +870,21 @@ fn read_f32_tensor(session: &Session, name: &str) -> Result<Vec<f32>, DecoderErr
 
 /// Bước 6: `LLMK_LOGITS_DUMP=<file>` ghi logits f32 (little-endian) của mỗi bước sinh nối tiếp
 /// vào file, để so prefill tối ưu với prefill chính xác theo sai số (`ref/prefill_check.ps1`).
-fn dump_logits(logits: &[f32]) {
-    let Some(path) = std::env::var_os("LLMK_LOGITS_DUMP") else {
-        return;
+fn dump_logits(logits: &[f32]) -> Result<(), DecoderError> {
+    let Some(path) = llmk_env::LOGITS_DUMP.os() else {
+        return Ok(());
     };
+    append_logits(Path::new(&path), logits)
+}
+
+fn append_logits(path: &Path, logits: &[f32]) -> Result<(), DecoderError> {
     let bytes: Vec<u8> = logits.iter().flat_map(|v| v.to_le_bytes()).collect();
-    let file = std::fs::OpenOptions::new()
+    std::fs::OpenOptions::new()
         .create(true)
         .append(true)
-        .open(path);
-    if let Ok(mut file) = file {
-        let _ = std::io::Write::write_all(&mut file, &bytes);
-    }
+        .open(path)
+        .and_then(|mut file| std::io::Write::write_all(&mut file, &bytes))
+        .map_err(|err| DecoderError::Layout(format!("LLMK_LOGITS_DUMP {}: {err}", path.display())))
 }
 
 #[cfg(test)]
@@ -635,5 +894,11 @@ mod tests {
     #[test]
     fn argmax_picks_largest_logit() {
         assert_eq!(argmax_greedy(&[0.1, 0.9, 0.2]), 1);
+    }
+
+    #[test]
+    fn dump_reports_unwritable_destination() {
+        let err = append_logits(&std::env::temp_dir(), &[1.0]).unwrap_err();
+        assert!(err.to_string().contains("LLMK_LOGITS_DUMP"));
     }
 }

@@ -4,7 +4,7 @@ use super::*;
 
 /// Bật bằng `LLMK_GPU_KERNEL_PROFILE=1`; tắt thì không tốn gì ngoài một lần kiểm `Option`.
 pub(super) fn kernel_profile_on() -> bool {
-    std::env::var("LLMK_GPU_KERNEL_PROFILE").is_ok_and(|v| v == "1")
+    llmk_env::GPU_KERNEL_PROFILE.on()
 }
 
 /// Khoá thống kê: (kernel, rows, cols, số ma trận).
@@ -56,6 +56,7 @@ impl Device {
             Some(prof) => Some(self.kprof_begin(prof, func, shape)?),
             None => None,
         };
+        let started = std::time::Instant::now();
         // HtoD và memset đã nằm trên stream này, nên kernel thấy bản copy đã xong.
         // SAFETY: context current; driver chép args trước khi trả; stream còn sống.
         let launched = self.check(unsafe {
@@ -73,6 +74,7 @@ impl Device {
                 std::ptr::null_mut(),
             )
         });
+        super::call_note(0, started);
         if let Some(end) = timed {
             // SAFETY: event do kprof_begin tạo, stream còn sống.
             self.check(unsafe {

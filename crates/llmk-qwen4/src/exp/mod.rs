@@ -3,11 +3,13 @@
 
 mod attn;
 mod config;
+mod decode_cache;
 mod deltanet;
 mod ffn;
 mod forward;
 mod hc;
 mod math;
+mod plan;
 mod ple;
 mod rope;
 mod state;
@@ -17,7 +19,8 @@ mod weights;
 pub use config::runtime_state_bytes;
 #[cfg(test)]
 pub(crate) use deltanet::gdn;
-pub use forward::ExpModel;
+pub(crate) use ffn::moe_layers_take;
+pub(crate) use forward::{ExpModel, ExpSequence};
 #[cfg(test)]
 pub(crate) use math::sigmoid;
 

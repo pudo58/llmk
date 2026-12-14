@@ -30,7 +30,7 @@ fn gpu_logits_track_cpu_f32() {
         .ok()
         .and_then(|s| s.parse().ok())
         .unwrap_or(24_u64 * 1024 * 1024 * 1024);
-    // CPU chạy trước: GPU là trạng thái toàn tiến trình, bật rồi thì đường CPU cũng thấy.
+    // Đóng phiên CPU trước khi nạp GPU để chỉ giữ một bản trọng số trong RAM.
     // CPU sinh greedy STEPS token sau prompt; GPU được ép đọc đúng chuỗi đó.
     let mut ids = PROMPT.to_vec();
     let mut cpu = Vec::new();

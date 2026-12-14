@@ -11,5 +11,6 @@ name = "llmk"
 path = "src/main.rs"
 
 [dependencies]
+llmk-env = { path = "../llmk-env" }
 llmk-core = { path = "../llmk-core" }
 llmk-qwen4 = { path = "../llmk-qwen4" }
