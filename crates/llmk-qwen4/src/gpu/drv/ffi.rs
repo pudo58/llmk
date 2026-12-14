@@ -3,6 +3,7 @@
 use super::*;
 
 pub(super) struct Api {
+    pub(super) graph: Option<graph::GraphApi>,
     pub(super) init: unsafe extern "system" fn(u32) -> i32,
     pub(super) device_count: unsafe extern "system" fn(*mut i32) -> i32,
     pub(super) device_get: unsafe extern "system" fn(*mut i32, i32) -> i32,
@@ -59,6 +60,7 @@ impl Api {
     pub(super) fn load() -> Result<Self, GpuError> {
         let lib = load_nvcuda()?;
         Ok(Self {
+            graph: graph::GraphApi::load(lib),
             init: sym(lib, "cuInit")?,
             device_count: sym(lib, "cuDeviceGetCount")?,
             device_get: sym(lib, "cuDeviceGet")?,
@@ -168,6 +170,7 @@ impl Api {
             }
         }
         Ok(Device {
+            graphs: graph::Graphs::default(),
             api: self,
             ctx: ctx as usize,
             device,
@@ -214,6 +217,8 @@ impl Api {
             mma: 0,
             mma_cap: 0,
             mma_host: Vec::new(),
+            mem: Default::default(),
+            res_own: 0,
         })
     }
 }
@@ -232,7 +237,19 @@ pub(super) fn kernel(api: &Api, module: *mut c_void, name: &CStr) -> Result<*mut
 }
 
 pub(super) fn load_module(api: &Api) -> Result<*mut c_void, GpuError> {
-    let mut image = include_str!("../gemv.ptx").as_bytes().to_vec();
+    let mut image = concat!(
+        include_str!("../gemv.ptx"),
+        "\n",
+        include_str!("../prefill.ptx"),
+        "\n",
+        include_str!("../delta.ptx"),
+        "\n",
+        include_str!("../attention_rows.ptx"),
+        "\n",
+        include_str!("../route_n.ptx")
+    )
+    .as_bytes()
+    .to_vec();
     image.push(0);
     let mut module: *mut c_void = std::ptr::null_mut();
     // SAFETY: image là PTX kết thúc bằng NUL; context đã current.
@@ -297,6 +314,50 @@ pub(super) fn ptx_log(image: &[u8]) -> Option<String> {
     } else {
         Some(text)
     }
+}
+
+/// D6: phiên bản driver NVIDIA đọc qua NVML (`nvml.dll`). `None` khi máy không có NVML.
+pub(crate) fn nvml_driver_version() -> Option<String> {
+    let name: Vec<u16> = "nvml.dll"
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    // SAFETY: tên DLL là UTF-16 kết thúc bằng NUL.
+    let lib = unsafe { LoadLibraryW(name.as_ptr()) };
+    if lib.is_null() {
+        return None;
+    }
+    let find = |sym: &[u8]| {
+        // SAFETY: lib khác null; tên hàm là chuỗi byte kết thúc bằng NUL.
+        let ptr = unsafe { GetProcAddress(lib, sym.as_ptr().cast()) };
+        (!ptr.is_null()).then_some(ptr)
+    };
+    type Plain = unsafe extern "C" fn() -> i32;
+    type Version = unsafe extern "C" fn(*mut u8, u32) -> i32;
+    // SAFETY: ba con trỏ khác null; chữ ký khớp nvmlInit_v2, nvmlSystemGetDriverVersion và
+    // nvmlShutdown của NVML.
+    let (init, version, shutdown) = unsafe {
+        (
+            std::mem::transmute::<*mut c_void, Plain>(find(b"nvmlInit_v2\0")?),
+            std::mem::transmute::<*mut c_void, Version>(find(b"nvmlSystemGetDriverVersion\0")?),
+            std::mem::transmute::<*mut c_void, Plain>(find(b"nvmlShutdown\0")?),
+        )
+    };
+    // SAFETY: NVML cho phép init nhiều lần, mỗi lần đi kèm một shutdown.
+    if unsafe { init() } != 0 {
+        return None;
+    }
+    let mut buf = [0u8; 96];
+    // SAFETY: buffer 96 byte sống hết lời gọi; NVML ghi chuỗi kết thúc bằng NUL.
+    let code = unsafe { version(buf.as_mut_ptr(), buf.len() as u32) };
+    // SAFETY: đã init thành công ở trên.
+    unsafe { shutdown() };
+    if code != 0 {
+        return None;
+    }
+    let end = buf.iter().position(|b| *b == 0).unwrap_or(buf.len());
+    let text = String::from_utf8_lossy(&buf[..end]).trim().to_string();
+    (!text.is_empty()).then_some(text)
 }
 
 pub(super) fn load_nvcuda() -> Result<*mut c_void, GpuError> {

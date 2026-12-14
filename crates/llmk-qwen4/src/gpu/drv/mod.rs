@@ -3,9 +3,11 @@
 #![deny(clippy::undocumented_unsafe_blocks)]
 
 mod attn;
+mod dense;
 mod ffi;
 mod gdn;
 mod gemv;
+mod graph;
 mod hc;
 mod launch;
 mod mem;
@@ -13,12 +15,19 @@ mod moe;
 #[cfg(test)]
 mod tests;
 
+fn g3_mode() -> u8 {
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| llmk_env::GPU_G3.parse().filter(|v| *v <= 3).unwrap_or(0))
+}
+
 use std::cell::Cell;
 use std::ffi::{CStr, c_void};
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 use super::GpuError;
 
 pub(crate) use attn::AttnLaunch;
+pub(crate) use ffi::nvml_driver_version;
 pub(crate) use gdn::GdnLaunch;
 pub(crate) use hc::HcLaunch;
 pub(crate) use moe::{MmaJob, MoeLaunch};
@@ -125,7 +134,21 @@ const MULTI_TILE: u32 = 8;
 /// `hc_combine` treo: `(src, extra, gain, hidden, total)` (con trỏ device + kích thước).
 type PendingComb = (u64, u64, u64, u32, u32);
 
-const KERNEL_NAMES: [&CStr; 40] = [
+const K_CAST_ROWS: usize = 40;
+const K_DENSE: usize = 41;
+const K_DENSE_WIDE: usize = 42;
+const K_CONV_ROWS: usize = 43;
+const K_CONV_COMMIT: usize = 44;
+const K_RECUR: usize = 45;
+const K_RMS_GATE: usize = 46;
+const K_PREP_ROWS: usize = 47;
+const K_PART_ROWS: usize = 48;
+const K_MERGE_ROWS: usize = 49;
+const K_DELTA_FUSED: usize = 50;
+const K_GREEDY: usize = 51;
+/// D5: `moe_route` cho cả lô token, một block mỗi token (`route_n.ptx`).
+const K_MOE_ROUTE_N: usize = 52;
+const KERNEL_NAMES: [&CStr; 53] = [
     c"gemv",
     c"dequant",
     c"q4gemv",
@@ -166,6 +189,19 @@ const KERNEL_NAMES: [&CStr; 40] = [
     c"mma_gath",
     c"mma_gu",
     c"mma_dn",
+    c"cast_rows",
+    c"mma_proj",
+    c"mma_proj_wide",
+    c"conv_rows",
+    c"conv_commit",
+    c"recur_rows",
+    c"rms_gate",
+    c"prep_rows",
+    c"part_rows",
+    c"merge_rows",
+    c"delta_fused",
+    c"greedy_tile",
+    c"moe_route_n",
 ];
 
 #[derive(Clone, Copy)]
@@ -186,6 +222,7 @@ pub(crate) struct DevMat {
 
 pub(crate) struct Device {
     api: Api,
+    graphs: graph::Graphs,
     ctx: usize,
     device: i32,
     module: usize,
@@ -251,11 +288,17 @@ pub(crate) struct Device {
     mma_cap: usize,
     /// Bước B: bản host của hàng/trọng số token vừa chép lên (sống tới lần gọi kế).
     mma_host: Vec<f32>,
+    /// D3: sổ cấp phát device.
+    pub(crate) mem: mem::Ledger,
+    /// D3: residual do `res_write` cấp. `res` khác giá trị này khi lô prefill đang mượn lát.
+    res_own: u64,
 }
 
 impl Drop for Device {
     fn drop(&mut self) {
         let _ = self.bind();
+        let _ = self.stream_sync();
+        self.release_graphs();
         if self.cstream != 0 {
             // SAFETY: stream và event do ensure_copy_stream tạo; đợi DMA xong rồi huỷ.
             unsafe {
@@ -289,6 +332,9 @@ impl Drop for Device {
             // Copy bất đồng bộ phải xong trước khi giải phóng bộ nhớ device.
             // SAFETY: stream do open tạo và chưa huỷ; context đã bind phía trên.
             unsafe { (self.api.stream_sync)(self.stream as *mut c_void) };
+        }
+        for (ptr, _, _) in std::mem::take(&mut self.attn_kv) {
+            self.free_ptr(ptr);
         }
         self.free_ptr(self.x);
         self.free_ptr(self.y);
@@ -332,11 +378,48 @@ fn f32_bytes_mut(dst: &mut [f32]) -> &mut [u8] {
     unsafe { std::slice::from_raw_parts_mut(dst.as_mut_ptr().cast(), std::mem::size_of_val(dst)) }
 }
 
+/// `LLMK_PROFILE`: thời gian host đứng đợi card (µs) và số lần đợi kể từ lần đọc trước.
+static SYNC_US: AtomicU64 = AtomicU64::new(0);
+static SYNC_N: AtomicU64 = AtomicU64::new(0);
+
+fn sync_note(started: std::time::Instant) {
+    SYNC_US.fetch_add(started.elapsed().as_micros() as u64, Relaxed);
+    SYNC_N.fetch_add(1, Relaxed);
+}
+
+pub(crate) fn sync_take() -> (u64, u64) {
+    (SYNC_N.swap(0, Relaxed), SYNC_US.swap(0, Relaxed))
+}
+
+/// `LLMK_PROFILE`: số lời gọi driver và thời gian host trong lời gọi (ns), theo loại:
+/// 0 launch, 1 HtoD, 2 DtoD.
+static CALL_NS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+static CALL_N: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+fn call_note(kind: usize, started: std::time::Instant) {
+    CALL_NS[kind].fetch_add(started.elapsed().as_nanos() as u64, Relaxed);
+    CALL_N[kind].fetch_add(1, Relaxed);
+}
+
+/// `(số lần, ms)` của launch, HtoD và DtoD kể từ lần đọc trước.
+pub(crate) fn call_take() -> [(u64, f64); 3] {
+    std::array::from_fn(|kind| {
+        (
+            CALL_N[kind].swap(0, Relaxed),
+            CALL_NS[kind].swap(0, Relaxed) as f64 / 1e6,
+        )
+    })
+}
+
 impl Device {
     pub(crate) fn open() -> Result<Self, GpuError> {
         let api = Api::load()?;
         // SAFETY: nvcuda vừa nạp; các con trỏ hàm trỏ vào DLL còn nằm trong tiến trình.
-        unsafe { api.open_device() }
+        let mut dev = unsafe { api.open_device() }?;
+        dev.mem.limit = llmk_env::GPU_VRAM_LIMIT
+            .parse::<usize>()
+            .map_or(0, |mib| mib.saturating_mul(1 << 20));
+        Ok(dev)
     }
 
     pub(crate) fn name(&self) -> Result<String, GpuError> {
@@ -356,7 +439,36 @@ impl Device {
         let mut total = 0usize;
         // SAFETY: hai usize là size_t trên máy 64-bit; context đang current.
         self.check(unsafe { (self.api.mem_info)(&mut free, &mut total) })?;
+        if self.mem.limit != 0 {
+            // Giới hạn thử nghiệm: phần còn trống không vượt hạn mức trừ phần llmk đang giữ.
+            free = free.min(self.mem.limit.saturating_sub(self.mem.bytes));
+        }
         Ok((free as u64, total as u64))
+    }
+
+    pub(crate) fn drain(&self) -> Result<(), GpuError> {
+        // bind also flushes a deferred HC combine before reusing its source.
+        self.bind()?;
+        self.sync_copies()
+    }
+
+    pub(crate) fn reset_sequence(&mut self, recurrent: [(u64, usize); 2]) -> Result<(), GpuError> {
+        self.drain()?;
+        // A new prefill may assign different residual and scratch addresses.
+        self.release_graphs();
+        self.fence_frozen.set(false);
+        self.route_defer.set(0);
+        self.copies_pending.set(false);
+        // Reuse allocations. No old KV row remains visible.
+        for (_, _, have) in &mut self.attn_kv {
+            *have = 0;
+        }
+        for (ptr, bytes) in recurrent.into_iter().chain([(self.res, self.res_cap)]) {
+            if ptr != 0 && bytes != 0 {
+                self.memset_zero(ptr, bytes)?;
+            }
+        }
+        self.stream_sync()
     }
 
     pub(crate) fn sync_copies(&self) -> Result<(), GpuError> {
@@ -365,9 +477,20 @@ impl Device {
     }
 
     fn stream_sync(&self) -> Result<(), GpuError> {
+        let started = std::time::Instant::now();
         // SAFETY: stream do open tạo và chưa destroy.
-        self.check(unsafe { (self.api.stream_sync)(self.stream as *mut c_void) })?;
-        Ok(())
+        let run = self.check(unsafe { (self.api.stream_sync)(self.stream as *mut c_void) });
+        sync_note(started);
+        run
+    }
+
+    /// Đợi `event` đã ghi trên stream tính.
+    fn event_wait(&self, event: usize) -> Result<(), GpuError> {
+        let started = std::time::Instant::now();
+        // SAFETY: event do context này tạo và đã được ghi trên stream.
+        let run = self.check(unsafe { (self.api.event_sync)(event as *mut c_void) });
+        sync_note(started);
+        run
     }
 
     fn bind(&self) -> Result<(), GpuError> {

@@ -8,6 +8,8 @@ mod args;
 mod error;
 mod ids;
 mod print;
+mod serve;
+mod tune;
 
 use args::{Cmd, parse};
 use error::Stop;
@@ -34,6 +36,9 @@ fn main() -> ExitCode {
 }
 
 fn run() -> Result<(), Stop> {
+    for warning in llmk_env::check() {
+        eprintln!("llmk: cảnh báo: {warning}");
+    }
     let args: Vec<String> = env::args().skip(1).collect();
     match parse(&args)? {
         Cmd::Help => print_help(),
@@ -75,6 +80,8 @@ fn run() -> Result<(), Stop> {
         }
         Cmd::Run(job) => run_or_bench(job, false)?,
         Cmd::Bench(job) => run_or_bench(job, true)?,
+        Cmd::Tune(job) => tune::tune(job)?,
+        Cmd::Serve(job) => serve::serve(job)?,
     }
     Ok(())
 }
@@ -97,6 +104,10 @@ fn run_or_bench(job: args::Job, bench: bool) -> Result<(), Stop> {
     let ids = read_ids(&job.ids)?;
     if job.ctx == 0 || job.max_new == 0 {
         return Err(Stop::Usage("ctx và max-new phải lớn hơn 0".into()));
+    }
+    if job.tuned {
+        // Phải chạy trước khi runtime đọc cấu hình `LLMK_*`.
+        tune::apply(&job);
     }
     let index = open(&job.model).map_err(|err| Stop::Data(err.to_string()))?;
     let state = job

@@ -487,7 +487,7 @@ mod tests {
     #[test]
     #[ignore = "cần LLMK_QWEN4_GGUF, chỉ đọc header"]
     fn real_header_matches_qwen4exp() {
-        let path = std::env::var("LLMK_QWEN4_GGUF").expect("LLMK_QWEN4_GGUF");
+        let path = llmk_env::QWEN4_GGUF.raw().expect("LLMK_QWEN4_GGUF");
         let index = open(std::path::Path::new(&path)).unwrap();
         let cfg = ExpConfig::load(&index).unwrap();
         assert_eq!(cfg.hidden, 2048);

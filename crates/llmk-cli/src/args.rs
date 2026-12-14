@@ -21,6 +21,20 @@ pub(crate) enum Cmd {
     },
     Run(Job),
     Bench(Job),
+    Tune(TuneJob),
+    /// D7: giữ model trong bộ nhớ, nhận yêu cầu qua stdin. `ids` và `max_new` không dùng.
+    Serve(Job),
+}
+
+/// D6: `llmk tune`.
+pub(crate) struct TuneJob {
+    pub job: Job,
+    /// Số lượt đo mỗi cấu hình.
+    pub repeats: u32,
+    /// Mức tăng tối thiểu so với mặc định, dạng tỉ lệ (0,03 là 3%).
+    pub min_gain: f64,
+    /// Cấu hình thử thêm từ `--try TÊN=GIÁ_TRỊ`.
+    pub extra: Vec<(String, String)>,
 }
 
 pub(crate) struct Job {
@@ -31,6 +45,10 @@ pub(crate) struct Job {
     pub ram: u64,
     pub state: u64,
     pub gpu: bool,
+    /// D6: áp cấu hình đã lưu bởi `llmk tune`.
+    pub tuned: bool,
+    /// File cấu hình tune. Mặc định `MODEL.llmk-tune` cạnh model.
+    pub tune_file: Option<PathBuf>,
 }
 
 pub(crate) fn parse(args: &[String]) -> Result<Cmd, Stop> {
@@ -73,6 +91,58 @@ pub(crate) fn parse(args: &[String]) -> Result<Cmd, Stop> {
             reject_unknown(args)?;
             Ok(Cmd::Bench(parse_job(args)?))
         }
+        "serve" => {
+            reject_unknown(args)?;
+            Ok(Cmd::Serve(Job {
+                model: required(args, "--model")?,
+                ids: PathBuf::new(),
+                ctx: required_raw(args, "--ctx")?
+                    .parse()
+                    .map_err(|_| Stop::Usage("ctx không phải số".into()))?,
+                max_new: 0,
+                ram: parse_bytes(&required_raw(args, "--ram")?)
+                    .map_err(|err| Stop::Usage(err.to_string()))?,
+                state: match optional_raw(args, "--state")? {
+                    Some(text) => parse_bytes(&text).map_err(|err| Stop::Usage(err.to_string()))?,
+                    None => 0,
+                },
+                gpu: flag_on(args, "--gpu"),
+                tuned: flag_on(args, "--tuned"),
+                tune_file: optional_raw(args, "--tune-file")?.map(PathBuf::from),
+            }))
+        }
+        "tune" => {
+            reject_unknown(args)?;
+            let repeats = match optional_raw(args, "--repeats")? {
+                Some(text) => text
+                    .parse()
+                    .ok()
+                    .filter(|n| (1..=99).contains(n))
+                    .ok_or_else(|| Stop::Usage("repeats phải từ 1 đến 99".into()))?,
+                None => 3,
+            };
+            let min_gain = match optional_raw(args, "--min-gain")? {
+                Some(text) => text
+                    .parse::<f64>()
+                    .ok()
+                    .filter(|v| v.is_finite() && *v >= -100.0)
+                    .ok_or_else(|| Stop::Usage("min-gain là phần trăm, từ -100 trở lên".into()))?,
+                None => 3.0,
+            };
+            let mut extra = Vec::new();
+            for text in repeated_raw(args, "--try")? {
+                let (name, value) = text
+                    .split_once('=')
+                    .ok_or_else(|| Stop::Usage(format!("--try cần TÊN=GIÁ_TRỊ, nhận {text}")))?;
+                extra.push((name.to_string(), value.to_string()));
+            }
+            Ok(Cmd::Tune(TuneJob {
+                job: parse_job(args)?,
+                repeats,
+                min_gain: min_gain / 100.0,
+                extra,
+            }))
+        }
         other => Err(Stop::Usage(format!("lệnh không rõ: {other}"))),
     }
 }
@@ -94,7 +164,28 @@ fn parse_job(args: &[String]) -> Result<Job, Stop> {
             None => 0,
         },
         gpu: flag_on(args, "--gpu"),
+        tuned: flag_on(args, "--tuned"),
+        tune_file: optional_raw(args, "--tune-file")?.map(PathBuf::from),
     })
+}
+
+/// Mọi giá trị của một cờ được phép lặp lại.
+fn repeated_raw(args: &[String], flag: &str) -> Result<Vec<String>, Stop> {
+    let mut found = Vec::new();
+    let mut i = 1;
+    while i < args.len() {
+        if args[i] == flag {
+            let value = args
+                .get(i + 1)
+                .filter(|v| !v.starts_with("--"))
+                .ok_or_else(|| Stop::Usage(format!("thiếu giá trị {flag}")))?;
+            found.push(value.clone());
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
+    Ok(found)
 }
 
 fn flag_on(args: &[String], flag: &str) -> bool {
@@ -127,7 +218,7 @@ fn optional_raw(args: &[String], flag: &str) -> Result<Option<String>, Stop> {
             i += 2;
             continue;
         }
-        if args[i] == "--json" || args[i] == "--gpu" {
+        if FLAGS.contains(&args[i].as_str()) {
             i += 1;
             continue;
         }
@@ -158,6 +249,9 @@ fn ssd_file_mib(args: &[String]) -> Result<u64, Stop> {
     }
 }
 
+/// Cờ không nhận giá trị.
+const FLAGS: &[&str] = &["--json", "--gpu", "--tuned"];
+
 fn reject_unknown(args: &[String]) -> Result<(), Stop> {
     const KNOWN: &[&str] = &[
         "--model",
@@ -169,6 +263,11 @@ fn reject_unknown(args: &[String]) -> Result<(), Stop> {
         "--json",
         "--gpu",
         "--ssd-file-mib",
+        "--tuned",
+        "--tune-file",
+        "--repeats",
+        "--min-gain",
+        "--try",
     ];
     let mut i = 1;
     while i < args.len() {
@@ -179,7 +278,7 @@ fn reject_unknown(args: &[String]) -> Result<(), Stop> {
         if !KNOWN.contains(&arg.as_str()) {
             return Err(Stop::Usage(format!("cờ không rõ: {arg}")));
         }
-        if arg == "--json" || arg == "--gpu" {
+        if FLAGS.contains(&arg.as_str()) {
             i += 1;
             continue;
         }

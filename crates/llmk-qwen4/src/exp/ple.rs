@@ -5,7 +5,7 @@ use super::config::ExpConfig;
 use super::deltanet::causal_conv;
 use super::math::sigmoid;
 use super::state::ExpState;
-use super::tensor::{f32_named, gemv_named};
+use super::tensor::{Matrix, f32_named};
 use crate::embedding::dequant_row;
 use crate::norm::rms_norm;
 
@@ -42,6 +42,7 @@ fn row_index(ctx: &[u64], n: usize, multipliers: &[u64], vocab: u64, offset: u64
 
 pub fn gather(
     session: &mut Session,
+    table: llmk_core::GatherPlan,
     cfg: &ExpConfig,
     before: &[u32],
     token: u32,
@@ -63,24 +64,9 @@ pub fn gather(
             rows.push(row);
         }
     }
-    let (ty, row_bytes, table) = {
-        let table = ple.table.clone();
-        let tensor = session
-            .index()
-            .tensors
-            .iter()
-            .find(|t| t.name == table)
-            .ok_or_else(|| ExpError::Layout(format!("thiếu {table}")))?;
-        let axis = *tensor
-            .dims
-            .last()
-            .ok_or_else(|| ExpError::Layout("PLE không có hàng".into()))?;
-        let row_bytes = usize::try_from(tensor.nbytes / axis)
-            .map_err(|_| ExpError::Layout("hàng PLE".into()))?;
-        (tensor.ty, row_bytes, table)
-    };
+    let (ty, row_bytes) = (table.ty(), table.row_bytes());
     let mut raw = vec![0u8; row_bytes * rows.len()];
-    session.gather_tensor_rows(&table, &rows, &mut raw)?;
+    session.gather_rows(table, &rows, &mut raw)?;
     let mut out = vec![0f32; ple.head_dim * rows.len()];
     for (i, chunk) in raw.chunks(row_bytes).enumerate() {
         let dst = &mut out[i * ple.head_dim..(i + 1) * ple.head_dim];
@@ -89,28 +75,38 @@ pub fn gather(
     Ok(out)
 }
 
+pub struct PleWeights {
+    key: Matrix,
+    value: Matrix,
+    norms: PleNorms,
+    conv: Vec<f32>,
+    slot: usize,
+}
+
+impl PleWeights {
+    pub fn load(session: &Session, layer: usize, slot: usize) -> Result<Self, ExpError> {
+        Ok(Self {
+            key: Matrix::load(session, &format!("blk.{layer}.ple_key.weight"))?,
+            value: Matrix::load(session, &format!("blk.{layer}.ple_value.weight"))?,
+            norms: PleNorms::load(session, layer)?,
+            conv: f32_named(session, &format!("blk.{layer}.ple_conv1d.weight"))?,
+            slot,
+        })
+    }
+}
+
 pub fn apply(
     session: &Session,
     cfg: &ExpConfig,
     state: &mut ExpState,
-    layer: usize,
+    weights: &PleWeights,
     ple: &[f32],
 ) -> Result<(), ExpError> {
     let mut key = vec![0f32; cfg.hc * cfg.hidden];
-    gemv_named(
-        session,
-        &format!("blk.{layer}.ple_key.weight"),
-        ple,
-        &mut key,
-    )?;
+    weights.key.gemv(session, ple, &mut key)?;
     let mut value = vec![0f32; cfg.hidden];
-    gemv_named(
-        session,
-        &format!("blk.{layer}.ple_value.weight"),
-        ple,
-        &mut value,
-    )?;
-    apply_kv(session, cfg, state, layer, &key, &value)
+    weights.value.gemv(session, ple, &mut value)?;
+    apply_kv(cfg, state, weights, &key, &value)
 }
 
 /// Key (`[n, hc * hidden]`) và value (`[n, hidden]`) PLE của cả lô.
@@ -122,7 +118,7 @@ pub type PleKv = (Vec<f32>, Vec<f32>);
 pub fn batch_kv(
     session: &Session,
     cfg: &ExpConfig,
-    layer: usize,
+    weights: &PleWeights,
     ples: &[Option<Vec<f32>>],
 ) -> Result<Option<PleKv>, ExpError> {
     let Some(cols) = ples.first().and_then(|p| p.as_ref()).map(Vec::len) else {
@@ -136,8 +132,8 @@ pub fn batch_kv(
         }
     }
     let width = cfg.hc * cfg.hidden;
-    let key_w = session.resident_tensor(&format!("blk.{layer}.ple_key.weight"))?;
-    let value_w = session.resident_tensor(&format!("blk.{layer}.ple_value.weight"))?;
+    let key_w = weights.key.bytes(session);
+    let value_w = weights.value.bytes(session);
     let mut keys = vec![0f32; ples.len() * width];
     let mut values = vec![0f32; ples.len() * cfg.hidden];
     if !crate::gpu::try_gemm_host(
@@ -236,27 +232,20 @@ fn pre_conv(
 
 /// Phần PLE theo thứ tự token: conv nhân quả (lịch sử PLE), SiLU, cộng vào `residual`.
 fn conv_add(
-    session: &Session,
     cfg: &ExpConfig,
     state: &mut ExpState,
-    layer: usize,
+    weights: &PleWeights,
     residual: &mut [f32],
     gated: &[f32],
     normed: &mut [f32],
 ) -> Result<(), ExpError> {
-    let ple_slot = cfg
-        .ple_layers
-        .iter()
-        .position(|id| *id == layer)
-        .ok_or_else(|| ExpError::Layout(format!("lớp {layer} không có PLE")))?;
+    let ple_slot = weights.slot;
     causal_conv(
-        session,
-        &format!("blk.{layer}.ple_conv1d.weight"),
+        &weights.conv,
         &mut state.ple_hist[ple_slot],
         normed,
         cfg.ple.conv_k,
         cfg.ple.ngram,
-        true,
     )?;
     for v in normed.iter_mut() {
         *v = super::math::silu(*v);
@@ -269,20 +258,19 @@ fn conv_add(
 
 /// Phần PLE sau hai GEMV: gate theo residual, conv nhân quả, cộng vào residual.
 pub fn apply_kv(
-    session: &Session,
     cfg: &ExpConfig,
     state: &mut ExpState,
-    layer: usize,
+    weights: &PleWeights,
     key: &[f32],
     value: &[f32],
 ) -> Result<(), ExpError> {
     let width = cfg.hc * cfg.hidden;
-    let norms = PleNorms::load(session, layer)?;
+    let norms = &weights.norms;
     let mut gated = vec![0f32; width];
     let mut normed = vec![0f32; width];
     pre_conv(
         cfg,
-        &norms,
+        norms,
         &state.residual,
         key,
         value,
@@ -290,15 +278,7 @@ pub fn apply_kv(
         &mut normed,
     )?;
     let mut residual = std::mem::take(&mut state.residual);
-    let done = conv_add(
-        session,
-        cfg,
-        state,
-        layer,
-        &mut residual,
-        &gated,
-        &mut normed,
-    );
+    let done = conv_add(cfg, state, weights, &mut residual, &gated, &mut normed);
     state.residual = residual;
     done
 }
@@ -307,10 +287,9 @@ pub fn apply_kv(
 /// sửa tại chỗ); phần riêng từng token chạy song song trên pool, conv nhân quả theo thứ tự
 /// token. Cùng phép tính với `apply_kv` từng token.
 pub fn apply_batch(
-    session: &Session,
     cfg: &ExpConfig,
     state: &mut ExpState,
-    layer: usize,
+    weights: &PleWeights,
     keys: &[f32],
     values: &[f32],
     residuals: &mut [f32],
@@ -321,7 +300,7 @@ pub fn apply_batch(
     if residuals.len() != n * width || keys.len() != n * width || values.len() != n * hidden {
         return Err(ExpError::Layout("PLE lô lệch kích thước".into()));
     }
-    let norms = PleNorms::load(session, layer)?;
+    let norms = &weights.norms;
     let mut gated = vec![0f32; n * width];
     let mut normed = vec![0f32; n * width];
     let gated_ptr = super::ffn::OutPtr(gated.as_mut_ptr());
@@ -340,7 +319,7 @@ pub fn apply_batch(
             };
             let done = pre_conv(
                 cfg,
-                &norms,
+                norms,
                 &res[t * width..(t + 1) * width],
                 &keys[t * width..(t + 1) * width],
                 &values[t * hidden..(t + 1) * hidden],
@@ -357,25 +336,15 @@ pub fn apply_batch(
     }
     // Conv nhân quả chỉ đọc `normed` của token cũ hơn (hoặc lịch sử trước lô), nên mọi token
     // tính song song; cùng thứ tự cộng với `causal_conv`.
-    let ple_slot = cfg
-        .ple_layers
-        .iter()
-        .position(|id| *id == layer)
-        .ok_or_else(|| ExpError::Layout(format!("lớp {layer} không có PLE")))?;
+    let ple_slot = weights.slot;
     let kernel = cfg.ple.conv_k;
     let dil = cfg.ple.ngram.max(1);
     let hist = kernel.saturating_sub(1) * dil;
     let init = state.ple_hist[ple_slot].clone();
-    let raw = session.resident_tensor(&format!("blk.{layer}.ple_conv1d.weight"))?;
-    if kernel == 0 || init.len() != hist * width || raw.len() < kernel * width * 2 {
+    let w = &weights.conv;
+    if kernel == 0 || init.len() != hist * width || w.len() < kernel * width {
         return Err(ExpError::Layout("PLE conv lô lệch kích thước".into()));
     }
-    let w: Vec<f32> = raw[..kernel * width * 2]
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .map(|b| llmk_cpu::f16_to_f32(u16::from_le_bytes(*b)))
-        .collect();
     let normed_ref: &[f32] = &normed;
     let res_ptr = super::ffn::OutPtr(residuals.as_mut_ptr());
     llmk_cpu::parallel_for(n, &|start, end| {

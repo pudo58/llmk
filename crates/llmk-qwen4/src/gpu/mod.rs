@@ -10,8 +10,11 @@ mod pack;
 mod drv;
 #[cfg(windows)]
 mod rt;
+#[cfg(windows)]
+pub(crate) use rt::{try_greedy, try_greedy_many};
 
-use std::sync::Mutex;
+mod owner;
+pub(crate) use owner::Owner;
 
 use llmk_core::{
     ExpertKey, ExpertMode, GgmlType, GgufIndex, MemoryNeed, TensorClass, block_layer, decide,
@@ -22,13 +25,6 @@ use llmk_cpu::{GemvDType, GemvError, gemv};
 pub(crate) const RESERVE: u64 = 64 * 1024 * 1024;
 /// L11: số vị trí tối đa của kernel `attn_dec` (mảng điểm trong shared memory).
 pub(crate) const ATTN_MAX_POS: usize = 2048;
-
-static GPU: Mutex<Option<Rt>> = Mutex::new(None);
-
-#[cfg(windows)]
-type Rt = rt::Runtime;
-#[cfg(not(windows))]
-struct Rt;
 
 /// Loại lỗi GPU có cấu trúc, để test và caller không phải so chuỗi thông báo.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -106,6 +102,28 @@ pub fn vram_report(index: &GgufIndex) -> Result<VramReport, String> {
     Ok(report_from(name, free, total, &layout))
 }
 
+/// D6: thông tin nhận diện card, dùng làm khoá cấu hình của `llmk tune`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GpuIdentity {
+    pub name: String,
+    pub total_bytes: u64,
+    /// Phiên bản driver theo NVML, `unknown` khi không đọc được.
+    pub driver: String,
+}
+
+pub fn gpu_identity() -> Result<GpuIdentity, String> {
+    let (name, _, total_bytes) = probe_device()?;
+    #[cfg(windows)]
+    let driver = drv::nvml_driver_version();
+    #[cfg(not(windows))]
+    let driver: Option<String> = None;
+    Ok(GpuIdentity {
+        name,
+        total_bytes,
+        driver: driver.unwrap_or_else(|| "unknown".into()),
+    })
+}
+
 pub(crate) struct ExpertJob<'a> {
     pub key: ExpertKey,
     pub blob: &'a [u8],
@@ -118,6 +136,9 @@ pub(crate) struct ExpertJob<'a> {
 pub(crate) struct ExpertHold {
     key: ExpertKey,
 }
+
+/// G2: chạy trên CPU khi đang giữ runtime GPU. Không được gọi CUDA từ đây.
+pub(crate) type PickBlocks<'a> = &'a mut dyn FnMut(&[f32], &[f32]) -> Result<Vec<u32>, String>;
 
 /// L11: attention decode trên card cho một lớp (xem `rt::try_attn_dev`).
 pub(crate) struct AttnJob<'a> {
@@ -141,6 +162,8 @@ pub(crate) struct AttnJob<'a> {
     pub inject: &'a mut [f32],
     /// Bước 3B: vị trí được indexer chọn (tăng dần, gồm vị trí mới); rỗng = mọi vị trí.
     pub sel: &'a [u32],
+    pub direct: bool,
+    pub index: Option<(&'a [u8], PickBlocks<'a>)>,
 }
 
 pub(crate) struct DeltaJob<'a> {
@@ -379,6 +402,34 @@ pub(crate) fn moe_route_batch(
 }
 
 /// L16: cập nhật LRU cho expert trúng do card chọn.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn moe_gpu_many(
+    router: &[u8],
+    layer: usize,
+    hidden: usize,
+    shared: SharedMats,
+    sgate: &[f32],
+    types: [GemvDType; 3],
+    bufs: (u64, u64, u64),
+    n: usize,
+    inj: (u64, usize),
+    early: &mut [f32],
+) -> Result<bool, GemvError> {
+    #[cfg(windows)]
+    {
+        rt::moe_gpu_many(
+            router, layer, hidden, shared, sgate, types, bufs, n, inj, early,
+        )
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (
+            router, layer, hidden, shared, sgate, types, bufs, n, inj, early,
+        );
+        Ok(false)
+    }
+}
+
 pub(crate) fn touch_experts(keys: &[ExpertKey]) {
     #[cfg(windows)]
     rt::touch_experts(keys);
@@ -609,6 +660,102 @@ pub(crate) fn dev_free(ptr: u64) {
     let _ = ptr;
 }
 
+/// D5: xem `rt::seq_save`.
+pub(crate) fn seq_save() -> Result<Option<Vec<usize>>, GemvError> {
+    #[cfg(windows)]
+    {
+        rt::seq_save()
+    }
+    #[cfg(not(windows))]
+    Ok(None)
+}
+
+/// D5: xem `rt::seq_restore`.
+pub(crate) fn seq_restore(kv: &[usize]) -> Result<(), GemvError> {
+    #[cfg(windows)]
+    {
+        rt::seq_restore(kv)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = kv;
+        Err(GemvError::Device("GPU cần Windows".into()))
+    }
+}
+
+/// D3: xem `rt::dev_settle`.
+pub(crate) fn dev_settle() {
+    #[cfg(windows)]
+    rt::dev_settle();
+}
+
+/// D3: bộ nhớ GPU do llmk giữ, tính bằng byte. `live` là tổng đang cấp, `peak` là đỉnh từ lần
+/// đọc trước. `other` gồm vùng tạm của prefill; ngoài prefill nó phải bằng 0.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GpuMemory {
+    pub free: u64,
+    pub total: u64,
+    pub live: u64,
+    pub peak: u64,
+    pub allocs: u64,
+    pub frees: u64,
+    pub weights: u64,
+    pub experts: u64,
+    pub sequence: u64,
+    pub scratch: u64,
+    pub other: u64,
+    pub pinned_host: u64,
+    pub slots: usize,
+    pub cap: usize,
+    pub graphs: usize,
+}
+
+pub(crate) fn mem_stats() -> Option<GpuMemory> {
+    #[cfg(windows)]
+    {
+        rt::mem_stats()
+    }
+    #[cfg(not(windows))]
+    None
+}
+
+fn mem_report_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| llmk_env::GPU_MEM.on())
+}
+
+/// D3: `LLMK_GPU_MEM=1` in một dòng `LLMK_GPU_MEM` ở mỗi mốc pha. Đọc xong thì `peak` tính lại
+/// từ mức đang giữ, nên mỗi dòng báo đỉnh của riêng pha vừa qua.
+pub(crate) fn mem_report(phase: &str) {
+    if !mem_report_on() {
+        return;
+    }
+    let Some(m) = mem_stats() else {
+        return;
+    };
+    let mib = |v: u64| v as f64 / (1u64 << 20) as f64;
+    let host = llmk_core::memory_status().ok();
+    eprintln!(
+        "LLMK_GPU_MEM phase={phase} vram_free={:.0} live={:.1} peak={:.1} weights={:.1} experts={:.1} seq={:.1} scratch={:.1} other={:.1} pinned_host={:.1} slots={}/{} allocs={} frees={} graphs={} rss={:.0} ram_avail={:.0}",
+        mib(m.free),
+        mib(m.live),
+        mib(m.peak),
+        mib(m.weights),
+        mib(m.experts),
+        mib(m.sequence),
+        mib(m.scratch),
+        mib(m.other),
+        mib(m.pinned_host),
+        m.slots,
+        m.cap,
+        m.allocs,
+        m.frees,
+        m.graphs,
+        host.map_or(0., |h| mib(h.rss_bytes)),
+        host.map_or(0., |h| mib(h.available_bytes)),
+    );
+}
+
 pub(crate) fn res_swap(ptr: u64, cap: usize) -> Result<(u64, usize), GemvError> {
     #[cfg(windows)]
     {
@@ -618,6 +765,110 @@ pub(crate) fn res_swap(ptr: u64, cap: usize) -> Result<(u64, usize), GemvError> 
     {
         let _ = (ptr, cap);
         Err(GemvError::Device("GPU cần Windows".into()))
+    }
+}
+
+pub(crate) fn dense_stage() -> u8 {
+    static STAGE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *STAGE.get_or_init(|| llmk_env::GPU_DENSE_STAGE.parse::<u8>().unwrap_or(7))
+}
+
+/// Workspace dùng chung cho các lớp, giải phóng trước khi làm nóng cache decode.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) struct DenseBatch {
+    pub stage: u8,
+    pub window: usize,
+    pub wide: bool,
+    ptr: u64,
+}
+/// n_qk, n_v, channels, conv_k, qkv_rows, proj_rows cho kernel DeltaNet theo cửa sổ.
+pub(crate) const DENSE_DELTA_SHAPE: (usize, usize, usize, usize, usize, usize) =
+    (16, 32, 8192, 4, 12288, 2048);
+
+pub(crate) struct DenseOptions {
+    pub stage: u8,
+    pub window: usize,
+    pub wide: bool,
+}
+
+impl DenseOptions {
+    pub fn load() -> Self {
+        Self {
+            stage: dense_stage(),
+            window: llmk_env::GPU_DENSE_WINDOW
+                .parse::<usize>()
+                .unwrap_or(512)
+                .clamp(64, 4096),
+            wide: llmk_env::GPU_DENSE_TILE.raw().as_deref() == Some("16x64"),
+        }
+    }
+
+    pub fn batch(&self, n: usize) -> DenseBatch {
+        let stage = self.stage;
+        let window = self.window.min(n).next_multiple_of(64);
+        DenseBatch {
+            stage: if (16..=32768).contains(&n) { stage } else { 0 },
+            window,
+            wide: self.wide,
+            ptr: 0,
+        }
+    }
+}
+impl Drop for DenseBatch {
+    fn drop(&mut self) {
+        #[cfg(windows)]
+        if self.ptr != 0 {
+            rt::free_dense(self.ptr);
+        }
+    }
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) struct DenseAttention<'a> {
+    pub weights: [&'a [u8]; 4],
+    pub norms: [&'a [u8]; 2],
+    pub slot: usize,
+    pub x: u64,
+    pub out: u64,
+    pub table: &'a [f32],
+    pub eps: f32,
+    pub selected: &'a [Vec<u32>],
+    pub keys: &'a [f32],
+    pub values: &'a [f32],
+    pub new_k: &'a mut [f32],
+    pub new_v: &'a mut [f32],
+}
+pub(crate) fn attention_dense(
+    plan: &mut DenseBatch,
+    job: &mut DenseAttention<'_>,
+) -> Result<bool, GemvError> {
+    #[cfg(windows)]
+    {
+        rt::attention_dense(plan, job)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (plan, job);
+        Ok(false)
+    }
+}
+
+pub(crate) fn delta_dense(
+    plan: &mut DenseBatch,
+    job: &DeltaJob<'_>,
+    n: usize,
+    bab: u64,
+    host: &mut [f32],
+    out: u64,
+) -> Result<bool, GemvError> {
+    #[cfg(windows)]
+    {
+        rt::delta_dense(plan, job, n, bab, host, out)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (plan, job, n, bab, host, out);
+        Ok(false)
     }
 }
 
@@ -645,15 +896,79 @@ pub(crate) fn delta_ba(job: &DeltaJob<'_>, out: u64) -> Result<bool, GemvError> 
     }
 }
 
-pub(crate) fn delta_tail(job: &DeltaJob<'_>, ba: &[f32]) -> Result<Option<u64>, GemvError> {
+pub(crate) fn delta_tail(
+    job: &DeltaJob<'_>,
+    ba: &[f32],
+    qkv_pre: u64,
+    o_out: u64,
+) -> Result<Option<u64>, GemvError> {
     #[cfg(windows)]
     {
-        rt::delta_tail(job, ba)
+        rt::delta_tail(job, ba, qkv_pre, o_out)
     }
     #[cfg(not(windows))]
     {
-        let _ = (job, ba);
+        let _ = (job, ba, qkv_pre, o_out);
         Ok(None)
+    }
+}
+
+pub(crate) fn delta_tails(
+    job: &DeltaJob<'_>,
+    ba: &[f32],
+    n: usize,
+    qkv_pre: u64,
+    o_out: u64,
+) -> Result<bool, GemvError> {
+    #[cfg(windows)]
+    {
+        rt::delta_tails(job, ba, n, qkv_pre, o_out)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (job, ba, n, qkv_pre, o_out);
+        Ok(false)
+    }
+}
+
+pub(crate) fn delta_proj_ready(job: &DeltaJob<'_>) -> bool {
+    #[cfg(windows)]
+    {
+        rt::delta_proj_ready(job)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = job;
+        false
+    }
+}
+
+pub(crate) fn delta_proj(job: &DeltaJob<'_>, n: usize, o: u64, ys: u64) -> Result<bool, GemvError> {
+    #[cfg(windows)]
+    {
+        rt::delta_proj(job, n, o, ys)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (job, n, o, ys);
+        Ok(false)
+    }
+}
+
+pub(crate) fn delta_pre(
+    job: &DeltaJob<'_>,
+    n: usize,
+    ba_out: u64,
+    qkv_out: u64,
+) -> Result<bool, GemvError> {
+    #[cfg(windows)]
+    {
+        rt::delta_pre(job, n, ba_out, qkv_out)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (job, n, ba_out, qkv_out);
+        Ok(false)
     }
 }
 
@@ -855,7 +1170,7 @@ pub(crate) fn gemv_enqueue(
     }
 }
 
-pub(crate) fn try_attn_dev(job: &mut AttnJob<'_>) -> Result<Option<u64>, GemvError> {
+pub(crate) fn try_attn_dev(job: AttnJob<'_>) -> Result<Option<u64>, GemvError> {
     #[cfg(windows)]
     {
         rt::try_attn_dev(job)
@@ -891,18 +1206,6 @@ pub(crate) fn try_hc(job: &mut HcJob<'_>) -> Result<bool, GemvError> {
     }
 }
 
-pub(crate) fn attach(session: &llmk_core::Session) -> Result<(), String> {
-    #[cfg(windows)]
-    {
-        rt::attach(session).map_err(|err| err.to_string())
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = session;
-        Err("GPU cần nvcuda.dll trên Windows".into())
-    }
-}
-
 pub(crate) fn profile_note() -> String {
     #[cfg(windows)]
     {
@@ -910,11 +1213,6 @@ pub(crate) fn profile_note() -> String {
     }
     #[cfg(not(windows))]
     String::new()
-}
-
-pub(crate) fn clear() {
-    let mut slot = GPU.lock().unwrap_or_else(|err| err.into_inner());
-    *slot = None;
 }
 
 fn release_expert(key: ExpertKey) {
@@ -1168,10 +1466,6 @@ fn report_from(name: String, free: u64, total: u64, layout: &VramLayout) -> Vram
             ngram_cache_bytes: 0,
         },
     }
-}
-
-pub(crate) fn lock() -> std::sync::MutexGuard<'static, Option<Rt>> {
-    GPU.lock().unwrap_or_else(|err| err.into_inner())
 }
 
 #[cfg(test)]

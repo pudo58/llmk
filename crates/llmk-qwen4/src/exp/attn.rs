@@ -4,7 +4,6 @@ use super::ExpError;
 use super::config::ExpConfig;
 use super::rope::{imrope, imrope_apply, imrope_table};
 use super::state::ExpState;
-use super::tensor::{f32_named, gemv_named, gemv_named_many};
 use super::weights::AttnWeights;
 use crate::norm::rms_norm;
 
@@ -21,12 +20,20 @@ pub fn select_blocks(
     let n_blocks = n_pos / compress;
     let keep = (top_tokens / compress).min(n_blocks).min(scores.len());
     let mut order: Vec<usize> = (0..n_blocks.min(scores.len())).collect();
-    order.sort_by(|&a, &b| {
+    let rank = |&a: &usize, &b: &usize| {
         scores[b]
             .partial_cmp(&scores[a])
             .unwrap_or(std::cmp::Ordering::Equal)
             .then(a.cmp(&b))
-    });
+    };
+    if keep < order.len() {
+        if scores.iter().all(|v| v.is_finite()) {
+            // Chỉ cần tập top-k. ID phá hoà tạo thứ tự toàn phần như sort cũ.
+            order.select_nth_unstable_by(keep, rank);
+        } else {
+            order.sort_by(rank);
+        }
+    }
     order.truncate(keep);
     order.sort_unstable();
     let mut pos = Vec::new();
@@ -43,6 +50,7 @@ pub fn step(
     cfg: &ExpConfig,
     state: &mut ExpState,
     layer: usize,
+    w: &AttnWeights,
     x: &[f32],
 ) -> Result<Vec<f32>, ExpError> {
     let slot = state.attn_slot[layer]
@@ -55,32 +63,22 @@ pub fn step(
     let mut v = vec![0f32; kv_dim];
     // q, k, v và khoá indexer cùng đọc `x`: gộp một lần đợi card thay vì bốn.
     let mut idx_raw = vec![0f32; cfg.indexer_dim];
-    gemv_named_many(
+    super::tensor::gemv_many(
         session,
-        &[
-            &format!("blk.{layer}.attn_q.weight"),
-            &format!("blk.{layer}.attn_k.weight"),
-            &format!("blk.{layer}.attn_v.weight"),
-            &format!("blk.{layer}.indexer.k_proj.weight"),
-        ],
+        &w.proj,
         x,
         &mut [&mut qg, &mut k, &mut v, &mut idx_raw],
     )?;
-    let attn = core(session, cfg, state, layer, slot, x, &qg, k, v, &idx_raw)?;
+    let attn = core(session, cfg, state, w, slot, x, &qg, k, v, &idx_raw)?;
     let mut out = vec![0f32; cfg.hidden];
-    gemv_named(
-        session,
-        &format!("blk.{layer}.attn_output.weight"),
-        &attn,
-        &mut out,
-    )?;
+    w.out.gemv(session, &attn, &mut out)?;
     Ok(out)
 }
 
 /// Thời gian các pha attention trên đường GPU (µs, cộng dồn tới `attn_note`):
 /// đợi card + đọc q/k/v, đọc inject, lõi CPU, xếp GEMV output.
-static ATTN_US: [std::sync::atomic::AtomicU64; 4] =
-    [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+static ATTN_US: [std::sync::atomic::AtomicU64; 5] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 5];
 
 fn attn_tick(phase: usize, since: &mut std::time::Instant) {
     let now = std::time::Instant::now();
@@ -95,11 +93,12 @@ fn attn_tick(phase: usize, since: &mut std::time::Instant) {
 pub fn attn_note() -> String {
     let take = |i: usize| ATTN_US[i].swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / 1000.0;
     format!(
-        "attn_wait_ms={:.2} attn_inj_ms={:.2} attn_core_ms={:.2} attn_out_ms={:.2}",
+        "attn_wait_ms={:.2} attn_inj_ms={:.2} attn_core_ms={:.2} attn_out_ms={:.2} g2_pick_ms={:.2}",
         take(0),
         take(1),
         take(2),
-        take(3)
+        take(3),
+        take(4)
     )
 }
 
@@ -124,11 +123,9 @@ pub type IdxPre = (Vec<f32>, Vec<f32>);
 /// Bước 9: q indexer thô và khoá indexer mới của `m` token liên tiếp có `x` trên card (token
 /// `i` ở `x_base + i * stride` f32): mỗi token một lượt GEMV, cả lô một lần đợi card.
 /// `None` khi ma trận không ở card.
-#[allow(clippy::too_many_arguments)]
 pub fn indexer_batch(
     session: &Session,
     cfg: &ExpConfig,
-    layer: usize,
     w: &AttnWeights,
     x_base: u64,
     stride: usize,
@@ -136,11 +133,11 @@ pub fn indexer_batch(
 ) -> Result<Option<IdxPre>, ExpError> {
     let since = std::time::Instant::now();
     let qd = cfg.indexer_heads * cfg.indexer_dim;
-    let qp = session.resident_tensor(&format!("blk.{layer}.indexer.q_proj.weight"))?;
+    let qp = w.indexer()?.q.bytes(session);
     let mut q = vec![0f32; m * qd];
     let mut k = vec![0f32; m * cfg.indexer_dim];
     let ok = crate::gpu::try_gemv_rows_dev(
-        &[(qp, qd), (session.resident(w.proj[3]), cfg.indexer_dim)],
+        &[(qp, qd), (w.proj[3].bytes(session), cfg.indexer_dim)],
         cfg.hidden,
         (x_base, stride, m),
         &mut [&mut q, &mut k],
@@ -170,21 +167,24 @@ pub fn step_dev_pre(
     let head = cfg.head_dim;
     let q_dim = cfg.n_q * head * 2;
     let kv_dim = cfg.n_kv * head;
-    let compress = cfg.compress.get(layer).copied().unwrap_or(0).max(0) as usize;
+    let compress = w.plan.compress;
     let n_pos = state.k_cache[slot].len() / kv_dim.max(1) + 1;
-    let sparse = compress > 1 && n_pos > cfg.indexer_topk;
-    if sparse && !(gpu_attn_on() && gpu_sparse_on() && head == 256) {
+    use super::plan::AttentionKernel;
+    let kernel = w.plan.select(n_pos, pre.is_some());
+    if kernel == AttentionKernel::HostSparse {
         return Ok(None);
     }
-    if gpu_attn_on() && head == 256 && (sparse || n_pos <= crate::gpu::ATTN_MAX_POS) {
-        // Bước 3B: quá `indexer_topk` vị trí thì q indexer + khoá indexer mới chạy GEMV trên
-        // card, host chọn khối (`positions_q`, cùng phép tính với lõi CPU), card gom K/V
-        // của các vị trí được chọn rồi chạy `attn_part`/`attn_merge` như ngữ cảnh ngắn.
+    if kernel != AttentionKernel::HostDense {
+        let sparse = kernel != AttentionKernel::Dense;
+        let direct = matches!(kernel, AttentionKernel::Direct | AttentionKernel::Pipeline);
+        let pipeline = kernel == AttentionKernel::Pipeline;
         let mut sel: Vec<u32> = Vec::new();
-        if sparse {
+        let old_idx = state.idx_k[slot].len();
+        let old_blk = state.idx_blk[slot].len();
+        if sparse && !pipeline {
             let since = std::time::Instant::now();
             let heads_dim = cfg.indexer_heads * cfg.indexer_dim;
-            let qp = session.resident_tensor(&format!("blk.{layer}.indexer.q_proj.weight"))?;
+            let qp = w.indexer()?.q.bytes(session);
             let mut q_raw = vec![0f32; heads_dim];
             let mut idx_new = vec![0f32; cfg.indexer_dim];
             if let Some((q, k)) =
@@ -193,10 +193,7 @@ pub fn step_dev_pre(
                 q_raw.copy_from_slice(q);
                 idx_new.copy_from_slice(k);
             } else if !crate::gpu::try_gemv_many_dev(
-                &[
-                    (qp, heads_dim),
-                    (session.resident(w.proj[3]), cfg.indexer_dim),
-                ],
+                &[(qp, heads_dim), (w.proj[3].bytes(session), cfg.indexer_dim)],
                 x_dev,
                 cfg.hidden,
                 &mut [&mut q_raw, &mut idx_new],
@@ -205,7 +202,7 @@ pub fn step_dev_pre(
             }
             state.idx_k[slot].extend_from_slice(&idx_new);
             let pos = state.tokens.len() as u32;
-            let picked = positions_q(session, cfg, state, layer, slot, q_raw, pos, n_pos)?;
+            let picked = positions_q(cfg, state, w, slot, q_raw, pos, n_pos)?;
             sel = picked.into_iter().map(|p| p as u32).collect();
             IDX_US.fetch_add(
                 since.elapsed().as_micros() as u64,
@@ -220,19 +217,55 @@ pub fn step_dev_pre(
                 .into_iter()
                 .flat_map(|(s, c)| [s, c])
                 .collect();
-        let q_norm = session.resident_tensor(&format!("blk.{layer}.attn_q_norm.weight"))?;
-        let k_norm = session.resident_tensor(&format!("blk.{layer}.attn_k_norm.weight"))?;
+        let q_norm = session.resident(w.q_norm);
+        let k_norm = session.resident(w.k_norm);
         let mut kv_new = vec![0f32; 2 * kv_dim + cfg.indexer_dim];
         let mut since = std::time::Instant::now();
         let proj: [(&[u8], usize); 4] = std::array::from_fn(|i| {
             (
-                session.resident(w.proj[i]),
+                w.proj[i].bytes(session),
                 [q_dim, kv_dim, kv_dim, cfg.indexer_dim][i],
             )
         });
-        let y = crate::gpu::try_attn_dev(&mut crate::gpu::AttnJob {
+        let pos_count = n_pos / compress.max(1);
+        let raw = &mut state.idx_k[slot];
+        let blocks = &mut state.idx_blk[slot];
+        let lanes = &mut state.idx_lanes[slot];
+        let mut pick = |query: &[f32], key: &[f32]| -> Result<Vec<u32>, String> {
+            // Chỉ tính trên CPU. Driver đang giữ khoá runtime CUDA.
+            let tick = std::time::Instant::now();
+            let result = (|| -> Result<Vec<u32>, ExpError> {
+                if raw.len() != (n_pos - 1) * 128 || key.len() != 128 || query.len() != 512 {
+                    return Err(ExpError::Layout("indexer decode lệch kích thước".into()));
+                }
+                raw.extend_from_slice(key);
+                if blocks.len() < pos_count * 128 {
+                    let norm = &w.indexer()?.k_norm;
+                    indexer_blocks(cfg, raw, blocks, pos_count, compress, norm)?;
+                }
+                let mut q = query.to_vec();
+                let norm = &w.indexer()?.q_norm;
+                indexer_query(cfg, &mut q, norm, pos)?;
+                // Đường khác có thể đã thêm khoá vào nhóm 8 cuối.
+                pack_indexer(lanes, blocks, pos_count);
+                let scores = indexer_scores(&q, lanes, pos_count);
+                let picked = select_blocks(&scores, n_pos, compress, cfg.indexer_topk);
+                Ok(picked.into_iter().map(|v| v as u32).collect())
+            })();
+            ATTN_US[4].fetch_add(
+                tick.elapsed().as_micros() as u64,
+                std::sync::atomic::Ordering::Relaxed,
+            );
+            result.map_err(|e| e.to_string())
+        };
+        let index: Option<(&[u8], crate::gpu::PickBlocks<'_>)> = if pipeline {
+            Some((w.indexer()?.q.bytes(session), &mut pick))
+        } else {
+            None
+        };
+        let result = crate::gpu::try_attn_dev(crate::gpu::AttnJob {
             proj,
-            out: session.resident(w.out),
+            out: w.out.bytes(session),
             hidden: cfg.hidden,
             x_dev,
             q_norm,
@@ -248,14 +281,16 @@ pub fn step_dev_pre(
             kv_new: &mut kv_new,
             inject: &mut *inject,
             sel: &sel,
-        })?;
-        if y.is_none() && sparse {
-            // Card từ chối: bỏ khoá indexer vừa đẩy để đường CPU tự đẩy lại.
-            let keep = state.idx_k[slot].len() - cfg.indexer_dim;
-            state.idx_k[slot].truncate(keep);
-            return Ok(None);
+            direct,
+            index,
+        });
+        if sparse && !matches!(result, Ok(Some(_))) {
+            state.idx_k[slot].truncate(old_idx);
+            state.idx_blk[slot].truncate(old_blk);
+            state.idx_lanes[slot].clear();
+            return Ok(result?);
         }
-        if let Some(y) = y {
+        if let Some(y) = result? {
             attn_tick(0, &mut since);
             let (k, rest) = kv_new.split_at(kv_dim);
             let (v, idx) = rest.split_at(kv_dim);
@@ -271,9 +306,8 @@ pub fn step_dev_pre(
         }
     }
     let rows = [q_dim, kv_dim, kv_dim, cfg.indexer_dim];
-    let weights: [(&[u8], usize); 4] =
-        std::array::from_fn(|i| (session.resident(w.proj[i]), rows[i]));
-    let out_w = session.resident(w.out);
+    let weights: [(&[u8], usize); 4] = std::array::from_fn(|i| (w.proj[i].bytes(session), rows[i]));
+    let out_w = w.out.bytes(session);
     let mut qg = vec![0f32; q_dim];
     let mut k = vec![0f32; kv_dim];
     let mut v = vec![0f32; kv_dim];
@@ -291,7 +325,7 @@ pub fn step_dev_pre(
     crate::gpu::mix_read(inject, None)?;
     attn_tick(1, &mut since);
     // Đã loại trường hợp indexer cần q, nên lõi không đọc `x`.
-    let attn = core(session, cfg, state, layer, slot, &[], &qg, k, v, &idx_raw)?;
+    let attn = core(session, cfg, state, w, slot, &[], &qg, k, v, &idx_raw)?;
     attn_tick(2, &mut since);
     let y = crate::gpu::gemv_enqueue(out_w, cfg.hidden, &attn)?
         .ok_or_else(|| ExpError::Layout(format!("attn_output lớp {layer} rời card")))?;
@@ -305,7 +339,7 @@ fn core(
     session: &Session,
     cfg: &ExpConfig,
     state: &mut ExpState,
-    layer: usize,
+    w: &AttnWeights,
     slot: usize,
     x: &[f32],
     qg: &[f32],
@@ -315,8 +349,8 @@ fn core(
 ) -> Result<Vec<f32>, ExpError> {
     let head = cfg.head_dim;
     let kv_dim = cfg.n_kv * head;
-    let q_norm = f32_named(session, &format!("blk.{layer}.attn_q_norm.weight"))?;
-    let k_norm = f32_named(session, &format!("blk.{layer}.attn_k_norm.weight"))?;
+    let q_norm = &w.q_norm_f32;
+    let k_norm = &w.k_norm_f32;
     let mut q = vec![0f32; cfg.n_q * head];
     let mut gate = vec![0f32; cfg.n_q * head];
     let mut scratch = vec![0f32; head];
@@ -324,12 +358,12 @@ fn core(
         let src = h * head * 2;
         q[h * head..(h + 1) * head].copy_from_slice(&qg[src..src + head]);
         gate[h * head..(h + 1) * head].copy_from_slice(&qg[src + head..src + head * 2]);
-        rms_norm(&q[h * head..(h + 1) * head], &q_norm, cfg.eps, &mut scratch)?;
+        rms_norm(&q[h * head..(h + 1) * head], q_norm, cfg.eps, &mut scratch)?;
         q[h * head..(h + 1) * head].copy_from_slice(&scratch);
     }
     for h in 0..cfg.n_kv {
         let mut normed = vec![0f32; head];
-        rms_norm(&k[h * head..(h + 1) * head], &k_norm, cfg.eps, &mut normed)?;
+        rms_norm(&k[h * head..(h + 1) * head], k_norm, cfg.eps, &mut normed)?;
         k[h * head..(h + 1) * head].copy_from_slice(&normed);
     }
     let pos = state.tokens.len() as u32;
@@ -348,7 +382,7 @@ fn core(
     state.idx_k[slot].extend_from_slice(idx_raw);
     let n_pos = state.k_cache[slot].len() / kv_dim;
     let tick = std::time::Instant::now();
-    let selected = positions(session, cfg, state, layer, slot, x, pos, n_pos)?;
+    let selected = positions(session, cfg, state, w, slot, x, pos, n_pos)?;
     IDX_US.fetch_add(
         tick.elapsed().as_micros() as u64,
         std::sync::atomic::Ordering::Relaxed,
@@ -486,80 +520,46 @@ fn positions(
     session: &Session,
     cfg: &ExpConfig,
     state: &mut ExpState,
-    layer: usize,
+    w: &AttnWeights,
     slot: usize,
     x: &[f32],
     pos: u32,
     n_pos: usize,
 ) -> Result<Vec<usize>, ExpError> {
-    let compress = cfg.compress.get(layer).copied().unwrap_or(0).max(0) as usize;
+    let compress = w.plan.compress;
     if compress <= 1 || n_pos <= cfg.indexer_topk {
         return Ok((0..n_pos).collect());
     }
     let mut q = vec![0f32; cfg.indexer_heads * cfg.indexer_dim];
-    gemv_named(
-        session,
-        &format!("blk.{layer}.indexer.q_proj.weight"),
-        x,
-        &mut q,
-    )?;
-    positions_q(session, cfg, state, layer, slot, q, pos, n_pos)
+    w.indexer()?.q.gemv(session, x, &mut q)?;
+    positions_q(cfg, state, w, slot, q, pos, n_pos)
 }
 
 /// Như `positions` nhưng q indexer thô (`indexer_heads * indexer_dim`) đã có sẵn.
 #[allow(clippy::too_many_arguments)]
 fn positions_q(
-    session: &Session,
     cfg: &ExpConfig,
     state: &mut ExpState,
-    layer: usize,
+    w: &AttnWeights,
     slot: usize,
     mut q: Vec<f32>,
     pos: u32,
     n_pos: usize,
 ) -> Result<Vec<usize>, ExpError> {
-    let compress = cfg.compress.get(layer).copied().unwrap_or(0).max(0) as usize;
+    let compress = w.plan.compress;
     let n_blocks = n_pos / compress.max(1);
     let dim = cfg.indexer_dim;
-    let k_norm = f32_named(session, &format!("blk.{layer}.indexer.k_norm.weight"))?;
-    let q_norm = f32_named(session, &format!("blk.{layer}.indexer.q_norm.weight"))?;
-    for h in 0..cfg.indexer_heads {
-        let mut normed = vec![0f32; dim];
-        rms_norm(&q[h * dim..(h + 1) * dim], &q_norm, cfg.eps, &mut normed)?;
-        q[h * dim..(h + 1) * dim].copy_from_slice(&normed);
-        imrope(
-            &mut q[h * dim..(h + 1) * dim],
-            pos,
-            cfg.rope_dim,
-            cfg.rope_base,
-            cfg.rope_sections,
-        );
-    }
-    // Khoá khối đã đủ được tính một lần và giữ trong `idx_blk` (cùng phép tính, trùng bit).
-    let have = state.idx_blk[slot].len() / dim;
-    for b in have..n_blocks {
-        let raw = &state.idx_k[slot];
-        let mut mean = vec![0f32; dim];
-        for m in 0..compress {
-            let at = (b * compress + m) * dim;
-            for i in 0..dim {
-                mean[i] += raw[at + i];
-            }
-        }
-        for v in &mut mean {
-            *v /= compress as f32;
-        }
-        let mut normed = vec![0f32; dim];
-        rms_norm(&mean, &k_norm, cfg.eps, &mut normed)?;
-        imrope(
-            &mut normed,
-            (b * compress) as u32,
-            cfg.rope_dim,
-            cfg.rope_base,
-            cfg.rope_sections,
-        );
-        state.idx_blk[slot].extend_from_slice(&normed);
-    }
+    let k_norm = &w.indexer()?.k_norm;
+    let q_norm = &w.indexer()?.q_norm;
+    indexer_query(cfg, &mut q, q_norm, pos)?;
+    indexer_blocks(
+        cfg,
+        &state.idx_k[slot],
+        &mut state.idx_blk[slot],
+        n_blocks,
+        compress,
+        k_norm,
+    )?;
     let blk = &state.idx_blk[slot];
     let mut scores = vec![0f32; n_blocks];
     let inv = 1.0 / (dim as f32).sqrt();
@@ -583,23 +583,132 @@ fn positions_q(
     Ok(select_blocks(&scores, n_pos, compress, cfg.indexer_topk))
 }
 
+fn indexer_query(cfg: &ExpConfig, q: &mut [f32], q_norm: &[f32], pos: u32) -> Result<(), ExpError> {
+    let dim = cfg.indexer_dim;
+    let table = imrope_table(dim, pos, cfg.rope_dim, cfg.rope_base, cfg.rope_sections);
+    let mut normed = vec![0f32; dim];
+    for h in 0..cfg.indexer_heads {
+        rms_norm(&q[h * dim..(h + 1) * dim], q_norm, cfg.eps, &mut normed)?;
+        q[h * dim..(h + 1) * dim].copy_from_slice(&normed);
+        imrope_apply(&mut q[h * dim..(h + 1) * dim], &table);
+    }
+    Ok(())
+}
+
+fn indexer_blocks(
+    cfg: &ExpConfig,
+    raw: &[f32],
+    blk: &mut Vec<f32>,
+    n_blocks: usize,
+    compress: usize,
+    k_norm: &[f32],
+) -> Result<(), ExpError> {
+    let dim = cfg.indexer_dim;
+    // Khoá khối đã đủ được tính một lần và giữ trong `idx_blk` (cùng phép tính, trùng bit).
+    let have = blk.len() / dim;
+    for b in have..n_blocks {
+        let mut mean = vec![0f32; dim];
+        for m in 0..compress {
+            let at = (b * compress + m) * dim;
+            for i in 0..dim {
+                mean[i] += raw[at + i];
+            }
+        }
+        for v in &mut mean {
+            *v /= compress as f32;
+        }
+        let mut normed = vec![0f32; dim];
+        rms_norm(&mean, k_norm, cfg.eps, &mut normed)?;
+        imrope(
+            &mut normed,
+            (b * compress) as u32,
+            cfg.rope_dim,
+            cfg.rope_base,
+            cfg.rope_sections,
+        );
+        blk.extend_from_slice(&normed);
+    }
+    Ok(())
+}
+
+/// Bổ sung các nhóm còn thiếu, ghi lại nhóm cuối có thể chưa đủ 8 khoá.
+fn pack_indexer(packed: &mut Vec<f32>, keys: &[f32], blocks: usize) {
+    let start = (packed.len() / 128).saturating_sub(DOT_LANES);
+    packed.resize(blocks.next_multiple_of(DOT_LANES) * 128, 0.);
+    for (i, key) in keys
+        .as_chunks::<128>()
+        .0
+        .iter()
+        .enumerate()
+        .take(blocks)
+        .skip(start)
+    {
+        for (d, &val) in key.iter().enumerate() {
+            packed[(i / DOT_LANES * 128 + d) * DOT_LANES + i % DOT_LANES] = val;
+        }
+    }
+}
+
+/// Tính 8 điểm một lần, giữ nguyên thứ tự cộng của dot và thứ tự các head.
+/// Chỉ các block đã đủ tại vị trí hiện tại được đưa vào select_blocks.
+fn indexer_scores(q: &[f32], packed: &[f32], blocks: usize) -> Vec<f32> {
+    let mut scores = vec![0f32; blocks];
+    #[cfg(target_arch = "x86_64")]
+    if q.len() == 512 && std::is_x86_feature_detected!("avx") {
+        // SAFETY: CPU hỗ trợ AVX, q có bốn head, mỗi head 128 kênh.
+        unsafe { score_four_heads(q, packed, &mut scores) };
+        return scores;
+    }
+    let inv = 1. / 128f32.sqrt();
+    for (chunk, keys) in scores
+        .chunks_mut(DOT_LANES)
+        .zip(packed.as_chunks::<1024>().0)
+    {
+        for head in q.as_chunks::<128>().0 {
+            let ds = dot_block(head, keys);
+            for (s, d) in chunk.iter_mut().zip(ds) {
+                *s += d.max(0.);
+            }
+        }
+        for s in chunk {
+            *s *= inv;
+        }
+    }
+    scores
+}
+
+/// 4 chuỗi cộng độc lập, cùng dùng 8 khoá. Giữ mul/add tách rời như dot.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx")]
+unsafe fn score_four_heads(q: &[f32], packed: &[f32], out: &mut [f32]) {
+    use std::arch::x86_64::*;
+    let inv = 1. / 128f32.sqrt();
+    for (dst, keys) in out.chunks_mut(8).zip(packed.as_chunks::<1024>().0) {
+        let mut sums = [_mm256_set1_ps(-0.0); 4];
+        for (i, col) in keys.as_chunks::<8>().0.iter().enumerate() {
+            // SAFETY: col chứa đúng 8 f32, loadu không đòi căn hàng.
+            let k = unsafe { _mm256_loadu_ps(col.as_ptr()) };
+            for h in 0..4 {
+                sums[h] = _mm256_add_ps(sums[h], _mm256_mul_ps(k, _mm256_set1_ps(q[h * 128 + i])));
+            }
+        }
+        let zero = _mm256_setzero_ps();
+        let mut total = zero;
+        for s in sums {
+            total = _mm256_add_ps(total, _mm256_max_ps(s, zero));
+        }
+        let mut tmp = [0f32; 8];
+        // SAFETY: tmp có đúng 8 f32, storeu không đòi căn hàng.
+        unsafe { _mm256_storeu_ps(tmp.as_mut_ptr(), _mm256_mul_ps(total, _mm256_set1_ps(inv))) };
+        dst.copy_from_slice(&tmp[..dst.len()]);
+    }
+}
+
 fn dot(a: &[f32], b: &[f32]) -> f32 {
     a.iter().zip(b).map(|(u, v)| u * v).sum()
 }
 
 const DOT_LANES: usize = 8;
-
-/// L11: `LLMK_GPU_ATTN=0` tắt lõi attention trên card (quay về lõi CPU trùng bit).
-fn gpu_attn_on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("LLMK_GPU_ATTN").map_or(true, |v| v != "0"))
-}
-
-/// Bước 3B: `LLMK_GPU_ATTN_SPARSE=0` trả attention có indexer (> `indexer_topk` vị trí) về CPU.
-fn gpu_sparse_on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("LLMK_GPU_ATTN_SPARSE").map_or(true, |v| v != "0"))
-}
 
 /// Ghi K của vị trí `p` (mọi kv head, `k.len() = n_kv * head`) vào bản xếp làn.
 fn push_lanes(lanes: &mut Vec<f32>, k: &[f32], p: usize, head: usize) {
@@ -655,8 +764,204 @@ fn softmax(scores: &mut [f32]) {
     }
 }
 
+/// D1–D3: giữ phép chọn block chính xác trên host, gom projection và attention trên GPU.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn dense_batch(
+    session: &Session,
+    cfg: &ExpConfig,
+    state: &mut ExpState,
+    layer: usize,
+    w: &AttnWeights,
+    plan: &mut crate::gpu::DenseBatch,
+    x: u64,
+    out: u64,
+    n: usize,
+) -> Result<bool, ExpError> {
+    let Some(slot) = state.attn_slot[layer] else {
+        return Ok(false);
+    };
+    let base = state.k_cache[slot].len() / 512;
+    let compress = w.plan.compress;
+    if !w.plan.batch_allowed(base + n)
+        || state.idx_k[slot].len() != base * 128
+        || state.v_cache[slot].len() != base * 512
+    {
+        return Ok(false);
+    }
+    let t0 = cfg.indexer_topk.saturating_sub(base).min(n);
+    let since = std::time::Instant::now();
+    let mut keys = vec![0.; n * 128];
+    if !crate::gpu::try_gemv_rows_dev(
+        &[(w.proj[3].bytes(session), 128)],
+        2048,
+        (x, 2048, n),
+        &mut [&mut keys],
+    )? {
+        return Ok(false);
+    }
+    let mut q = vec![0.; (n - t0) * 512];
+    if t0 < n {
+        let qp = w.indexer()?.q.bytes(session);
+        if !crate::gpu::try_gemv_rows_dev(
+            &[(qp, 512)],
+            2048,
+            (x + t0 as u64 * 8192, 2048, n - t0),
+            &mut [&mut q],
+        )? {
+            return Ok(false);
+        }
+    }
+    let mut selected = vec![Vec::new(); n];
+    let before = state.idx_blk[slot].len();
+    state.idx_k[slot].extend_from_slice(&keys);
+    let result = (|| -> Result<bool, ExpError> {
+        if !q.is_empty() {
+            let k_norm = &w.indexer()?.k_norm;
+            let q_norm = &w.indexer()?.q_norm;
+            let blocks = (base + n) / compress;
+            indexer_blocks(
+                cfg,
+                &state.idx_k[slot],
+                &mut state.idx_blk[slot],
+                blocks,
+                compress,
+                k_norm,
+            )?;
+            let mut packed = Vec::new();
+            pack_indexer(&mut packed, &state.idx_blk[slot], blocks);
+            for (i, row) in q.as_chunks_mut::<512>().0.iter_mut().enumerate() {
+                indexer_query(cfg, row, q_norm, (base + t0 + i) as u32)?;
+            }
+            let results: Vec<_> = (t0..n).map(|_| std::sync::OnceLock::new()).collect();
+            llmk_cpu::parallel_for(n - t0, &|start, end| {
+                for i in start..end {
+                    let n_pos = base + t0 + i + 1;
+                    let scores =
+                        indexer_scores(&q[i * 512..(i + 1) * 512], &packed, n_pos / compress);
+                    let picked = select_blocks(&scores, n_pos, compress, 2048);
+                    results[i]
+                        .get_or_init(|| picked.into_iter().map(|p| p as u32).collect::<Vec<_>>());
+                }
+            });
+            state.idx_lanes[slot] = packed;
+            for (dst, src) in selected[t0..].iter_mut().zip(results) {
+                *dst = src
+                    .into_inner()
+                    .ok_or_else(|| ExpError::Layout("thiếu hàng indexer".into()))?;
+            }
+        }
+        IDX_US.fetch_add(
+            since.elapsed().as_micros() as u64,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        let mut table = Vec::with_capacity(n * cfg.rope_dim.min(256));
+        for pos in base..base + n {
+            for (s, c) in imrope_table(
+                256,
+                pos as u32,
+                cfg.rope_dim,
+                cfg.rope_base,
+                cfg.rope_sections,
+            ) {
+                table.extend_from_slice(&[s, c]);
+            }
+        }
+        let mut new_k = vec![0.; n * 512];
+        let mut new_v = vec![0.; n * 512];
+        if !crate::gpu::attention_dense(
+            plan,
+            &mut crate::gpu::DenseAttention {
+                weights: [w.proj[0], w.proj[1], w.proj[2], w.out].map(|m| m.bytes(session)),
+                norms: [session.resident(w.q_norm), session.resident(w.k_norm)],
+                slot,
+                x,
+                out,
+                table: &table,
+                eps: cfg.eps,
+                selected: &selected,
+                keys: &state.k_cache[slot],
+                values: &state.v_cache[slot],
+                new_k: &mut new_k,
+                new_v: &mut new_v,
+            },
+        )? {
+            return Ok(false);
+        }
+        for (i, row) in new_k.as_chunks::<512>().0.iter().enumerate() {
+            push_lanes(&mut state.k_lanes[slot], row, base + i, 256);
+        }
+        state.k_cache[slot].extend_from_slice(&new_k);
+        state.v_cache[slot].extend_from_slice(&new_v);
+        Ok(true)
+    })();
+    if !matches!(result, Ok(true)) {
+        state.idx_k[slot].truncate(base * 128);
+        state.idx_blk[slot].truncate(before);
+        state.idx_lanes[slot].clear();
+    }
+    result
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn incremental_indexer_matches_full_packing() {
+        let keys: Vec<f32> = (0..128 * 35).map(|x| x as f32).collect();
+        let mut lanes = Vec::new();
+        for n in [1, 7, 8, 9, 16, 17, 31, 35] {
+            pack_indexer(&mut lanes, &keys, n);
+            let mut full = Vec::new();
+            pack_indexer(&mut full, &keys, n);
+            assert_eq!(lanes, full);
+        }
+    }
+
+    #[test]
+    fn partial_selection_matches_full_sort_with_ties_and_tail() {
+        for n in [2049, 2052, 4095, 4096, 4101] {
+            for c in [2, 4, 16, 128] {
+                let scores: Vec<_> = (0..n / c).map(|i| ((i * 13) % 23) as f32).collect();
+                let mut order: Vec<_> = (0..n / c).collect();
+                order.sort_by(|&a, &b| scores[b].total_cmp(&scores[a]).then(a.cmp(&b)));
+                order.truncate(2048 / c);
+                order.sort_unstable();
+                let expected: Vec<_> = order
+                    .into_iter()
+                    .flat_map(|b| b * c..(b + 1) * c)
+                    .chain(n / c * c..n)
+                    .collect();
+                assert_eq!(select_blocks(&scores, n, c, 2048), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn indexer_packed_matches_causal_prefixes() {
+        let vals: Vec<f32> = (0..128 * 19)
+            .map(|i| ((i * 73 + i / 13) % 197) as f32 / 99. - 1.)
+            .collect();
+        let mut packed = vec![0.; 128 * 24];
+        for (b, key) in vals.as_chunks::<128>().0.iter().enumerate() {
+            for (d, &v) in key.iter().enumerate() {
+                packed[(b / 8 * 128 + d) * 8 + b % 8] = v;
+            }
+        }
+        let q = &vals[51..51 + 512];
+        for blocks in [1, 7, 8, 9, 17, 19] {
+            let got = super::indexer_scores(q, &packed, blocks);
+            for (s, k) in got.iter().zip(vals.as_chunks::<128>().0) {
+                let want = q
+                    .as_chunks::<128>()
+                    .0
+                    .iter()
+                    .map(|h| super::dot(h, k).max(0.))
+                    .sum::<f32>()
+                    * (1. / 128f32.sqrt());
+                assert_eq!(s.to_bits(), want.to_bits());
+            }
+        }
+    }
+
     use super::*;
 
     #[test]

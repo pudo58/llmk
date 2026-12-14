@@ -126,7 +126,7 @@ impl<R: RandomRead> ExpertCache<R> {
             clock: 0,
             reads: 0,
             stats: CacheStats::default(),
-            profile: std::env::var_os("LLMK_PROFILE").is_some(),
+            profile: llmk_env::PROFILE.on(),
         }
     }
 

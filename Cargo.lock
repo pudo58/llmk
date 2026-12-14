@@ -7,15 +7,26 @@ name = "llmk-cli"
 version = "0.1.0"
 dependencies = [
  "llmk-core",
+ "llmk-env",
  "llmk-qwen4",
 ]
 
 [[package]]
 name = "llmk-core"
 version = "0.1.0"
+dependencies = [
+ "llmk-env",
+]
 
 [[package]]
 name = "llmk-cpu"
+version = "0.1.0"
+dependencies = [
+ "llmk-env",
+]
+
+[[package]]
+name = "llmk-env"
 version = "0.1.0"
 
 [[package]]
@@ -24,4 +35,5 @@ version = "0.1.0"
 dependencies = [
  "llmk-core",
  "llmk-cpu",
+ "llmk-env",
 ]

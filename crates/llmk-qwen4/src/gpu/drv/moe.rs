@@ -38,7 +38,7 @@ impl Device {
             || job.gates.len() != routed
             || job.ups.len() != routed
             || job.downs.len() != routed
-            || job.x.len() != job.hidden
+            || (job.x.len() != job.hidden && (job.x_dev == 0 || !job.x_dev.is_multiple_of(16)))
         {
             return Err(GpuError::msg("MoE lệch kích thước"));
         }
@@ -189,37 +189,17 @@ impl Device {
             && sg.cols == hidden
             && su.cols == hidden
             && sd.cols == inter;
-        let (mut psg, mut psu, mut psd) = if batched_shared {
+        let (psg, psu, psd) = if batched_shared {
             (sg.ptr, su.ptr, sd.ptr)
         } else {
             (0u64, 0u64, 0u64)
         };
-        let mut p = [logits, tab_row, sgate, x_dev, g, u, h, d, tg, td, a, rbd];
-        let mut phid = u32::try_from(hidden).map_err(|_| GpuError::msg("hidden quá lớn"))?;
-        let mut pint = u32::try_from(inter).map_err(|_| GpuError::msg("inter quá lớn"))?;
-        {
-            let [p0, p1, p2, p3, p4, p5, p6, p7, p8, p9, p10, p11] = &mut p;
-            let mut args = [
-                std::ptr::addr_of_mut!(*p0).cast::<c_void>(),
-                std::ptr::addr_of_mut!(*p1).cast::<c_void>(),
-                std::ptr::addr_of_mut!(*p2).cast::<c_void>(),
-                std::ptr::addr_of_mut!(*p3).cast::<c_void>(),
-                std::ptr::addr_of_mut!(*p4).cast::<c_void>(),
-                std::ptr::addr_of_mut!(*p5).cast::<c_void>(),
-                std::ptr::addr_of_mut!(*p6).cast::<c_void>(),
-                std::ptr::addr_of_mut!(*p7).cast::<c_void>(),
-                std::ptr::addr_of_mut!(*p8).cast::<c_void>(),
-                std::ptr::addr_of_mut!(*p9).cast::<c_void>(),
-                std::ptr::addr_of_mut!(*p10).cast::<c_void>(),
-                std::ptr::addr_of_mut!(*p11).cast::<c_void>(),
-                std::ptr::addr_of_mut!(phid).cast::<c_void>(),
-                std::ptr::addr_of_mut!(pint).cast::<c_void>(),
-                std::ptr::addr_of_mut!(psg).cast::<c_void>(),
-                std::ptr::addr_of_mut!(psu).cast::<c_void>(),
-                std::ptr::addr_of_mut!(psd).cast::<c_void>(),
-            ];
-            self.enqueue(self.kernels[K_MOE_ROUTE], 1, 32, &mut args)?;
-        }
+        self.launch_route(
+            1,
+            [logits, tab_row, sgate, x_dev, g, u, h, d, tg, td, a, rbd],
+            (hidden, inter),
+            [psg, psu, psd],
+        )?;
         let hc_floats = off_mixed + hidden - rank;
         let defer = self.route_defer.get();
         if defer != 0 {
@@ -280,7 +260,7 @@ impl Device {
             return Ok(y);
         }
         // SAFETY: event vừa ghi trên stream này.
-        self.check(unsafe { (self.api.event_sync)(self.rb_event as *mut c_void) })?;
+        self.event_wait(self.rb_event)?;
         // SAFETY: DtoH trước event đã xong; rb_host đủ 128 byte + `hc_floats` f32.
         let words = unsafe { std::slice::from_raw_parts(self.rb_host as *const u32, 25) };
         rb.copy_from_slice(words);
@@ -290,6 +270,230 @@ impl Device {
         inject.copy_from_slice(&hcv[..hc]);
         mixed.copy_from_slice(&hcv[off_mixed - rank..off_mixed - rank + hidden]);
         Ok(y)
+    }
+
+    /// Kernel `moe_route` của `n` token. `p`: logits, hàng bảng expert, gate của shared, `x`,
+    /// rồi các vùng gate, up, h, down, bảng gate/up, bảng down, trọng số và kết quả router.
+    /// `n > 1` dùng `moe_route_n`: block `t` dời từng vùng theo bước của `moe_gpu_many`.
+    fn launch_route(
+        &self,
+        n: usize,
+        mut p: [u64; 12],
+        (hidden, inter): (usize, usize),
+        shared: [u64; 3],
+    ) -> Result<(), GpuError> {
+        let mut phid = u32::try_from(hidden).map_err(|_| GpuError::msg("hidden quá lớn"))?;
+        let mut pint = u32::try_from(inter).map_err(|_| GpuError::msg("inter quá lớn"))?;
+        let [mut psg, mut psu, mut psd] = shared;
+        let [p0, p1, p2, p3, p4, p5, p6, p7, p8, p9, p10, p11] = &mut p;
+        let mut args = [
+            std::ptr::addr_of_mut!(*p0).cast::<c_void>(),
+            std::ptr::addr_of_mut!(*p1).cast::<c_void>(),
+            std::ptr::addr_of_mut!(*p2).cast::<c_void>(),
+            std::ptr::addr_of_mut!(*p3).cast::<c_void>(),
+            std::ptr::addr_of_mut!(*p4).cast::<c_void>(),
+            std::ptr::addr_of_mut!(*p5).cast::<c_void>(),
+            std::ptr::addr_of_mut!(*p6).cast::<c_void>(),
+            std::ptr::addr_of_mut!(*p7).cast::<c_void>(),
+            std::ptr::addr_of_mut!(*p8).cast::<c_void>(),
+            std::ptr::addr_of_mut!(*p9).cast::<c_void>(),
+            std::ptr::addr_of_mut!(*p10).cast::<c_void>(),
+            std::ptr::addr_of_mut!(*p11).cast::<c_void>(),
+            std::ptr::addr_of_mut!(phid).cast::<c_void>(),
+            std::ptr::addr_of_mut!(pint).cast::<c_void>(),
+            std::ptr::addr_of_mut!(psg).cast::<c_void>(),
+            std::ptr::addr_of_mut!(psu).cast::<c_void>(),
+            std::ptr::addr_of_mut!(psd).cast::<c_void>(),
+        ];
+        if n == 1 {
+            self.enqueue(self.kernels[K_MOE_ROUTE], 1, 32, &mut args)
+        } else {
+            let grid = u32::try_from(n).map_err(|_| GpuError::msg("lô quá lớn"))?;
+            self.enqueue(self.kernels[K_MOE_ROUTE_N], grid, 32, &mut args)
+        }
+    }
+
+    /// D5: `moe_gpu` cho `n` token của một lớp trong lượt kiểm, không đợi card. Cùng kernel và
+    /// cùng đầu vào với `moe_gpu` từng token nên từng token trùng bit; khác ở chỗ đặt dữ liệu:
+    /// `xs` là `[n, hidden]` (mixed của HC theo lô) đọc tại chỗ, kết quả router của token `t`
+    /// ghi thẳng vào `rbs + 128 t`, đầu ra ghi thẳng vào hàng `t` của `ys`, và SwiGLU của cả
+    /// lô là một launch. So với vòng từng token: bớt 4 lần chép và 1 launch mỗi token.
+    ///
+    /// Đọc sớm: `early` nhận `[rb (32 từ mỗi token) | inject (n·hc) | x (n·hidden)]` ngay khi
+    /// kernel chọn expert xong, trong lúc các GEMV expert còn chạy. Nhờ vậy host tính expert
+    /// trượt song song với card thay vì sau khi card xong.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn moe_gpu_many(
+        &mut self,
+        router: DevMat,
+        xs: u64,
+        tab_row: u64,
+        sgate: u64,
+        kinds: [DevKind; 2],
+        shared: (DevMat, DevMat, DevMat),
+        pending: &[(u64, [u64; 4])],
+        rbs: u64,
+        ys: u64,
+        n: usize,
+        (inj, hc): (u64, usize),
+        early: &mut [f32],
+    ) -> Result<(), GpuError> {
+        let hidden = router.cols;
+        let (sg, su, sd) = shared;
+        let inter = sg.rows;
+        if n == 0
+            || inj == 0
+            || early.len() != n * (32 + hc + hidden)
+            || router.rows != 256
+            || [xs, rbs, ys]
+                .iter()
+                .any(|p| *p == 0 || !p.is_multiple_of(16))
+            || !hidden.is_multiple_of(256)
+            || !inter.is_multiple_of(256)
+            || su.rows != inter
+            || sd.rows != hidden
+        {
+            return Err(GpuError::msg("MoE GPU theo lô lệch kích thước"));
+        }
+        self.bind()?;
+        if !pending.is_empty() {
+            self.wait_copies()?;
+            for (addr, entry) in pending {
+                let bytes: Vec<u8> = entry.iter().flat_map(|v| v.to_le_bytes()).collect();
+                self.htod_bytes(*addr, &bytes)?;
+            }
+        }
+        // Mỗi loại vùng liền nhau qua các token để SwiGLU chạy một lần.
+        let i9 = 9 * inter;
+        let d9 = 9 * hidden;
+        let off_u = n * i9;
+        let off_h = 2 * n * i9;
+        let off_d = 3 * n * i9;
+        let off_a = off_d + n * d9;
+        let off_tg = off_a + n * 16;
+        let off_td = off_tg + n * 108;
+        let need = off_td + n * 54;
+        self.grow_scratch(need.saturating_mul(4))?;
+        self.grow_y(n * 256 * 4)?;
+        let batched_shared = sg.kind as u32 == kinds[0] as u32
+            && su.kind as u32 == kinds[0] as u32
+            && sd.kind as u32 == kinds[1] as u32
+            && sg.cols == hidden
+            && su.cols == hidden
+            && sd.cols == inter;
+        let shared_ptrs = if batched_shared {
+            [sg.ptr, su.ptr, sd.ptr]
+        } else {
+            [0; 3]
+        };
+        let gu = DevMat {
+            ptr: 0,
+            rows: inter,
+            cols: hidden,
+            kind: kinds[0],
+        };
+        let dm = DevMat {
+            ptr: 0,
+            rows: hidden,
+            cols: inter,
+            kind: kinds[1],
+        };
+        let last = (8 * inter * 4) as u64;
+        // Router F16/F32: một launch `gemv_rows` cho cả lô (cùng phép cộng với `gemv`).
+        let rows_router = matches!(router.kind, DevKind::F16 | DevKind::F32);
+        if rows_router {
+            let mut pw = router.ptr;
+            let mut px = xs;
+            let mut py = self.y;
+            let mut pcols = hidden as u32;
+            let mut pesz = if matches!(router.kind, DevKind::F16) {
+                2u32
+            } else {
+                4
+            };
+            let mut pxs = hidden as u32;
+            let mut pys = 256u32;
+            let mut args = [
+                std::ptr::addr_of_mut!(pw).cast::<c_void>(),
+                std::ptr::addr_of_mut!(px).cast::<c_void>(),
+                std::ptr::addr_of_mut!(py).cast::<c_void>(),
+                std::ptr::addr_of_mut!(pcols).cast::<c_void>(),
+                std::ptr::addr_of_mut!(pesz).cast::<c_void>(),
+                std::ptr::addr_of_mut!(pxs).cast::<c_void>(),
+                std::ptr::addr_of_mut!(pys).cast::<c_void>(),
+            ];
+            self.enqueue_2d(self.kernels[K_GEMV_ROWS], 256, n as u32, BLOCK, &mut args)?;
+        } else {
+            for t in 0..n {
+                let x = xs + (t * hidden * 4) as u64;
+                self.launch_kind(router, x, self.y + (t * 256 * 4) as u64)?;
+            }
+        }
+        // Một launch chọn expert cho cả lô; bước dời vùng khớp `gen_route_n.py`.
+        self.launch_route(
+            n,
+            [
+                self.y,
+                tab_row,
+                sgate,
+                xs,
+                self.at(0),
+                self.at(off_u),
+                self.at(off_h),
+                self.at(off_d),
+                self.at(off_tg),
+                self.at(off_td),
+                self.at(off_a),
+                rbs,
+            ],
+            (hidden, inter),
+            shared_ptrs,
+        )?;
+        let early_bytes = std::mem::size_of_val(early);
+        self.ensure_readback(early_bytes)?;
+        {
+            let stream = self.stream as *mut c_void;
+            let mut at = self.rb_host;
+            for (src, bytes) in [(rbs, n * 128), (inj, n * hc * 4), (xs, n * hidden * 4)] {
+                // SAFETY: rb_host ghim đủ `early_bytes` (ensure_readback phía trên), ba đoạn nối
+                // nhau vừa khít; nguồn là vùng device caller cấp đủ `bytes`; cùng stream.
+                self.check(unsafe {
+                    (self.api.dtoh_async)(at as *mut c_void, src, bytes, stream)
+                })?;
+                at += bytes;
+            }
+            // SAFETY: event do ensure_readback tạo, thuộc context này.
+            self.check(unsafe { (self.api.event_record)(self.rb_event as *mut c_void, stream) })?;
+        }
+        for t in 0..n {
+            let x = xs + (t * hidden * 4) as u64;
+            let (g, u) = (self.at(t * i9), self.at(off_u + t * i9));
+            let tg = self.at(off_tg + t * 108);
+            if batched_shared {
+                self.launch_q2_batch(gu, tg, tg + 144, tg + 288, 18)?;
+            } else {
+                self.launch_q2_batch(gu, tg, tg + 144, tg + 288, 16)?;
+                self.launch_kind(sg, x, g + last)?;
+                self.launch_kind(su, x, u + last)?;
+            }
+        }
+        self.launch_swiglu(self.at(0), self.at(off_u), self.at(off_h), n * i9)?;
+        for t in 0..n {
+            let (h, d) = (self.at(off_h + t * i9), self.at(off_d + t * d9));
+            let (a, td) = (self.at(off_a + t * 16), self.at(off_td + t * 54));
+            if batched_shared {
+                self.launch_q2_batch(dm, td, td + 72, td + 144, 9)?;
+            } else {
+                self.launch_q2_batch(dm, td, td + 72, td + 144, 8)?;
+                self.launch_kind(sd, h + last, d + (8 * hidden * 4) as u64)?;
+            }
+            self.launch_mix_experts(d, a, ys + (t * hidden * 4) as u64, hidden, 9)?;
+        }
+        self.event_wait(self.rb_event)?;
+        // SAFETY: ba DtoH trước event đã xong; rb_host đủ `early.len()` f32, căn theo trang.
+        let got = unsafe { std::slice::from_raw_parts(self.rb_host as *const f32, early.len()) };
+        early.copy_from_slice(got);
+        Ok(())
     }
 
     /// Bước A2: router + shared expert của cả lô prefill trên card, theo khối
@@ -342,14 +546,24 @@ impl Device {
         let off_h = off_u + pad(tile * inter * 4);
         let off_rb = off_h + pad(tile * inter * 4);
         let total = off_rb + n * 128;
-        let buf = self.alloc(total)?;
+        let mma = (hidden, inter) == (2048, 512) && n >= 16 && super::super::dense_stage() >= 6;
+        let extra = if mma {
+            3 * hidden * inter * 2 + tile.next_multiple_of(16) * (hidden + inter) * 2
+        } else {
+            0
+        };
+        let (buf, expanded) = match self.alloc(total + extra) {
+            Ok(p) => (p, if mma { p + total as u64 } else { 0 }),
+            Err(e) if mma && e.code == CUDA_OOM => (self.alloc(total)?, 0),
+            Err(e) => return Err(e),
+        };
         let run = self.moe_route_batch_in(
             buf,
             [off_gain, off_g, off_u, off_h, off_rb],
             router,
             sgate,
             shared,
-            (x, hidden, ys, n),
+            (x, hidden, ys, n, expanded),
         );
         let read = run.and_then(|()| {
             let mut host = vec![0u8; n * 128];
@@ -374,11 +588,16 @@ impl Device {
         router: DevMat,
         sgate: u64,
         (sg, su, sd): (DevMat, DevMat, DevMat),
-        (x, hidden, ys, n): (u64, usize, u64, usize),
+        (x, hidden, ys, n, expanded): (u64, usize, u64, usize, u64),
     ) -> Result<(), GpuError> {
         let inter = sg.rows;
         let logits = buf;
         let [gain, g, u, h, rb] = offs.map(|o| buf + o as u64);
+        if expanded != 0 {
+            for (i, mat) in [sg, su, sd].into_iter().enumerate() {
+                self.expand_dense(mat, expanded + (i * hidden * inter * 2) as u64)?;
+            }
+        }
         let mut t0 = 0usize;
         while t0 < n {
             let m = (n - t0).min(ROUTE_BATCH_TILE);
@@ -426,10 +645,14 @@ impl Device {
                 ];
                 self.enqueue(self.kernels[K_MOE_ROUTE_B], m as u32, WARP, &mut args)?;
             }
-            self.launch_q2_multi(sg, xt, g, m)?;
-            self.launch_q2_multi(su, xt, u, m)?;
-            self.launch_swiglu(g, u, h, m * inter)?;
-            self.launch_q2_multi(sd, h, yt, m)?;
+            if expanded != 0 {
+                self.dense_shared(xt, yt, expanded, m)?;
+            } else {
+                self.launch_q2_multi(sg, xt, g, m)?;
+                self.launch_q2_multi(su, xt, u, m)?;
+                self.launch_swiglu(g, u, h, m * inter)?;
+                self.launch_q2_multi(sd, h, yt, m)?;
+            }
             {
                 let mut py = yt;
                 let mut pg = gain;
@@ -649,7 +872,13 @@ impl Device {
         self.memset_zero(ptr, bytes)
     }
 
-    fn launch_dequant(&self, src: u64, dst: u64, blocks: u32, kind: u32) -> Result<(), GpuError> {
+    pub(super) fn launch_dequant(
+        &self,
+        src: u64,
+        dst: u64,
+        blocks: u32,
+        kind: u32,
+    ) -> Result<(), GpuError> {
         let mut psrc = src;
         let mut pdst = dst;
         let mut pkind = kind;

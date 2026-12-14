@@ -35,29 +35,23 @@ pub fn gather_embedding_f32(
     hidden: usize,
     out: &mut [f32],
 ) -> Result<(), EmbedError> {
+    let table = session.gather_plan(tensor_name)?;
+    gather_bound(session, table, token_id, hidden, out)
+}
+
+pub(crate) fn gather_bound(
+    session: &mut Session,
+    table: llmk_core::GatherPlan,
+    token_id: u32,
+    hidden: usize,
+    out: &mut [f32],
+) -> Result<(), EmbedError> {
     if out.len() != hidden {
         return Err(EmbedError::Shape);
     }
-    let (ty, row_bytes) = {
-        let tensor = session
-            .index()
-            .tensors
-            .iter()
-            .find(|t| t.name == tensor_name)
-            .ok_or_else(|| {
-                SessionError::ExpertLayout(format!("không thấy tensor {tensor_name}"))
-            })?;
-        let axis = tensor
-            .dims
-            .last()
-            .copied()
-            .filter(|n| *n > 0)
-            .ok_or(EmbedError::Shape)?;
-        let row_bytes = usize::try_from(tensor.nbytes / axis).map_err(|_| EmbedError::Shape)?;
-        (tensor.ty, row_bytes)
-    };
+    let (ty, row_bytes) = (table.ty(), table.row_bytes());
     let mut raw = vec![0u8; row_bytes];
-    session.gather_tensor_rows(tensor_name, &[token_id], &mut raw)?;
+    session.gather_rows(table, &[token_id], &mut raw)?;
     dequant_row(ty, &raw, out).map_err(|_| EmbedError::Shape)
 }
 

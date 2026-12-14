@@ -7,5 +7,6 @@ publish = false
 description = "Qwen4 decode graph for llmk"
 
 [dependencies]
+llmk-env = { path = "../llmk-env" }
 llmk-core = { path = "../llmk-core" }
 llmk-cpu = { path = "../llmk-cpu" }

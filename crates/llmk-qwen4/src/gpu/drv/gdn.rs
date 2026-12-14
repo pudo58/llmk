@@ -171,16 +171,15 @@ impl Device {
         // SAFETY: event do ensure_readback tạo.
         self.check(unsafe { (self.api.event_record)(self.rb_event as *mut c_void, stream) })?;
         self.launch_kind(qkv, xp, self.y)?;
-        self.launch_dwconv(self.y, hist, conv_ptr, self.y, channels, k)?;
-        self.launch_silu(self.y, channels)?;
-        let q_ptr = self.y;
-        let k_ptr = self.y + ((n_qk.saturating_mul(d).saturating_mul(4)) as u64);
-        // L8: q và k liền nhau (k = q + n_qk·d), mỗi head một block độc lập → một launch.
-        debug_assert_eq!(k_ptr, q_ptr + (n_qk * d * 4) as u64);
-        let _ = k_ptr;
-        self.launch_l2(q_ptr, n_qk.saturating_mul(2), eps)?;
+        if g3_mode() & 1 != 0 && (channels, k, n_qk) == (8192, 4, 16) {
+            self.delta_fused(self.y, hist, conv_ptr, eps)?;
+        } else {
+            self.launch_dwconv(self.y, hist, conv_ptr, self.y, channels, k)?;
+            self.launch_silu(self.y, channels)?;
+            self.launch_l2(self.y, n_qk.saturating_mul(2), eps)?;
+        }
         // SAFETY: event vừa ghi trên stream này.
-        self.check(unsafe { (self.api.event_sync)(self.rb_event as *mut c_void) })?;
+        self.event_wait(self.rb_event)?;
         // SAFETY: DtoH trước event đã xong; rb_host đủ `ba_bytes + inj_len * 4` byte.
         let host =
             unsafe { std::slice::from_raw_parts(self.rb_host as *const f32, ba.len() + inj_len) };
@@ -259,17 +258,143 @@ impl Device {
         norm: &[f32],
         g: &[f32],
         beta_h: &[f32],
+        qkv_pre: u64,
+        o_out: u64,
     ) -> Result<u64, GpuError> {
         if k == 0 || d != 128 || xp == 0 || conv_ptr == 0 || qkv.rows < channels {
             return Err(GpuError::msg("DeltaNet tail lệch kích thước"));
         }
         self.bind()?;
         self.grow_y(qkv.rows.saturating_mul(4))?;
-        self.launch_kind(qkv, xp, self.y)?;
+        if qkv_pre != 0 {
+            // D5: `qkv · x` của token đã tính trong GEMM cả lô (`gemm_dev`), chỉ chép hàng.
+            self.dtod(self.y, qkv_pre, qkv.rows.saturating_mul(4))?;
+        } else {
+            self.launch_kind(qkv, xp, self.y)?;
+        }
         self.launch_dwconv(self.y, hist, conv_ptr, self.y, channels, k)?;
         self.launch_silu(self.y, channels)?;
         self.launch_l2(self.y, n_qk.saturating_mul(2), eps)?;
+        if o_out != 0 {
+            // D5: đầu vào của `proj` vào hàng riêng của token; caller chạy `proj` một GEMM
+            // cho cả lô (`gemm_dev`), nên không có launch `proj` và không trả con trỏ.
+            if state == 0
+                || g.len() != n_v
+                || beta_h.len() != n_v
+                || norm.len() != d
+                || proj.cols != n_v.saturating_mul(d)
+                || !o_out.is_multiple_of(16)
+            {
+                return Err(GpuError::msg("DeltaNet tail hoãn proj lệch kích thước"));
+            }
+            let unit = d.saturating_mul(4);
+            let at = |heads: usize| self.y + (heads.saturating_mul(unit) as u64);
+            let (q, kp, v, z) = (at(0), at(n_qk), at(n_qk * 2), at(n_qk * 2 + n_v));
+            self.gdn_ptrs(
+                state, q, kp, v, z, g, beta_h, norm, n_qk, n_v, d, eps, o_out,
+            )?;
+            return Ok(0);
+        }
         self.delta_phase2(proj, state, n_qk, n_v, d, eps, norm, g, beta_h, None)
+    }
+
+    /// D5: phần tuần tự của `n` token DeltaNet trong một lượt xếp lệnh, không đợi. Token `t`
+    /// có hàng `qkv · x` ở `qpre + t · qstride` (`gemm_dev`), xử lý tại chỗ; đầu vào của
+    /// `proj` ghi vào `o_out + t · ostride`. `gates` là `[g (n_v) | beta (n_v)]` mỗi token.
+    /// Cùng kernel và cùng thứ tự token với `delta_tail`, nên state và đầu ra trùng bit;
+    /// khác ở chỗ không chép hàng qkv và chỉ chép `gates` lên card một lần.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn delta_tails(
+        &mut self,
+        (qpre, qstride): (u64, usize),
+        qkv_rows: usize,
+        conv_ptr: u64,
+        hist: u64,
+        (channels, k, n_qk, n_v, d): (usize, usize, usize, usize, usize),
+        eps: f32,
+        state: u64,
+        norm: &[f32],
+        gates: &[f32],
+        (o_out, ostride): (u64, usize),
+        n: usize,
+    ) -> Result<(), GpuError> {
+        let unit = d.saturating_mul(4);
+        if k == 0
+            || d != 128
+            || n == 0
+            || state == 0
+            || conv_ptr == 0
+            || qkv_rows < channels
+            || qkv_rows < (n_qk * 2 + n_v * 2) * d
+            || qstride < qkv_rows * 4
+            || ostride < n_v * unit
+            || norm.len() != d
+            || gates.len() != n * n_v * 2
+            || [qpre, o_out]
+                .iter()
+                .any(|p| *p == 0 || !p.is_multiple_of(16))
+            || !qstride.is_multiple_of(16)
+            || !ostride.is_multiple_of(16)
+        {
+            return Err(GpuError::msg("DeltaNet tail theo lô lệch kích thước"));
+        }
+        self.bind()?;
+        // [gates của n token | norm] trong buffer `x` (không dùng khi `proj` hoãn): một HtoD.
+        let off_norm = gates.len();
+        self.grow_x((off_norm + d).saturating_mul(4))?;
+        let mut packed = Vec::with_capacity(off_norm + d);
+        packed.extend_from_slice(gates);
+        packed.extend_from_slice(norm);
+        self.htod_bytes(self.x, f32_bytes(&packed))?;
+        let norm_ptr = self.x + (off_norm * 4) as u64;
+        let fused = (channels, k, n_qk) == (8192, 4, 16);
+        for t in 0..n {
+            let row = qpre + (t * qstride) as u64;
+            if fused {
+                // G3: một kernel thay cho dwconv + silu + l2, đã kiểm trùng bit.
+                self.delta_fused(row, hist, conv_ptr, eps)?;
+            } else {
+                self.launch_dwconv(row, hist, conv_ptr, row, channels, k)?;
+                self.launch_silu(row, channels)?;
+                self.launch_l2(row, n_qk.saturating_mul(2), eps)?;
+            }
+            let at = |heads: usize| row + (heads * unit) as u64;
+            let g = self.x + (t * n_v * 2 * 4) as u64;
+            self.gdn_prepared(
+                state,
+                at(0),
+                at(n_qk),
+                at(n_qk * 2),
+                at(n_qk * 2 + n_v),
+                g,
+                g + (n_v * 4) as u64,
+                norm_ptr,
+                n_qk,
+                n_v,
+                d,
+                eps,
+                o_out + (t * ostride) as u64,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// D5: `y` (`[m, rows]`) = `mat` nhân `m` vector liền nhau ở `x` (`[m, cols]`), không đợi.
+    /// Q4_K/Q6_K đọc mỗi khối lượng tử một lần cho cả lô, từng hàng trùng bit với `gemv_dev`.
+    /// `false`: kiểu ma trận không có GEMM, caller chạy GEMV từng vector.
+    pub(crate) fn gemm_dev(
+        &mut self,
+        mat: DevMat,
+        x: u64,
+        y: u64,
+        m: usize,
+    ) -> Result<bool, GpuError> {
+        if !matches!(mat.kind, DevKind::Q4 | DevKind::Q6) || !mat.cols.is_multiple_of(256) {
+            return Ok(false);
+        }
+        self.bind()?;
+        self.launch_q2_multi(mat, x, y, m)?;
+        Ok(true)
     }
 
     /// GEMV đầu vào/đầu ra đều trên card, không đợi.
@@ -319,14 +444,48 @@ impl Device {
         packed.extend_from_slice(beta);
         packed.extend_from_slice(norm);
         self.htod_bytes(self.at(off_g), f32_bytes(&packed))?;
+        self.gdn_prepared(
+            state,
+            q,
+            k,
+            v,
+            z,
+            self.at(off_g),
+            self.at(off_b),
+            self.at(off_n),
+            n_qk,
+            n_v,
+            d,
+            eps,
+            o,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn gdn_prepared(
+        &self,
+        state: u64,
+        q: u64,
+        k: u64,
+        v: u64,
+        z: u64,
+        g: u64,
+        beta: u64,
+        norm: u64,
+        n_qk: usize,
+        n_v: usize,
+        d: usize,
+        eps: f32,
+        o: u64,
+    ) -> Result<(), GpuError> {
         let mut ps = state;
         let mut pq = q;
         let mut pk = k;
         let mut pv = v;
         let mut pz = z;
-        let mut pg = self.at(off_g);
-        let mut pb = self.at(off_b);
-        let mut pn = self.at(off_n);
+        let mut pg = g;
+        let mut pb = beta;
+        let mut pn = norm;
         let mut po = o;
         let mut pd = u32::try_from(d).unwrap_or(0);
         let mut pnqk = u32::try_from(n_qk).unwrap_or(0);
@@ -378,6 +537,22 @@ impl Device {
         ];
         let grid = (channels as u32).div_ceil(128);
         self.enqueue(self.kernels[K_DWCONV], grid, 128, &mut args)
+    }
+
+    pub(super) fn delta_fused(
+        &self,
+        mut x: u64,
+        mut hist: u64,
+        mut conv: u64,
+        mut eps: f32,
+    ) -> Result<(), GpuError> {
+        let mut args = [
+            std::ptr::addr_of_mut!(x).cast::<c_void>(),
+            std::ptr::addr_of_mut!(hist).cast::<c_void>(),
+            std::ptr::addr_of_mut!(conv).cast::<c_void>(),
+            std::ptr::addr_of_mut!(eps).cast::<c_void>(),
+        ];
+        self.enqueue(self.kernels[K_DELTA_FUSED], 64, 128, &mut args)
     }
 
     pub(super) fn launch_silu(&self, x: u64, n: usize) -> Result<(), GpuError> {

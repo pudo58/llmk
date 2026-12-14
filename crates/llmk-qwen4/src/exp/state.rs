@@ -14,6 +14,8 @@ pub struct ExpState {
     /// Khoá indexer của từng khối nén đã đủ (trung bình, RMS, RoPE), `indexer_dim` mỗi khối.
     /// Chỉ phụ thuộc `idx_k` của khối và vị trí đầu khối nên tính một lần (trùng bit).
     pub idx_blk: Vec<Vec<f32>>,
+    /// G2: cùng khoá khối xếp theo nhóm 8, thêm dần khi decode sparse.
+    pub idx_lanes: Vec<Vec<f32>>,
     /// Bản sao K xếp làn cho attention CPU (L9): khối 8 vị trí, `[khối][kv][i][làn]`.
     pub k_lanes: Vec<Vec<f32>>,
     pub ple_hist: Vec<Vec<f32>>,
@@ -67,9 +69,67 @@ impl ExpState {
             k_cache,
             v_cache,
             idx_k,
+            idx_lanes: vec![Vec::new(); idx_blk.len()],
             idx_blk,
             k_lanes,
             ple_hist,
         }
+    }
+}
+
+/// D5: điểm phục hồi phía host của một chuỗi. Giữ độ dài các phần chỉ lớn dần theo token và
+/// bản sao lịch sử PLE (nhỏ). Trạng thái DeltaNet nằm trên card và do runtime GPU lưu.
+pub struct StateMark {
+    tokens: usize,
+    /// Mỗi slot attention: độ dài `k_cache`, `v_cache`, `idx_k`, `idx_blk`, `k_lanes`.
+    attn: Vec<[usize; 5]>,
+    ple_hist: Vec<Vec<f32>>,
+}
+
+/// Số vị trí mỗi khối của `k_lanes` (xem `attn::push_lanes`).
+const LANES: usize = 8;
+
+impl ExpState {
+    pub fn mark(&self) -> StateMark {
+        StateMark {
+            tokens: self.tokens.len(),
+            attn: (0..self.k_cache.len())
+                .map(|s| {
+                    [
+                        self.k_cache[s].len(),
+                        self.v_cache[s].len(),
+                        self.idx_k[s].len(),
+                        self.idx_blk[s].len(),
+                        self.k_lanes[s].len(),
+                    ]
+                })
+                .collect(),
+            ple_hist: self.ple_hist.clone(),
+        }
+    }
+
+    /// Bỏ mọi token nạp sau `mark`. `kv_dim` là số f32 của một hàng K.
+    pub fn rewind(&mut self, mark: StateMark, kv_dim: usize) {
+        self.tokens.truncate(mark.tokens);
+        for (s, [k, v, idx_k, idx_blk, lanes]) in mark.attn.into_iter().enumerate() {
+            self.k_cache[s].truncate(k);
+            self.v_cache[s].truncate(v);
+            self.idx_k[s].truncate(idx_k);
+            self.idx_blk[s].truncate(idx_blk);
+            // Nhóm 8 cuối có thể đã nhận khoá của token bị bỏ: dựng lại từ `idx_blk`.
+            self.idx_lanes[s].clear();
+            let rows = &mut self.k_lanes[s];
+            rows.truncate(lanes);
+            // Khối cuối còn làn của vị trí bị bỏ: đưa về 0 như lúc chưa ghi.
+            let kept = k / kv_dim.max(1);
+            let (blk, lane) = (kept / LANES, kept % LANES);
+            let at = blk * kv_dim * LANES;
+            if lane != 0 && rows.len() >= at + kv_dim * LANES {
+                for cell in rows[at..at + kv_dim * LANES].as_chunks_mut::<LANES>().0 {
+                    cell[lane..].fill(0.0);
+                }
+            }
+        }
+        self.ple_hist = mark.ple_hist;
     }
 }

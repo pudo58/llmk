@@ -28,13 +28,13 @@ pub use block_group_load::{
     BlockGroupHeap, block_group_enabled, block_group_moe_enabled, meta_pairs_block_group,
 };
 pub use checksum::f32_checksum;
-pub use decode::{DecodeError, DecodeRequest, DecodeTiming, decode, decode_timed};
+pub use decode::{DecodeError, DecodeRequest, DecodeSession, DecodeTiming, decode, decode_timed};
 pub use decoder::{BlockGroupRunner, DecoderError, GreedyDecoder, argmax_greedy};
 pub use deltanet::{DeltaNetError, DeltaNetParams, DeltaNetState, deltanet_step};
 pub use embedding::{EmbedError, gather_embedding_f32};
 pub use exp::runtime_state_bytes;
 pub use forward_session::QwenForwardSession;
-pub use gpu::{VramReport, vram_report};
+pub use gpu::{GpuIdentity, GpuMemory, VramReport, gpu_identity, vram_report};
 pub use model::{ModelError, QwenStackConfig, stack_config_from_index};
 pub use moe::{
     ExpertWeights, MoeError, MoeGeom, MoeResidentNames, expert_weights_from_packed,

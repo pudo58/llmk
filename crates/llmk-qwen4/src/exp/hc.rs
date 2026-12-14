@@ -2,7 +2,7 @@ use llmk_core::Session;
 
 use super::ExpError;
 use super::math::sigmoid;
-use super::tensor::{f32_named, gemv_named};
+use super::weights::HcWeights;
 use crate::norm::rms_norm;
 
 pub struct Mix {
@@ -15,9 +15,7 @@ pub struct Mix {
 pub fn mix(
     session: &Session,
     residual: &[f32],
-    norm_name: &str,
-    down_name: &str,
-    up_name: &str,
+    weights: &HcWeights,
     hc: usize,
     hidden: usize,
     rank: usize,
@@ -29,9 +27,9 @@ pub fn mix(
         return Err(ExpError::Layout("residual HC không khớp".into()));
     }
     if crate::gpu::gpu_on() {
-        let norm_raw = session.resident_tensor(norm_name)?;
-        let down = session.resident_tensor(down_name)?;
-        let up = session.resident_tensor(up_name)?;
+        let norm_raw = session.resident(weights.norm);
+        let down = weights.down.bytes(session);
+        let up = weights.up.bytes(session);
         let mut mixed = vec![0f32; hidden];
         let mut inject = vec![0f32; if with_inject { hc } else { 0 }];
         if crate::gpu::try_hc(&mut crate::gpu::HcJob {
@@ -50,9 +48,9 @@ pub fn mix(
             return Ok(Mix { mixed, inject });
         }
     }
-    let norm = f32_named(session, norm_name)?;
+    let norm = &weights.norm_f32;
     if norm.len() != width {
-        return Err(ExpError::Layout(format!("{norm_name} không dài {width}")));
+        return Err(ExpError::Layout(format!("HC norm không dài {width}")));
     }
     let mut xn = vec![0f32; width];
     for s in 0..hc {
@@ -62,7 +60,7 @@ pub fn mix(
     }
     let down_rows = if with_inject { rank + hc } else { rank };
     let mut y = vec![0f32; down_rows];
-    gemv_named(session, down_name, &xn, &mut y)?;
+    weights.down.gemv(session, &xn, &mut y)?;
     let scale = 1.0 / hc as f32;
     for v in &mut y {
         *v *= scale;
@@ -74,7 +72,7 @@ pub fn mix(
     };
     llmk_cpu::silu_inplace(&mut y[..rank]);
     let mut gate = vec![0f32; width];
-    gemv_named(session, up_name, &y[..rank], &mut gate)?;
+    weights.up.gemv(session, &y[..rank], &mut gate)?;
     llmk_cpu::sigmoid_inplace(&mut gate);
     let mut mixed = vec![0f32; hidden];
     for s in 0..hc {

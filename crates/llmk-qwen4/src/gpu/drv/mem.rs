@@ -14,21 +14,78 @@ impl StagePtr {
     }
 }
 
+/// D3: sổ cấp phát device. Mọi `cuMemAlloc`/`cuMemFree` của llmk đi qua `Device::alloc` và
+/// `Device::free_ptr`, nên `bytes` là tổng đang giữ và `peak` là đỉnh từ lần `take_peak` trước.
+#[derive(Default)]
+pub(crate) struct Ledger {
+    live: std::collections::HashMap<u64, usize>,
+    pub(crate) bytes: usize,
+    pub(crate) peak: usize,
+    pub(crate) allocs: u64,
+    pub(crate) frees: u64,
+    /// `LLMK_GPU_VRAM_LIMIT` tính theo byte. 0 là không giới hạn.
+    pub(crate) limit: usize,
+}
+
+impl Ledger {
+    pub(crate) fn size_of(&self, ptr: u64) -> usize {
+        self.live.get(&ptr).copied().unwrap_or(0)
+    }
+
+    /// Trả đỉnh từ lần gọi trước rồi đặt lại về mức đang giữ.
+    pub(crate) fn take_peak(&mut self) -> usize {
+        std::mem::replace(&mut self.peak, self.bytes)
+    }
+}
+
+/// D3: ảnh chụp bộ nhớ phía driver, chưa phân loại trọng số và expert.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct DeviceMem {
+    pub live: usize,
+    pub peak: usize,
+    pub allocs: u64,
+    pub frees: u64,
+    /// KV attention và residual trên card.
+    pub sequence: usize,
+    /// `x`, `y`, scratch, HC, combine, MMA.
+    pub scratch: usize,
+    /// Host ghim: stage, cụm copy expert, đọc sớm.
+    pub pinned_host: usize,
+    pub graphs: usize,
+}
+
 impl Device {
     pub(crate) fn alloc(&mut self, bytes: usize) -> Result<u64, GpuError> {
         self.bind()?;
         if bytes == 0 {
             return Err(GpuError::msg("cấp phát 0 byte"));
         }
+        let m = &self.mem;
+        if m.limit != 0 && m.bytes.saturating_add(bytes) > m.limit {
+            // Cùng mã lỗi với driver để mọi đường thiếu VRAM xử lý như thật.
+            return Err(GpuError::cuda(
+                CUDA_OOM,
+                format!("vượt LLMK_GPU_VRAM_LIMIT ({} MiB)", m.limit >> 20),
+            ));
+        }
         let mut ptr = 0u64;
         // SAFETY: context current, bytes > 0.
         self.check(unsafe { (self.api.alloc)(&mut ptr, bytes) })?;
+        let m = &mut self.mem;
+        m.live.insert(ptr, bytes);
+        m.bytes += bytes;
+        m.peak = m.peak.max(m.bytes);
+        m.allocs += 1;
         Ok(ptr)
     }
 
     pub(crate) fn free_ptr(&mut self, ptr: u64) {
         if ptr == 0 {
             return;
+        }
+        if let Some(bytes) = self.mem.live.remove(&ptr) {
+            self.mem.bytes -= bytes;
+            self.mem.frees += 1;
         }
         let _ = self.bind();
         // SAFETY: ptr do cuMemAlloc của context này trả, hoặc 0 đã loại.
@@ -317,6 +374,7 @@ impl Device {
             self.free_ptr(old);
             self.res = self.alloc(bytes)?;
             self.res_cap = bytes;
+            self.res_own = self.res;
         }
         self.htod_bytes(self.res, f32_bytes(data))
     }
@@ -337,9 +395,13 @@ impl Device {
         if bytes == 0 {
             return Ok(());
         }
+        let started = std::time::Instant::now();
         // SAFETY: dst và src là bộ nhớ device của context này, mỗi vùng dài ít nhất `bytes`;
         // lệnh xếp sau kernel ghi src trên cùng stream nên đọc đúng giá trị đã tính.
-        self.check(unsafe { (self.api.dtod_async)(dst, src, bytes, self.stream as *mut c_void) })
+        let run = self
+            .check(unsafe { (self.api.dtod_async)(dst, src, bytes, self.stream as *mut c_void) });
+        super::call_note(2, started);
+        run
     }
 
     /// Đợi stream rồi đọc residual HC về host.
@@ -376,6 +438,36 @@ impl Device {
         Ok(())
     }
 
+    /// D3: residual đang dùng là vùng của device, không phải lát mượn của lô prefill.
+    /// CUDA Graph của HC chỉ ghi lại trên vùng này vì lát prefill đổi địa chỉ theo token.
+    pub(super) fn res_owned(&self) -> bool {
+        self.res != 0 && self.res == self.res_own
+    }
+
+    pub(crate) fn mem_snapshot(&mut self) -> DeviceMem {
+        let size = |ptr: u64| self.mem.size_of(ptr);
+        let sequence = self
+            .attn_kv
+            .iter()
+            .map(|&(ptr, _, _)| size(ptr))
+            .sum::<usize>()
+            + size(self.res_own);
+        let scratch = [self.x, self.y, self.scratch, self.hcb, self.comb, self.mma]
+            .into_iter()
+            .map(size)
+            .sum();
+        DeviceMem {
+            live: self.mem.bytes,
+            peak: self.mem.take_peak(),
+            allocs: self.mem.allocs,
+            frees: self.mem.frees,
+            sequence,
+            scratch,
+            pinned_host: self.stage_cap + self.copy_cap.iter().sum::<usize>() + self.rb_cap,
+            graphs: self.graph_stats().0,
+        }
+    }
+
     pub(crate) fn alloc_zero(&mut self, bytes: usize) -> Result<u64, GpuError> {
         let ptr = self.alloc(bytes)?;
         if let Err(err) = self.memset_zero(ptr, bytes) {
@@ -393,15 +485,18 @@ impl Device {
         if src.is_empty() {
             return Ok(());
         }
+        let started = std::time::Instant::now();
         // SAFETY: src sống đến lần stream_sync của caller; dst thuộc context hiện tại.
-        self.check(unsafe {
+        let run = self.check(unsafe {
             (self.api.htod_async)(
                 dst,
                 src.as_ptr().cast(),
                 src.len(),
                 self.stream as *mut c_void,
             )
-        })
+        });
+        super::call_note(1, started);
+        run
     }
 
     pub(super) fn htod_bytes(&self, dst: u64, src: &[u8]) -> Result<(), GpuError> {
@@ -467,6 +562,10 @@ impl Device {
     pub(super) fn grow_scratch(&mut self, need: usize) -> Result<(), GpuError> {
         if need <= self.scratch_cap {
             return Ok(());
+        }
+        // Mọi graph HC đều đọc scratch, không thể tái sử dụng sau khi cấp lại.
+        if self.scratch != 0 {
+            self.release_graphs();
         }
         let old = self.scratch;
         self.scratch = 0;

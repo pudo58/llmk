@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 use super::{
     AttnJob, DeltaJob, ExpertHold, ExpertJob, GdnJob, GpuError, HcJob, MatSpec, RESERVE,
-    SharedMats, lock, mat_device_bytes, resident_mats, vram_layout,
+    SharedMats, mat_device_bytes, owner::access, resident_mats, vram_layout,
 };
 
 const SSM_BUDGET: u64 = 64 * 1024 * 1024;
@@ -36,17 +36,29 @@ pub(crate) fn profile_note() -> String {
     let evict = EVICT.swap(0, Relaxed);
     let wait_us = WAIT_US.swap(0, Relaxed);
     // LLMK_GPU_KERNEL_PROFILE=1: thời gian GPU từng kernel của token vừa xong (đợi card).
-    let kprof = lock()
+    let mut slot = access();
+    let resident = slot.as_ref().map_or(0, |rt| rt.experts.len());
+    let (graphs, replays) = slot.as_ref().map_or((0, 0), |rt| rt.dev.graph_stats());
+    let kprof = slot
         .as_mut()
         .and_then(|rt| rt.dev.kprof_flush().ok())
         .filter(|s| !s.is_empty())
         .map(|s| format!(" {s}"))
         .unwrap_or_default();
+    let (sync_n, sync_us) = super::drv::sync_take();
+    let [launch, htod, dtod] = super::drv::call_take();
     format!(
-        "gpu_hit={hits} gpu_miss={misses} pack_ms={:.1} gemv_n={gemv_n} gemv_ms={:.1} fallback={fallback} evict={evict} wait_ms={:.1}{kprof}",
+        "gpu_hit={hits} gpu_miss={misses} pack_ms={:.1} gemv_n={gemv_n} gemv_ms={:.1} fallback={fallback} evict={evict} wait_ms={:.1} gpu_resident={resident} hc_graphs={graphs} hc_graph_launches={replays} sync_n={sync_n} sync_ms={:.1} launch_n={} launch_ms={:.1} htod_n={} htod_ms={:.1} dtod_n={} dtod_ms={:.1}{kprof}",
         pack_us as f64 / 1000.0,
         gemv_us as f64 / 1000.0,
         wait_us as f64 / 1000.0,
+        sync_us as f64 / 1000.0,
+        launch.0,
+        launch.1,
+        htod.0,
+        htod.1,
+        dtod.0,
+        dtod.1,
     )
 }
 
@@ -124,9 +136,11 @@ pub(crate) struct Runtime {
     /// Bước 2: `dev_alloc` đã gỡ expert để lấy chỗ cho activation prefill; `dev_free` kế
     /// mở lại sức chứa (`full = false`) để cache card lớn lại khi decode.
     shrunk: bool,
+    /// D5: bản lưu trạng thái DeltaNet và convolution trước lượt kiểm nhiều token.
+    ckpt: [u64; 2],
 }
 
-pub(crate) fn attach(session: &Session) -> Result<(), GpuError> {
+pub(super) fn open(session: &Session) -> Result<Runtime, GpuError> {
     let layout = vram_layout(session.index()).map_err(GpuError::msg)?;
     let dev = Device::open()?;
     let (free, _) = dev.mem_info()?;
@@ -157,6 +171,7 @@ pub(crate) fn attach(session: &Session) -> Result<(), GpuError> {
         etab: 0,
         etab_pending: Vec::new(),
         shrunk: false,
+        ckpt: [0; 2],
     };
     rt.pin(session, &mats)?;
     let (free, _) = rt.dev.mem_info()?;
@@ -167,6 +182,11 @@ pub(crate) fn attach(session: &Session) -> Result<(), GpuError> {
             .unwrap_or(0),
     )
     .unwrap_or(0);
+    // Chỉ giới hạn từ trên. Dùng khi cần lặp A/B với cùng sức chứa cache
+    // trên máy có ứng dụng khác cũng đang cấp phát VRAM.
+    if let Some(cap) = llmk_env::GPU_EXPERT_CAP.parse::<usize>().filter(|&v| v > 0) {
+        rt.cap = rt.cap.min(cap);
+    }
     eprintln!(
         "llmk: GPU {}, ghim {:.2} GiB, {} slot expert (Q4/Q6 giữ byte lượng tử)",
         rt.name,
@@ -174,8 +194,60 @@ pub(crate) fn attach(session: &Session) -> Result<(), GpuError> {
         rt.cap
     );
     let _ = std::io::stderr().flush();
-    *lock() = Some(rt);
-    Ok(())
+    Ok(rt)
+}
+
+// The callback may read host rows only. It runs under the GPU lock.
+pub(crate) fn try_greedy(
+    session: &mut Session,
+    output: llmk_core::ResidentId,
+    rows: usize,
+    x: &[f32],
+    prepare: impl FnOnce(&mut Session),
+) -> Result<Option<u32>, GemvError> {
+    let mut slot = access();
+    let Some(rt) = slot.as_mut() else {
+        return Ok(None);
+    };
+    let weight = session.resident(output);
+    let Some(mat) = rt.resident_mat(weight, rows, x.len()) else {
+        return Ok(None);
+    };
+    let started = std::time::Instant::now();
+    let best = rt
+        .dev
+        .greedy(mat, x, || prepare(session))
+        .map_err(|err| GemvError::Device(err.msg))?;
+    GEMV_US.fetch_add(started.elapsed().as_micros() as u64, Relaxed);
+    GEMV_N.fetch_add(1, Relaxed);
+    Ok(best)
+}
+
+/// D5: token greedy của từng hàng `xs` (`[m, cols]`, đã chuẩn hoá) qua LM head trên card.
+/// `None` khi LM head không ở card hoặc không chạy được theo lô.
+pub(crate) fn try_greedy_many(
+    session: &Session,
+    output: llmk_core::ResidentId,
+    rows: usize,
+    cols: usize,
+    xs: &[f32],
+) -> Result<Option<Vec<u32>>, GemvError> {
+    let mut slot = access();
+    let Some(rt) = slot.as_mut() else {
+        return Ok(None);
+    };
+    let weight = session.resident(output);
+    let Some(mat) = rt.resident_mat(weight, rows, cols) else {
+        return Ok(None);
+    };
+    let started = std::time::Instant::now();
+    let best = rt
+        .dev
+        .greedy_many(mat, xs)
+        .map_err(|err| GemvError::Device(err.msg))?;
+    GEMV_US.fetch_add(started.elapsed().as_micros() as u64, Relaxed);
+    GEMV_N.fetch_add(1, Relaxed);
+    Ok(best)
 }
 
 pub(crate) fn try_gemv(
@@ -186,7 +258,7 @@ pub(crate) fn try_gemv(
     y: &mut [f32],
 ) -> Result<bool, GemvError> {
     let waited = std::time::Instant::now();
-    let mut slot = lock();
+    let mut slot = access();
     WAIT_US.fetch_add(waited.elapsed().as_micros() as u64, Relaxed);
     let Some(rt) = slot.as_mut() else {
         return Ok(false);
@@ -216,7 +288,7 @@ pub(crate) fn hold_expert(job: ExpertJob<'_>) -> Result<Option<ExpertHold>, Gemv
 }
 
 pub(crate) fn release_expert(key: ExpertKey) {
-    let mut slot = lock();
+    let mut slot = access();
     let Some(rt) = slot.as_mut() else {
         return;
     };
@@ -226,7 +298,7 @@ pub(crate) fn release_expert(key: ExpertKey) {
 }
 
 pub(crate) fn gpu_is_on() -> bool {
-    lock().is_some()
+    access().as_ref().is_some()
 }
 
 fn gpu_on() -> bool {
@@ -240,7 +312,7 @@ pub(crate) fn lookup_shared(
     intermediate: usize,
     hidden: usize,
 ) -> Option<SharedMats> {
-    let slot = lock();
+    let slot = access();
     let rt = slot.as_ref()?;
     let gate = rt.resident_mat(gate, intermediate, hidden)?;
     let up = rt.resident_mat(up, intermediate, hidden)?;
@@ -250,7 +322,7 @@ pub(crate) fn lookup_shared(
 
 /// Expert `key` đang nằm trên card.
 pub(crate) fn expert_cached(key: ExpertKey) -> bool {
-    lock()
+    access()
         .as_ref()
         .is_some_and(|rt| rt.experts.contains_key(&key))
 }
@@ -267,7 +339,7 @@ pub(crate) fn moe_routed_begin(
     intermediate: usize,
     shared: Option<(SharedMats, f32)>,
 ) -> Result<Option<u64>, GemvError> {
-    let mut slot = lock();
+    let mut slot = access();
     let Some(rt) = slot.as_mut() else {
         return Ok(None);
     };
@@ -329,7 +401,7 @@ pub(crate) fn multi_begin(
     hidden: usize,
     inter: usize,
 ) -> Result<Option<u64>, GemvError> {
-    let mut slot = lock();
+    let mut slot = access();
     let Some(rt) = slot.as_mut() else {
         return Ok(None);
     };
@@ -354,7 +426,7 @@ pub(crate) fn multi_expert(
     if !hidden.is_multiple_of(256) || !inter.is_multiple_of(256) {
         return Ok(false);
     }
-    let mut slot = lock();
+    let mut slot = access();
     let Some(rt) = slot.as_mut() else {
         return Ok(false);
     };
@@ -391,11 +463,11 @@ pub(crate) fn multi_expert(
 
 /// M3: kết quả router hoãn (xem `Device::route_slots_read`).
 pub(crate) fn route_slot_bytes() -> usize {
-    lock().as_ref().map_or(0, |rt| rt.dev.route_slot_bytes())
+    access().as_ref().map_or(0, |rt| rt.dev.route_slot_bytes())
 }
 
 pub(crate) fn set_route_defer(ptr: u64) {
-    if let Some(rt) = lock().as_ref() {
+    if let Some(rt) = access().as_ref() {
         rt.dev.set_route_defer(ptr);
     }
 }
@@ -406,7 +478,7 @@ pub(crate) fn route_slots_read(
     inject: &mut [f32],
     mixed: &mut [f32],
 ) -> Result<(), GemvError> {
-    let mut slot = lock();
+    let mut slot = access();
     let Some(rt) = slot.as_mut() else {
         return Err(GemvError::Device("GPU đã tắt giữa lô".into()));
     };
@@ -421,7 +493,7 @@ pub(crate) fn route_slots_read(
 
 /// Xem `Device::copy_fence`.
 pub(crate) fn copy_fence(freeze: bool) -> Result<(), GemvError> {
-    let mut slot = lock();
+    let mut slot = access();
     let Some(rt) = slot.as_mut() else {
         return Ok(());
     };
@@ -436,7 +508,7 @@ pub(crate) fn multi_finish(
     inter: usize,
     out: &mut [f32],
 ) -> Result<(), GemvError> {
-    let mut slot = lock();
+    let mut slot = access();
     let Some(rt) = slot.as_mut() else {
         return Err(GemvError::Device("GPU đã tắt giữa lô".into()));
     };
@@ -451,7 +523,7 @@ pub(crate) fn multi_finish(
 
 /// Đợi MoE đã xếp bằng `moe_routed_begin` và đọc kết quả.
 pub(crate) fn moe_routed_finish(src: u64, y: &mut [f32]) -> Result<(), GemvError> {
-    let mut slot = lock();
+    let mut slot = access();
     let Some(rt) = slot.as_mut() else {
         return Err(GemvError::Device("GPU đã tắt giữa MoE".into()));
     };
@@ -464,7 +536,7 @@ pub(crate) fn moe_routed_finish(src: u64, y: &mut [f32]) -> Result<(), GemvError
 }
 
 pub(crate) fn try_gdn(job: &mut GdnJob<'_>) -> Result<bool, GemvError> {
-    let mut slot = lock();
+    let mut slot = access();
     let Some(rt) = slot.as_mut() else {
         return Ok(false);
     };
@@ -517,7 +589,7 @@ pub(crate) fn try_delta_dev(job: &mut DeltaJob<'_>) -> Result<Option<u64>, GemvE
 }
 
 fn delta_impl(job: &mut DeltaJob<'_>) -> Result<Option<u64>, GemvError> {
-    let mut slot = lock();
+    let mut slot = access();
     let Some(rt) = slot.as_mut() else {
         return Ok(None);
     };
@@ -628,7 +700,7 @@ fn softplus_exact(x: f32) -> f32 {
 }
 
 pub(crate) fn try_hc(job: &mut HcJob<'_>) -> Result<bool, GemvError> {
-    let mut slot = lock();
+    let mut slot = access();
     let Some(rt) = slot.as_mut() else {
         return Ok(false);
     };
@@ -677,7 +749,7 @@ pub(crate) fn try_gemv_many(
     x: &[f32],
     ys: &mut [&mut [f32]],
 ) -> Result<bool, GemvError> {
-    let mut slot = lock();
+    let mut slot = access();
     let Some(rt) = slot.as_mut() else {
         return Ok(false);
     };
@@ -699,7 +771,7 @@ pub(crate) fn try_gemv_many(
 
 /// Residual HC trên card: ghi (đầu token, sau PLE), đọc về host (PLE, kiểm tra).
 pub(crate) fn res_write(data: &[f32]) -> Result<bool, GemvError> {
-    let mut slot = lock();
+    let mut slot = access();
     let Some(rt) = slot.as_mut() else {
         return Ok(false);
     };
@@ -711,7 +783,7 @@ pub(crate) fn res_write(data: &[f32]) -> Result<bool, GemvError> {
 
 /// Buffer device `bytes` byte cho residual/đầu ra MoE của prefill theo lô.
 pub(crate) fn dev_alloc(bytes: usize) -> Result<u64, GemvError> {
-    let mut slot = lock();
+    let mut slot = access();
     let Some(rt) = slot.as_mut() else {
         return Err(GemvError::Device("GPU đã tắt".into()));
     };
@@ -732,24 +804,77 @@ pub(crate) fn dev_alloc(bytes: usize) -> Result<u64, GemvError> {
     }
 }
 
-pub(crate) fn dev_free(ptr: u64) {
-    let mut slot = lock();
+/// D3: đợi mọi lệnh đã xếp (kể cả combine đang treo và copy expert) trước khi trả vùng tạm.
+/// Lỗi đồng bộ được bỏ qua ở đây: caller đang trên đường dọn dẹp và đã có lỗi gốc để trả.
+pub(crate) fn dev_settle() {
+    let mut slot = access();
     if let Some(rt) = slot.as_mut() {
+        let _ = rt.dev.drain();
+    }
+}
+
+/// D5: lưu trạng thái tuần tự trên card (DeltaNet, convolution) và trả số vị trí KV của từng
+/// slot. `None` khi DeltaNet không chạy trên card hoặc thiếu VRAM cho bản lưu: chưa đổi gì.
+pub(crate) fn seq_save() -> Result<Option<Vec<usize>>, GemvError> {
+    let mut slot = access();
+    let Some(rt) = slot.as_mut() else {
+        return Ok(None);
+    };
+    rt.seq_save().map_err(|err| GemvError::Device(err.msg))
+}
+
+/// D5: đưa card về điểm `seq_save` gần nhất. `kv` là kết quả của lần lưu đó.
+pub(crate) fn seq_restore(kv: &[usize]) -> Result<(), GemvError> {
+    let mut slot = access();
+    let Some(rt) = slot.as_mut() else {
+        return Err(GemvError::Device("GPU đã tắt giữa lượt kiểm".into()));
+    };
+    rt.seq_restore(kv).map_err(|err| GemvError::Device(err.msg))
+}
+
+pub(crate) fn mem_stats() -> Option<super::GpuMemory> {
+    let mut slot = access();
+    let rt = slot.as_mut()?;
+    rt.mem_stats().ok()
+}
+
+pub(crate) fn free_dense(ptr: u64) {
+    let mut slot = access();
+    if let Some(rt) = slot.as_mut() {
+        // D3: trên đường lỗi còn kernel đã xếp đọc arena. Đợi xong rồi mới trả.
+        let _ = rt.dev.drain();
         rt.dev.free_ptr(ptr);
-        if rt.shrunk {
+        // make_room có thể đã đánh dấu full trong lúc arena còn sống.
+        // Cho warm nạp lại tới cap nếu còn đủ VRAM.
+        rt.full = false;
+    }
+}
+
+pub(crate) fn dev_free(ptr: u64) {
+    let mut slot = access();
+    if let Some(rt) = slot.as_mut() {
+        let bytes = rt.dev.mem.size_of(ptr);
+        rt.dev.free_ptr(ptr);
+        // D3: `make_room` cũng đặt `full` khi vùng tạm của prefill chiếm chỗ, không chỉ
+        // `dev_alloc`. Trả một vùng đủ lớn thì cho cache thử lớn lại; nếu VRAM vẫn thiếu,
+        // lần chèn kế đặt lại `full` sau một lần hỏi driver.
+        if rt.shrunk || bytes >= REGROW_BYTES {
             rt.shrunk = false;
             rt.full = false;
         }
     }
 }
 
+/// Vùng tạm từ cỡ này trở lên đủ chỗ cho ít nhất một expert của model thử (1,9 MiB).
+const REGROW_BYTES: usize = 1 << 20;
+
 /// Số slot expert tối đa trên card (0 khi card tắt).
 pub(crate) fn expert_slots() -> usize {
-    lock().as_ref().map_or(0, |rt| rt.cap)
+    access().as_ref().map_or(0, |rt| rt.cap)
 }
 
 pub(crate) fn res_swap(ptr: u64, cap: usize) -> Result<(u64, usize), GemvError> {
-    let mut slot = lock();
+    let mut slot = access();
     let Some(rt) = slot.as_mut() else {
         return Err(GemvError::Device("GPU đã tắt giữa lô".into()));
     };
@@ -759,7 +884,7 @@ pub(crate) fn res_swap(ptr: u64, cap: usize) -> Result<(u64, usize), GemvError> 
 }
 
 pub(crate) fn dev_copy(dst: u64, src: u64, bytes: usize) -> Result<(), GemvError> {
-    let mut slot = lock();
+    let mut slot = access();
     let Some(rt) = slot.as_mut() else {
         return Err(GemvError::Device("GPU đã tắt giữa lô".into()));
     };
@@ -786,16 +911,94 @@ fn delta_mats(rt: &Runtime, job: &DeltaJob<'_>) -> Option<(DevMat, DevMat, DevMa
     Some((qkv, beta, proj))
 }
 
+/// Chỉ từ chối trước khi ghi history/state. Sau đó mọi lỗi CUDA phải gửi lên caller.
+pub(crate) fn delta_dense(
+    plan: &mut super::DenseBatch,
+    job: &DeltaJob<'_>,
+    n: usize,
+    bab: u64,
+    host: &mut [f32],
+    out: u64,
+) -> Result<bool, GemvError> {
+    let mut slot = access();
+    let Some(rt) = slot.as_mut() else {
+        return Ok(false);
+    };
+    let Some((qkv, beta, proj)) = delta_mats(rt, job) else {
+        return Ok(false);
+    };
+    let quant = |m: DevMat| matches!(m.kind, DevKind::Q4 | DevKind::Q6);
+    if (
+        job.n_qk,
+        job.n_v,
+        job.channels,
+        job.conv_k,
+        job.qkv_rows,
+        job.proj_rows,
+    ) != super::DENSE_DELTA_SHAPE
+        || job.conv.len() != 8192 * 4
+        || job.norm.len() != 128
+        || job.slot >= job.slots
+        || !quant(qkv)
+        || !quant(beta)
+        || !quant(proj)
+        || host.len() < n * 64
+    {
+        return Ok(false);
+    }
+    let mut run = || -> Result<bool, GpuError> {
+        if !rt.ensure_ssm(job.slots, job.n_v, job.d)? {
+            return Ok(false);
+        }
+        let hist = rt.ensure_conv(job.slots, job.slot, job.conv_k, job.channels)?;
+        let state = rt.ssm + (job.slot * 32 * 128 * 128 * 4) as u64;
+        let conv = rt.pinned_vec(f32_slice_bytes(job.conv))?;
+        let norm = rt.pinned_vec(f32_slice_bytes(job.norm))?;
+        if !rt.reserve_dense(plan)? {
+            return Ok(false);
+        }
+        rt.dev.dense_ba(beta, job.x_dev, bab, n, host, plan.stage)?;
+        let mut gb = vec![0f32; n * 64];
+        for (ba, row) in host
+            .as_chunks::<64>()
+            .0
+            .iter()
+            .zip(gb.as_chunks_mut::<64>().0)
+        {
+            for h in 0..32 {
+                row[h] = softplus_exact(ba[32 + h] + job.dt[h]) * job.ssm_a[h];
+                row[32 + h] = sigmoid_exact(ba[h]);
+            }
+        }
+        rt.dev.dense_delta(
+            plan,
+            [qkv, proj],
+            job.x_dev,
+            bab,
+            &gb,
+            conv,
+            hist,
+            state,
+            norm,
+            job.eps,
+            out,
+        )?;
+        Ok(true)
+    };
+
+    run().map_err(|err| GemvError::Device(err.msg))
+}
+
 /// M4: lớp DeltaNet này chạy được đường hai lượt (mọi ma trận đã ở trên card).
 pub(crate) fn delta_ready(job: &DeltaJob<'_>) -> bool {
-    let slot = lock();
+    let slot = access();
     slot.as_ref()
         .is_some_and(|rt| delta_mats(rt, job).is_some())
 }
 
 /// M4 lượt 1: `ba = beta · x` của một token, ghi vào `out` trên card, không đợi.
 pub(crate) fn delta_ba(job: &DeltaJob<'_>, out: u64) -> Result<bool, GemvError> {
-    let mut slot = lock();
+    let mut slot = access();
     let Some(rt) = slot.as_mut() else {
         return Ok(false);
     };
@@ -808,9 +1011,44 @@ pub(crate) fn delta_ba(job: &DeltaJob<'_>, out: u64) -> Result<bool, GemvError> 
     Ok(true)
 }
 
+/// D5: `ba` và `qkv` của `n` token liền nhau ở `job.x_dev` (`[n, hidden]`) bằng hai GEMM, ghi
+/// vào `ba_out` (`[n, beta_rows]`) và `qkv_out` (`[n, qkv_rows]`), không đợi. `false`: lớp không
+/// chạy được GEMM, chưa xếp lệnh nào.
+pub(crate) fn delta_pre(
+    job: &DeltaJob<'_>,
+    n: usize,
+    ba_out: u64,
+    qkv_out: u64,
+) -> Result<bool, GemvError> {
+    let mut slot = access();
+    let Some(rt) = slot.as_mut() else {
+        return Ok(false);
+    };
+    let Some((qkv, beta, _)) = delta_mats(rt, job) else {
+        return Ok(false);
+    };
+    let quant = |mat: &DevMat| matches!(mat.kind, DevKind::Q4 | DevKind::Q6);
+    if !quant(&qkv) || !quant(&beta) || !job.proj_rows.is_multiple_of(256) {
+        return Ok(false);
+    }
+    let run = |rt: &mut Runtime, mat, out| {
+        rt.dev
+            .gemm_dev(mat, job.x_dev, out, n)
+            .map_err(|err| GemvError::Device(err.msg))
+    };
+    Ok(run(rt, beta, ba_out)? && run(rt, qkv, qkv_out)?)
+}
+
 /// M4 lượt 2: qkv/conv/silu/L2/GDN/proj của một token từ `ba` đã đọc cả lô; đầu ra ở lại card.
-pub(crate) fn delta_tail(job: &DeltaJob<'_>, ba: &[f32]) -> Result<Option<u64>, GemvError> {
-    let mut slot = lock();
+/// `qkv_pre != 0`: hàng qkv của token đã có sẵn trên card (`delta_pre`).
+/// `o_out != 0`: đầu vào của `proj` ghi vào đó, `proj` do `delta_proj` chạy cho cả lô.
+pub(crate) fn delta_tail(
+    job: &DeltaJob<'_>,
+    ba: &[f32],
+    qkv_pre: u64,
+    o_out: u64,
+) -> Result<Option<u64>, GemvError> {
+    let mut slot = access();
     let Some(rt) = slot.as_mut() else {
         return Ok(None);
     };
@@ -866,18 +1104,111 @@ pub(crate) fn delta_tail(job: &DeltaJob<'_>, ba: &[f32]) -> Result<Option<u64>, 
             job.norm,
             &g_h,
             &beta_h,
+            qkv_pre,
+            o_out,
         )
         .map_err(|err| GemvError::Device(err.msg))?;
     Ok(Some(y))
 }
 
+/// D5: phần tuần tự của `n` token trong một lần gọi (`Device::delta_tails`). `ba` là
+/// `[n, beta_rows]` đã đọc về, `qkv_pre` là `[n, qkv_rows]` và `o_out` là `[n, n_v·d]` trên card.
+pub(crate) fn delta_tails(
+    job: &DeltaJob<'_>,
+    ba: &[f32],
+    n: usize,
+    qkv_pre: u64,
+    o_out: u64,
+) -> Result<bool, GemvError> {
+    let mut slot = access();
+    let Some(rt) = slot.as_mut() else {
+        return Ok(false);
+    };
+    if delta_mats(rt, job).is_none() {
+        return Ok(false);
+    }
+    if ba.len() != n * job.beta_rows {
+        return Err(GemvError::Device("ba lệch kích thước".into()));
+    }
+    let err = |e: GpuError| GemvError::Device(e.msg);
+    if !rt.ensure_ssm(job.slots, job.n_v, job.d).map_err(err)? {
+        return Ok(false);
+    }
+    let hist = rt
+        .ensure_conv(job.slots, job.slot, job.conv_k, job.channels)
+        .map_err(err)?;
+    let stride = job
+        .n_v
+        .saturating_mul(job.d)
+        .saturating_mul(job.d)
+        .saturating_mul(4);
+    let off = job.slot.saturating_mul(stride);
+    if job.slot >= job.slots || off.saturating_add(stride) > rt.ssm_bytes {
+        return Err(GemvError::Device("state DeltaNet lệch slot".into()));
+    }
+    let state = rt.ssm + off as u64;
+    let conv_dev = rt.pinned_vec(f32_slice_bytes(job.conv)).map_err(err)?;
+    // Cùng công thức với `delta_tail`: g rồi beta của từng token.
+    let mut gates = vec![0f32; n * job.n_v * 2];
+    for (row, out) in ba
+        .chunks_exact(job.beta_rows)
+        .zip(gates.chunks_exact_mut(job.n_v * 2))
+    {
+        for h in 0..job.n_v {
+            out[h] = softplus_exact(row[job.n_v + h] + job.dt[h]) * job.ssm_a[h];
+            out[job.n_v + h] = sigmoid_exact(row[h]);
+        }
+    }
+    rt.dev
+        .delta_tails(
+            (qkv_pre, job.qkv_rows * 4),
+            job.qkv_rows,
+            conv_dev,
+            hist,
+            (job.channels, job.conv_k, job.n_qk, job.n_v, job.d),
+            job.eps,
+            state,
+            job.norm,
+            &gates,
+            (o_out, job.n_v * job.d * 4),
+            n,
+        )
+        .map_err(err)?;
+    Ok(true)
+}
+
+/// D5: `proj` của DeltaNet chạy được bằng GEMM cả lô (Q4_K/Q6_K, số cột chia hết cho 256).
+pub(crate) fn delta_proj_ready(job: &DeltaJob<'_>) -> bool {
+    let slot = access();
+    slot.as_ref()
+        .and_then(|rt| delta_mats(rt, job))
+        .is_some_and(|(_, _, proj)| {
+            matches!(proj.kind, DevKind::Q4 | DevKind::Q6) && proj.cols.is_multiple_of(256)
+        })
+}
+
+/// D5: `proj` của cả lô bằng một GEMM. `o` là `[n, n_v·d]` do `delta_tail` ghi, kết quả vào
+/// `ys` (`[n, hidden]`), không đợi. Từng hàng trùng bit với GEMV của `delta_phase2`.
+pub(crate) fn delta_proj(job: &DeltaJob<'_>, n: usize, o: u64, ys: u64) -> Result<bool, GemvError> {
+    let mut slot = access();
+    let Some(rt) = slot.as_mut() else {
+        return Ok(false);
+    };
+    let Some((_, _, proj)) = delta_mats(rt, job) else {
+        return Ok(false);
+    };
+    rt.dev
+        .gemm_dev(proj, o, ys, n)
+        .map_err(|err| GemvError::Device(err.msg))
+}
+
 pub(crate) fn hc_inject_ptr() -> u64 {
-    let slot = lock();
+    let slot = access();
     slot.as_ref().map_or(0, |rt| rt.dev.hc_inject())
 }
 
 pub(crate) fn dev_read(src: u64, out: &mut [f32]) -> Result<(), GemvError> {
-    let mut slot = lock();
+    let mut slot = access();
     let Some(rt) = slot.as_mut() else {
         return Err(GemvError::Device("GPU đã tắt giữa lô".into()));
     };
@@ -887,7 +1218,7 @@ pub(crate) fn dev_read(src: u64, out: &mut [f32]) -> Result<(), GemvError> {
 }
 
 pub(crate) fn res_read(out: &mut [f32]) -> Result<(), GemvError> {
-    let mut slot = lock();
+    let mut slot = access();
     let Some(rt) = slot.as_mut() else {
         return Err(GemvError::Device("GPU đã tắt giữa token".into()));
     };
@@ -899,7 +1230,7 @@ pub(crate) fn res_read(out: &mut [f32]) -> Result<(), GemvError> {
 /// `HC_MIX` trên residual đang ở card. `Some(con trỏ mixed)` khi đã xếp; `None` khi
 /// trọng số không nằm trên card (caller dùng đường host).
 pub(crate) fn hc_res(job: &super::HcResJob<'_>) -> Result<Option<u64>, GemvError> {
-    let mut slot = lock();
+    let mut slot = access();
     let Some(rt) = slot.as_mut() else {
         return Ok(None);
     };
@@ -944,7 +1275,7 @@ pub(crate) fn hc_batch(
     res: &[u64],
     out: (u64, usize, u64, usize),
 ) -> Result<bool, GemvError> {
-    let mut slot = lock();
+    let mut slot = access();
     let Some(rt) = slot.as_mut() else {
         return Ok(false);
     };
@@ -995,7 +1326,7 @@ pub(crate) fn try_gemv_rows_dev(
     x: (u64, usize, usize),
     ys: &mut [&mut [f32]],
 ) -> Result<bool, GemvError> {
-    let mut slot = lock();
+    let mut slot = access();
     let Some(rt) = slot.as_mut() else {
         return Ok(false);
     };
@@ -1025,7 +1356,7 @@ pub(crate) fn try_gemv_rows_dev(
 
 /// Đợi card, đọc `inject` và (nếu cần) `mixed` của lần `hc_res` gần nhất.
 pub(crate) fn mix_read(inject: &mut [f32], mixed: Option<&mut [f32]>) -> Result<(), GemvError> {
-    let mut slot = lock();
+    let mut slot = access();
     let Some(rt) = slot.as_mut() else {
         return Err(GemvError::Device("GPU đã tắt giữa token".into()));
     };
@@ -1042,7 +1373,7 @@ pub(crate) fn combine(
     gains: &[f32],
     hidden: usize,
 ) -> Result<(), GemvError> {
-    let mut slot = lock();
+    let mut slot = access();
     let Some(rt) = slot.as_mut() else {
         return Err(GemvError::Device("GPU đã tắt giữa token".into()));
     };
@@ -1062,7 +1393,7 @@ pub(crate) fn combine_batch(
     gains: &[f32],
     hidden: usize,
 ) -> Result<(), GemvError> {
-    let mut slot = lock();
+    let mut slot = access();
     let Some(rt) = slot.as_mut() else {
         return Err(GemvError::Device("GPU đã tắt giữa lô".into()));
     };
@@ -1085,8 +1416,8 @@ pub(crate) fn combine_batch(
 }
 
 /// L11: attention decode trên card. `None` khi trọng số không resident.
-pub(crate) fn try_attn_dev(job: &mut AttnJob<'_>) -> Result<Option<u64>, GemvError> {
-    let mut slot = lock();
+pub(crate) fn try_attn_dev(job: AttnJob<'_>) -> Result<Option<u64>, GemvError> {
+    let mut slot = access();
     let Some(rt) = slot.as_mut() else {
         return Ok(None);
     };
@@ -1100,7 +1431,7 @@ pub(crate) fn try_gemv_many_dev(
     cols: usize,
     ys: &mut [&mut [f32]],
 ) -> Result<bool, GemvError> {
-    let mut slot = lock();
+    let mut slot = access();
     let Some(rt) = slot.as_mut() else {
         return Ok(false);
     };
@@ -1129,7 +1460,7 @@ pub(crate) fn try_gemm_host(
     xs: &[f32],
     ys: &mut [&mut [f32]],
 ) -> Result<bool, GemvError> {
-    let mut slot = lock();
+    let mut slot = access();
     let Some(rt) = slot.as_mut() else {
         return Ok(false);
     };
@@ -1168,7 +1499,7 @@ pub(crate) fn gemv_enqueue(
     rows: usize,
     x: &[f32],
 ) -> Result<Option<u64>, GemvError> {
-    let mut slot = lock();
+    let mut slot = access();
     let Some(rt) = slot.as_mut() else {
         return Ok(None);
     };
@@ -1194,7 +1525,7 @@ fn copied_resident(rt: &Runtime, bytes: &[u8]) -> Option<DevMat> {
 }
 
 fn rebind_hit(job: &ExpertJob<'_>) -> Result<Option<ExpertHold>, GpuError> {
-    let mut slot = lock();
+    let mut slot = access();
     let Some(rt) = slot.as_mut() else {
         return Ok(None);
     };
@@ -1214,7 +1545,7 @@ fn insert_expert(job: &ExpertJob<'_>, parts: [Part; 3]) -> Result<Option<ExpertH
     let hosts = host_keys(job)?;
     let bytes = job.blob.len();
     let raw = job.blob;
-    let mut slot = lock();
+    let mut slot = access();
     let Some(rt) = slot.as_mut() else {
         return Ok(None);
     };
@@ -1288,7 +1619,153 @@ fn note_oom() {
     });
 }
 
+pub(crate) fn attention_dense(
+    plan: &mut super::DenseBatch,
+    j: &mut super::DenseAttention<'_>,
+) -> Result<bool, GemvError> {
+    let mut slot = access();
+    let Some(rt) = slot.as_mut() else {
+        return Ok(false);
+    };
+    rt.attention_dense(plan, j)
+        .map_err(|e| GemvError::Device(e.msg))
+}
+
 impl Runtime {
+    fn recurrent(&self) -> [(u64, usize); 2] {
+        [(self.ssm, self.ssm_bytes), (self.conv, self.conv_bytes)]
+    }
+
+    fn seq_save(&mut self) -> Result<Option<Vec<usize>>, GpuError> {
+        if self.gdn_cpu || self.ssm == 0 {
+            return Ok(None);
+        }
+        for (i, (src, bytes)) in self.recurrent().into_iter().enumerate() {
+            if src == 0 || bytes == 0 {
+                continue;
+            }
+            if self.ckpt[i] == 0 {
+                self.ckpt[i] = match self.dev.alloc(bytes) {
+                    Ok(ptr) => ptr,
+                    Err(err) if err.code == CUDA_OOM => return Ok(None),
+                    Err(err) => return Err(err),
+                };
+            }
+            // Cùng stream với kernel DeltaNet: bản lưu thấy đúng trạng thái sau token trước.
+            self.dev.dtod(self.ckpt[i], src, bytes)?;
+        }
+        Ok(Some(self.dev.attn_kv_lens()))
+    }
+
+    fn seq_restore(&mut self, kv: &[usize]) -> Result<(), GpuError> {
+        for (i, (dst, bytes)) in self.recurrent().into_iter().enumerate() {
+            if dst != 0 && bytes != 0 {
+                if self.ckpt[i] == 0 {
+                    return Err(GpuError::msg("chưa có bản lưu trạng thái chuỗi"));
+                }
+                self.dev.dtod(dst, self.ckpt[i], bytes)?;
+            }
+        }
+        self.dev.attn_kv_truncate(kv);
+        Ok(())
+    }
+
+    /// D3: phân loại phần llmk đang giữ trên card. `other` là vùng tạm của prefill và mọi
+    /// thứ chưa thuộc nhóm nào, nên ở trạng thái nghỉ nó phải về 0.
+    fn mem_stats(&mut self) -> Result<super::GpuMemory, GpuError> {
+        let (free, total) = self.dev.mem_info()?;
+        let size = |ptr: u64| self.dev.mem.size_of(ptr) as u64;
+        let weights = self.resident.values().map(|m| size(m.ptr)).sum::<u64>()
+            + self.vecs.values().map(|&p| size(p)).sum::<u64>()
+            + size(self.etab);
+        let experts = self.experts.values().map(|s| size(s.ptr)).sum::<u64>();
+        let recurrent = size(self.ssm) + size(self.conv) + size(self.ckpt[0]) + size(self.ckpt[1]);
+        let d = self.dev.mem_snapshot();
+        let sequence = d.sequence as u64 + recurrent;
+        let known = weights + experts + sequence + d.scratch as u64;
+        Ok(super::GpuMemory {
+            free,
+            total,
+            live: d.live as u64,
+            peak: d.peak as u64,
+            allocs: d.allocs,
+            frees: d.frees,
+            weights,
+            experts,
+            sequence,
+            scratch: d.scratch as u64,
+            other: (d.live as u64).saturating_sub(known),
+            pinned_host: d.pinned_host as u64,
+            slots: self.experts.len(),
+            cap: self.cap,
+            graphs: d.graphs,
+        })
+    }
+
+    pub(super) fn reset(&mut self) -> Result<(), GpuError> {
+        self.dev
+            .reset_sequence([(self.ssm, self.ssm_bytes), (self.conv, self.conv_bytes)])?;
+        self.gdn_cpu = false;
+        Ok(())
+    }
+
+    fn reserve_dense(&mut self, plan: &mut super::DenseBatch) -> Result<bool, GpuError> {
+        if plan.ptr == 0 {
+            loop {
+                match self.dev.alloc(Device::dense_bytes(plan)) {
+                    Ok(p) => {
+                        plan.ptr = p;
+                        break;
+                    }
+                    Err(e) if e.code == CUDA_OOM && plan.window > 64 => {
+                        plan.window = (plan.window / 2).next_multiple_of(64);
+                    }
+                    Err(e) if e.code == CUDA_OOM => {
+                        plan.stage = 0;
+                        return Ok(false);
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+
+        Ok(true)
+    }
+
+    fn attention_dense(
+        &mut self,
+        plan: &mut super::DenseBatch,
+        j: &mut super::DenseAttention<'_>,
+    ) -> Result<bool, GpuError> {
+        let mut mats = Vec::with_capacity(4);
+        for (w, (r, c)) in
+            j.weights
+                .iter()
+                .zip([(8192, 2048), (512, 2048), (512, 2048), (2048, 4096)])
+        {
+            let Some(mat) = self.resident_mat(w, r, c) else {
+                return Ok(false);
+            };
+            if !matches!(mat.kind, DevKind::Q4 | DevKind::Q6) {
+                return Ok(false);
+            }
+            mats.push(mat);
+        }
+        if !self.reserve_dense(plan)? {
+            return Ok(false);
+        }
+        let qn = self.pinned_vec(j.norms[0])?;
+        let kn = self.pinned_vec(j.norms[1])?;
+        let need = j.keys.len() / 512 + j.selected.len();
+        match self.dev.attn_kv_reserve(j.slot, need, 512, false) {
+            Err(e) if e.code == CUDA_OOM => return Ok(false),
+            r => r?,
+        }
+        self.dev.attn_kv_sync(j.slot, j.keys, j.values, 512)?;
+        self.dev.attention_dense(plan, j, &mats, qn, kn)?;
+        Ok(true)
+    }
+
     fn pin(&mut self, session: &Session, mats: &[MatSpec]) -> Result<(), GpuError> {
         let mut max_rows = 0usize;
         let mut max_cols = 0usize;
@@ -1605,7 +2082,7 @@ impl Runtime {
         })
     }
 
-    fn attn_dev(&mut self, job: &mut AttnJob<'_>) -> Result<Option<u64>, GpuError> {
+    fn attn_dev(&mut self, job: AttnJob<'_>) -> Result<Option<u64>, GpuError> {
         let mut mats = Vec::with_capacity(4);
         for &(weight, rows) in &job.proj {
             let Some(mat) = self.resident_mat(weight, rows, job.hidden) else {
@@ -1616,19 +2093,25 @@ impl Runtime {
         let Some(out) = self.resident_mat(job.out, job.hidden, job.n_q * job.head) else {
             return Ok(None);
         };
+        let index = match job.index {
+            Some((weight, pick)) => {
+                let Some(qi) = self.resident_mat(weight, 512, job.hidden) else {
+                    return Ok(None);
+                };
+                Some((qi, pick))
+            }
+            None => None,
+        };
         let q_norm = self.pinned_vec(job.q_norm)?;
         let k_norm = self.pinned_vec(job.k_norm)?;
         let kv_dim = job.n_kv * job.head;
         let need = job.k_cache.len() / kv_dim.max(1) + 1;
         // KV cache cần chỗ: thiếu VRAM thì đẩy expert LRU ra tới khi đủ.
         loop {
-            match self.dev.attn_kv_reserve(job.slot, need, kv_dim) {
+            match self.dev.attn_kv_reserve(job.slot, need, kv_dim, job.direct) {
                 Ok(()) => break,
-                Err(err) => {
-                    if !self.evict_one() {
-                        return Err(err);
-                    }
-                }
+                Err(err) if err.code == CUDA_OOM && self.evict_one() => {}
+                Err(err) => return Err(err),
             }
         }
         self.dev
@@ -1648,6 +2131,8 @@ impl Runtime {
             kv_new: job.kv_new,
             inject: job.inject,
             sel: job.sel,
+            direct: job.direct,
+            index,
         })?;
         Ok(Some(y))
     }
@@ -1678,16 +2163,15 @@ impl Runtime {
             }
         }
         let bytes: Vec<u8> = table.iter().flat_map(|v| v.to_le_bytes()).collect();
-        let ptr = self.dev.alloc(bytes.len())?;
         // Copy expert đang treo phải xong trước khi bảng trỏ vào chúng.
         self.dev.sync_copies()?;
+        let ptr = self.dev.alloc(bytes.len())?;
         if let Err(err) = self.dev.upload(ptr, &bytes) {
             self.dev.free_ptr(ptr);
             return Err(err);
         }
         self.etab = ptr;
         self.etab_pending.clear();
-        self.vecs.insert(HostKey::of(&ETAB_KEY[..]), ptr);
         Ok(())
     }
 
@@ -1714,6 +2198,7 @@ impl Runtime {
 
 impl Drop for Runtime {
     fn drop(&mut self) {
+        let _ = self.dev.drain();
         let ptrs: Vec<u64> = self
             .resident
             .values()
@@ -1721,7 +2206,8 @@ impl Drop for Runtime {
             .chain(self.experts.values().map(|slot| slot.ptr))
             .chain(self.vecs.values().copied())
             .chain(std::iter::once(self.ssm))
-            .chain(std::iter::once(self.conv))
+            .chain([self.conv, self.etab])
+            .chain(self.ckpt)
             .collect();
         for ptr in ptrs {
             self.dev.free_ptr(ptr);
@@ -1778,8 +2264,6 @@ fn parts_of(job: &ExpertJob<'_>) -> Result<Option<[Part; 3]>, GpuError> {
 /// L16: kích thước bảng expert trên card.
 const ETAB_LAYERS: usize = 64;
 const ETAB_EXPERTS: usize = 256;
-/// Khoá host cố định để `Drop` giải phóng bảng expert cùng các vector ghim.
-static ETAB_KEY: [u8; 1] = [0];
 
 fn etab_entry(slot: Option<(u64, [Part; 3])>) -> [u64; 4] {
     match slot {
@@ -1807,7 +2291,7 @@ pub(crate) fn moe_gpu_dev(
     inject: &mut [f32],
     mixed: &mut [f32],
 ) -> Result<Option<(u64, [u32; 25])>, GemvError> {
-    let mut slot = lock();
+    let mut slot = access();
     let Some(rt) = slot.as_mut() else {
         return Ok(None);
     };
@@ -1861,6 +2345,74 @@ pub(crate) fn moe_gpu_dev(
     Ok(Some((y, rb)))
 }
 
+/// D5: MoE trên card cho `n` token của một lớp trong lượt kiểm (`Device::moe_gpu_many`).
+/// `false` khi không áp dụng được và chưa xếp lệnh nào; caller về vòng từng token.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn moe_gpu_many(
+    router: &[u8],
+    layer: usize,
+    hidden: usize,
+    shared: SharedMats,
+    sgate: &[f32],
+    types: [GemvDType; 3],
+    (xs, rbs, ys): (u64, u64, u64),
+    n: usize,
+    inj: (u64, usize),
+    early: &mut [f32],
+) -> Result<bool, GemvError> {
+    let mut slot = access();
+    let Some(rt) = slot.as_mut() else {
+        return Ok(false);
+    };
+    let kind = |ty| match quant_of(ty) {
+        Some((0, _)) => Some(DevKind::Q4),
+        Some((1, _)) => Some(DevKind::Q6),
+        _ => None,
+    };
+    let (Some(kg), Some(ku), Some(kd)) = (kind(types[0]), kind(types[1]), kind(types[2])) else {
+        return Ok(false);
+    };
+    if kg as u32 != ku as u32 || layer >= ETAB_LAYERS || sgate.len() != hidden {
+        return Ok(false);
+    }
+    let Some(mat) = rt.resident_mat(router, 256, hidden) else {
+        return Ok(false);
+    };
+    let err = |e: GpuError| GemvError::Device(e.msg);
+    rt.ensure_etab().map_err(err)?;
+    // SAFETY: đọc lại vùng nhớ của `sgate` dưới dạng byte; f32 không có padding.
+    let sg_bytes = unsafe {
+        std::slice::from_raw_parts(sgate.as_ptr().cast::<u8>(), std::mem::size_of_val(sgate))
+    };
+    let sg = rt.pinned_vec(sg_bytes).map_err(err)?;
+    let base = rt.etab;
+    let pending: Vec<(u64, [u64; 4])> = rt
+        .etab_pending
+        .drain(..)
+        .map(|(cell, entry)| (base + (cell * 32) as u64, entry))
+        .collect();
+    let tab_row = base + (layer * ETAB_EXPERTS * 32) as u64;
+    let started = std::time::Instant::now();
+    rt.dev
+        .moe_gpu_many(
+            mat,
+            xs,
+            tab_row,
+            sg,
+            [kg, kd],
+            shared,
+            &pending,
+            rbs,
+            ys,
+            n,
+            inj,
+            early,
+        )
+        .map_err(err)?;
+    WAIT_US.fetch_add(started.elapsed().as_micros() as u64, Relaxed);
+    Ok(true)
+}
+
 /// Bước A2: router + shared expert của cả lô prefill (`Device::moe_route_batch`). `false` khi
 /// không áp dụng được (router không ở card hoặc khác F16/F32, shared không phải Q4_K/Q6_K);
 /// caller về đường từng token.
@@ -1874,7 +2426,7 @@ pub(crate) fn moe_route_batch(
     ys: u64,
     rbs: &mut [[u32; 25]],
 ) -> Result<bool, GemvError> {
-    let mut slot = lock();
+    let mut slot = access();
     let Some(rt) = slot.as_mut() else {
         return Ok(false);
     };
@@ -1908,7 +2460,7 @@ pub(crate) fn moe_route_batch(
 
 /// L16: cập nhật LRU cho expert trúng mà card đã chọn (như `rebind_hit`, không giữ).
 pub(crate) fn touch_experts(keys: &[ExpertKey]) {
-    let mut slot = lock();
+    let mut slot = access();
     let Some(rt) = slot.as_mut() else {
         return;
     };
@@ -1965,7 +2517,7 @@ fn u16_bytes(src: &[u16]) -> &[u8] {
 
 /// Bước B: đặt `bytes` byte của `ptr` về 0 trên stream tính.
 pub(crate) fn dev_zero(ptr: u64, bytes: usize) -> Result<(), GemvError> {
-    let mut slot = lock();
+    let mut slot = access();
     let Some(rt) = slot.as_mut() else {
         return Err(GemvError::Device("GPU đã tắt giữa lô".into()));
     };
@@ -1983,7 +2535,7 @@ pub(crate) fn moe_mma(
     hidden: usize,
     inter: usize,
 ) -> Result<bool, GemvError> {
-    let mut slot = lock();
+    let mut slot = access();
     let Some(rt) = slot.as_mut() else {
         return Ok(false);
     };

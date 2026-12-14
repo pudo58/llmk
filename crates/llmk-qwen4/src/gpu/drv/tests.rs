@@ -87,6 +87,30 @@ fn gpu_timing() {
             kind,
         };
         let mut want = vec![0f32; rows];
+        if name == "lm_head q6" {
+            // Interleave both paths to share clock and load changes.
+            let mut timings = [Vec::new(), Vec::new()];
+            for i in 0..101 {
+                let mut ids = [0; 2];
+                for mode in [i % 2, 1 - i % 2] {
+                    let start = std::time::Instant::now();
+                    ids[mode] = if mode == 0 {
+                        dev.gemv_kind(mat, &x, &mut want).unwrap();
+                        crate::decoder::argmax_greedy(&want)
+                    } else {
+                        dev.greedy(mat, &x, || {}).unwrap().unwrap()
+                    };
+                    if i > 0 {
+                        timings[mode].push(start.elapsed().as_micros());
+                    }
+                }
+                assert_eq!(ids[0], ids[1]);
+            }
+            for (mode, mut times) in timings.into_iter().enumerate() {
+                times.sort_unstable();
+                eprintln!("lm_head q6 G4={mode} median={} us", times[times.len() / 2]);
+            }
+        }
         // x lệch 4 byte để đi đường v1.
         dev.htod_bytes(dev.x + 4, f32_bytes(&x)).unwrap();
         dev.launch_kind(mat, dev.x + 4, dev.y).unwrap();
@@ -272,7 +296,7 @@ fn run(
     result
 }
 
-fn open_or_skip() -> Option<Device> {
+pub(super) fn open_or_skip() -> Option<Device> {
     match Device::open() {
         Ok(dev) => Some(dev),
         Err(err) if err.is_unavailable() => None,
@@ -855,7 +879,8 @@ fn delta_tail_matches_phase1_phase2_bits() {
         let (bt, g) = gates(&ba_b);
         let yp = dev
             .delta_tail(
-                qkv, xd, conv_ptr, hb, channels, k, n_qk, d, eps, proj, sb, n_v, &norm, &g, &bt,
+                qkv, xd, conv_ptr, hb, channels, k, n_qk, d, eps, proj, sb, n_v, &norm, &g, &bt, 0,
+                0,
             )
             .unwrap();
         let mut yb = vec![0f32; hidden];
@@ -981,4 +1006,446 @@ fn mma_expert_matches_f32_reference() {
     }
     dev.free_ptr(xd);
     dev.free_ptr(od);
+}
+
+#[test]
+fn dense_tiles_match_f32_with_strided_tail() {
+    let Some(mut dev) = open_or_skip() else {
+        return;
+    };
+    let (m, n, k, s) = (67usize, 512usize, 256usize, 260usize);
+    let x: Vec<f32> = (0..m * s)
+        .map(|i| ((i * 73 + i / 13) % 23) as f32 - 11.)
+        .collect();
+    let w: Vec<u8> = (0..n * k)
+        .flat_map(|i| {
+            if (i * 13 + i / 21) % 7 < 3 {
+                0x3c00u16
+            } else {
+                0xbc00u16
+            }
+            .to_le_bytes()
+        })
+        .collect();
+    let a = dev.alloc(x.len() * 4).unwrap();
+    let b = dev.alloc(w.len()).unwrap();
+    let c = dev.alloc((m + 1) * n * 4).unwrap();
+    let h = dev.alloc(m.next_multiple_of(64) * k * 2).unwrap();
+    dev.upload(a, f32_bytes(&x)).unwrap();
+    dev.upload(b, &w).unwrap();
+    let mut got = vec![0.; (m + 1) * n];
+    for wide in [true, false] {
+        dev.zero_dev(c, got.len() * 4).unwrap();
+        dev.dense(a, s, b, c, h, m, n, k, wide).unwrap();
+        dev.finish_into(c, &mut got).unwrap();
+        for (i, &v) in got[..m * n].iter().enumerate() {
+            let want: f32 = (0..k)
+                .map(|j| {
+                    let a = x[i / n * s + j];
+                    if w[2 * (i % n * k + j) + 1] == 0x3c {
+                        a
+                    } else {
+                        -a
+                    }
+                })
+                .sum();
+            assert_eq!(v, want, "wide {wide} i={i}");
+        }
+        assert!(got[m * n..].iter().all(|&v| v == 0.));
+    }
+    for p in [a, b, c, h] {
+        dev.free_ptr(p);
+    }
+}
+
+#[test]
+fn dense_recurrence_preserves_state_history_and_gate() {
+    let Some(mut dev) = open_or_skip() else {
+        return;
+    };
+    let sizes = [
+        17 * 12288,
+        17 * 64,
+        8192 * 4,
+        8192 * 3,
+        32 * 128 * 128,
+        128,
+        17 * 12288,
+    ];
+    let bufs = sizes.map(|s| dev.alloc(s * 4).unwrap());
+    let [raw, ba, conv, hist, state, norm, r] = bufs;
+    let data: Vec<f32> = (0usize..32 * 128 * 128)
+        .map(|i| ((i.wrapping_mul(2654435761) >> 14) % 121) as f32 / 128. - 0.5)
+        .collect();
+    let mut reference: Option<Vec<u32>> = None;
+    for stage in [2, 3, 4] {
+        for (p, size) in bufs.into_iter().zip(sizes) {
+            dev.upload(p, f32_bytes(&data[..size])).unwrap();
+        }
+        let mut bits = Vec::new();
+        for m in [17, 1, 2, 5] {
+            dev.upload(raw, f32_bytes(&data[..m * 12288])).unwrap();
+            dev.delta_window(stage, m, raw, ba, conv, hist, state, norm, 1e-6, r)
+                .unwrap();
+            for (p, len) in [(r, m * 4096), (hist, 3 * 8192), (state, 32 * 128 * 128)] {
+                let mut y = vec![0f32; len];
+                dev.finish_into(p, &mut y).unwrap();
+                assert!(y.iter().all(|v| v.is_finite()));
+                bits.extend(y.into_iter().map(f32::to_bits));
+            }
+        }
+        if let Some(want) = reference.as_ref() {
+            assert_eq!(
+                bits.iter().zip(want).position(|(a, b)| a != b),
+                None,
+                "stage {stage}"
+            );
+        } else {
+            reference = Some(bits);
+        }
+    }
+    for ptr in bufs {
+        dev.free_ptr(ptr);
+    }
+}
+
+#[test]
+fn dense_hc_combine_matches_individual_rows_bitwise() {
+    let Some(mut dev) = open_or_skip() else {
+        return;
+    };
+    let (n, hidden, hc) = (17usize, 2048usize, 4usize);
+    let row = hidden * hc;
+    let data = |len: usize, shift: usize| -> Vec<f32> {
+        (0..len)
+            .map(|i| ((31 * i + shift + i / 19) % 349) as f32 / 101. - 1.8)
+            .collect()
+    };
+    let init = data(n * row, 1);
+    let src = data(n * hidden, 3);
+    let gains = data(n * hc, 7);
+    let x = dev.alloc(src.len() * 4).unwrap();
+    let r = dev.alloc(init.len() * 4).unwrap();
+    dev.upload(x, f32_bytes(&src)).unwrap();
+    dev.upload(r, f32_bytes(&init)).unwrap();
+    let mut want = vec![0.; init.len()];
+    let slots: Vec<_> = (0..n).map(|t| r + (t * row * 4) as u64).collect();
+    for (t, out) in want.chunks_exact_mut(row).enumerate() {
+        dev.res_write(&init[t * row..(t + 1) * row]).unwrap();
+        dev.hc_combine(
+            x + (t * hidden * 4) as u64,
+            None,
+            None,
+            &gains[t * hc..(t + 1) * hc],
+            hidden,
+        )
+        .unwrap();
+        dev.res_read(out).unwrap();
+        dev.stream_sync().unwrap();
+    }
+    dev.hcb_combine(&slots, x, 0, &vec![0; n], &[], &gains, hidden)
+        .unwrap();
+    let mut got = vec![0.; init.len()];
+    dev.finish_into(r, &mut got).unwrap();
+    assert_eq!(
+        got.iter()
+            .zip(want)
+            .position(|(a, b)| a.to_bits() != b.to_bits()),
+        None
+    );
+    dev.free_ptr(r);
+    dev.free_ptr(x);
+}
+
+#[test]
+fn reset_clears_recurrent_buffers_and_invalidates_kv() {
+    let Some(mut dev) = open_or_skip() else {
+        return;
+    };
+    let src = [3.25f32; 64];
+    let buffers = [0; 2].map(|_| {
+        let ptr = dev.alloc(256).unwrap();
+        dev.upload(ptr, f32_bytes(&src)).unwrap();
+        (ptr, 256)
+    });
+    dev.res_write(&src).unwrap();
+    dev.attn_kv_reserve(0, 2049, 8, true).unwrap();
+    dev.attn_kv_sync(0, &src, &src, 8).unwrap();
+    let (ptr, cap, have) = dev.attn_kv[0];
+    assert_eq!(have, 8);
+    dev.reset_sequence(buffers).unwrap();
+    assert_eq!(dev.attn_kv[0], (ptr, cap, 0));
+    let mut got = src;
+    dev.res_read(&mut got).unwrap();
+    assert_eq!(got, [0.; 64]);
+    for (p, _) in buffers {
+        got.fill(-1.);
+        dev.read_f32(p, &mut got).unwrap();
+        assert_eq!(got, [0.; 64]);
+        dev.free_ptr(p);
+    }
+}
+
+#[test]
+fn sparse_decode_pipeline_matches_gather_bitwise() {
+    let Some(mut dev) = open_or_skip() else {
+        return;
+    };
+    let vals = |n: usize, salt: usize| -> Vec<f32> {
+        (0..n)
+            .map(|i| ((i * 43 + i / 9 + salt) % 233) as f32 / 128. - 0.9)
+            .collect()
+    };
+    let upload = |dev: &mut Device, data: &[f32]| {
+        let ptr = dev.alloc(data.len() * 4).unwrap();
+        dev.upload(ptr, f32_bytes(data)).unwrap();
+        ptr
+    };
+    let mat = |dev: &mut Device, rows, cols| DevMat {
+        ptr: upload(dev, &vals(rows * cols, rows)),
+        rows,
+        cols,
+        kind: DevKind::F32,
+    };
+    let mats = [8192, 512, 512, 128].map(|r| mat(&mut dev, r, 128));
+    let out = mat(&mut dev, 128, 4096);
+    let norm = upload(&mut dev, &[1.; 256]);
+    let x = upload(&mut dev, &vals(128, 2));
+    dev.hcb = upload(&mut dev, &[1., 2., 3., 4.]);
+    dev.hc_shape = (0, 0, 4, 0);
+    let keys = vals(4096 * 512, 9);
+    let values = vals(4096 * 512, 19);
+    dev.attn_kv_reserve(0, 4096, 512, false).unwrap();
+    dev.attn_kv_sync(0, &keys, &values, 512).unwrap();
+    dev.attn_kv_reserve(0, 4097, 512, true).unwrap();
+    assert_eq!(dev.attn_kv[0].2, 4096);
+    let positions: Vec<u32> = (0..=4096).step_by(2).collect();
+    let mut reference = None;
+    for mode in [0, 1, 2] {
+        dev.attn_kv[0].2 = 4096;
+        if mode == 1 {
+            // Buộc dựng lại từ host để đối chiếu với prefix đã sao chép DtoD.
+            dev.attn_kv[0].2 = 0;
+            dev.attn_kv_sync(0, &keys, &values, 512).unwrap();
+        }
+        let mut kv = vec![0.; 1152];
+        let mut inject = [0.; 4];
+        let mut pick = |q: &[f32], k: &[f32]| {
+            assert_eq!(q.len(), 512);
+            assert_eq!(k.len(), 128);
+            Ok(positions.clone())
+        };
+        let y = dev
+            .attn_step(&mut AttnLaunch {
+                mats,
+                out,
+                x_dev: x,
+                q_norm: norm,
+                k_norm: norm,
+                table: &[],
+                slot: 0,
+                n_q: 16,
+                n_kv: 2,
+                head: 256,
+                eps: 1e-6,
+                kv_new: &mut kv,
+                inject: &mut inject,
+                sel: if mode == 2 { &[] } else { &positions },
+                direct: mode > 0,
+                index: if mode == 2 {
+                    Some((mats[1], &mut pick))
+                } else {
+                    None
+                },
+            })
+            .unwrap();
+        let mut got = vec![0.; 128];
+        dev.finish_into(y, &mut got).unwrap();
+        assert_eq!(inject, [1., 2., 3., 4.]);
+        got.extend(kv);
+        assert!(got.iter().all(|v| v.is_finite()));
+        let bits: Vec<_> = got.iter().map(|v| v.to_bits()).collect();
+        if let Some(want) = &reference {
+            assert_eq!(&bits, want, "mode {mode}");
+        } else {
+            reference = Some(bits);
+        }
+    }
+    for m in mats.into_iter().chain([out]) {
+        dev.free_ptr(m.ptr);
+    }
+    dev.free_ptr(norm);
+    dev.free_ptr(x);
+}
+
+#[test]
+fn delta_fused_matches_three_launches_and_preserves_z() {
+    let Some(mut d) = open_or_skip() else { return };
+    let wave = |n, seed: usize| -> Vec<f32> {
+        (0..n)
+            .map(|i| ((i * 17 + i / 7 + seed) % 271) as f32 / 107. - 1.)
+            .collect()
+    };
+    let w = d.alloc(8192 * 4 * 4).unwrap();
+    d.upload(w, f32_bytes(&wave(8192 * 4, 15))).unwrap();
+    let x = d.alloc(12288 * 4).unwrap();
+    let hist = [0; 2].map(|_| d.alloc(8192 * 3 * 4).unwrap());
+    for h in hist {
+        d.upload(h, f32_bytes(&wave(8192 * 3, 3))).unwrap();
+    }
+    for step in 0..6 {
+        let input = wave(12288, step * 17);
+        let mut reference = Vec::new();
+        for (idx, h) in hist.into_iter().enumerate() {
+            d.upload(x, f32_bytes(&input)).unwrap();
+            let eps = if step == 0 { 1e-5 } else { 1e-6 };
+            if idx == 0 {
+                d.launch_dwconv(x, h, w, x, 8192, 4).unwrap();
+                d.launch_silu(x, 8192).unwrap();
+                d.launch_l2(x, 32, eps).unwrap();
+            } else {
+                d.delta_fused(x, h, w, eps).unwrap();
+            }
+            let mut out = vec![0.; 12288 + 8192 * 3];
+            d.finish_into(x, &mut out[..12288]).unwrap();
+            d.finish_into(h, &mut out[12288..]).unwrap();
+            assert_eq!(&out[8192..12288], &input[8192..]);
+            if idx == 0 {
+                reference = out;
+            } else {
+                assert_eq!(
+                    reference
+                        .iter()
+                        .zip(out)
+                        .position(|(a, b)| a.to_bits() != b.to_bits()),
+                    None,
+                    "step {step}"
+                );
+            }
+        }
+    }
+    for p in [w, x, hist[0], hist[1]] {
+        d.free_ptr(p);
+    }
+}
+
+#[test]
+fn graph_replays_with_new_inputs_and_separate_destination() {
+    let Some(mut d) = open_or_skip() else { return };
+    let a = d.alloc(512).unwrap();
+    let b = d.alloc(512).unwrap();
+    for (i, ptr) in [a, a, b, b].into_iter().enumerate() {
+        let data = vec![i as f32 + 0.25; 128];
+        d.upload(ptr, f32_bytes(&data)).unwrap();
+        let mut key = [0; 15];
+        key[0] = ptr;
+        d.hc_graph(key, |dev| dev.launch_silu(ptr, 128)).unwrap();
+        let mut output = [0.; 128];
+        d.finish_into(ptr, &mut output).unwrap();
+        let expected = data[0] / (1. + (-data[0]).exp());
+        assert!(output.iter().all(|v| (v - expected).abs() < 1e-6));
+    }
+    if d.graph_stats().1 != 0 {
+        assert_eq!(d.graph_stats(), (2, 4));
+    }
+    d.free_ptr(a);
+    d.free_ptr(b);
+}
+
+#[test]
+fn greedy_tiles_match_host() {
+    let Some(mut dev) = open_or_skip() else {
+        return;
+    };
+    let rows = 2051;
+    let mut scores = vec![-10.0f32; rows];
+    let ptr = dev.alloc(rows * 4).unwrap();
+    let mat = DevMat {
+        ptr,
+        rows,
+        cols: 1,
+        kind: DevKind::F32,
+    };
+    for (idx, score) in [
+        (1, -3.),
+        (1023, -3.),
+        (1024, 0.),
+        (2048, -0.),
+        (2049, 7.),
+        (19, 8.),
+        (2050, 8.),
+        (0, f32::INFINITY),
+        (2013, f32::NAN),
+    ] {
+        scores[idx] = score;
+        dev.upload(ptr, f32_bytes(&scores)).unwrap();
+        let expected = (!score.is_nan()).then(|| crate::decoder::argmax_greedy(&scores));
+        let mut ran = false;
+        assert_eq!(dev.greedy(mat, &[1.], || ran = true).unwrap(), expected);
+        assert!(ran);
+    }
+    dev.free_ptr(ptr);
+}
+
+#[test]
+fn ledger_tracks_live_peak_and_limit() {
+    let Some(mut dev) = open_or_skip() else {
+        return;
+    };
+    let base = dev.mem_snapshot();
+    let a = dev.alloc(1 << 20).unwrap();
+    let b = dev.alloc(3 << 20).unwrap();
+    assert_eq!(dev.mem.size_of(b), 3 << 20);
+    dev.free_ptr(a);
+    let mid = dev.mem_snapshot();
+    assert_eq!(mid.live, base.live + (3 << 20));
+    assert_eq!(mid.peak, base.live + (4 << 20));
+    assert_eq!((mid.allocs, mid.frees), (base.allocs + 2, base.frees + 1));
+    // Đọc xong thì đỉnh tính lại từ mức đang giữ.
+    assert_eq!(dev.mem_snapshot().peak, mid.live);
+
+    // Hạn mức thử nghiệm trả đúng mã thiếu VRAM và không đổi sổ.
+    dev.mem.limit = mid.live + (1 << 20);
+    let err = dev.alloc(2 << 20).unwrap_err();
+    assert_eq!(err.code, CUDA_OOM);
+    assert!(dev.mem_info().unwrap().0 <= 1 << 20);
+    let c = dev.alloc(1 << 20).unwrap();
+    dev.mem.limit = 0;
+    dev.free_ptr(c);
+    dev.free_ptr(b);
+    // Giải phóng hai lần hoặc con trỏ lạ không làm lệch sổ.
+    dev.free_ptr(0);
+    let end = dev.mem_snapshot();
+    assert_eq!(end.live, base.live);
+    assert_eq!(end.allocs - end.frees, base.allocs - base.frees);
+}
+
+#[test]
+fn graph_cache_recovers_at_cap_and_skips_borrowed_residual() {
+    let Some(mut d) = open_or_skip() else { return };
+    let data = [0.5f32; 128];
+    d.res_write(&data).unwrap();
+    assert!(d.res_owned());
+    let lent = d.alloc(512).unwrap();
+    let own = d.res_swap(lent, 512).unwrap();
+    assert!(!d.res_owned());
+    d.res_swap(own.0, own.1).unwrap();
+    assert!(d.res_owned());
+
+    let ptr = d.alloc(512).unwrap();
+    d.upload(ptr, f32_bytes(&data)).unwrap();
+    for i in 0..300u64 {
+        let mut key = [0; 15];
+        key[0] = ptr;
+        key[1] = i;
+        d.hc_graph(key, |dev| dev.launch_silu(ptr, 128)).unwrap();
+    }
+    d.stream_sync().unwrap();
+    if d.graph_stats().1 != 0 {
+        // 256 khoá đầu chạm trần, khoá 257 xả cache rồi ghi tiếp 44 khoá còn lại.
+        assert_eq!(d.graph_resets(), 1);
+        assert_eq!(d.graph_stats(), (44, 300));
+    }
+    d.free_ptr(ptr);
+    d.free_ptr(lent);
 }
