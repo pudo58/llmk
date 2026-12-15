@@ -3,9 +3,7 @@ use crate::gguf::{GgufIndex, TensorClass};
 use super::decide::{MemoryNeed, decide};
 use super::error::PlanError;
 use super::perf::{gathered_bytes, support_bytes};
-
-const TOKEN_ROWS: u64 = 1;
-const NGRAM_ROWS: u64 = 16;
+use llmk_consts::engine::plan::file::{NGRAM_ROWS, TOKEN_ROWS};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ExpertUnit {

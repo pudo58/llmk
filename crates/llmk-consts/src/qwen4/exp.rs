@@ -1,0 +1,55 @@
+pub mod attn {
+    pub const DOT_LANES: usize = 8;
+}
+
+pub mod decode_cache {
+    pub const HISTORY: usize = 16;
+}
+
+pub mod ffn {
+    pub const MOE_LAYER_MAX: usize = 128;
+
+    /// Đo trên RTX 4060 (mục 10): 0 → 18,4 lần chép và 20,9 expert trượt/token;
+    /// 16 → 3,8 lần chép và 19,4 expert trượt/token.
+    pub const ADMIT_DEFAULT: u64 = 16;
+
+    pub const GROUP_LEGACY: usize = 3;
+
+    pub const GROUP_SKIP: usize = 4;
+
+    /// Byte trọng số mỗi task. Đủ lớn để chi phí lượng tử hoá activation mỗi task không đáng kể.
+    pub const TASK_BYTES: usize = 96 * 1024;
+}
+
+pub mod forward {
+    /// D5: lô tới cỡ này tính lượt 1 của DeltaNet bằng GEMM (mỗi token giữ một hàng qkv 49 KiB
+    /// trên card). Lô lớn hơn đi đường dense hoặc GEMV từng token như trước.
+    pub const DELTA_PRE_MAX: usize = 64;
+
+    /// Bước 1: số token cuối lô prefill dùng để đếm tần suất expert (`LLMK_PREFILL_WARM`, mặc định
+    /// `PREFILL_WARM_DEFAULT`). `0` tắt làm nóng cache card.
+    pub const PREFILL_WARM_DEFAULT: usize = 128;
+}
+
+pub mod plan {
+    /// Mặc định thật của `LLMK_GPU_HC_MMA` (registry `llmk-env` chỉ để hiển thị):
+    /// - `0`: giữ FP32 (`q4gemmr`/`q6gemm8`);
+    /// - `1`: HC up FP16 MMA đơn;
+    /// - `2`: HC up và `rank` hàng đầu HC down FP16 MMA đơn;
+    /// - `3`: HC up tách activation FP16 hi+lo (2 MMA), down FP32;
+    /// - `4`: HC up + down tách activation FP16 hi+lo (2 MMA, down chia K), `hc` hàng inject FP32;
+    /// - `5`: như `4` và tách cả trọng số FP16 hi+lo (3 MMA: `W_hi·x_hi + W_hi·x_lo + W_lo·x_hi`);
+    /// - `6`: đối chứng FP32 chỉ đổi thứ tự cộng cho cả HC up và toàn bộ `rank + hc` hàng HC down
+    ///   (`q4gemm_sk`/`q6gemm_sk`, split-K liền đoạn + đổi cây reduce, không FP16/MMA);
+    /// - `7`: như `6` nhưng chỉ HC up (down giữ `q4gemmr`/`q6gemm8`).
+    /// - 8 như 6, giới hạn HC down ở 4 đoạn K.
+    ///
+    /// Mặc định `5` từ 15/12/2026: qua cổng KL v2 (dải nhiễu FP32, `docs/PREFILL_1000.md` vòng 9) và
+    /// A/B docs_4000 có ghim +6,2% prefill (4/4 cặp). Giá trị ngoài 0–8 cũng về mặc định.
+    pub const HC_MMA_DEFAULT: u8 = 5;
+}
+
+pub mod state {
+    /// Số vị trí mỗi khối của `k_lanes` (xem `attn::push_lanes`).
+    pub const LANES: usize = 8;
+}

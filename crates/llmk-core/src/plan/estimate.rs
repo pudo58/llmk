@@ -8,8 +8,7 @@ use super::perf::{
     feasible_misses_sequential, hierarchy_lower_nanos, hierarchy_overlap_gain_nanos,
     hierarchy_sequential_nanos, hierarchy_transfer, preload_rank,
 };
-
-const NANOS_PER_SEC: u128 = 1_000_000_000;
+use llmk_consts::engine::plan::estimate::NANOS_PER_SEC;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PlanTokenEstimate {

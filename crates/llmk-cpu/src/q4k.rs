@@ -3,9 +3,7 @@
 use super::convert::f16_to_f32;
 use super::gemv::GemvError;
 use super::pool::{self, RowPtr};
-
-const QK_K: usize = 256;
-const BLOCK_BYTES: usize = 144;
+use llmk_consts::cpu::q4k::{BLOCK_BYTES, QK_K};
 
 fn get_scale_min_k4(j: usize, scales: &[u8; 12]) -> (u8, u8) {
     if j < 4 {

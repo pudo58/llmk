@@ -1,0 +1,58 @@
+// PREFILL_1000 muc 2: `moe_mix` cho nhieu token trong mot lan launch.
+// Block (x, s) tinh cot x*256+tid cua token s: cong cac expert tu seg[s] den seg[s+1]-1 theo dung
+// thu tu va dung phep fma cua `moe_mix` (bat dau tu 0), roi ghi vao dst[s] (con tro device).
+.visible .entry moe_mix_seg(
+    .param .u64 pdown,
+    .param .u64 pa,
+    .param .u64 pseg,
+    .param .u64 pdst,
+    .param .u32 phidden
+)
+{
+    .reg .pred %p;
+    .reg .f32 %acc, %a, %v;
+    .reg .u32 %idx, %hidden, %e, %end, %cta, %tx, %s;
+    .reg .u64 %down, %aw, %seg, %dst, %addr, %row, %out;
+
+    ld.param.u64 %down, [pdown];
+    ld.param.u64 %aw, [pa];
+    ld.param.u64 %seg, [pseg];
+    ld.param.u64 %dst, [pdst];
+    ld.param.u32 %hidden, [phidden];
+    mov.u32 %cta, %ctaid.x;
+    mov.u32 %tx, %tid.x;
+    mov.u32 %s, %ctaid.y;
+    mul.lo.u32 %idx, %cta, 256;
+    add.u32 %idx, %idx, %tx;
+    setp.ge.u32 %p, %idx, %hidden;
+    @%p bra moe_mix_seg_done;
+    mul.wide.u32 %addr, %s, 4;
+    add.u64 %addr, %seg, %addr;
+    ld.global.u32 %e, [%addr];
+    ld.global.u32 %end, [%addr+4];
+    mov.f32 %acc, 0f00000000;
+moe_mix_seg_loop:
+    setp.ge.u32 %p, %e, %end;
+    @%p bra moe_mix_seg_store;
+    mul.wide.u32 %addr, %e, 4;
+    add.u64 %addr, %aw, %addr;
+    ld.global.f32 %a, [%addr];
+    mul.wide.u32 %row, %e, %hidden;
+    cvt.u64.u32 %addr, %idx;
+    add.u64 %addr, %row, %addr;
+    shl.b64 %addr, %addr, 2;
+    add.u64 %addr, %down, %addr;
+    ld.global.f32 %v, [%addr];
+    fma.rn.f32 %acc, %a, %v, %acc;
+    add.u32 %e, %e, 1;
+    bra moe_mix_seg_loop;
+moe_mix_seg_store:
+    mul.wide.u32 %addr, %s, 8;
+    add.u64 %addr, %dst, %addr;
+    ld.global.u64 %out, [%addr];
+    mul.wide.u32 %addr, %idx, 4;
+    add.u64 %addr, %out, %addr;
+    st.global.f32 [%addr], %acc;
+moe_mix_seg_done:
+    ret;
+}

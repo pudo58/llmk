@@ -2,6 +2,7 @@
 
 mod catalog;
 mod error;
+mod row_pool;
 
 use std::path::Path;
 
@@ -11,11 +12,13 @@ pub use error::SessionError;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex, OnceLock};
 
-use crate::cache::{ExpertCache, ExpertKey, RowCache, gather_rows_cached};
+use crate::cache::{ExpertCache, ExpertKey, RowCache, gather_rows_cached_by};
 use crate::gguf::{GgufIndex, TensorClass, TensorInfo, open};
 use crate::hot_pool::HotPool;
 use crate::io::FileReader;
 use crate::plan::{ExpertMode, FilePlan, plan_file};
+
+mod experts;
 
 #[derive(Clone, Debug)]
 pub struct SessionPlan {
@@ -185,6 +188,49 @@ fn read_batch(
     })
 }
 
+/// Số luồng đọc hàng gather (bảng PLE, embedding) còn thiếu trong cache (`LLMK_ROW_READ`,
+/// mặc định 16, giới hạn 1–64; `1`: đọc tuần tự). Đo trên NVMe MSI M450 ngày 14/12/2026, hàng
+/// 88 byte rải trong bảng 14 GB: 1 luồng khoảng 170–190 µs mỗi hàng, 16 luồng khoảng 17 µs
+/// (thông lượng, khi lô đủ lớn).
+fn row_reads() -> usize {
+    static N: OnceLock<usize> = OnceLock::new();
+    *N.get_or_init(|| {
+        llmk_env::ROW_READ
+            .parse::<usize>()
+            .map_or(16, |n| n.clamp(1, 64))
+    })
+}
+
+/// Đọc các hàng tại `positions` (offset tăng dần) vào `buf` theo đúng thứ tự: qua nhóm luồng
+/// bền khi có từ 2 hàng (tạo lần đầu cần, `LLMK_ROW_READ` luồng), ngược lại tuần tự bằng
+/// `reader`. Nhóm hỏng (luồng dừng) thì bỏ nhóm, đọc tuần tự.
+fn read_rows(
+    reader: &mut FileReader,
+    pool: &mut Option<row_pool::RowPool>,
+    positions: &[u64],
+    buf: &mut [u8],
+) -> Result<(), crate::cache::CacheError> {
+    use crate::cache::RandomRead;
+    let n = row_reads();
+    if n >= 2 && positions.len() >= 2 {
+        if pool.is_none() {
+            *pool = row_pool::RowPool::new(reader, n);
+        }
+        if let Some(p) = pool.as_ref() {
+            match p.read(positions, buf) {
+                Ok(()) => return Ok(()),
+                Err(Some(err)) => return Err(err),
+                Err(None) => *pool = None,
+            }
+        }
+    }
+    let row = buf.len() / positions.len().max(1);
+    for (&pos, dst) in positions.iter().zip(buf.chunks_mut(row)) {
+        reader.read_at(pos, dst)?;
+    }
+    Ok(())
+}
+
 /// Địa chỉ bảng gather cố định, chỉ dùng với Session đã tạo nó.
 #[derive(Clone, Copy)]
 pub struct GatherPlan {
@@ -210,6 +256,8 @@ pub struct Session {
     catalog: Option<ExpertCatalog>,
     expert_cache: ExpertCache<FileReader>,
     row_cache: RowCache,
+    /// Luồng đọc hàng gather, tạo lần đầu cần (`read_rows`).
+    row_pool: Option<row_pool::RowPool>,
     hot_pool: HotPool,
 }
 
@@ -253,6 +301,7 @@ impl Session {
             catalog,
             expert_cache,
             row_cache,
+            row_pool: None,
             hot_pool,
         })
     }
@@ -271,6 +320,14 @@ impl Session {
 
     pub fn expert_cache_mut(&mut self) -> &mut ExpertCache<FileReader> {
         &mut self.expert_cache
+    }
+
+    /// Bỏ cache động giữa hai mục độc lập. Không đổi địa chỉ expert preload đã ghim.
+    pub fn reset_expert_lru(&mut self) -> Result<(), SessionError> {
+        if self.plan.file.decision.mode == ExpertMode::Lru {
+            self.expert_cache.clear_idle()?;
+        }
+        Ok(())
     }
 
     pub fn row_cache(&self) -> &RowCache {
@@ -322,330 +379,22 @@ impl Session {
         })?)
     }
 
+    /// Byte của mọi expert đã preload, theo (lớp, expert). Rỗng ở chế độ LRU.
+    ///
+    /// Preload chỉ chạy khi cache đủ slot cho mọi expert, nên không slot nào bị thu hồi: địa
+    /// chỉ và nội dung các vùng này giữ nguyên tới khi `Session` bị huỷ. Đường GPU dựa vào đó
+    /// để ghim chúng (`LLMK_GPU_PIN_RAM`).
+    pub fn preloaded_experts(&self) -> Vec<&[u8]> {
+        if self.plan.file.decision.mode != ExpertMode::Preload {
+            return Vec::new();
+        }
+        self.expert_cache.resident()
+    }
+
     pub fn catalog(&self) -> Result<&ExpertCatalog, SessionError> {
         self.catalog.as_ref().ok_or_else(|| {
             SessionError::ExpertLayout("model không có expert routed để cache".into())
         })
-    }
-
-    /// Giữ expert trong cache, gọi `f` với byte đã nạp, rồi nhả slot.
-    pub fn with_expert<R>(
-        &mut self,
-        key: ExpertKey,
-        f: impl FnOnce(&[u8]) -> Result<R, SessionError>,
-    ) -> Result<R, SessionError> {
-        let catalog = self.catalog.as_ref().ok_or_else(|| {
-            SessionError::ExpertLayout("model không có expert routed để cache".into())
-        })?;
-        let len = catalog.per_expert_bytes;
-        let slot = self.expert_cache.acquire_fill(key, len, |reader, buf| {
-            catalog.read_expert(reader, key, buf)
-        })?;
-        let bytes = self.expert_cache.bytes(slot)?;
-        let out = f(bytes)?;
-        self.expert_cache.release(slot)?;
-        Ok(out)
-    }
-
-    /// Giữ cùng lúc nhiều expert trong cache rồi gọi `f` với byte của từng expert, đúng thứ
-    /// tự `keys`. Không chép expert ra ngoài cache. Cần ít nhất `keys.len()` slot rảnh hoặc
-    /// đã chứa khoá; nếu không, trả lỗi `NoFreeSlot` và không giữ slot nào.
-    pub fn with_experts<R>(
-        &mut self,
-        keys: &[ExpertKey],
-        f: impl FnOnce(&[&[u8]]) -> Result<R, SessionError>,
-    ) -> Result<R, SessionError> {
-        let catalog = self.catalog.as_ref().ok_or_else(|| {
-            SessionError::ExpertLayout("model không có expert routed để cache".into())
-        })?;
-        let len = catalog.per_expert_bytes;
-        let mut held = Vec::with_capacity(keys.len());
-        let mut failure = None;
-        // M5: expert trượt RAM của cả lô đọc song song bằng nhiều handle (cùng byte, cùng slot).
-        let par = FileReader::par_reads();
-        let batch = par > 1 && keys.len() > 1 && {
-            let mut seen = std::collections::HashSet::with_capacity(keys.len());
-            keys.iter().all(|k| seen.insert(*k))
-        };
-        if batch {
-            match self.expert_cache.acquire_batch(keys, len, |reader, bufs| {
-                read_batch(catalog, reader, bufs, len, par)
-            }) {
-                Ok(slots) => held = slots,
-                Err(err) => failure = Some(SessionError::from(err)),
-            }
-        } else {
-            for &key in keys {
-                match self.expert_cache.acquire_fill(key, len, |reader, buf| {
-                    catalog.read_expert(reader, key, buf)
-                }) {
-                    Ok(slot) => held.push(slot),
-                    Err(err) => {
-                        failure = Some(SessionError::from(err));
-                        break;
-                    }
-                }
-            }
-        }
-        let result = match failure {
-            Some(err) => Err(err),
-            None => {
-                let views: Result<Vec<&[u8]>, _> = held
-                    .iter()
-                    .map(|&slot| self.expert_cache.bytes(slot))
-                    .collect();
-                match views {
-                    Ok(views) => f(&views),
-                    Err(err) => Err(err.into()),
-                }
-            }
-        };
-        // Nhả mọi slot đã giữ, kể cả khi `f` hay một lần đọc lỗi.
-        let mut release_err = None;
-        for slot in held {
-            if let Err(err) = self.expert_cache.release(slot) {
-                release_err.get_or_insert(SessionError::from(err));
-            }
-        }
-        match (result, release_err) {
-            (Ok(_), Some(err)) => Err(err),
-            (result, _) => result,
-        }
-    }
-
-    /// M6: như `with_experts`, nhưng gọi `f` ngay sau khi giữ chỗ, trong lúc các luồng đọc
-    /// (`LLMK_PAR_READ`) còn đọc expert trượt theo thứ tự (lớp, ID). `ExpertStream::get` đợi
-    /// đúng expert cần; `order` là thứ tự nên dùng (trúng trước, rồi trượt theo thứ tự đọc).
-    /// Slot, thứ tự LRU và byte giống hệt `with_experts`. `LLMK_PREFILL_STREAM=0` tắt.
-    pub fn with_experts_stream<R>(
-        &mut self,
-        keys: &[ExpertKey],
-        f: impl FnOnce(&ExpertStream<'_>) -> Result<R, SessionError>,
-    ) -> Result<R, SessionError> {
-        let par = FileReader::par_reads();
-        let distinct = {
-            let mut seen = std::collections::HashSet::with_capacity(keys.len());
-            keys.iter().all(|k| seen.insert(*k))
-        };
-        if par < 2 || keys.len() < 2 || !distinct || !stream_on() {
-            return self.with_experts(keys, |blobs| f(&ExpertStream::ready(blobs)));
-        }
-        let catalog = self.catalog.as_ref().ok_or_else(|| {
-            SessionError::ExpertLayout("model không có expert routed để cache".into())
-        })?;
-        let len = catalog.per_expert_bytes;
-        let mut pool = self
-            .expert_cache
-            .reader_mut()
-            .take_workers(par)
-            .map_err(|err| SessionError::ExpertLayout(err.to_string()))?;
-        let mut batch = match self.expert_cache.reserve_batch(keys, len) {
-            Ok(batch) => batch,
-            Err(err) => {
-                self.expert_cache.reader_mut().put_workers(pool);
-                return Err(err.into());
-            }
-        };
-        let bufs = std::mem::take(&mut batch.bufs);
-        let n_miss = bufs.len();
-        let mut miss_of = vec![None; keys.len()];
-        for (m, &pos) in batch.miss_at.iter().enumerate() {
-            miss_of[pos] = Some(m);
-        }
-        // Lần đọc: expert trượt xếp (lớp, ID), gộp như `read_sorted`; luồng lấy lần đọc theo thứ tự.
-        let (gap, run) = read_gap_run();
-        let mut ord: Vec<usize> = (0..n_miss).collect();
-        ord.sort_by_key(|&m| bufs[m].0);
-        let mut runs: Vec<Vec<usize>> = Vec::new();
-        for &m in &ord {
-            let key = bufs[m].0;
-            let join = runs.last().is_some_and(|r: &Vec<usize>| {
-                let first = bufs[r[0]].0;
-                let prev = bufs[r[r.len() - 1]].0;
-                prev.layer == key.layer
-                    && key.expert > prev.expert
-                    && key.expert - prev.expert <= gap.max(1)
-                    && key.expert - first.expert < run.max(1)
-            });
-            match runs.last_mut() {
-                Some(r) if join => r.push(m),
-                _ => runs.push(vec![m]),
-            }
-        }
-        let mut owned: Vec<Option<(ExpertKey, Vec<u8>)>> = bufs.into_iter().map(Some).collect();
-        let jobs: Vec<Mutex<RunJob>> = runs
-            .iter()
-            .map(|r| {
-                Mutex::new(
-                    r.iter()
-                        .filter_map(|&m| owned[m].take().map(|(k, v)| (m, k, v)))
-                        .collect(),
-                )
-            })
-            .collect();
-        let cells: Vec<OnceLock<Vec<u8>>> = (0..n_miss).map(|_| OnceLock::new()).collect();
-        let sync = StreamSync::new();
-        let next = AtomicUsize::new(0);
-        let io_ns = AtomicU64::new(0);
-        let mut order: Vec<usize> = (0..keys.len()).filter(|&i| miss_of[i].is_none()).collect();
-        order.extend(ord.iter().map(|&m| batch.miss_at[m]));
-        let direct: Vec<Option<&[u8]>> = batch
-            .slots
-            .iter()
-            .enumerate()
-            .map(|(i, &slot)| {
-                if miss_of[i].is_none() {
-                    self.expert_cache.bytes(slot).ok()
-                } else {
-                    None
-                }
-            })
-            .collect();
-        let threads = par.min(runs.len());
-        let start = std::time::Instant::now();
-        let result = {
-            let (jobs, cells, sync, next, io_ns) = (&jobs, &cells, &sync, &next, &io_ns);
-            std::thread::scope(|scope| {
-                for reader in pool.iter_mut().take(threads) {
-                    scope.spawn(move || {
-                        loop {
-                            let i = next.fetch_add(1, Ordering::Relaxed);
-                            if i >= jobs.len() || sync.failed() {
-                                break;
-                            }
-                            let mut items = std::mem::take(
-                                &mut *jobs[i].lock().unwrap_or_else(|e| e.into_inner()),
-                            );
-                            let mut pairs: Vec<(ExpertKey, Vec<u8>)> = items
-                                .iter_mut()
-                                .map(|(_, k, v)| (*k, std::mem::take(v)))
-                                .collect();
-                            let mut refs: Vec<&mut (ExpertKey, Vec<u8>)> =
-                                pairs.iter_mut().collect();
-                            let read = catalog.read_sorted(reader, &mut refs, gap, run);
-                            drop(refs);
-                            match read {
-                                Ok(()) => {
-                                    for ((m, _, _), (_, data)) in items.iter().zip(pairs) {
-                                        let _ = cells[*m].set(data);
-                                    }
-                                    sync.notify(false);
-                                }
-                                Err(_) => sync.notify(true),
-                            }
-                            let ns = u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX);
-                            io_ns.fetch_max(ns, Ordering::Relaxed);
-                        }
-                    });
-                }
-                let stream = ExpertStream {
-                    direct,
-                    miss: miss_of,
-                    cells,
-                    order,
-                    sync,
-                };
-                f(&stream)
-            })
-        };
-        self.expert_cache.reader_mut().put_workers(pool);
-        self.expert_cache.add_io_ns(io_ns.load(Ordering::Relaxed));
-        let mut filled = Vec::with_capacity(n_miss);
-        for (m, cell) in cells.into_iter().enumerate() {
-            if let Some(data) = cell.into_inner() {
-                filled.push((keys[batch.miss_at[m]], data));
-            }
-        }
-        let held = match self.expert_cache.commit_batch(batch, filled, len) {
-            Ok(held) => held,
-            Err(err) => return result.and(Err(err.into())),
-        };
-        let mut release_err = None;
-        for slot in held {
-            if let Err(err) = self.expert_cache.release(slot) {
-                release_err.get_or_insert(SessionError::from(err));
-            }
-        }
-        match (result, release_err) {
-            (Ok(_), Some(err)) => Err(err),
-            (result, _) => result,
-        }
-    }
-
-    /// Đọc các hàng của tensor gather/n-gram theo chỉ số hàng (trục cuối ggml).
-    pub fn gather_tensor_rows(
-        &mut self,
-        name: &str,
-        row_indices: &[u32],
-        dst: &mut [u8],
-    ) -> Result<u64, SessionError> {
-        let table = self.gather_plan(name)?;
-        self.gather_rows(table, row_indices, dst)
-    }
-
-    pub fn gather_plan(&self, name: &str) -> Result<GatherPlan, SessionError> {
-        let tensor = self
-            .tensor_named(name)?
-            .ok_or_else(|| SessionError::ExpertLayout(format!("không thấy tensor {name}")))?;
-        match tensor.class {
-            TensorClass::Gather | TensorClass::Ngram => {}
-            _ => {
-                return Err(SessionError::ExpertLayout(format!(
-                    "tensor {} không phải gather/ngram",
-                    tensor.name
-                )));
-            }
-        }
-        let axis = tensor
-            .dims
-            .last()
-            .copied()
-            .filter(|n| *n > 0)
-            .ok_or_else(|| SessionError::ExpertLayout("tensor không có chiều gather".into()))?;
-        let row_bytes = tensor
-            .nbytes
-            .checked_div(axis)
-            .ok_or_else(|| SessionError::ExpertLayout("kích thước hàng không nguyên".into()))?;
-        let base = self
-            .index
-            .data_start
-            .checked_add(tensor.offset)
-            .ok_or_else(|| SessionError::ExpertLayout("offset tensor tràn".into()))?;
-        if !tensor.nbytes.is_multiple_of(axis) || row_bytes == 0 {
-            return Err(SessionError::ExpertLayout(format!(
-                "kích thước hàng {name} không hợp lệ"
-            )));
-        }
-        Ok(GatherPlan {
-            base,
-            rows: axis,
-            row_bytes: usize::try_from(row_bytes)
-                .map_err(|_| SessionError::ExpertLayout("hàng quá lớn".into()))?,
-            ty: tensor.ty,
-        })
-    }
-
-    /// Dùng cùng cache với gather_tensor_rows, không dò tên trong chỉ mục.
-    pub fn gather_rows(
-        &mut self,
-        table: GatherPlan,
-        row_indices: &[u32],
-        dst: &mut [u8],
-    ) -> Result<u64, SessionError> {
-        if row_indices.iter().any(|&row| u64::from(row) >= table.rows) {
-            return Err(SessionError::ExpertLayout(
-                "hàng vượt kích thước bảng".into(),
-            ));
-        }
-        let moved = gather_rows_cached(
-            &mut self.row_cache,
-            self.expert_cache.reader_mut(),
-            table.base,
-            table.row_bytes as u64,
-            row_indices,
-            dst,
-        )?;
-        Ok(moved)
     }
 
     fn tensor_named(&self, name: &str) -> Result<Option<&TensorInfo>, SessionError> {
@@ -662,172 +411,4 @@ impl Session {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::gguf::{GgmlType, OutValue, TensorOut, write_gguf};
-    #[test]
-    fn session_opens_and_loads_expert_through_cache() {
-        let meta = vec![
-            ("llama.block_count".into(), OutValue::U32(1)),
-            ("llama.expert_count".into(), OutValue::U32(4)),
-            ("llama.expert_used_count".into(), OutValue::U32(1)),
-        ];
-        let mut expert_data = vec![0u8; 800];
-        for e in 0..4u8 {
-            expert_data[e as usize * 200] = e + 1;
-        }
-        let tensors = vec![
-            TensorOut {
-                name: "token_embd.weight".into(),
-                dims: vec![4, 10],
-                ty: GgmlType::F32,
-                data: vec![0; 160],
-            },
-            TensorOut {
-                name: "blk.0.ffn_gate_exps.weight".into(),
-                dims: vec![200],
-                ty: GgmlType::F32,
-                data: expert_data,
-            },
-        ];
-        let bytes = write_gguf(&meta, &tensors).unwrap();
-        let path =
-            std::env::temp_dir().join(format!("llmk-session-open-{}.gguf", std::process::id()));
-        std::fs::write(&path, bytes).unwrap();
-        let mut session = Session::open(&path, 10_000, 0).unwrap();
-        let first = session
-            .with_expert(
-                ExpertKey {
-                    layer: 0,
-                    expert: 1,
-                },
-                |buf| Ok(buf[0]),
-            )
-            .unwrap();
-        assert_eq!(first, 2);
-        let again = session
-            .with_expert(
-                ExpertKey {
-                    layer: 0,
-                    expert: 1,
-                },
-                |buf| Ok(buf[0]),
-            )
-            .unwrap();
-        assert_eq!(again, 2);
-        assert_eq!(session.expert_cache().read_count(), 1);
-        let keys = [3u32, 1, 0, 1].map(|expert| ExpertKey { layer: 0, expert });
-        let firsts = session
-            .with_experts(&keys, |blobs| {
-                Ok(blobs.iter().map(|b| b[0]).collect::<Vec<_>>())
-            })
-            .unwrap();
-        assert_eq!(firsts, vec![4, 2, 1, 2]);
-        // Expert 1 đã có trong cache; 3 và 0 mới đọc. Khoá lặp không đọc lại.
-        assert_eq!(session.expert_cache().read_count(), 3);
-        let err = session.with_experts(&keys, |_| Err::<(), _>(SessionError::ForwardPending));
-        assert!(matches!(err, Err(SessionError::ForwardPending)));
-        // Lỗi trong `f` được trả nguyên và không làm hỏng cache: lần sau vẫn trúng, không đọc thêm.
-        let again = session
-            .with_experts(&keys[..1], |blobs| Ok(blobs[0][0]))
-            .unwrap();
-        assert_eq!(again, 4);
-        assert_eq!(session.expert_cache().read_count(), 3);
-        assert!(session.resident_tensor("token_embd.weight").is_err());
-        let err = session.step_token(7).unwrap_err();
-        assert!(matches!(err, SessionError::ForwardPending));
-        let _ = std::fs::remove_file(&path);
-    }
-
-    #[test]
-    fn preload_reads_each_expert_once() {
-        let meta = vec![
-            ("llama.block_count".into(), OutValue::U32(1)),
-            ("llama.expert_count".into(), OutValue::U32(4)),
-            ("llama.expert_used_count".into(), OutValue::U32(1)),
-        ];
-        let mut expert_data = vec![0u8; 800];
-        for e in 0..4u8 {
-            expert_data[e as usize * 200] = e + 1;
-        }
-        let tensors = vec![TensorOut {
-            name: "blk.0.ffn_gate_exps.weight".into(),
-            dims: vec![200],
-            ty: GgmlType::F32,
-            data: expert_data,
-        }];
-        let bytes = write_gguf(&meta, &tensors).unwrap();
-        let path =
-            std::env::temp_dir().join(format!("llmk-session-preload-{}.gguf", std::process::id()));
-        std::fs::write(&path, bytes).unwrap();
-        let mut session = Session::open(&path, 10_000, 0).unwrap();
-        assert_eq!(session.plan().file.decision.mode, ExpertMode::Preload);
-        assert_eq!(session.preload_routed_experts().unwrap(), 4);
-        assert_eq!(session.expert_cache().read_count(), 4);
-        assert_eq!(session.preload_routed_experts().unwrap(), 0);
-        assert_eq!(session.expert_cache().read_count(), 4);
-        let byte = session
-            .with_expert(
-                ExpertKey {
-                    layer: 0,
-                    expert: 1,
-                },
-                |buf| Ok(buf[0]),
-            )
-            .unwrap();
-        assert_eq!(byte, 2);
-        assert_eq!(session.expert_cache().read_count(), 4);
-        let _ = std::fs::remove_file(&path);
-    }
-
-    #[test]
-    fn session_gather_reuses_row_cache() {
-        let mut rows = vec![0u8; 64];
-        for r in 0..4u8 {
-            rows[r as usize * 16] = r;
-        }
-        let tensors = vec![TensorOut {
-            name: "token_embd.weight".into(),
-            dims: vec![4, 4],
-            ty: GgmlType::F32,
-            data: rows,
-        }];
-        let bytes = write_gguf(&[], &tensors).unwrap();
-        let path =
-            std::env::temp_dir().join(format!("llmk-session-gather-{}.gguf", std::process::id()));
-        std::fs::write(&path, bytes).unwrap();
-        let mut session = Session::open(&path, 10_000, 0).unwrap();
-        let mut buf = [0u8; 16];
-        let moved = session
-            .gather_tensor_rows("token_embd.weight", &[2], &mut buf)
-            .unwrap();
-        assert_eq!(moved, 16);
-        assert_eq!(buf[0], 2);
-        let table = session.gather_plan("token_embd.weight").unwrap();
-        assert_eq!(table.row_bytes(), 16);
-        assert_eq!(table.ty(), GgmlType::F32);
-        assert!(session.gather_rows(table, &[4], &mut buf).is_err());
-        buf.fill(0);
-        let moved_again = session.gather_rows(table, &[2], &mut buf).unwrap();
-        assert_eq!(buf[0], 2);
-        assert_eq!(moved_again, 0);
-        let _ = std::fs::remove_file(&path);
-    }
-
-    #[test]
-    fn session_rejects_when_resident_overflows_ram() {
-        let tensors = vec![TensorOut {
-            name: "output.weight".into(),
-            dims: vec![500],
-            ty: GgmlType::F32,
-            data: vec![0; 2000],
-        }];
-        let bytes = write_gguf(&[], &tensors).unwrap();
-        let path =
-            std::env::temp_dir().join(format!("llmk-session-ram-{}.gguf", std::process::id()));
-        std::fs::write(&path, bytes).unwrap();
-        let out = Session::open(&path, 1000, 0);
-        let _ = std::fs::remove_file(&path);
-        assert!(matches!(out, Err(SessionError::CannotRun { .. })));
-    }
-}
+mod tests;

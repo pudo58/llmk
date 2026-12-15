@@ -6,12 +6,7 @@
 use super::convert::{f16_to_f32, f32_to_f16};
 use super::gemv::GemvError;
 use super::pool;
-
-pub const QK8_0: usize = 32;
-pub const Q8_0_BLOCK: usize = 34;
-pub const QK_K: usize = 256;
-pub const Q4_K_BLOCK: usize = 144;
-pub const Q8_K_BLOCK: usize = 4 + QK_K + 32;
+pub use llmk_consts::cpu::quant::{Q4_K_BLOCK, Q8_0_BLOCK, Q8_K_BLOCK, QK_K, QK8_0};
 
 fn nearest_int(fval: f32) -> i32 {
     let bits = (fval + 12_582_912.0).to_bits() as i32;

@@ -56,11 +56,7 @@ impl Toy {
         ])
         .args(extra);
         // Môi trường của người chạy test không được lẫn vào.
-        for (name, _) in std::env::vars_os() {
-            if name.to_str().is_some_and(|n| n.starts_with("LLMK_")) {
-                run.env_remove(name);
-            }
-        }
+        llmk_env::scrub(&mut run);
         for (name, value) in env {
             run.env(name, value);
         }

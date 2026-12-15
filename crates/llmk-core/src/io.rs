@@ -3,6 +3,8 @@ use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 
 use crate::cache::{CacheError, RandomRead};
+pub use llmk_consts::engine::io::DIRECT_ALIGN;
+use llmk_consts::engine::io::DIRECT_CHUNK;
 
 /// Đọc theo offset, không phụ thuộc con trỏ hiện tại của file.
 ///
@@ -20,19 +22,14 @@ pub struct FileReader {
     pool: Vec<FileReader>,
 }
 
-/// Bội số căn lề cho offset, độ dài và địa chỉ buffer khi đọc không đệm. 4096 phủ cả ổ
-/// sector 512 byte lẫn 4 KiB.
-pub const DIRECT_ALIGN: usize = 4096;
-
-/// Mỗi lần đọc không đệm tối đa chừng này byte, để buffer căn lề không phình theo tensor.
-const DIRECT_CHUNK: usize = 4 << 20;
-
 impl FileReader {
     pub fn open(path: &Path) -> io::Result<Self> {
         Ok(Self {
             file: File::open(path)?,
             direct: None,
-            path: path.to_path_buf(),
+            // Giữ đường dẫn tuyệt đối lúc mở: reader phụ mở lại file sau, khi thư mục làm việc
+            // có thể đã đổi.
+            path: std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf()),
             pool: Vec::new(),
         })
     }
@@ -65,13 +62,32 @@ impl FileReader {
     /// `n` reader phụ cùng chế độ (đệm / không đệm), mở dần và dùng lại.
     pub(crate) fn workers(&mut self, n: usize) -> io::Result<&mut [FileReader]> {
         while self.pool.len() < n {
-            let mut reader = FileReader::open(&self.path)?;
-            if self.direct.is_some() {
-                reader.enable_direct(&self.path)?;
-            }
+            let reader = self.reopen()?;
             self.pool.push(reader);
         }
         Ok(&mut self.pool[..n])
+    }
+
+    /// Một reader mới trên cùng file, cùng chế độ đệm.
+    pub(crate) fn reopen(&self) -> io::Result<FileReader> {
+        let mut reader = self.reopen_buffered()?;
+        if self.direct.is_some() {
+            reader.enable_direct(&self.path)?;
+        }
+        Ok(reader)
+    }
+
+    /// Một reader mới trên cùng file, luôn đọc qua page cache. Mở lại theo đường dẫn; kích
+    /// thước khác reader này thì báo lỗi thay vì đọc nhầm file.
+    pub(crate) fn reopen_buffered(&self) -> io::Result<FileReader> {
+        let reader = FileReader::open(&self.path)?;
+        if reader.file.metadata()?.len() != self.file.metadata()?.len() {
+            return Err(io::Error::other(format!(
+                "{} đã đổi kích thước sau khi mở",
+                self.path.display()
+            )));
+        }
+        Ok(reader)
     }
 
     /// Bật đọc không đệm cho các lần đọc sau. `Ok(false)` khi hệ điều hành chưa hỗ trợ.

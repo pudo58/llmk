@@ -1,10 +1,8 @@
+pub use llmk_consts::engine::probe::direct::EXPERT_BLOCK_BYTES;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-
-/// Khối expert dùng trong định lý (432 KiB), đã căn 4096.
-pub const EXPERT_BLOCK_BYTES: usize = 432 * 1024;
 
 #[derive(Clone, Copy, Debug)]
 pub struct DiskRates {

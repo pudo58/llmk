@@ -3,6 +3,7 @@ use super::config::ExpConfig;
 use super::weights::{BlockWeights, Weights};
 use super::{deltanet, ffn};
 use crate::gpu::{ATTN_MAX_POS, DenseOptions};
+pub use llmk_consts::qwen4::exp::plan::HC_MMA_DEFAULT;
 
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
 pub enum AttentionKernel {
@@ -64,6 +65,10 @@ pub struct Workspace {
     pub hc_mix: usize,
 }
 
+pub(crate) fn hc_mma_mode_from(parsed: Option<u8>) -> u8 {
+    parsed.filter(|&v| v <= 8).unwrap_or(HC_MMA_DEFAULT)
+}
+
 pub struct ExecutionPlan {
     pub gpu: bool,
     attention: bool,
@@ -71,6 +76,7 @@ pub struct ExecutionPlan {
     g2: u8,
     pub gpu_route: bool,
     pub hc_batch: bool,
+    pub hc_mma: u8,
     pub idx_batch: bool,
     pub ple_batch: bool,
     pub delta_batch: bool,
@@ -86,10 +92,17 @@ impl ExecutionPlan {
     pub fn load(cfg: &ExpConfig, gpu: bool) -> Self {
         let gpu_route = gpu && ffn::chunk_ready(cfg);
         let hc_batch = gpu_route && llmk_env::GPU_HC_BATCH.on();
+        let hc_mma = if hc_batch {
+            hc_mma_mode_from(llmk_env::GPU_HC_MMA.parse::<u8>())
+        } else {
+            // Không có HC theo lô thì không có đường MMA nào để chọn.
+            0
+        };
         Self {
             gpu,
             gpu_route,
             hc_batch,
+            hc_mma,
             attention: gpu && llmk_env::GPU_ATTN.on(),
             sparse: llmk_env::GPU_ATTN_SPARSE.on(),
             g2: llmk_env::GPU_G2.parse().unwrap_or(2),
@@ -155,13 +168,14 @@ impl ExecutionPlan {
     pub fn report(&self, weights: &Weights) {
         let b = &self.bytes;
         eprintln!(
-            "LLMK_PLAN gpu={} prefill_batch={} stage={} window={} wide={} hc_batch={} idx_batch={} route_batch={} combine_batch={} arena={} g2={} verify=unsupported",
+            "LLMK_PLAN gpu={} prefill_batch={} stage={} window={} wide={} hc_batch={} hc_mma={} idx_batch={} route_batch={} combine_batch={} arena={} g2={} verify=unsupported",
             self.gpu,
             self.gpu_route,
             self.dense.stage,
             self.dense.window,
             self.dense.wide,
             self.hc_batch,
+            self.hc_mma,
             self.idx_batch,
             self.route_batch,
             self.combine_batch,
@@ -279,5 +293,25 @@ mod tests {
         assert!(!batched_experts([Q4K, Q6K, Q6K]));
         assert!(!batched_experts([F32, F32, Q6K]));
         assert!(!batched_experts([Q4K, Q4K, Q8_0]));
+    }
+
+    #[test]
+    fn hc_mma_mode_defaults_to_five_and_matches_registry() {
+        assert_eq!(super::HC_MMA_DEFAULT, 5);
+        assert_eq!(super::hc_mma_mode_from(None), 5);
+        assert_eq!(super::hc_mma_mode_from(Some(0)), 0);
+        assert_eq!(super::hc_mma_mode_from(Some(1)), 1);
+        assert_eq!(super::hc_mma_mode_from(Some(2)), 2);
+        assert_eq!(super::hc_mma_mode_from(Some(3)), 3);
+        assert_eq!(super::hc_mma_mode_from(Some(4)), 4);
+        assert_eq!(super::hc_mma_mode_from(Some(5)), 5);
+        assert_eq!(super::hc_mma_mode_from(Some(6)), 6);
+        assert_eq!(super::hc_mma_mode_from(Some(7)), 7);
+        assert_eq!(super::hc_mma_mode_from(Some(8)), 8);
+        assert_eq!(super::hc_mma_mode_from(Some(9)), 5);
+        assert_eq!(
+            llmk_env::GPU_HC_MMA.default.parse::<u8>().ok(),
+            Some(super::hc_mma_mode_from(None))
+        );
     }
 }

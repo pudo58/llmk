@@ -67,6 +67,11 @@ def bench(args, mode, pair, i):
         env["LLMK_GPU_" + args.stage] = str(mode)
     if args.cap:
         env["LLMK_GPU_EXPERT_CAP"] = str(args.cap)
+    # Script xoá mọi LLMK_* của shell, nên đường ghim RAM và đuôi từng token phải truyền ở đây.
+    if args.pin_ram is not None:
+        env["LLMK_GPU_PIN_RAM"] = str(args.pin_ram)
+    if args.tail is not None:
+        env["LLMK_PREFILL_TAIL"] = str(args.tail)
     if args.profile:
         env["LLMK_PROFILE"] = "1"
     exe = args.candidate if args.candidate and i else args.exe
@@ -117,6 +122,8 @@ def main():
     ap.add_argument("--ctx", type=int, default=4352)
     ap.add_argument("--tokens", type=int, default=256)
     ap.add_argument("--cap", type=int)
+    ap.add_argument("--pin-ram", type=int, help="LLMK_GPU_PIN_RAM (GiB) cho cả hai bên")
+    ap.add_argument("--tail", type=int, help="LLMK_PREFILL_TAIL cho cả hai bên")
     ap.add_argument("--profile", action="store_true")
     ap.add_argument("--stage", choices=("G1", "G2", "G3", "G4"))
     ap.add_argument("--mode", type=int, choices=(1, 2, 3))
@@ -142,6 +149,8 @@ def main():
         ap.error("--ids cần --model")
     if args.cap is not None and args.cap < 1:
         ap.error("--cap phải dương")
+    if (args.pin_ram is not None and args.pin_ram < 0) or (args.tail is not None and args.tail < 0):
+        ap.error("--pin-ram và --tail không được âm")
     if args.tokens < 1 or args.pairs < 1 or (args.logs and args.pairs != 1):
         ap.error("Cần số token và số cặp dương, --logs chỉ nhận một cặp")
     if args.ids:

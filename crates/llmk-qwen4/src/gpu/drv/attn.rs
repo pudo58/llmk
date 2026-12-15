@@ -1,12 +1,7 @@
 //! Attention decode trên card (L11/L12): KV cache theo slot, split-K.
 
 use super::*;
-
-/// L12: số vị trí mỗi phần split-K của attention decode (mục tiêu).
-pub(super) const ATTN_SPLIT_POS: usize = 64;
-
-/// L12: số phần split-K tối đa.
-pub(super) const ATTN_SPLIT_MAX: usize = 8;
+pub(super) use llmk_consts::qwen4::gpu::drv::attn::{ATTN_SPLIT_MAX, ATTN_SPLIT_POS};
 
 /// L11: một bước attention decode trên card (xem `Device::attn_step`).
 pub(crate) struct AttnLaunch<'a> {
@@ -32,9 +27,42 @@ pub(crate) struct AttnLaunch<'a> {
     pub index: Option<(DevMat, super::super::PickBlocks<'a>)>,
 }
 
-impl Device {
+/// Attention decode trên card (chuẩn bị, split-K, merge).
+pub(crate) trait AttnOps {
     /// Tăng theo nấc 256. G2 giữ prefix ngay trên GPU để tránh nạp lại qua PCIe.
-    pub(crate) fn attn_kv_reserve(
+    fn attn_kv_reserve(
+        &mut self,
+        slot: usize,
+        need: usize,
+        kv_dim: usize,
+        preserve: bool,
+    ) -> Result<(), GpuError>;
+
+    /// D5: số vị trí mỗi slot KV đang có trên card.
+    fn attn_kv_lens(&self) -> Vec<usize>;
+
+    /// D5: bỏ các vị trí ghi sau `attn_kv_lens`. Tiền tố trên card giữ nguyên nên không chép lại.
+    fn attn_kv_truncate(&mut self, lens: &[usize]);
+
+    /// Chép các vị trí host có mà card chưa có (`k`, `v`: mọi vị trí, hàng `kv_dim`).
+    fn attn_kv_sync(
+        &mut self,
+        slot: usize,
+        k: &[f32],
+        v: &[f32],
+        kv_dim: usize,
+    ) -> Result<(), GpuError>;
+
+    /// L11: q/k/v/indexer GEMV, norm + RoPE, ghi KV, attention decode, GEMV output — tất cả
+    /// trên card. Đọc sớm (buffer ghim + event) k/v/khoá indexer mới và `inject` của HC;
+    /// chỉ đợi tới đó, decode + output vẫn chạy khi host làm tiếp. Trả con trỏ output.
+    fn attn_step(&mut self, j: &mut AttnLaunch<'_>) -> Result<u64, GpuError>;
+
+    fn attn_inner(&mut self, j: &mut AttnLaunch<'_>, meta: &mut Vec<f32>) -> Result<u64, GpuError>;
+}
+
+impl AttnOps for Device {
+    fn attn_kv_reserve(
         &mut self,
         slot: usize,
         need: usize,
@@ -62,7 +90,8 @@ impl Device {
             });
             if let Err(err) = copy.and(self.stream_sync()) {
                 self.free_ptr(fresh);
-                return Err(err);
+                // R8i: lỗi sau khi đã xếp chép không được coi là thiếu VRAM để thử lại.
+                return Err(super::no_retry(err));
             }
         }
         self.free_ptr(ptr);
@@ -70,20 +99,17 @@ impl Device {
         Ok(())
     }
 
-    /// D5: số vị trí mỗi slot KV đang có trên card.
-    pub(crate) fn attn_kv_lens(&self) -> Vec<usize> {
+    fn attn_kv_lens(&self) -> Vec<usize> {
         self.attn_kv.iter().map(|&(_, _, have)| have).collect()
     }
 
-    /// D5: bỏ các vị trí ghi sau `attn_kv_lens`. Tiền tố trên card giữ nguyên nên không chép lại.
-    pub(crate) fn attn_kv_truncate(&mut self, lens: &[usize]) {
+    fn attn_kv_truncate(&mut self, lens: &[usize]) {
         for (slot, entry) in self.attn_kv.iter_mut().enumerate() {
             entry.2 = entry.2.min(lens.get(slot).copied().unwrap_or(0));
         }
     }
 
-    /// Chép các vị trí host có mà card chưa có (`k`, `v`: mọi vị trí, hàng `kv_dim`).
-    pub(crate) fn attn_kv_sync(
+    fn attn_kv_sync(
         &mut self,
         slot: usize,
         k: &[f32],
@@ -109,10 +135,7 @@ impl Device {
         Ok(())
     }
 
-    /// L11: q/k/v/indexer GEMV, norm + RoPE, ghi KV, attention decode, GEMV output — tất cả
-    /// trên card. Đọc sớm (buffer ghim + event) k/v/khoá indexer mới và `inject` của HC;
-    /// chỉ đợi tới đó, decode + output vẫn chạy khi host làm tiếp. Trả con trỏ output.
-    pub(crate) fn attn_step(&mut self, j: &mut AttnLaunch<'_>) -> Result<u64, GpuError> {
+    fn attn_step(&mut self, j: &mut AttnLaunch<'_>) -> Result<u64, GpuError> {
         // Dữ liệu HtoD phải sống tới event cuối, kể cả khi CPU chọn block lỗi.
         let mut meta = Vec::new();
         self.attn_inner(j, &mut meta).inspect_err(|_| {
@@ -310,6 +333,7 @@ impl Device {
                 self.at(off_sel),
                 self.at(off_qg),
                 self.at(off_att),
+                false,
             )?;
         } else {
             let (kc, vc) = if j.sel.is_empty() {

@@ -1,8 +1,6 @@
 use super::error::PlanError;
-
-pub(crate) const GIB: u64 = 1 << 30;
-pub(crate) const MIB: u64 = 1 << 20;
-const KIB: u64 = 1 << 10;
+use llmk_consts::engine::plan::bytes::KIB;
+pub(crate) use llmk_consts::engine::plan::bytes::{GIB, MIB};
 
 pub fn parse_bytes(text: &str) -> Result<u64, PlanError> {
     let (value, mul) = split_unit(text).ok_or_else(|| PlanError::Bytes(text.trim().into()))?;

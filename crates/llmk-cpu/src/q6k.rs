@@ -8,14 +8,8 @@ use super::convert::f16_to_f32;
 use super::gemv::GemvError;
 use super::pool::{self, RowPtr};
 use super::quant::{Q8_K_BLOCK, quantize_row_q8_k};
-
-pub const QK_K: usize = 256;
-pub const Q6_K_BLOCK: usize = 210;
-
-const QL: usize = 0;
-const QH: usize = 128;
-const SCALES: usize = 192;
-const D: usize = 208;
+use llmk_consts::cpu::q6k::{D, QH, QL, SCALES};
+pub use llmk_consts::cpu::q6k::{Q6_K_BLOCK, QK_K};
 
 /// Giá trị nguyên có dấu (-32..=31) của 256 phần tử, đúng thứ tự trong hàng.
 fn unpack_q6k(block: &[u8]) -> [i8; QK_K] {

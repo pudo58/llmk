@@ -12,6 +12,7 @@ mod hc;
 mod launch;
 mod mem;
 mod moe;
+mod moe_group;
 #[cfg(test)]
 mod tests;
 
@@ -30,179 +31,45 @@ pub(crate) use attn::AttnLaunch;
 pub(crate) use ffi::nvml_driver_version;
 pub(crate) use gdn::GdnLaunch;
 pub(crate) use hc::HcLaunch;
-pub(crate) use moe::{MmaJob, MoeLaunch};
+pub(crate) use moe::{ColdPair, MmaJob, MoeLaunch};
+pub(crate) use moe_group::GroupJob;
+
+/// Method của `Device` theo nhóm, mỗi file `drv` một trait (`Device` giữ phần lõi trong
+/// `mod.rs`, `launch.rs`, `graph.rs`). Nơi gọi cần `use ...::drv::ops::*`.
+pub(crate) mod ops {
+    pub(crate) use super::attn::AttnOps;
+    pub(crate) use super::dense::{DenseAttnOps, DenseOps};
+    pub(crate) use super::gdn::{GdnKernelOps, GdnOps};
+    pub(crate) use super::gemv::{GemvOps, GemvRowsOps};
+    pub(crate) use super::hc::{HcBatchOps, HcOps};
+    pub(crate) use super::mem::{CopyOps, MemOps};
+    pub(crate) use super::moe::{MoeBatchOps, MoeManyOps, MoeOps};
+    pub(crate) use super::moe_group::MoeGroupOps;
+}
+use ops::*;
 
 use ffi::*;
 use gemv::*;
 use launch::*;
-
-const BLOCK: u32 = 128;
-
-const WARP: u32 = 32;
-
-const COPY_SLOTS: usize = 16;
-
-const DEQUANT_BLOCK: u32 = 256;
-
-const VEC: u32 = 256;
-
-pub(crate) const CUDA_OOM: i32 = 2;
-
-const K_GEMV: usize = 0;
-
-const K_DEQUANT: usize = 1;
-
-const K_Q4: usize = 2;
-
-const K_Q6: usize = 3;
-
-const K_SWIGLU: usize = 4;
-
-const K_MOE: usize = 5;
-
-const K_RMS: usize = 6;
-
-const K_SCALE: usize = 7;
-
-const K_MIX: usize = 8;
-
-const K_GDN: usize = 9;
-
-const K_DWCONV: usize = 10;
-
-const K_SILU: usize = 11;
-
-const K_L2: usize = 12;
-
-const K_Q4V2: usize = 13;
-
-const K_Q6V2: usize = 14;
-
-const K_Q4V2B: usize = 15;
-
-const K_Q6V2B: usize = 16;
-
-const K_GDN2: usize = 17;
-
-const K_COMBINE: usize = 18;
-
-const K_Q4V2SS: usize = 19;
-
-const K_Q6V2SS: usize = 20;
-
-const K_COMB_RMS: usize = 21;
-
-const K_ATTN_PREP: usize = 22;
-
-const K_ATTN_DEC: usize = 23;
-
-const K_ATTN_PART: usize = 24;
-
-const K_ATTN_MERGE: usize = 25;
-
-const K_MOE_ROUTE: usize = 26;
-
-const K_Q4M: usize = 27;
-
-const K_Q6M: usize = 28;
-
-const K_ATTN_GATHER: usize = 29;
-
-const K_HCB_RMS: usize = 30;
-
-const K_HCB_SS: usize = 31;
-
-const K_HCB_MIX: usize = 32;
-
-const K_HCB_COMB: usize = 33;
-
-const K_GEMV_ROWS: usize = 34;
-
-const K_MOE_ROUTE_B: usize = 35;
-
-const K_MOE_GAIN_B: usize = 36;
-
-const K_MMA_GATH: usize = 37;
-
-const K_MMA_GU: usize = 38;
-
-const K_MMA_DN: usize = 39;
-
-/// Số vector mỗi khối của `q4gemm8`/`q6gemm8` (`gen_gemv2.py`).
-const MULTI_TILE: u32 = 8;
+pub(crate) use llmk_consts::qwen4::gpu::drv::CUDA_OOM;
+use llmk_consts::qwen4::gpu::drv::{
+    BLOCK, COPY_SLOTS, DEQUANT_BLOCK, GEMM_R_ROWS, MULTI_TILE, UPLOAD_ALIGN, UPLOAD_ARENA, VEC,
+    WARP,
+};
+use llmk_consts::qwen4::gpu::kernel::{
+    K_ATTN_DEC, K_ATTN_GATHER, K_ATTN_MERGE, K_ATTN_PART, K_ATTN_PREP, K_CAST_ROWS,
+    K_CAST_ROWS_SPLIT, K_COMB_RMS, K_COMBINE, K_CONV_COMMIT, K_CONV_ROWS, K_DELTA_FUSED, K_DENSE,
+    K_DENSE_WIDE, K_DEQUANT, K_DEQUANT_GRP, K_DEQUANT_SPLIT, K_DWCONV, K_GDN, K_GDN2, K_GEMV,
+    K_GEMV_ROWS, K_GREEDY, K_HCB_COMB, K_HCB_MIX, K_HCB_RMS, K_HCB_SS, K_L2, K_MERGE_ROWS, K_MIX,
+    K_MMA_DN, K_MMA_GATH, K_MMA_GATH_GRP, K_MMA_GU, K_MMA_GU_GRP, K_MMA_PROJ_ACC,
+    K_MMA_PROJ_SPLITK, K_MMA_SPLITK_REDUCE, K_MOE, K_MOE_GAIN_B, K_MOE_MIX_SEG, K_MOE_ROUTE,
+    K_MOE_ROUTE_B, K_MOE_ROUTE_N, K_PART_ROWS, K_PART_ROWS8, K_PREP_ROWS, K_Q4, K_Q4_SK, K_Q4M,
+    K_Q4R, K_Q4V2, K_Q4V2B, K_Q4V2SS, K_Q6, K_Q6_SK, K_Q6M, K_Q6V2, K_Q6V2B, K_Q6V2SS, K_RECUR,
+    K_RMS, K_RMS_GATE, K_SCALE, K_SILU, K_SWIGLU, K_TILE_F16, K_TILE_F32, KERNEL_NAMES,
+};
 
 /// `hc_combine` treo: `(src, extra, gain, hidden, total)` (con trỏ device + kích thước).
 type PendingComb = (u64, u64, u64, u32, u32);
-
-const K_CAST_ROWS: usize = 40;
-const K_DENSE: usize = 41;
-const K_DENSE_WIDE: usize = 42;
-const K_CONV_ROWS: usize = 43;
-const K_CONV_COMMIT: usize = 44;
-const K_RECUR: usize = 45;
-const K_RMS_GATE: usize = 46;
-const K_PREP_ROWS: usize = 47;
-const K_PART_ROWS: usize = 48;
-const K_MERGE_ROWS: usize = 49;
-const K_DELTA_FUSED: usize = 50;
-const K_GREEDY: usize = 51;
-/// D5: `moe_route` cho cả lô token, một block mỗi token (`route_n.ptx`).
-const K_MOE_ROUTE_N: usize = 52;
-const KERNEL_NAMES: [&CStr; 53] = [
-    c"gemv",
-    c"dequant",
-    c"q4gemv",
-    c"q6gemv",
-    c"swiglu",
-    c"moe_mix",
-    c"rms_rows",
-    c"scale_silu",
-    c"mix_sig",
-    c"gdn",
-    c"dwconv",
-    c"silu_vec",
-    c"l2_heads",
-    c"q4gemv2",
-    c"q6gemv2",
-    c"q4gemv2b",
-    c"q6gemv2b",
-    c"gdn2",
-    c"hc_combine",
-    c"q4gemv2ss",
-    c"q6gemv2ss",
-    c"comb_rms",
-    c"attn_prep",
-    c"attn_dec",
-    c"attn_part",
-    c"attn_merge",
-    c"moe_route",
-    c"q4gemm8",
-    c"q6gemm8",
-    c"attn_gather",
-    c"hcb_rms",
-    c"hcb_ss",
-    c"hcb_mix",
-    c"hcb_comb",
-    c"gemv_rows",
-    c"moe_route_b",
-    c"moe_gain_b",
-    c"mma_gath",
-    c"mma_gu",
-    c"mma_dn",
-    c"cast_rows",
-    c"mma_proj",
-    c"mma_proj_wide",
-    c"conv_rows",
-    c"conv_commit",
-    c"recur_rows",
-    c"rms_gate",
-    c"prep_rows",
-    c"part_rows",
-    c"merge_rows",
-    c"delta_fused",
-    c"greedy_tile",
-    c"moe_route_n",
-];
 
 #[derive(Clone, Copy)]
 pub(crate) enum DevKind {
@@ -247,6 +114,11 @@ pub(crate) struct Device {
     copy_buf: [usize; COPY_SLOTS],
     copy_cap: [usize; COPY_SLOTS],
     copy_at: Cell<usize>,
+    /// `mem_free_near`: `(byte trống, byte llmk đang giữ)` ở lần hỏi driver gần nhất.
+    free_seen: Cell<Option<(u64, u64)>>,
+    /// `LLMK_GPU_PIN_RAM`: vùng RAM chứa expert đã đăng ký với CUDA (địa chỉ -> số byte).
+    /// `upload_queued` chép thẳng từ các vùng này, không qua buffer ghim trung gian.
+    host_pins: std::collections::HashMap<usize, usize>,
     copy_inflight: Cell<usize>,
     /// Stream riêng cho copy expert, để DMA chạy song song với kernel trên `stream`.
     cstream: usize,
@@ -266,6 +138,14 @@ pub(crate) struct Device {
     rb_host: usize,
     rb_cap: usize,
     rb_event: usize,
+    /// Mục 4 PLAN_V3: vùng đệm host (bộ nhớ thường) mà `htod_bytes` chép nguồn vào trước khi xếp
+    /// lệnh chép lên card.
+    /// Cấp lần đầu cần dùng, `up_want` byte. Phần đã dùng chỉ được dùng lại sau một lần
+    /// `stream_sync` thành công, khi mọi lệnh chép đã xếp trên `stream` đều xong.
+    up_buf: Cell<usize>,
+    up_cap: Cell<usize>,
+    up_used: Cell<usize>,
+    up_want: Cell<usize>,
     /// Residual HC sống trên card qua mọi lớp của một token (`hc * hidden` f32).
     res: u64,
     res_cap: usize,
@@ -277,6 +157,12 @@ pub(crate) struct Device {
     /// Buffer cho khối và gain do host đẩy lên trước `hc_combine`.
     comb: u64,
     comb_cap: usize,
+    /// R8: vùng tạm dùng chung cho `hc_batch` và `hcb_combine` trong một lô prefill. Hai hàm
+    /// xếp lệnh trên cùng compute stream nên lần dùng sau không đè lệnh trước còn đọc vùng này.
+    batch_tmp: u64,
+    batch_tmp_cap: usize,
+    /// Chỉ bật sau khi không còn expert rảnh để nhường chỗ cho HC MMA trong lô này.
+    pub(super) hc_fp32_only: bool,
     /// L8: `hc_combine` đã chép gain/extra nhưng chưa launch: `(src, extra, gain, hidden, total)`.
     /// `hc_res` kế tiếp gộp vào `comb_rms`; mọi lệnh khác (qua `bind`) launch nó trước.
     comb_pending: Cell<Option<PendingComb>>,
@@ -299,6 +185,8 @@ impl Drop for Device {
         let _ = self.bind();
         let _ = self.stream_sync();
         self.release_graphs();
+        // Trước khi huỷ stream chép: `unpin_hosts` đợi DMA còn đọc RAM đã ghim.
+        self.unpin_hosts();
         if self.cstream != 0 {
             // SAFETY: stream và event do ensure_copy_stream tạo; đợi DMA xong rồi huỷ.
             unsafe {
@@ -341,6 +229,7 @@ impl Drop for Device {
         self.free_ptr(self.res);
         self.free_ptr(self.hcb);
         self.free_ptr(self.comb);
+        self.free_ptr(self.batch_tmp);
         self.free_ptr(self.mma);
         #[cfg(test)]
         self.free_ptr(self.w);
@@ -349,6 +238,8 @@ impl Drop for Device {
             // SAFETY: stage do cuMemAllocHost của context này.
             unsafe { (self.api.host_free)(self.stage as *mut c_void) };
         }
+        // Stream đã sync phía trên.
+        self.upload_arena_free();
         for buf in self.copy_buf {
             if buf != 0 {
                 // SAFETY: buffer ghim của cụm copy, stream đã sync phía trên.
@@ -401,6 +292,51 @@ fn call_note(kind: usize, started: std::time::Instant) {
     CALL_N[kind].fetch_add(1, Relaxed);
 }
 
+/// `LLMK_PROFILE`: byte đi qua vùng đệm của `htod_bytes` và số lần phải đợi stream vì vùng đầy.
+/// Thời gian chép host vào vùng đó (ns) không nằm trong `htod_ms`.
+static UP_BYTES: AtomicU64 = AtomicU64::new(0);
+static UP_FULL: AtomicU64 = AtomicU64::new(0);
+static UP_NS: AtomicU64 = AtomicU64::new(0);
+
+/// `LLMK_PROFILE`: số lần `upload_queued` chép thẳng từ RAM đã ghim (`LLMK_GPU_PIN_RAM`).
+static PIN_UP: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn pin_take() -> u64 {
+    PIN_UP.swap(0, Relaxed)
+}
+
+/// R8: số lần cấp hoặc tăng vùng tạm `batch_tmp`.
+static BATCH_TMP_GROW: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn batch_tmp_take() -> u64 {
+    BATCH_TMP_GROW.swap(0, Relaxed)
+}
+
+/// R8i: số lô router mà shared expert rơi khỏi MMA vì cấp phần mở rộng bị thiếu VRAM.
+static SHARED_MMA_FALLBACK: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn shared_mma_fallback_take() -> u64 {
+    SHARED_MMA_FALLBACK.swap(0, Relaxed)
+}
+
+/// `LLMK_GPU_HC_MMA`: số lần `hc_batch` chạy đường thay thế (1..=5 FP16 MMA, 6..=8 đối chứng
+/// FP32 đổi thứ tự cộng) và số lần rơi về FP32 mặc định.
+static HC_MMA_N: AtomicU64 = AtomicU64::new(0);
+static HC_MMA_FALLBACK: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn hc_mma_take() -> (u64, u64) {
+    (HC_MMA_N.swap(0, Relaxed), HC_MMA_FALLBACK.swap(0, Relaxed))
+}
+
+/// `(MB, số lần đầy, ms chép host)` của vùng đệm `htod_bytes` kể từ lần đọc trước.
+pub(crate) fn upload_take() -> (f64, u64, f64) {
+    (
+        UP_BYTES.swap(0, Relaxed) as f64 / 1e6,
+        UP_FULL.swap(0, Relaxed),
+        UP_NS.swap(0, Relaxed) as f64 / 1e6,
+    )
+}
+
 /// `(số lần, ms)` của launch, HtoD và DtoD kể từ lần đọc trước.
 pub(crate) fn call_take() -> [(u64, f64); 3] {
     std::array::from_fn(|kind| {
@@ -446,22 +382,60 @@ impl Device {
         Ok((free as u64, total as u64))
     }
 
+    /// VRAM trống để trả lời câu "còn ít nhất `need` byte không". Trên WDDM `cuMemGetInfo` đợi
+    /// các lệnh chép đang xếp (đo: 0,55 ms mỗi lần khi stream chép bận), nên khi còn dư xa
+    /// `need` hàm lấy số của lần hỏi trước trừ phần llmk đã cấp thêm. Hỏi lại driver khi ước
+    /// lượng tụt dưới `need` cộng 256 MiB, hoặc sau mỗi 1 GiB cấp thêm (phần làm tròn của driver
+    /// không dồn quá vài chục MiB). Gần ngưỡng thì mỗi lần đều hỏi driver như trước.
+    pub(crate) fn mem_free_near(&self, need: u64) -> Result<u64, GpuError> {
+        const MARGIN: u64 = 256 << 20;
+        const REFRESH: u64 = 1 << 30;
+        let held = self.mem.bytes as u64;
+        if let Some((free, then)) = self.free_seen.get() {
+            let grown = held.saturating_sub(then);
+            let left = free.saturating_sub(grown);
+            if grown < REFRESH && left >= need.saturating_add(MARGIN) {
+                return Ok(left);
+            }
+        }
+        let (free, _) = self.mem_info()?;
+        self.free_seen.set(Some((free, held)));
+        Ok(free)
+    }
+
     pub(crate) fn drain(&self) -> Result<(), GpuError> {
         // bind also flushes a deferred HC combine before reusing its source.
         self.bind()?;
         self.sync_copies()
     }
 
-    pub(crate) fn reset_sequence(&mut self, recurrent: [(u64, usize); 2]) -> Result<(), GpuError> {
+    pub(crate) fn reset_sequence(
+        &mut self,
+        recurrent: [(u64, usize); 2],
+        keep_experts: bool,
+    ) -> Result<(), GpuError> {
         self.drain()?;
+        self.free_seen.set(None);
+        self.hc_fp32_only = false;
         // A new prefill may assign different residual and scratch addresses.
         self.release_graphs();
         self.fence_frozen.set(false);
         self.route_defer.set(0);
         self.copies_pending.set(false);
-        // Reuse allocations. No old KV row remains visible.
-        for (_, _, have) in &mut self.attn_kv {
-            *have = 0;
+        if keep_experts {
+            for (_, _, have) in &mut self.attn_kv {
+                *have = 0;
+            }
+        } else {
+            // Cổng độc lập: trả cả dung lượng KV và MMA của prompt trước.
+            // Chỉ gỡ con trỏ sau khi trả thành công để Drop vẫn thấy vùng còn sống.
+            while let Some(&(ptr, _, _)) = self.attn_kv.last() {
+                self.try_free_ptr(ptr)?;
+                self.attn_kv.pop();
+            }
+            self.try_free_ptr(self.mma)?;
+            self.mma = 0;
+            self.mma_cap = 0;
         }
         for (ptr, bytes) in recurrent.into_iter().chain([(self.res, self.res_cap)]) {
             if ptr != 0 && bytes != 0 {
@@ -481,6 +455,10 @@ impl Device {
         // SAFETY: stream do open tạo và chưa destroy.
         let run = self.check(unsafe { (self.api.stream_sync)(self.stream as *mut c_void) });
         sync_note(started);
+        if run.is_ok() {
+            // Mọi lệnh chép từ vùng đệm của `htod_bytes` đã xong.
+            self.up_used.set(0);
+        }
         run
     }
 
@@ -497,7 +475,10 @@ impl Device {
         // SAFETY: ctx là primary context đã retain.
         self.check(unsafe { (self.api.set_current)(self.ctx as *mut c_void) })?;
         // Combine đang treo phải chạy trước mọi lệnh khác dùng scratch/`self.y`/residual.
-        self.flush_combine()
+        // R8i: `flush_combine` đã lấy combine khỏi hàng đợi trước khi xếp, nên lỗi ở đây (kể cả
+        // OOM) không được thử lại: caller như `alloc` → `rt::dev_alloc` sẽ đẩy expert rồi cấp lại
+        // và combine đó mất hẳn.
+        self.flush_combine().map_err(no_retry)
     }
 
     fn check(&self, code: i32) -> Result<(), GpuError> {
@@ -521,4 +502,16 @@ impl Device {
         }
         format!("CUDA {code}")
     }
+}
+
+/// R8: lỗi không được thử lại. Caller (`rt::hc_batch`, `rt::combine_batch`, router theo lô)
+/// chỉ thử lại khi mã là OOM, vốn đúng cho lần cấp vùng tạm trước mọi launch. Lỗi từ `bind`
+/// (có thể đã launch combine treo), đợi card, chép metadata hay launch thì kernel có thể đã cộng
+/// vào residual: chạy lại sẽ cộng hai lần. Mã CUDA gốc giữ trong thông báo.
+pub(super) fn no_retry(mut err: GpuError) -> GpuError {
+    if err.code == CUDA_OOM {
+        err.msg = format!("{} (mã CUDA {}, sau khi đã xếp lệnh)", err.msg, err.code);
+        err.code = 0;
+    }
+    err
 }

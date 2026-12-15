@@ -50,12 +50,14 @@ impl Owner {
         }
     }
 
-    pub(crate) fn reset(&mut self) -> Result<(), String> {
+    pub(crate) fn reset(&mut self, keep_experts: bool) -> Result<(), String> {
+        #[cfg(not(windows))]
+        let _ = keep_experts;
         #[cfg(windows)]
         self.runtime
             .as_mut()
             .expect("attached")
-            .reset()
+            .reset(keep_experts)
             .map_err(|e| e.to_string())?;
         Ok(())
     }

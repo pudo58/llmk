@@ -1,0 +1,173 @@
+//! Lối vào prefill dense: tuỳ chọn lô, DeltaNet và attention theo lô trên card.
+
+use super::*;
+
+pub(crate) fn dense_stage() -> u8 {
+    static STAGE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *STAGE.get_or_init(|| llmk_env::GPU_DENSE_STAGE.parse::<u8>().unwrap_or(7))
+}
+
+/// Workspace dùng chung cho các lớp, giải phóng trước khi làm nóng cache decode.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) struct DenseBatch {
+    pub stage: u8,
+    pub window: usize,
+    pub wide: bool,
+    pub(super) ptr: u64,
+}
+
+pub(crate) struct DenseOptions {
+    pub stage: u8,
+    pub window: usize,
+    pub wide: bool,
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) struct DenseAttention<'a> {
+    pub weights: [&'a [u8]; 4],
+    pub norms: [&'a [u8]; 2],
+    pub slot: usize,
+    pub x: u64,
+    pub out: u64,
+    pub table: &'a [f32],
+    pub eps: f32,
+    pub selected: &'a [Vec<u32>],
+    pub keys: &'a [f32],
+    pub values: &'a [f32],
+    pub new_k: &'a mut [f32],
+    pub new_v: &'a mut [f32],
+}
+
+pub(crate) fn attention_dense(
+    plan: &mut DenseBatch,
+    job: &mut DenseAttention<'_>,
+) -> Result<bool, GemvError> {
+    #[cfg(windows)]
+    {
+        rt::attention_dense(plan, job)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (plan, job);
+        Ok(false)
+    }
+}
+
+pub(crate) fn delta_dense(
+    plan: &mut DenseBatch,
+    job: &DeltaJob<'_>,
+    n: usize,
+    bab: u64,
+    host: &mut [f32],
+    out: u64,
+) -> Result<bool, GemvError> {
+    #[cfg(windows)]
+    {
+        rt::delta_dense(plan, job, n, bab, host, out)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (plan, job, n, bab, host, out);
+        Ok(false)
+    }
+}
+
+pub(crate) fn delta_ready(job: &DeltaJob<'_>) -> bool {
+    #[cfg(windows)]
+    {
+        rt::delta_ready(job)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = job;
+        false
+    }
+}
+
+pub(crate) fn delta_ba(job: &DeltaJob<'_>, out: u64) -> Result<bool, GemvError> {
+    #[cfg(windows)]
+    {
+        rt::delta_ba(job, out)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (job, out);
+        Ok(false)
+    }
+}
+
+pub(crate) fn delta_tail(
+    job: &DeltaJob<'_>,
+    ba: &[f32],
+    qkv_pre: u64,
+    o_out: u64,
+) -> Result<Option<u64>, GemvError> {
+    #[cfg(windows)]
+    {
+        rt::delta_tail(job, ba, qkv_pre, o_out)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (job, ba, qkv_pre, o_out);
+        Ok(None)
+    }
+}
+
+pub(crate) fn delta_tails(
+    job: &DeltaJob<'_>,
+    ba: &[f32],
+    n: usize,
+    qkv_pre: u64,
+    o_out: u64,
+) -> Result<bool, GemvError> {
+    #[cfg(windows)]
+    {
+        rt::delta_tails(job, ba, n, qkv_pre, o_out)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (job, ba, n, qkv_pre, o_out);
+        Ok(false)
+    }
+}
+
+pub(crate) fn delta_proj_ready(job: &DeltaJob<'_>) -> bool {
+    #[cfg(windows)]
+    {
+        rt::delta_proj_ready(job)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = job;
+        false
+    }
+}
+
+pub(crate) fn delta_proj(job: &DeltaJob<'_>, n: usize, o: u64, ys: u64) -> Result<bool, GemvError> {
+    #[cfg(windows)]
+    {
+        rt::delta_proj(job, n, o, ys)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (job, n, o, ys);
+        Ok(false)
+    }
+}
+
+pub(crate) fn delta_pre(
+    job: &DeltaJob<'_>,
+    n: usize,
+    ba_out: u64,
+    qkv_out: u64,
+) -> Result<bool, GemvError> {
+    #[cfg(windows)]
+    {
+        rt::delta_pre(job, n, ba_out, qkv_out)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (job, n, ba_out, qkv_out);
+        Ok(false)
+    }
+}

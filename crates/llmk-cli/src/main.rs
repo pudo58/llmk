@@ -2,10 +2,11 @@ use std::env;
 use std::process::ExitCode;
 
 use llmk_core::{ProbeConfig, open, plan_file, probe_with};
-use llmk_qwen4::{DecodeRequest, decode_timed, vram_report};
+use llmk_qwen4::{DecodeRequest, decode_timed_with_force, vram_report};
 
 mod args;
 mod error;
+mod gate;
 mod ids;
 mod print;
 mod serve;
@@ -80,6 +81,7 @@ fn run() -> Result<(), Stop> {
         }
         Cmd::Run(job) => run_or_bench(job, false)?,
         Cmd::Bench(job) => run_or_bench(job, true)?,
+        Cmd::Gate { job, list, warm } => gate::run(job, &list, warm)?,
         Cmd::Tune(job) => tune::tune(job)?,
         Cmd::Serve(job) => serve::serve(job)?,
     }
@@ -102,6 +104,7 @@ fn run_or_bench(job: args::Job, bench: bool) -> Result<(), Stop> {
         )));
     }
     let ids = read_ids(&job.ids)?;
+    let forced = job.force_ids.as_deref().map(read_ids).transpose()?;
     if job.ctx == 0 || job.max_new == 0 {
         return Err(Stop::Usage("ctx và max-new phải lớn hơn 0".into()));
     }
@@ -118,15 +121,18 @@ fn run_or_bench(job: args::Job, bench: bool) -> Result<(), Stop> {
         print_plan(&index, job.ram, state, &plan, None);
         return Err(Stop::Data("trần RAM không chứa phần resident".into()));
     }
-    let (generated, timing) = decode_timed(DecodeRequest {
-        model: &job.model,
-        ids: &ids,
-        ctx: job.ctx,
-        max_new: job.max_new,
-        ram_bytes: job.ram,
-        state_bytes: state,
-        use_gpu: job.gpu,
-    })
+    let (generated, timing) = decode_timed_with_force(
+        DecodeRequest {
+            model: &job.model,
+            ids: &ids,
+            ctx: job.ctx,
+            max_new: job.max_new,
+            ram_bytes: job.ram,
+            state_bytes: state,
+            use_gpu: job.gpu,
+        },
+        forced.as_deref(),
+    )
     .map_err(|err| Stop::Data(err.to_string()))?;
     print::print_token_ids(&generated, json);
     if bench {

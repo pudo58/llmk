@@ -3,8 +3,7 @@
 use llmk_core::Session;
 
 use crate::residual4::{Residual4Error, branch_scatter};
-
-pub const NGRAM_ROWS: usize = 16;
+pub use llmk_consts::qwen4::ngram::NGRAM_ROWS;
 
 #[derive(Debug)]
 pub enum NgramError {

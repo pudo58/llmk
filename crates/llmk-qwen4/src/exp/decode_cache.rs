@@ -1,6 +1,7 @@
 //! G1: admission và dự báo route cho decode top-8. Chỉ thay vị trí lưu expert.
 //! Router thật vẫn quyết định đủ 8 ID và trọng số của mỗi lớp.
-const HISTORY: usize = 16;
+
+use llmk_consts::qwen4::exp::decode_cache::HISTORY;
 
 #[derive(Clone, Copy, Default)]
 struct Route {

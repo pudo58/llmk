@@ -1,0 +1,424 @@
+//! Lối vào MoE của GPU: shared expert, chọn expert, nhiều expert, expert lạnh, nhóm theo lô.
+
+use super::*;
+
+pub(crate) fn lookup_shared(
+    gate: &[u8],
+    up: &[u8],
+    down: &[u8],
+    intermediate: usize,
+    hidden: usize,
+) -> Option<SharedMats> {
+    #[cfg(windows)]
+    {
+        rt::lookup_shared(gate, up, down, intermediate, hidden)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (gate, up, down, intermediate, hidden);
+        None
+    }
+}
+
+/// Số slot expert tối đa trên card (0 khi card tắt).
+pub(crate) fn expert_slots() -> usize {
+    #[cfg(windows)]
+    {
+        rt::expert_slots()
+    }
+    #[cfg(not(windows))]
+    {
+        0
+    }
+}
+
+/// Mục 4 PLAN_V3: so bảng expert trên card với bảng host. `Ok(số ô có expert)`.
+pub(crate) fn etab_check() -> Result<usize, String> {
+    #[cfg(windows)]
+    {
+        rt::etab_check()
+    }
+    #[cfg(not(windows))]
+    {
+        Err("card tắt".into())
+    }
+}
+
+/// R8i: runtime GPU đang gắn chưa hỏng. Gọi ở đầu mỗi lượt suy luận của decoder.
+pub(crate) fn healthy() -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        rt::healthy()
+    }
+    #[cfg(not(windows))]
+    {
+        Ok(())
+    }
+}
+
+pub(crate) fn expert_cached(key: ExpertKey) -> bool {
+    #[cfg(windows)]
+    {
+        rt::expert_cached(key)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = key;
+        false
+    }
+}
+
+/// PREFILL_1000 mục 2: expert nguội của một token trong lô prefill.
+pub(crate) struct ColdTok {
+    pub keys: Vec<ExpertKey>,
+    pub scales: Vec<f32>,
+    /// `mixed` của token trên card (căn 16 byte).
+    pub x_dev: u64,
+    /// Nơi ghi tổng có trọng số (`hidden` f32 trên card).
+    pub dst: u64,
+}
+
+/// Expert nguội của nhiều token, xếp một lần. `false`: chưa xếp gì. Xem `rt::moe_cold`.
+pub(crate) fn moe_cold(
+    toks: &[ColdTok],
+    hidden: usize,
+    intermediate: usize,
+) -> Result<bool, GemvError> {
+    #[cfg(windows)]
+    {
+        rt::moe_cold(toks, hidden, intermediate)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (toks, hidden, intermediate);
+        Ok(false)
+    }
+}
+
+/// Xếp MoE trên card, không đợi; `Some(con trỏ y)` khi đã xếp. Xem `rt::moe_routed_begin`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn moe_routed_begin(
+    keys: &[ExpertKey],
+    weights: &[f32],
+    x: &[f32],
+    x_dev: u64,
+    hidden: usize,
+    intermediate: usize,
+    shared: Option<(SharedMats, f32)>,
+) -> Result<Option<u64>, GemvError> {
+    #[cfg(windows)]
+    {
+        rt::moe_routed_begin(keys, weights, x, x_dev, hidden, intermediate, shared)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (keys, weights, x, x_dev, hidden, intermediate, shared);
+        Ok(None)
+    }
+}
+
+/// L16: MoE chọn expert trên card. Xem `rt::moe_gpu_dev`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn moe_gpu_dev(
+    router: &[u8],
+    layer: usize,
+    x_dev: u64,
+    hidden: usize,
+    shared: SharedMats,
+    sgate: &[f32],
+    types: [llmk_cpu::GemvDType; 3],
+    inject: &mut [f32],
+    mixed: &mut [f32],
+) -> Result<Option<(u64, [u32; 25])>, GemvError> {
+    #[cfg(windows)]
+    {
+        rt::moe_gpu_dev(
+            router, layer, x_dev, hidden, shared, sgate, types, inject, mixed,
+        )
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (
+            router, layer, x_dev, hidden, shared, sgate, types, inject, mixed,
+        );
+        Ok(None)
+    }
+}
+
+/// Bước A2: router + shared expert của cả lô prefill trên card. Xem `rt::moe_route_batch`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn moe_route_batch(
+    router: &[u8],
+    x: u64,
+    hidden: usize,
+    shared: SharedMats,
+    sgate: &[f32],
+    ys: u64,
+    rbs: &mut [[u32; 25]],
+) -> Result<bool, GemvError> {
+    #[cfg(windows)]
+    {
+        rt::moe_route_batch(router, x, hidden, shared, sgate, ys, rbs)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (router, x, hidden, shared, sgate, ys, rbs);
+        Ok(false)
+    }
+}
+
+/// L16: cập nhật LRU cho expert trúng do card chọn.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn moe_gpu_many(
+    router: &[u8],
+    layer: usize,
+    hidden: usize,
+    shared: SharedMats,
+    sgate: &[f32],
+    types: [GemvDType; 3],
+    bufs: (u64, u64, u64),
+    n: usize,
+    inj: (u64, usize),
+    early: &mut [f32],
+) -> Result<bool, GemvError> {
+    #[cfg(windows)]
+    {
+        rt::moe_gpu_many(
+            router, layer, hidden, shared, sgate, types, bufs, n, inj, early,
+        )
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (
+            router, layer, hidden, shared, sgate, types, bufs, n, inj, early,
+        );
+        Ok(false)
+    }
+}
+
+pub(crate) fn touch_experts(keys: &[ExpertKey]) {
+    #[cfg(windows)]
+    rt::touch_experts(keys);
+    #[cfg(not(windows))]
+    let _ = keys;
+}
+
+pub(crate) fn expert_room(count: usize, bytes: usize) -> bool {
+    #[cfg(windows)]
+    {
+        rt::expert_room(count, bytes)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (count, bytes);
+        false
+    }
+}
+
+pub(crate) fn restamp_experts(keys: &[ExpertKey]) {
+    #[cfg(windows)]
+    rt::restamp_experts(keys);
+    #[cfg(not(windows))]
+    let _ = keys;
+}
+
+pub(crate) fn moe_routed_finish(src: u64, y: &mut [f32]) -> Result<(), GemvError> {
+    #[cfg(windows)]
+    {
+        rt::moe_routed_finish(src, y)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (src, y);
+        Err(GemvError::Device("GPU cần Windows".into()))
+    }
+}
+
+/// Prefill theo lô (M2): GEMM nhiều vector cho expert trên card (`rt::multi_*`).
+pub(crate) fn multi_begin(
+    x: &[f32],
+    hidden: usize,
+    inter: usize,
+) -> Result<Option<u64>, GemvError> {
+    #[cfg(windows)]
+    {
+        rt::multi_begin(x, hidden, inter)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (x, hidden, inter);
+        Ok(None)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn multi_expert(
+    base: u64,
+    rows: usize,
+    key: ExpertKey,
+    at: usize,
+    k: usize,
+    hidden: usize,
+    inter: usize,
+) -> Result<bool, GemvError> {
+    #[cfg(windows)]
+    {
+        rt::multi_expert(base, rows, key, at, k, hidden, inter)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (base, rows, key, at, k, hidden, inter);
+        Ok(false)
+    }
+}
+
+/// M3: kết quả router hoãn cho prefill theo lô (`rt::route_slots_read`).
+pub(crate) fn route_slot_bytes() -> usize {
+    #[cfg(windows)]
+    {
+        rt::route_slot_bytes()
+    }
+    #[cfg(not(windows))]
+    0
+}
+
+pub(crate) fn set_route_defer(ptr: u64) {
+    #[cfg(windows)]
+    rt::set_route_defer(ptr);
+    #[cfg(not(windows))]
+    let _ = ptr;
+}
+
+pub(crate) fn route_slots_read(
+    base: u64,
+    rbs: &mut [[u32; 25]],
+    inject: &mut [f32],
+    mixed: &mut [f32],
+) -> Result<(), GemvError> {
+    #[cfg(windows)]
+    {
+        rt::route_slots_read(base, rbs, inject, mixed)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (base, rbs, inject, mixed);
+        Err(GemvError::Device("GPU cần Windows".into()))
+    }
+}
+
+/// M3: copy expert chỉ đợi kernel đã xếp tới lúc gọi (`rt::copy_fence`).
+pub(crate) fn copy_fence(freeze: bool) -> Result<(), GemvError> {
+    #[cfg(windows)]
+    {
+        rt::copy_fence(freeze)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = freeze;
+        Ok(())
+    }
+}
+
+pub(crate) fn multi_finish(
+    base: u64,
+    hidden: usize,
+    inter: usize,
+    out: &mut [f32],
+) -> Result<(), GemvError> {
+    #[cfg(windows)]
+    {
+        rt::multi_finish(base, hidden, inter, out)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (base, hidden, inter, out);
+        Err(GemvError::Device("GPU cần Windows".into()))
+    }
+}
+
+/// R11: chỗ metadata nhóm expert nóng của một lớp (đầu `batch_tmp`). Xem `rt::moe_group_begin`.
+/// `entries` cặp (token, trọng số) đã chép; lúc chép đã kiểm mọi token nằm trong lô.
+#[derive(Clone, Copy)]
+pub(crate) struct MoeGroup {
+    pub base: u64,
+    pub off_wts: usize,
+    pub entries: usize,
+}
+
+/// R11: xem `rt::moe_group_begin`.
+pub(crate) fn moe_group_begin(
+    ids: &[u32],
+    wts: &[f32],
+    tokens: usize,
+    hidden: usize,
+    inter: usize,
+) -> Result<Option<MoeGroup>, GemvError> {
+    #[cfg(windows)]
+    {
+        rt::moe_group_begin(ids, wts, tokens, hidden, inter)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (ids, wts, tokens, hidden, inter);
+        Ok(None)
+    }
+}
+
+/// R11: xem `rt::moe_group_run`.
+pub(crate) fn moe_group_run(
+    space: MoeGroup,
+    jobs: &[(ExpertKey, usize, usize)],
+    x: u64,
+    out: u64,
+    hidden: usize,
+    inter: usize,
+) -> Result<bool, GemvError> {
+    #[cfg(windows)]
+    {
+        rt::moe_group_run(space, jobs, x, out, hidden, inter)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (space, jobs, x, out, hidden, inter);
+        Ok(false)
+    }
+}
+
+/// R11: xem `rt::mma_reserve`.
+pub(crate) fn mma_reserve(m: usize, hidden: usize, inter: usize) -> Result<(), GemvError> {
+    #[cfg(windows)]
+    {
+        rt::mma_reserve(m, hidden, inter)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (m, hidden, inter);
+        Ok(())
+    }
+}
+
+/// Bước B: xem `rt::moe_mma`.
+pub(crate) fn moe_mma(
+    jobs: &[(ExpertKey, Vec<u32>, Vec<f32>)],
+    x: u64,
+    out: u64,
+    hidden: usize,
+    inter: usize,
+) -> Result<bool, GemvError> {
+    #[cfg(windows)]
+    {
+        rt::moe_mma(jobs, x, out, hidden, inter)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (jobs, x, out, hidden, inter);
+        Ok(false)
+    }
+}
+
+pub(super) fn release_expert(key: ExpertKey) {
+    #[cfg(windows)]
+    rt::release_expert(key);
+    #[cfg(not(windows))]
+    let _ = key;
+}

@@ -1,0 +1,335 @@
+pub mod drv {
+    pub mod attn {
+        /// L12: số vị trí mỗi phần split-K của attention decode (mục tiêu).
+        pub const ATTN_SPLIT_POS: usize = 64;
+
+        /// L12: số phần split-K tối đa.
+        pub const ATTN_SPLIT_MAX: usize = 8;
+    }
+
+    pub mod dense {
+        /// Hệ số hoàn nguyên phần thấp đã nhân `2^11 = 2048` khi tách FP16 hi+lo
+        /// (Ootomo & Yokota 2022, IJHPCA, eq. 3; tiếp nối sơ đồ tách Dekker 1971 / Ozaki 2012).
+        pub const SPLIT_LO_ALPHA: f32 = 1.0 / 2048.0;
+
+        pub const QKVZ_W: usize = 12288 * 2048 * 2;
+
+        pub const PROJ_W: usize = 2048 * 4096 * 2;
+
+        /// Số vị trí tối đa của một đoạn để `part_rows8` giữ điểm số trong bộ nhớ chia sẻ
+        /// (`CAP` trong `gen_attn.py`).
+        pub const GROUP_CAP: usize = 1024;
+    }
+
+    pub mod graph {
+        /// Trần số Graph mỗi device.
+        pub const GRAPH_CAP: usize = 256;
+    }
+
+    pub mod hc {
+        /// Bước 8: số token mỗi khối của `hc_batch` (buffer tạm ~17 MB với HC 4 × 2048).
+        pub const HC_BATCH_TILE: usize = 256;
+
+        /// Số đoạn split-K cho HC down (`256×8192`) khi lưới M×N nhỏ (16 CTA → 128 CTA trên 24 SM).
+        pub const HC_DOWN_SPLITK: usize = 8;
+    }
+
+    pub mod moe {
+        /// Bước A2: số token mỗi khối của `moe_route_batch` (buffer tạm ~3 MB với shared 512).
+        pub const ROUTE_BATCH_TILE: usize = 256;
+
+        /// Số cặp tối đa mỗi lần xếp của `moe_cold`: vùng tạm khoảng 7 MiB với intermediate 512 và
+        /// hidden 2048. Lô 4K văn bản thường có trung bình khoảng 420 cặp mỗi lớp.
+        pub const COLD_CHUNK: usize = 512;
+    }
+
+    pub mod moe_group {
+        /// Vùng metadata đầu `batch_tmp`: token và trọng số router của mọi expert nóng trong lớp.
+        pub const META_BYTES: usize = 1 << 20;
+
+        /// Cỡ duy nhất đang hỗ trợ (Qwen4-35B-A3B): `hidden`, `intermediate` của expert.
+        pub const SHAPE: (usize, usize) = (2048, 512);
+    }
+
+    pub const BLOCK: u32 = 128;
+
+    pub const WARP: u32 = 32;
+
+    pub const COPY_SLOTS: usize = 16;
+
+    /// Dung lượng vùng đệm của `htod_bytes` và bước căn mỗi nguồn trong vùng.
+    pub const UPLOAD_ARENA: usize = 8 << 20;
+
+    pub const UPLOAD_ALIGN: usize = 256;
+
+    pub const DEQUANT_BLOCK: u32 = 256;
+
+    pub const VEC: u32 = 256;
+
+    pub const CUDA_OOM: i32 = 2;
+
+    /// Số vector mỗi khối của `q4gemm8`/`q6gemm8` (`gen_gemv2.py`).
+    pub const MULTI_TILE: u32 = 8;
+
+    /// Số hàng mỗi warp của `q4gemmr`.
+    pub const GEMM_R_ROWS: u32 = 4;
+}
+
+pub mod kernel {
+    use std::ffi::CStr;
+
+    pub const K_GEMV: usize = 0;
+
+    pub const K_DEQUANT: usize = 1;
+
+    pub const K_Q4: usize = 2;
+
+    pub const K_Q6: usize = 3;
+
+    pub const K_SWIGLU: usize = 4;
+
+    pub const K_MOE: usize = 5;
+
+    pub const K_RMS: usize = 6;
+
+    pub const K_SCALE: usize = 7;
+
+    pub const K_MIX: usize = 8;
+
+    pub const K_GDN: usize = 9;
+
+    pub const K_DWCONV: usize = 10;
+
+    pub const K_SILU: usize = 11;
+
+    pub const K_L2: usize = 12;
+
+    pub const K_Q4V2: usize = 13;
+
+    pub const K_Q6V2: usize = 14;
+
+    pub const K_Q4V2B: usize = 15;
+
+    pub const K_Q6V2B: usize = 16;
+
+    pub const K_GDN2: usize = 17;
+
+    pub const K_COMBINE: usize = 18;
+
+    pub const K_Q4V2SS: usize = 19;
+
+    pub const K_Q6V2SS: usize = 20;
+
+    pub const K_COMB_RMS: usize = 21;
+
+    pub const K_ATTN_PREP: usize = 22;
+
+    pub const K_ATTN_DEC: usize = 23;
+
+    pub const K_ATTN_PART: usize = 24;
+
+    pub const K_ATTN_MERGE: usize = 25;
+
+    pub const K_MOE_ROUTE: usize = 26;
+
+    pub const K_Q4M: usize = 27;
+
+    pub const K_Q6M: usize = 28;
+
+    pub const K_ATTN_GATHER: usize = 29;
+
+    pub const K_HCB_RMS: usize = 30;
+
+    pub const K_HCB_SS: usize = 31;
+
+    pub const K_HCB_MIX: usize = 32;
+
+    pub const K_HCB_COMB: usize = 33;
+
+    pub const K_GEMV_ROWS: usize = 34;
+
+    pub const K_MOE_ROUTE_B: usize = 35;
+
+    pub const K_MOE_GAIN_B: usize = 36;
+
+    pub const K_MMA_GATH: usize = 37;
+
+    pub const K_MMA_GU: usize = 38;
+
+    pub const K_MMA_DN: usize = 39;
+
+    pub const K_CAST_ROWS: usize = 40;
+
+    pub const K_DENSE: usize = 41;
+
+    pub const K_DENSE_WIDE: usize = 42;
+
+    pub const K_CONV_ROWS: usize = 43;
+
+    pub const K_CONV_COMMIT: usize = 44;
+
+    pub const K_RECUR: usize = 45;
+
+    pub const K_RMS_GATE: usize = 46;
+
+    pub const K_PREP_ROWS: usize = 47;
+
+    pub const K_PART_ROWS: usize = 48;
+
+    pub const K_MERGE_ROWS: usize = 49;
+
+    pub const K_DELTA_FUSED: usize = 50;
+
+    pub const K_GREEDY: usize = 51;
+
+    /// D5: `moe_route` cho cả lô token, một block mỗi token (`route_n.ptx`).
+    pub const K_MOE_ROUTE_N: usize = 52;
+
+    /// PREFILL_1000 mục 2: `moe_mix` cho nhiều token một lần (`moe_seg.ptx`).
+    pub const K_MOE_MIX_SEG: usize = 53;
+
+    /// PREFILL_1000 mục 3: Q4_K nhiều vector, mỗi warp 4 hàng × 8 vector (`gen_gemv2.py`).
+    pub const K_Q4R: usize = 54;
+
+    /// PREFILL_1000 mục 4: attention prefill một block cho cả 8 head của một head KV (`gen_attn.py`).
+    pub const K_PART_ROWS8: usize = 55;
+
+    /// R11: kernel nhóm expert nóng (`moe_group.ptx`, sinh bởi `gen_moe_group.py`).
+    pub const K_DEQUANT_GRP: usize = 56;
+
+    pub const K_MMA_GATH_GRP: usize = 57;
+
+    pub const K_MMA_GU_GRP: usize = 58;
+
+    /// HC FP16 tách hi+lo (Ootomo & Yokota 2022 / Dekker-Ozaki) + split-K (`hc_split.ptx`).
+    pub const K_DEQUANT_SPLIT: usize = 59;
+
+    pub const K_CAST_ROWS_SPLIT: usize = 60;
+
+    pub const K_MMA_PROJ_ACC: usize = 61;
+
+    pub const K_MMA_PROJ_SPLITK: usize = 62;
+
+    pub const K_MMA_SPLITK_REDUCE: usize = 63;
+
+    /// Đối chứng FP32 chỉ đổi thứ tự cộng cho batched HC (`hc_reord.ptx`, chế độ 6/7/8).
+    pub const K_Q4_SK: usize = 64;
+
+    pub const K_Q6_SK: usize = 65;
+
+    pub const K_TILE_F16: usize = 66;
+
+    pub const K_TILE_F32: usize = 67;
+
+    pub const KERNEL_NAMES: [&CStr; 68] = [
+        c"gemv",
+        c"dequant",
+        c"q4gemv",
+        c"q6gemv",
+        c"swiglu",
+        c"moe_mix",
+        c"rms_rows",
+        c"scale_silu",
+        c"mix_sig",
+        c"gdn",
+        c"dwconv",
+        c"silu_vec",
+        c"l2_heads",
+        c"q4gemv2",
+        c"q6gemv2",
+        c"q4gemv2b",
+        c"q6gemv2b",
+        c"gdn2",
+        c"hc_combine",
+        c"q4gemv2ss",
+        c"q6gemv2ss",
+        c"comb_rms",
+        c"attn_prep",
+        c"attn_dec",
+        c"attn_part",
+        c"attn_merge",
+        c"moe_route",
+        c"q4gemm8",
+        c"q6gemm8",
+        c"attn_gather",
+        c"hcb_rms",
+        c"hcb_ss",
+        c"hcb_mix",
+        c"hcb_comb",
+        c"gemv_rows",
+        c"moe_route_b",
+        c"moe_gain_b",
+        c"mma_gath",
+        c"mma_gu",
+        c"mma_dn",
+        c"cast_rows",
+        c"mma_proj",
+        c"mma_proj_wide",
+        c"conv_rows",
+        c"conv_commit",
+        c"recur_rows",
+        c"rms_gate",
+        c"prep_rows",
+        c"part_rows",
+        c"merge_rows",
+        c"delta_fused",
+        c"greedy_tile",
+        c"moe_route_n",
+        c"moe_mix_seg",
+        c"q4gemmr",
+        c"part_rows8",
+        c"mma_deq_grp",
+        c"mma_gath_grp",
+        c"mma_gu_grp",
+        c"dequant_split",
+        c"cast_rows_split",
+        c"mma_proj_acc",
+        c"mma_proj_splitk",
+        c"mma_splitk_reduce",
+        c"q4gemm_sk",
+        c"q6gemm_sk",
+        c"gemv_tile2",
+        c"gemv_tile4",
+    ];
+}
+
+pub mod rt {
+    pub mod arena {
+        /// Khối lớn nhất. `used` là `u64` nên không vượt 64.
+        pub const MAX_BLOCK: usize = 32;
+    }
+
+    pub mod idle_lru {
+        /// Số entry tối đa xét ở một lần chọn trước khi trả `Pick::Scan`. Với model hiện tại mọi slot
+        /// cùng cỡ nên entry đầu là đáp án; giới hạn chỉ chặn trường hợp nhiều slot nhỏ hơn yêu cầu.
+        pub const PROBES: usize = 8;
+    }
+
+    pub const SSM_BUDGET: u64 = 64 * 1024 * 1024;
+
+    pub const LRU_INDEX_DEFAULT: u32 = 0;
+
+    /// Vùng tạm từ cỡ này trở lên đủ chỗ cho ít nhất một expert của model thử (1,9 MiB).
+    pub const REGROW_BYTES: usize = 1 << 20;
+
+    /// L16: kích thước bảng expert trên card.
+    pub const ETAB_LAYERS: usize = 64;
+
+    pub const ETAB_EXPERTS: usize = 256;
+}
+
+/// Chừa chỗ cho buffer kích hoạt và allocator của driver.
+pub const RESERVE: u64 = 64 * 1024 * 1024;
+
+/// L11: số vị trí tối đa của kernel `attn_dec` (mảng điểm trong shared memory).
+pub const ATTN_MAX_POS: usize = 2048;
+
+/// R11: tổng hàng padded tối đa của một nhóm.
+pub const GROUP_ROWS: usize = 640;
+
+/// R11: số expert tối đa của một nhóm (kernel `moe_group.ptx` nhận đúng ba bộ con trỏ).
+pub const GROUP_MAX: usize = 3;
+
+/// n_qk, n_v, channels, conv_k, qkv_rows, proj_rows cho kernel DeltaNet theo cửa sổ.
+pub const DENSE_DELTA_SHAPE: (usize, usize, usize, usize, usize, usize) =
+    (16, 32, 8192, 4, 12288, 2048);

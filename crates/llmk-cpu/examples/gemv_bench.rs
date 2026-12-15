@@ -60,9 +60,8 @@ fn bench(pool: &WorkerPool, name: &str, ty: GemvDType, rows: usize, cols: usize)
 }
 
 fn main() {
-    let threads: usize = std::env::var("LLMK_THREADS")
-        .ok()
-        .and_then(|v| v.parse().ok())
+    let threads: usize = llmk_env::THREADS
+        .parse()
         .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, |n| n.get()));
     let pool = WorkerPool::new(threads);
     println!("threads={threads}");

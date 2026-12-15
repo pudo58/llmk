@@ -1,13 +1,136 @@
 //! Prefill: W[N,K] và X[M,K] f16, tích lũy và đầu ra f32.
 use super::super::DenseBatch;
 use super::*;
+pub(super) use llmk_consts::qwen4::gpu::drv::dense::GROUP_CAP;
+use llmk_consts::qwen4::gpu::drv::dense::{PROJ_W, QKVZ_W, SPLIT_LO_ALPHA};
 
 macro_rules! args {
     ($($p:ident),+ $(,)?) => { [$(std::ptr::addr_of_mut!($p).cast::<c_void>()),+] };
 }
 
-impl Device {
-    pub(super) fn expand_dense(&self, mat: DevMat, dst: u64) -> Result<(), GpuError> {
+/// Workspace và GEMM của đường dense (prefill theo lô).
+pub(crate) trait DenseOps {
+    fn expand_dense(&self, mat: DevMat, dst: u64) -> Result<(), GpuError>;
+
+    /// Giải lượng tử Q4_K/Q6_K và tách thành hai ma trận FP16 `(W_hi, W_lo_scaled)` với
+    /// `W ≈ W_hi + 2^-11 · W_lo_scaled` (`dequant_split`).
+    fn expand_dense_split(&self, mat: DevMat, dst_hi: u64, dst_lo: u64) -> Result<(), GpuError>;
+
+    /// x16 chứa đủ hàng đệm tới bội 64. K chia hết 256, N chia hết tile_n (64 hoặc 256).
+    #[allow(clippy::too_many_arguments)]
+    fn dense(
+        &self,
+        x: u64,
+        stride: usize,
+        w: u64,
+        y: u64,
+        x16: u64,
+        rows: usize,
+        cols: usize,
+        width: usize,
+        wide: bool,
+    ) -> Result<(), GpuError>;
+
+    /// Như `dense`, nhưng ghi hình dạng `(N, K, M)` vào `kprof` để tách phép chiếu HC MMA.
+    #[allow(clippy::too_many_arguments)]
+    fn dense_shaped(
+        &self,
+        x: u64,
+        stride: usize,
+        w: u64,
+        y: u64,
+        x16: u64,
+        rows: usize,
+        cols: usize,
+        width: usize,
+        wide: bool,
+    ) -> Result<(), GpuError>;
+
+    /// Prefill HC tách FP16 hi+lo tích lũy FP32 (Ootomo & Yokota 2022 / Dekker-Ozaki):
+    /// - `w_lo == None` (chế độ 3/4): 2 MMA `W_hi·x_hi + 2^-11·(W_hi·x_lo)`.
+    /// - `w_lo == Some` (chế độ 5): 3 MMA `W_hi·x_hi + 2^-11·(W_hi·x_lo + W_lo·x_hi)`.
+    /// - `split_k == Some((part, splits))`: chia K thành `splits` đoạn bằng `mma_proj_splitk`
+    ///   rồi cộng tất định bằng `mma_splitk_reduce`.
+    ///
+    /// Ghi `kshape = (N, K, term, bytes)` với `term` = 1 (`hi*hi`), 2 (`hi*lo`), 3 (`lo*hi`) để
+    /// `kprof` tách được từng MMA.
+    #[allow(clippy::too_many_arguments)]
+    fn dense_split_shaped(
+        &self,
+        x: u64,
+        stride: usize,
+        w_hi_w_lo: (u64, Option<u64>),
+        y: u64,
+        x_hi_x_lo: (u64, u64),
+        rows_cols_width: (usize, usize, usize),
+        split_k: Option<(u64, usize)>,
+    ) -> Result<(), GpuError>;
+
+    #[allow(clippy::too_many_arguments)]
+    fn dense_in(
+        &self,
+        x: u64,
+        stride: usize,
+        w: u64,
+        y: u64,
+        x16: u64,
+        rows: usize,
+        cols: usize,
+        width: usize,
+        wide: bool,
+        shaped: bool,
+    ) -> Result<(), GpuError>;
+
+    fn dense_bytes(plan: &DenseBatch) -> usize;
+
+    #[allow(clippy::too_many_arguments)]
+    fn dense_ba(
+        &mut self,
+        beta: DevMat,
+        x: u64,
+        ba: u64,
+        n: usize,
+        host: &mut [f32],
+        plan: &DenseBatch,
+        qkv_proj: [DevMat; 2],
+    ) -> Result<(), GpuError>;
+
+    /// Chỉ chia activation theo cửa sổ. Giải lượng tử hai ma trận một lần mỗi lớp.
+    #[allow(clippy::too_many_arguments)]
+    fn dense_delta(
+        &mut self,
+        plan: &DenseBatch,
+        qkv_proj: [DevMat; 2],
+        x: u64,
+        ba: u64,
+        gb: &[f32],
+        conv: u64,
+        hist: u64,
+        state: u64,
+        norm: u64,
+        eps: f32,
+        out: u64,
+    ) -> Result<(), GpuError>;
+
+    /// r chứa [M,4096] đầu ra và [M,8192] tạm cho QK/V.
+    #[allow(clippy::too_many_arguments)]
+    fn delta_window(
+        &self,
+        stage: u8,
+        m: usize,
+        raw: u64,
+        ba: u64,
+        conv: u64,
+        hist: u64,
+        state: u64,
+        norm: u64,
+        eps: f32,
+        r: u64,
+    ) -> Result<(), GpuError>;
+}
+
+impl DenseOps for Device {
+    fn expand_dense(&self, mat: DevMat, dst: u64) -> Result<(), GpuError> {
         let kind = match mat.kind {
             DevKind::Q4 => 0,
             DevKind::Q6 => 1,
@@ -16,9 +139,165 @@ impl Device {
         self.launch_dequant(mat.ptr, dst, (mat.rows * mat.cols / 256) as u32, kind)
     }
 
-    /// x16 chứa đủ hàng đệm tới bội 64. K chia hết 256, N chia hết 256.
+    fn expand_dense_split(&self, mat: DevMat, dst_hi: u64, dst_lo: u64) -> Result<(), GpuError> {
+        let kind = match mat.kind {
+            DevKind::Q4 => 0,
+            DevKind::Q6 => 1,
+            _ => return Err(GpuError::msg("dense cần Q4_K/Q6_K")),
+        };
+        let mut psrc = mat.ptr;
+        let mut phi = dst_hi;
+        let mut plo = dst_lo;
+        let mut pkind = kind;
+        self.enqueue(
+            self.kernels[K_DEQUANT_SPLIT],
+            (mat.rows * mat.cols / 256) as u32,
+            DEQUANT_BLOCK,
+            &mut args![psrc, phi, plo, pkind],
+        )
+    }
+
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn dense(
+    fn dense(
+        &self,
+        x: u64,
+        stride: usize,
+        w: u64,
+        y: u64,
+        x16: u64,
+        rows: usize,
+        cols: usize,
+        width: usize,
+        wide: bool,
+    ) -> Result<(), GpuError> {
+        self.dense_in(x, stride, w, y, x16, rows, cols, width, wide, false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn dense_shaped(
+        &self,
+        x: u64,
+        stride: usize,
+        w: u64,
+        y: u64,
+        x16: u64,
+        rows: usize,
+        cols: usize,
+        width: usize,
+        wide: bool,
+    ) -> Result<(), GpuError> {
+        self.dense_in(x, stride, w, y, x16, rows, cols, width, wide, true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn dense_split_shaped(
+        &self,
+        mut x: u64,
+        stride: usize,
+        (w_hi, w_lo): (u64, Option<u64>),
+        y: u64,
+        (mut x_hi, mut x_lo): (u64, u64),
+        (rows, cols, width): (usize, usize, usize),
+        split_k: Option<(u64, usize)>,
+    ) -> Result<(), GpuError> {
+        const TILE_M: usize = 64;
+        const TILE_N: usize = 64;
+        if rows == 0
+            || rows > 32768
+            || stride < width
+            || !stride.is_multiple_of(2)
+            || !width.is_multiple_of(256)
+            || !cols.is_multiple_of(TILE_N)
+        {
+            return Err(GpuError::msg("dense split lệch kích thước"));
+        }
+        let mut m = rows as u32;
+        let n = cols as u32;
+        let mut k = width as u32;
+        let mut s = stride as u32;
+        if self.kprof.is_some() {
+            self.kshape.set((n, k, m, (rows * width * 4) as u64));
+        }
+        self.enqueue_2d(
+            self.kernels[K_CAST_ROWS_SPLIT],
+            k / 256,
+            rows.next_multiple_of(TILE_M) as u32,
+            128,
+            &mut args![x, x_hi, x_lo, m, k, s],
+        )?;
+
+        let gx = rows.div_ceil(TILE_M) as u32;
+        let gy = n / TILE_N as u32;
+        let w_bytes = (cols * width * 2) as u64;
+
+        let run_pass =
+            |mut xa: u64, mut wb: u64, term: u32, alpha: f32, acc: bool| -> Result<(), GpuError> {
+                let (mut py, mut pm, mut pn, mut pk) = (y, rows as u32, cols as u32, width as u32);
+                if let Some((mut part, splits)) = split_k {
+                    if splits <= 1 || !width.is_multiple_of(splits * 16) {
+                        return Err(GpuError::msg("split-K lệch kích thước"));
+                    }
+                    let mut k_seg = (width / splits) as u32;
+                    let mut splits_u32 = splits as u32;
+                    if self.kprof.is_some() {
+                        self.kshape.set((pn, pk, term, w_bytes));
+                    }
+                    self.enqueue_3d(
+                        self.kernels[K_MMA_PROJ_SPLITK],
+                        gx,
+                        gy,
+                        splits_u32,
+                        128,
+                        &mut args![xa, wb, part, pm, pn, pk, k_seg],
+                    )?;
+                    let mut total = (rows * cols) as u32;
+                    let mut palpha = alpha;
+                    let mut pacc = u32::from(acc);
+                    if self.kprof.is_some() {
+                        self.kshape
+                            .set((pn, pk, term, (splits * rows * cols * 4) as u64));
+                    }
+                    self.enqueue(
+                        self.kernels[K_MMA_SPLITK_REDUCE],
+                        total.div_ceil(256),
+                        256,
+                        &mut args![part, py, total, splits_u32, palpha, pacc],
+                    )
+                } else {
+                    if self.kprof.is_some() {
+                        self.kshape.set((pn, pk, term, w_bytes));
+                    }
+                    if acc {
+                        let mut palpha = alpha;
+                        self.enqueue_2d(
+                            self.kernels[K_MMA_PROJ_ACC],
+                            gx,
+                            gy,
+                            128,
+                            &mut args![xa, wb, py, pm, pn, pk, palpha],
+                        )
+                    } else {
+                        self.enqueue_2d(
+                            self.kernels[K_DENSE],
+                            gx,
+                            gy,
+                            128,
+                            &mut args![xa, wb, py, pm, pn, pk],
+                        )
+                    }
+                }
+            };
+
+        run_pass(x_hi, w_hi, 1, 1.0, false)?;
+        run_pass(x_lo, w_hi, 2, SPLIT_LO_ALPHA, true)?;
+        if let Some(w_lo_ptr) = w_lo {
+            run_pass(x_hi, w_lo_ptr, 3, SPLIT_LO_ALPHA, true)?;
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn dense_in(
         &self,
         mut x: u64,
         stride: usize,
@@ -29,6 +308,7 @@ impl Device {
         cols: usize,
         width: usize,
         wide: bool,
+        shaped: bool,
     ) -> Result<(), GpuError> {
         let (tile_m, tile_n, kernel) = if wide {
             (16, 256, K_DENSE_WIDE)
@@ -48,6 +328,9 @@ impl Device {
         let mut n = cols as u32;
         let mut k = width as u32;
         let mut s = stride as u32;
+        if shaped && self.kprof.is_some() {
+            self.kshape.set((n, k, m, (rows * width * 4) as u64));
+        }
         self.enqueue_2d(
             self.kernels[K_CAST_ROWS],
             k / 256,
@@ -55,6 +338,9 @@ impl Device {
             128,
             &mut args![x, x16, m, k, s],
         )?;
+        if shaped && self.kprof.is_some() {
+            self.kshape.set((n, k, m, (cols * width * 2) as u64));
+        }
         self.enqueue_2d(
             self.kernels[kernel],
             rows.div_ceil(tile_m) as u32,
@@ -63,24 +349,23 @@ impl Device {
             &mut args![x16, w, y, m, n, k],
         )
     }
-}
 
-const QKVZ_W: usize = 12288 * 2048 * 2;
-const PROJ_W: usize = 2048 * 4096 * 2;
-impl Device {
-    pub(crate) fn dense_bytes(plan: &DenseBatch) -> usize {
+    fn dense_bytes(plan: &DenseBatch) -> usize {
         QKVZ_W + PROJ_W + plan.window * (12288 * 4 + 4096 * 2 + 4096 * 4 + 8192 * 4)
     }
 
-    pub(crate) fn dense_ba(
+    #[allow(clippy::too_many_arguments)]
+    fn dense_ba(
         &mut self,
         beta: DevMat,
         x: u64,
         ba: u64,
         n: usize,
         host: &mut [f32],
-        stage: u8,
+        plan: &DenseBatch,
+        [qkv, proj]: [DevMat; 2],
     ) -> Result<(), GpuError> {
+        let stage = plan.stage;
         self.bind()?;
         if stage >= 3 {
             self.launch_q2_multi(beta, x, ba, n)?;
@@ -89,12 +374,54 @@ impl Device {
                 self.launch_kind(beta, x + t * 8192, ba + t * 256)?;
             }
         }
-        self.read_f32(ba, host)
+        if !super::super::batch_async() {
+            return self.read_f32(ba, host);
+        }
+        // R9: DtoH cả beta và inject. Trong lúc host tính gb, card đã có
+        // hai lần giải lượng tử và projection cửa sổ đầu tiên để chạy.
+        let bytes = std::mem::size_of_val(host);
+        self.ensure_readback(bytes)?;
+        let stream = self.stream as *mut c_void;
+        // SAFETY: rb_host của Device đủ bytes, ba và inject liền nhau, cùng stream.
+        self.check(unsafe {
+            (self.api.dtoh_async)(self.rb_host as *mut c_void, ba, bytes, stream)
+        })?;
+        let run = (|| {
+            // SAFETY: ensure_readback đã tạo event trên context hiện hành.
+            self.check(unsafe { (self.api.event_record)(self.rb_event as *mut c_void, stream) })?;
+            let wi = plan.ptr;
+            let wo = wi + QKVZ_W as u64;
+            let raw = wo + PROJ_W as u64;
+            let tmp = raw + plan.window as u64 * 12288 * 4;
+            self.expand_dense(qkv, wi)?;
+            if stage >= 2 {
+                self.expand_dense(proj, wo)?;
+            }
+            self.dense(
+                x,
+                2048,
+                wi,
+                raw,
+                tmp,
+                n.min(plan.window),
+                12288,
+                2048,
+                plan.wide,
+            )?;
+            self.event_wait(self.rb_event)
+        })();
+        run.inspect_err(|_| {
+            let _ = self.stream_sync();
+        })?;
+        // SAFETY: event sau DtoH đã xong, rb_host đủ số f32 và không trùng host.
+        unsafe {
+            std::ptr::copy_nonoverlapping(self.rb_host as *const f32, host.as_mut_ptr(), host.len())
+        };
+        Ok(())
     }
 
-    /// Chỉ chia activation theo cửa sổ. Giải lượng tử hai ma trận một lần mỗi lớp.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn dense_delta(
+    fn dense_delta(
         &mut self,
         plan: &DenseBatch,
         [qkv, proj]: [DevMat; 2],
@@ -116,17 +443,22 @@ impl Device {
         let tmp = raw + cap * 12288 * 4;
         let r = tmp + cap * 4096 * 2;
         self.htod_bytes(ba, f32_bytes(gb))?;
-        // Giữ gb tới khi DMA hoàn tất, kể cả khi launch sau đó lỗi.
+        // htod_bytes giữ bản sao gb, mọi vùng còn lại sống hết lô.
+        let early = super::super::batch_async();
         let run = (|| {
-            self.expand_dense(qkv, wi)?;
-            if plan.stage >= 2 {
-                self.expand_dense(proj, wo)?;
+            if !early {
+                self.expand_dense(qkv, wi)?;
+                if plan.stage >= 2 {
+                    self.expand_dense(proj, wo)?;
+                }
             }
             for t0 in (0..n).step_by(plan.window) {
                 let m = (n - t0).min(plan.window);
                 let x0 = x + t0 as u64 * 8192;
                 let y0 = out + t0 as u64 * 8192;
-                self.dense(x0, 2048, wi, raw, tmp, m, 12288, 2048, plan.wide)?;
+                if !early || t0 != 0 {
+                    self.dense(x0, 2048, wi, raw, tmp, m, 12288, 2048, plan.wide)?;
+                }
                 self.delta_window(
                     plan.stage,
                     m,
@@ -150,12 +482,15 @@ impl Device {
             }
             Ok(())
         })();
-        run.and(self.stream_sync())
+        if early && run.is_ok() {
+            run
+        } else {
+            run.and(self.stream_sync())
+        }
     }
 
-    /// r chứa [M,4096] đầu ra và [M,8192] tạm cho QK/V.
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn delta_window(
+    fn delta_window(
         &self,
         stage: u8,
         m: usize,
@@ -238,297 +573,8 @@ impl Device {
     }
 }
 
-impl Device {
-    /// D1/D3. Từng hàng chỉ đọc prefix đến chính token đó dù KV đã ghi cả cửa sổ.
-    pub(crate) fn attention_dense(
-        &mut self,
-        plan: &DenseBatch,
-        j: &mut super::super::DenseAttention<'_>,
-        mats: &[DevMat],
-        qn: u64,
-        kn: u64,
-    ) -> Result<(), GpuError> {
-        self.bind()?;
-        // RoPE dùng bản sao async từ j.table. Khi lỗi giữa hai lần đọc,
-        // đợi stream trước khi trả quyền sở hữu bảng về cho caller.
-        self.attention_dense_inner(plan, j, mats, qn, kn)
-            .inspect_err(|_| {
-                let _ = self.stream_sync();
-            })
-    }
-
-    fn attention_dense_inner(
-        &mut self,
-        plan: &DenseBatch,
-        j: &mut super::super::DenseAttention<'_>,
-        mats: &[DevMat],
-        mut qn: u64,
-        mut kn: u64,
-    ) -> Result<(), GpuError> {
-        let (k, cap, base) = self.attn_kv[j.slot];
-        let v = k + cap as u64 * 2048;
-        let n = j.selected.len();
-        if n == 0
-            || base + n > cap
-            || j.new_k.len() != n * 512
-            || j.new_v.len() != n * 512
-            || j.table.len() > n * 256
-            || !j.table.len().is_multiple_of(2 * n)
-        {
-            return Err(GpuError::msg("attention batch sai kích thước"));
-        }
-        let width = j.table.len() / n;
-        let mut half = (width / 2) as u32;
-        let mut eps = j.eps;
-        let mut nq = 16u32;
-        let wi = plan.ptr;
-        let wo = wi + 36 * 1024 * 1024;
-        // Giới hạn vùng partial split-K. Cửa sổ 64 vẫn đủ khi arena đã thu nhỏ.
-        let tile = (plan.window / 2).clamp(64, 256).next_multiple_of(64);
-        let mut raw = wo + PROJ_W as u64;
-        let mut rk = raw + 8192 * 4;
-        let mut rv = rk + 512 * 4;
-        let mut qo = raw + tile as u64 * 36864;
-        let att = qo + tile as u64 * 16384;
-        let tmp = att + tile as u64 * 16384;
-        let parts = tmp + tile as u64 * 8192;
-        let mut tab = parts + tile as u64 * 133120;
-        let sel = tab + tile as u64 * 1024;
-        let end = wi + Self::dense_bytes(plan) as u64;
-        let mut dst = wi;
-        for &mat in &mats[..3] {
-            self.expand_dense(mat, dst)?;
-            dst += (mat.rows * mat.cols * 2) as u64;
-        }
-        self.expand_dense(mats[3], wo)?;
-        let mut meta = Vec::<f32>::new();
-        for start in (0..n).step_by(tile) {
-            let m = tile.min(n - start);
-            let count = m as u32;
-            let mut ko = k + (base + start) as u64 * 2048;
-            let mut vo = v + (base + start) as u64 * 2048;
-            attention_metadata(&mut meta, base + start, &j.selected[start..start + m])?;
-            if sel + meta.len() as u64 * 4 > end {
-                return Err(GpuError::msg("attention vượt workspace"));
-            }
-            self.upload_staged(sel, f32_bytes(&meta))?;
-            if width != 0 {
-                self.htod_bytes(tab, f32_bytes(&j.table[start * width..(start + m) * width]))?;
-            }
-            self.dense(
-                j.x + start as u64 * 8192,
-                2048,
-                wi,
-                raw,
-                tmp,
-                m,
-                9216,
-                2048,
-                plan.wide,
-            )?;
-            self.enqueue_2d(
-                self.kernels[K_PREP_ROWS],
-                18,
-                count,
-                256,
-                &mut args![raw, rk, rv, qn, kn, tab, half, qo, ko, vo, eps, nq],
-            )?;
-            self.attention_core_rows(count, qo, k, v, parts, sel, raw, att)?;
-            self.dense(
-                att,
-                4096,
-                wo,
-                j.out + start as u64 * 8192,
-                tmp,
-                m,
-                2048,
-                4096,
-                plan.wide,
-            )?;
-        }
-        self.read_f32(k + base as u64 * 2048, j.new_k)?;
-        self.read_f32(v + base as u64 * 2048, j.new_v)?;
-        self.attn_kv[j.slot].2 = base + n;
-        Ok(())
-    }
-}
-
-impl Device {
-    /// E: shared expert [2048,512], cùng gate/up với B, mọi token theo thứ tự.
-    pub(super) fn dense_shared(
-        &self,
-        mut x: u64,
-        mut y: u64,
-        mut wg: u64,
-        rows: usize,
-    ) -> Result<(), GpuError> {
-        let mut wu = wg + 2048 * 512 * 2;
-        let mut wd = wu + 2048 * 512 * 2;
-        let mut xh = wd + 2048 * 512 * 2;
-        let padded = rows.next_multiple_of(16) as u32;
-        let mut h = xh + padded as u64 * 2048 * 2;
-        let mut m = rows as u32;
-        let mut k = 2048u32;
-        let mut s = k;
-        let mut f = 512u32;
-        self.enqueue_2d(
-            self.kernels[K_CAST_ROWS],
-            8,
-            padded,
-            128,
-            &mut args![x, xh, m, k, s],
-        )?;
-        self.enqueue_2d(
-            self.kernels[K_MMA_GU],
-            4,
-            padded / 16,
-            128,
-            &mut args![xh, wg, wu, h, k, f],
-        )?;
-        self.enqueue_2d(
-            self.kernels[K_DENSE_WIDE],
-            padded / 16,
-            8,
-            128,
-            &mut args![h, wd, y, m, k, f],
-        )
-    }
-}
-
-// Mỗi hàng ghi số vị trí, số phần, độ dài phần và offset theo đơn vị u32.
-pub(super) fn attention_metadata(
-    meta: &mut Vec<f32>,
-    base: usize,
-    selected: &[Vec<u32>],
-) -> Result<(), GpuError> {
-    let m = selected.len();
-    meta.clear();
-    meta.resize(4 * m, 0.);
-    for (i, positions) in selected.iter().enumerate() {
-        let pos = base + i + 1;
-        let (len, off) = if positions.is_empty() {
-            (pos, 0)
-        } else {
-            let off = meta.len();
-            if positions.iter().any(|&p| p as usize >= pos) {
-                return Err(GpuError::msg("indexer vượt prefix"));
-            }
-            meta.extend(positions.iter().copied().map(f32::from_bits));
-            (positions.len(), off)
-        };
-        let splits = len.div_ceil(64).clamp(1, 8);
-        if len > 8 * 2048 {
-            return Err(GpuError::msg("split-K quá dài"));
-        }
-        let header = [len, splits, len.div_ceil(splits), off].map(|v| f32::from_bits(v as u32));
-        meta[4 * i..4 * i + 4].copy_from_slice(&header);
-    }
-
-    Ok(())
-}
-
-impl Device {
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn attention_core_rows(
-        &self,
-        count: u32,
-        mut qo: u64,
-        mut k: u64,
-        mut v: u64,
-        mut parts: u64,
-        mut sel: u64,
-        mut raw: u64,
-        mut att: u64,
-    ) -> Result<(), GpuError> {
-        self.enqueue_2d(
-            self.kernels[K_PART_ROWS],
-            128,
-            count,
-            256,
-            &mut args![qo, k, v, parts, sel],
-        )?;
-        self.enqueue_2d(
-            self.kernels[K_MERGE_ROWS],
-            16,
-            count,
-            256,
-            &mut args![parts, raw, att, sel],
-        )?;
-
-        Ok(())
-    }
-}
-
 #[cfg(test)]
-mod tests {
-    use super::*;
+mod tests;
 
-    #[test]
-    fn attention_prefix_rejects_future_indices() {
-        let mut meta = Vec::new();
-        assert!(attention_metadata(&mut meta, 2048, &[vec![2049]]).is_err());
-        attention_metadata(&mut meta, 2048, &[vec![0, 2048], vec![0, 2049]]).unwrap();
-        assert_eq!(meta[3].to_bits(), 8);
-        assert_eq!(meta[7].to_bits(), 10);
-    }
-
-    #[test]
-    fn split_attention_matches_prefix_and_sparse_means() {
-        let Some(mut dev) = super::super::tests::open_or_skip() else {
-            return;
-        };
-        // Q,K,gate=0 nên softmax đều, gain 1/2. Kiểm tra cả hai nhóm head
-        // và các vị trí tương lai đã ghi vào KV nhưng chưa được phép đọc.
-        let n = 5;
-        let base = 2046;
-        let sel_rows = [
-            vec![],
-            vec![],
-            vec![1, 1024, 2048],
-            (0..1950).step_by(3).collect(),
-            vec![2050],
-        ];
-        let mut meta = Vec::new();
-        attention_metadata(&mut meta, base, &sel_rows).unwrap();
-        let sizes = [
-            n * 4096,
-            2052 * 512,
-            2052 * 512,
-            n * 16 * 8 * 260,
-            meta.len(),
-            n * 9216,
-            n * 4096,
-        ];
-        let ptrs = sizes.map(|s| dev.alloc(s * 4).unwrap());
-        for (p, s) in ptrs.into_iter().zip(sizes) {
-            dev.zero_dev(p, s * 4).unwrap();
-        }
-        let [q, k, v, parts, sel, raw, att] = ptrs;
-        let vals: Vec<f32> = (0..2052 * 512)
-            .map(|i| (i / 512 + (i % 512) / 256 * 1024) as f32)
-            .collect();
-        dev.upload(v, f32_bytes(&vals)).unwrap();
-        dev.upload(sel, f32_bytes(&meta)).unwrap();
-        dev.attention_core_rows(n as u32, q, k, v, parts, sel, raw, att)
-            .unwrap();
-        let mut got = vec![0.; n * 4096];
-        dev.finish_into(att, &mut got).unwrap();
-        for (t, row) in got.as_chunks::<4096>().0.iter().enumerate() {
-            let s = &sel_rows[t];
-            let (sum, len) = if s.is_empty() {
-                let len = base + t + 1;
-                ((len - 1) * len / 2, len)
-            } else {
-                (s.iter().sum::<u32>() as usize, s.len())
-            };
-            // Cộng offset của cả head trước khi chia như PV, chỉ làm tròn một lần.
-            for (i, &f) in row.iter().enumerate() {
-                let total = sum + len * 1024 * (i / 2048);
-                assert_eq!(f, total as f32 / len as f32 * 0.5, "row {t} channel {i}");
-            }
-        }
-        for p in ptrs {
-            dev.free_ptr(p);
-        }
-    }
-}
+mod attn;
+pub(crate) use attn::*;

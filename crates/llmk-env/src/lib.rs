@@ -135,6 +135,7 @@ vars! {
     PAR_READ = Int, "4";
     READ_GAP = Int, "1";
     READ_RUN = Int, "16";
+    ROW_READ = Int, "16";
     // Prefill
     PREFILL_BATCH = Int, "4096";
     PREFILL_TAIL = Int, "auto";
@@ -148,9 +149,13 @@ vars! {
     // GPU
     GPU_ROUTE = On, "bật";
     GPU_ATTN = On, "bật";
+    GPU_KEEP_WARM = On, "bật";
+    GPU_BATCH_ASYNC = On, "bật";
+    GPU_ROWS_TILE = On, "bật";
     GPU_ATTN_SPARSE = On, "bật";
     GPU_DELTANET = On, "bật";
     GPU_HC_BATCH = On, "bật";
+    GPU_HC_MMA = Int, "5";
     GPU_IDX_BATCH = On, "bật";
     GPU_DENSE_GEMM = On, "bật";
     GPU_DENSE_STAGE = Int, "7";
@@ -160,7 +165,14 @@ vars! {
     GPU_MOE_COMB_BATCH = On, "bật";
     GPU_MOE_MMA = On, "bật";
     GPU_MOE_MMA_MIN = Int, "16";
+    GPU_MOE_COLD = On, "bật";
+    GPU_MOE_OVERLAP = On, "bật";
+    GPU_MOE_GROUP = Int, "3";
+    GPU_EXPERT_LRU_INDEX = Int, "0";
+    GPU_GEMM_R = On, "bật";
+    GPU_ATTN_GROUP = On, "bật";
     GPU_EXPERT_CAP = Int, "auto";
+    GPU_EXPERT_ARENA = On, "bật";
     GPU_INSERT = Int, "2";
     GPU_ADMIT = Int, "16";
     GPU_G1 = Int, "auto";
@@ -171,6 +183,7 @@ vars! {
     GPU_KERNEL_PROFILE = Off, "tắt";
     GPU_MEM = Off, "tắt";
     GPU_VRAM_LIMIT = Int, "tắt";
+    GPU_PIN_RAM = Int, "tắt";
     // Chỉ dùng trong test model thật
     GGUF = Text, "";
     QWEN4_GGUF = Text, "";
@@ -210,6 +223,17 @@ pub fn check() -> Vec<String> {
     }
     out.sort();
     out
+}
+
+/// Xoá mọi biến `LLMK_*` của tiến trình hiện tại khỏi môi trường mà `cmd` truyền cho tiến trình
+/// con. Test chạy binary dùng hàm này để môi trường của người chạy test không lẫn vào.
+pub fn scrub(cmd: &mut std::process::Command) -> &mut std::process::Command {
+    for (name, _) in std::env::vars_os() {
+        if name.to_str().is_some_and(|n| n.starts_with("LLMK_")) {
+            cmd.env_remove(name);
+        }
+    }
+    cmd
 }
 
 /// Cấu hình đang có hiệu lực: giá trị đã đặt, hoặc mặc định.

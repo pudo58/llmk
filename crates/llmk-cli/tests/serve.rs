@@ -7,11 +7,7 @@ use llmk_qwen4::{ToyGgufSpec, write_toy_decode_gguf};
 
 fn llmk() -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_llmk"));
-    for (name, _) in std::env::vars_os() {
-        if name.to_str().is_some_and(|n| n.starts_with("LLMK_")) {
-            cmd.env_remove(name);
-        }
-    }
+    llmk_env::scrub(&mut cmd);
     cmd
 }
 

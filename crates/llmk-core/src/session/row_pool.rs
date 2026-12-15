@@ -1,0 +1,136 @@
+//! Nhóm luồng bền đọc hàng bảng gather (PLE, embedding) còn thiếu trong row cache.
+//!
+//! Mỗi luồng giữ một handle riêng: handle đồng bộ của Windows xếp hàng các lần đọc trên cùng
+//! handle. Luồng tạo một lần rồi dùng lại, vì trong tiến trình đã nạp driver CUDA, tạo một luồng
+//! tốn cỡ 100 µs (mọi DLL nhận thông báo luồng mới): decode chỉ thiếu khoảng 14 hàng mỗi token,
+//! tạo 14 luồng mỗi token tốn ngang đọc tuần tự (đo 14/12/2026, docs/D3.md mục PLE).
+//!
+//! Luồng luôn đọc qua page cache, kể cả khi cache expert LRU đọc không đệm: đo 14/12/2026,
+//! trong tiến trình đã mở phiên, 16 handle không đệm đọc hàng 88 byte ngẫu nhiên chỉ đạt khoảng
+//! 105–120 µs mỗi hàng (như một luồng), còn 16 handle có đệm khoảng 11 µs. Hàng nhỏ, nên phần
+//! page cache giữ thêm (khoảng 4 KiB mỗi hàng, hệ điều hành thu hồi được) nhỏ so với expert.
+
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::thread::JoinHandle;
+
+use crate::cache::{CacheError, RandomRead};
+use crate::io::FileReader;
+
+/// Một đoạn liền của lời đọc: chỉ số đoạn, offset các hàng, số byte mỗi hàng.
+struct Job {
+    part: usize,
+    positions: Vec<u64>,
+    row: usize,
+}
+
+type Done = (usize, Result<Vec<u8>, CacheError>);
+
+pub(super) struct RowPool {
+    jobs: Vec<Sender<Job>>,
+    done: Receiver<Done>,
+    threads: Vec<JoinHandle<()>>,
+}
+
+impl RowPool {
+    /// Tối đa `n` luồng, mỗi luồng một reader có đệm mở lại từ `reader` (cùng file).
+    /// `None` khi không có được ít nhất 2 luồng (mở file hay tạo luồng lỗi): gọi đọc tuần tự.
+    pub(super) fn new(reader: &FileReader, n: usize) -> Option<Self> {
+        let (done_tx, done) = channel::<Done>();
+        let mut pool = Self {
+            jobs: Vec::with_capacity(n),
+            done,
+            threads: Vec::with_capacity(n),
+        };
+        for i in 0..n {
+            let Ok(mut file) = reader.reopen_buffered() else {
+                break;
+            };
+            let (tx, rx) = channel::<Job>();
+            let done_tx = done_tx.clone();
+            let spawned = std::thread::Builder::new()
+                .name(format!("llmk-row-{i}"))
+                .spawn(move || {
+                    for job in rx {
+                        let got = catch_unwind(AssertUnwindSafe(|| {
+                            let mut out = vec![0u8; job.positions.len() * job.row];
+                            for (&pos, dst) in job.positions.iter().zip(out.chunks_mut(job.row)) {
+                                file.read_at(pos, dst)?;
+                            }
+                            Ok(out)
+                        }))
+                        .unwrap_or_else(|_| Err(CacheError::Io("luồng đọc hàng panic".into())));
+                        if done_tx.send((job.part, got)).is_err() {
+                            break;
+                        }
+                    }
+                });
+            match spawned {
+                Ok(handle) => {
+                    pool.jobs.push(tx);
+                    pool.threads.push(handle);
+                }
+                Err(_) => break,
+            }
+        }
+        (pool.jobs.len() >= 2).then_some(pool)
+    }
+
+    /// Đọc các hàng tại `positions` (offset tăng dần) vào `buf` theo đúng thứ tự, chia thành
+    /// tối đa một đoạn liền mỗi luồng. `Err(None)`: nhóm không còn dùng được, chưa đọc gì vào
+    /// `buf`; gọi đọc tuần tự.
+    pub(super) fn read(&self, positions: &[u64], buf: &mut [u8]) -> Result<(), Option<CacheError>> {
+        if positions.is_empty() {
+            return Ok(());
+        }
+        let row = buf.len() / positions.len();
+        let per = positions.len().div_ceil(self.jobs.len());
+        let mut sent = 0;
+        let mut broken = false;
+        for (part, (pos, tx)) in positions.chunks(per).zip(&self.jobs).enumerate() {
+            let job = Job {
+                part,
+                positions: pos.to_vec(),
+                row,
+            };
+            if tx.send(job).is_err() {
+                broken = true;
+                break;
+            }
+            sent += 1;
+        }
+        // Mỗi đoạn đã gửi trả đúng một kết quả (kể cả khi panic), nên nhận đủ `sent` lần để
+        // không để kết quả cũ lẫn vào lần đọc sau.
+        let mut err = None;
+        for _ in 0..sent {
+            match self.done.recv() {
+                Ok((part, Ok(data))) if !broken => {
+                    let at = part * per * row;
+                    buf[at..at + data.len()].copy_from_slice(&data);
+                }
+                Ok((_, Ok(_))) => {}
+                Ok((_, Err(e))) => {
+                    err.get_or_insert(e);
+                }
+                Err(_) => {
+                    broken = true;
+                    break;
+                }
+            }
+        }
+        if broken {
+            return Err(None);
+        }
+        err.map_or(Ok(()), |e| Err(Some(e)))
+    }
+}
+
+impl Drop for RowPool {
+    fn drop(&mut self) {
+        // Đóng kênh việc: mỗi luồng ra khỏi vòng `for job in rx`, đóng handle của nó.
+        self.jobs.clear();
+        for handle in self.threads.drain(..) {
+            let _ = handle.join();
+        }
+    }
+}

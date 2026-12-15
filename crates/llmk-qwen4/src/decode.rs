@@ -1,7 +1,17 @@
 use std::fmt;
+use std::fs::File;
 use std::path::Path;
 
 use crate::decoder::{DecoderError, GreedyDecoder};
+pub use llmk_consts::qwen4::decode::{
+    PREFILL_BATCH_DEFAULT, PREFILL_TAIL_DEFAULT, PREFILL_TAIL_SMALL_RAM,
+};
+use llmk_consts::qwen4::decode::{
+    VERIFY_LONG_MATCH, VERIFY_LONG_STREAK, VERIFY_MAX, VERIFY_MIN_MATCH, VERIFY_MIN_STREAK,
+};
+
+mod speculation;
+use speculation::*;
 
 pub struct DecodeRequest<'a> {
     pub model: &'a Path,
@@ -56,19 +66,6 @@ pub fn decode(request: DecodeRequest<'_>) -> Result<Vec<u32>, DecodeError> {
     decode_timed(request).map(|(ids, _)| ids)
 }
 
-/// Số token prompt mỗi lô prefill theo lớp (`LLMK_PREFILL_BATCH`, mặc định
-/// `PREFILL_BATCH_DEFAULT`). `0` hoặc `1`: nạp từng token như trước. Bước 2: mặc định cả
-/// prompt (tới 4096 token) một lô, nên mỗi expert lên card nhiều nhất một lần mỗi lớp.
-pub const PREFILL_BATCH_DEFAULT: usize = 4096;
-
-/// Số token cuối prompt luôn nạp từng token khi prefill theo lô (`LLMK_PREFILL_TAIL`).
-/// Bước 1: mặc định 0; cache card được làm nóng từ tần suất router (`LLMK_PREFILL_WARM`).
-pub const PREFILL_TAIL_DEFAULT: usize = 0;
-
-/// Đuôi cũ khi cache RAM quá nhỏ để giữ tập expert của cửa sổ làm nóng (ít hơn nửa số
-/// expert, vd. 8 GiB): ở đó đuôi từng token để lại thứ tự LRU RAM tốt hơn cho decode.
-pub const PREFILL_TAIL_SMALL_RAM: usize = 128;
-
 fn prefill_tail_for(dec: &GreedyDecoder) -> usize {
     if let Some(v) = llmk_env::PREFILL_TAIL.parse::<usize>() {
         return v;
@@ -113,6 +110,18 @@ mod prefill_batch_tests {
 
 /// Như `decode`, kèm thời gian prefill và sinh token.
 pub fn decode_timed(request: DecodeRequest<'_>) -> Result<(Vec<u32>, DecodeTiming), DecodeError> {
+    decode_timed_with_force(request, None)
+}
+
+/// Với chuỗi ép, vẫn tính logits từng bước nhưng trả về prompt nối với chuỗi ép.
+/// ID ép thứ i chỉ làm đầu vào sau khi đã tính logits bước i.
+pub fn decode_timed_with_force(
+    request: DecodeRequest<'_>,
+    forced: Option<&[u32]>,
+) -> Result<(Vec<u32>, DecodeTiming), DecodeError> {
+    if let Some(ids) = forced {
+        check_forced(request.ids.len(), request.ctx, request.max_new, ids)?;
+    }
     if request.ids.is_empty() {
         return Ok((Vec::new(), DecodeTiming::default()));
     }
@@ -125,13 +134,79 @@ pub fn decode_timed(request: DecodeRequest<'_>) -> Result<(Vec<u32>, DecodeTimin
         request.use_gpu,
     )?;
     let load_secs = open.elapsed().as_secs_f64();
+    if let Some(ids) = forced {
+        check_vocab(ids, dec.config().vocab, "ép")?;
+    }
     let turn = Turn {
+        forced,
+        dump: None,
         ids: request.ids,
         ctx: request.ctx,
         max_new: request.max_new,
         use_gpu: request.use_gpu,
     };
     run_on(&mut dec, &turn, load_secs, &|| false)
+}
+
+fn check_vocab(ids: &[u32], vocab: usize, source: &str) -> Result<(), DecodeError> {
+    if let Some(&id) = ids.iter().find(|&&id| id as usize >= vocab) {
+        return Err(DecoderError::Layout(format!("ID {source} {id} vượt vocab {vocab}")).into());
+    }
+    Ok(())
+}
+
+fn with_new_dump<T>(
+    path: &Path,
+    run: impl FnOnce(&File) -> Result<T, DecodeError>,
+) -> Result<T, DecodeError> {
+    let file = File::create_new(path)
+        .map_err(|e| DecoderError::Layout(format!("{}: {e}", path.display())))?;
+    let result = run(&file);
+    drop(file);
+    if let Err(err) = &result
+        && let Err(cleanup) = std::fs::remove_file(path)
+    {
+        return Err(DecoderError::Layout(format!(
+            "{err}, không xóa được dump dở {}: {cleanup}",
+            path.display()
+        ))
+        .into());
+    }
+    result
+}
+
+fn check_forced(prompt: usize, ctx: u32, max_new: u32, ids: &[u32]) -> Result<(), DecodeError> {
+    if ids.is_empty() || ids.len() != max_new as usize {
+        return Err(
+            DecoderError::Layout(format!("cần đúng {max_new} ID ép, nhận {}", ids.len())).into(),
+        );
+    }
+    // Bước đầu lấy ID cuối prompt. ID ép cuối không cần nạp lại.
+    if prompt == 0 || (prompt - 1).saturating_add(ids.len()) > ctx as usize {
+        return Err(
+            DecoderError::Layout("prompt rỗng hoặc ctx không đủ cho chuỗi ép".into()).into(),
+        );
+    }
+    Ok(())
+}
+
+fn select_next(forced: Option<&[u32]>, step: u32, greedy: u32) -> u32 {
+    forced.map_or(greedy, |ids| ids[step as usize])
+}
+
+#[test]
+fn teacher_forcing_validates_length_and_uses_current_step_after_divergence() {
+    let ids = [9, 4, 7];
+    assert!(check_forced(2, 4, 3, &ids).is_ok());
+    assert!(check_forced(2, 3, 3, &ids).is_err());
+    assert!(check_forced(0, 4, 3, &ids).is_err());
+    assert!(check_forced(1, 4, 2, &ids).is_err());
+    assert!(check_forced(1, 4, 4, &ids).is_err());
+    assert!(check_forced(1, 4, 0, &[]).is_err());
+    assert_eq!(select_next(None, 0, 42), 42);
+    assert_eq!(select_next(Some(&ids), 0, 42), 9);
+    assert_eq!(select_next(Some(&ids), 1, 42), 4);
+    assert_eq!(select_next(Some(&ids), 2, 42), 7);
 }
 
 fn check_ctx(ids: &[u32], ctx: u32) -> Result<(), DecodeError> {
@@ -180,17 +255,53 @@ impl DecodeSession {
             return Ok((Vec::new(), DecodeTiming::default()));
         }
         check_ctx(ids, ctx)?;
-        if self.used {
-            self.dec.reset()?;
-        }
-        self.used = true;
+        self.begin(true)?;
         let turn = Turn {
+            forced: None,
+            dump: None,
             ids,
             ctx,
             max_new,
             use_gpu: self.use_gpu,
         };
         run_on(&mut self.dec, &turn, 0.0, stop)
+    }
+
+    fn begin(&mut self, keep_experts: bool) -> Result<(), DecodeError> {
+        if self.used {
+            self.dec.reset_with_cache(keep_experts)?;
+        }
+        self.used = true;
+        Ok(())
+    }
+
+    /// Một mục cổng KL. Ghi đúng một hàng logits trước mỗi ID ép vào tệp mới.
+    /// Mặc định phía CLI bỏ cache expert động, giữ nguyên trọng số đã preload.
+    pub fn run_gate(
+        &mut self,
+        ids: &[u32],
+        ctx: u32,
+        max_new: u32,
+        forced: &[u32],
+        path: &Path,
+        keep_experts: bool,
+    ) -> Result<(Vec<u32>, DecodeTiming), DecodeError> {
+        check_forced(ids.len(), ctx, max_new, forced)?;
+        let vocab = self.dec.config().vocab;
+        check_vocab(ids, vocab, "prompt")?;
+        check_vocab(forced, vocab, "ép")?;
+        self.begin(keep_experts)?;
+        with_new_dump(path, |file| {
+            let turn = Turn {
+                ids,
+                ctx,
+                max_new,
+                forced: Some(forced),
+                dump: Some(file),
+                use_gpu: self.use_gpu,
+            };
+            run_on(&mut self.dec, &turn, 0.0, &|| false)
+        })
     }
 
     /// Bộ nhớ GPU của decoder, `None` khi chạy CPU.
@@ -200,6 +311,8 @@ impl DecodeSession {
 }
 
 struct Turn<'a> {
+    forced: Option<&'a [u32]>,
+    dump: Option<&'a File>,
     ids: &'a [u32],
     ctx: u32,
     max_new: u32,
@@ -217,6 +330,9 @@ fn run_on(
     let trace = llmk_env::TIMING.on();
     let mut steps = Vec::new();
     let mut out = request.ids.to_vec();
+    if llmk_env::PROFILE.on() {
+        dec.begin_prefill_profile();
+    }
     let tick = std::time::Instant::now();
     if out.len() > 1 {
         let prompt = &out[..out.len() - 1];
@@ -244,7 +360,7 @@ fn run_on(
             }
             let take = batch.min(batched_end.saturating_sub(at)).min(room);
             if take > 1 {
-                if dec.prefill_batch(&prompt[at..at + take])? {
+                if dec.prefill_batch_inner(&prompt[at..at + take], at + take == prompt.len())? {
                     timing.prefill_tokens += take as u32;
                     at += take;
                     last_batched = true;
@@ -274,7 +390,11 @@ fn run_on(
     let tick = std::time::Instant::now();
     let mut cur = *out.last().expect("ids không rỗng");
     #[cfg(windows)]
-    let g4 = if request.use_gpu && !llmk_env::LOGITS_DUMP.is_set() && !llmk_env::PROFILE.on() {
+    let g4 = if request.forced.is_none()
+        && request.use_gpu
+        && !llmk_env::LOGITS_DUMP.is_set()
+        && !llmk_env::PROFILE.on()
+    {
         match llmk_env::GPU_G4.raw().as_deref() {
             Some("1") => 1,
             Some("2") => 2,
@@ -285,7 +405,7 @@ fn run_on(
     };
     #[cfg(windows)]
     let (mut prepared, mut attempts, mut hits) = (None, 0usize, 0usize);
-    let mut spec = Speculation::new(if request.use_gpu {
+    let mut spec = Speculation::new(if request.forced.is_none() && request.use_gpu {
         llmk_env::VERIFY
             .parse::<usize>()
             .unwrap_or(0)
@@ -307,6 +427,12 @@ fn run_on(
         let room = (ctx - seen).min((request.max_new - timing.gen_tokens) as usize);
         let draft = spec.draft(&out, room - 1);
         if !draft.is_empty() {
+            // G4 mức 2 chuẩn bị embedding và PLE cho đúng một bước kế. Lượt kiểm tiến nhiều
+            // token, kể cả khi nó về đường từng token, nên phần chuẩn bị đó hết hạn ở đây.
+            #[cfg(windows)]
+            {
+                prepared = None;
+            }
             let ids = dec.generate_verified(cur, &draft)?;
             spec.note(draft.len(), ids.len() - 1);
             for id in ids {
@@ -340,8 +466,11 @@ fn run_on(
         let fast: Option<u32> = None;
         let next = match fast {
             Some(id) => id,
-            None => dec.step_token(cur, true)?.expect("generate phải trả token"),
+            None => dec
+                .step_with_dump(cur, true, request.dump)?
+                .expect("generate phải trả token"),
         };
+        let next = select_next(request.forced, timing.gen_tokens, next);
         spec.observe(&out, next);
         out.push(next);
         cur = next;
@@ -405,129 +534,7 @@ fn run_on(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use llmk_core::{GgmlType, TensorOut, write_gguf};
-
-    fn toy_identity_gguf(path: &std::path::Path) {
-        let mut emb = vec![0u8; 64];
-        let mut out_w = vec![0u8; 64];
-        for t in 0..4usize {
-            let one = 1f32.to_le_bytes();
-            emb[t * 16 + t * 4..t * 16 + t * 4 + 4].copy_from_slice(&one);
-            out_w[t * 16 + t * 4..t * 16 + t * 4 + 4].copy_from_slice(&one);
-        }
-        let tensors = vec![
-            TensorOut {
-                name: "token_embd.weight".into(),
-                dims: vec![4, 4],
-                ty: GgmlType::F32,
-                data: emb,
-            },
-            TensorOut {
-                name: "output.weight".into(),
-                dims: vec![4, 4],
-                ty: GgmlType::F32,
-                data: out_w,
-            },
-        ];
-        let bytes = write_gguf(&[], &tensors).unwrap();
-        std::fs::write(path, bytes).unwrap();
-    }
-
-    #[test]
-    fn greedy_decode_appends_tokens() {
-        let path =
-            std::env::temp_dir().join(format!("llmk-decode-greedy-{}.gguf", std::process::id()));
-        toy_identity_gguf(&path);
-        let out = decode(DecodeRequest {
-            model: &path,
-            ids: &[1],
-            ctx: 128,
-            max_new: 2,
-            ram_bytes: 64 * 1024,
-            state_bytes: 0,
-            use_gpu: false,
-        })
-        .unwrap();
-        let _ = std::fs::remove_file(&path);
-        assert_eq!(out.len(), 3);
-        assert_eq!(out[0], 1);
-        assert_eq!(out[1], 1);
-        assert_eq!(out[2], 1);
-    }
-
-    #[test]
-    fn decode_respects_ram_budget_from_request() {
-        let tensors = vec![
-            TensorOut {
-                name: "token_embd.weight".into(),
-                dims: vec![4, 4],
-                ty: GgmlType::F32,
-                data: vec![0; 64],
-            },
-            TensorOut {
-                name: "output.weight".into(),
-                dims: vec![1000, 4],
-                ty: GgmlType::F32,
-                data: vec![0; 16_000],
-            },
-        ];
-        let bytes = write_gguf(&[], &tensors).unwrap();
-        let path =
-            std::env::temp_dir().join(format!("llmk-decode-ram-{}.gguf", std::process::id()));
-        std::fs::write(&path, bytes).unwrap();
-        let err = decode(DecodeRequest {
-            model: &path,
-            ids: &[0],
-            ctx: 64,
-            max_new: 1,
-            ram_bytes: 1000,
-            state_bytes: 0,
-            use_gpu: false,
-        })
-        .unwrap_err();
-        let _ = std::fs::remove_file(&path);
-        match err {
-            DecodeError::Decoder(DecoderError::Session(llmk_core::SessionError::CannotRun {
-                ..
-            })) => {}
-            other => panic!("kỳ vọng CannotRun, gặp {other}"),
-        }
-    }
-}
-
-/// D5: số token đoán tối đa mỗi lượt. Lượt 16 token trở lên đi đường dense FP16 của prefill,
-/// nên giữ lô dưới ngưỡng đó để lượt kiểm dùng đúng các kernel của decode.
-const VERIFY_MAX: usize = 14;
-
-/// D5: hậu tố khớp ngắn nhất được phép đoán nhiều token. Khớp 2–3 ID trong văn bản thường
-/// hay rẽ sang hướng khác ngay token kế.
-const VERIFY_MIN_MATCH: usize = 4;
-
-/// D5: số token liên tiếp bộ đoán phải đúng trước khi được đoán trước. Văn bản thường có
-/// đoạn chép lại dài 8–15 token rồi rẽ hướng (tên, mã, cụm từ); ngưỡng 16 bỏ qua các đoạn đó
-/// và chỉ còn đoạn lặp thật. Ngưỡng 8 làm prompt ít lặp chậm đi 8%, xem docs/D5.md.
-const VERIFY_MIN_STREAK: usize = 16;
-
-/// D5: hậu tố khớp từ 32 token là model đang chép nguyên một đoạn của context. Khi đó chỉ cần
-/// 2 token đúng liên tiếp và đoán luôn đủ độ rộng. Trên 10 chuỗi sinh từ prompt ít lặp luật
-/// này không kích hoạt thêm lượt nào; trên prompt lặp nó bỏ được đoạn chờ đầu, xem docs/D5.md.
-const VERIFY_LONG_MATCH: usize = 32;
-const VERIFY_LONG_STREAK: usize = 2;
-
-/// D5: khi nào thử đoán và đoán bao nhiêu token. Mỗi token sinh ra đều được so miễn phí với
-/// token bộ đoán n-gram đưa ra trước đó; `streak` đếm số lần đúng liên tiếp. Đoán sai tốn
-/// một lượt theo lô rồi một lượt nạp lại, nên chỉ đoán khi `streak` đạt ngưỡng, mỗi lượt
-/// tối đa nửa `streak`, và về 0 ngay khi có token sai.
-struct Speculation {
-    width: usize,
-    streak: usize,
-    passes: u32,
-    drafted: u32,
-    accepted: u32,
-    rejected: u32,
-}
+mod tests;
 
 impl Speculation {
     fn new(width: usize) -> Self {
@@ -584,156 +591,4 @@ impl Speculation {
     }
 }
 
-/// D5: tối đa `count` token tiếp theo sau lần xuất hiện gần nhất của hậu tố khớp dài nhất,
-/// nếu hậu tố đó dài ít nhất `min_match`. Đoạn chép chạm cuối lịch sử thì chép tiếp từ chính
-/// phần vừa đoán (chuỗi lặp theo chu kỳ).
-fn predict_many(history: &[u32], count: usize, min_match: usize) -> Vec<u32> {
-    let h = &history[history.len().saturating_sub(8192)..];
-    let Some((end, len)) = longest_match(h) else {
-        return Vec::new();
-    };
-    if len < min_match {
-        return Vec::new();
-    }
-    let mut out = Vec::with_capacity(count);
-    for i in 0..count {
-        let at = end + i;
-        out.push(if at < h.len() {
-            h[at]
-        } else {
-            out[at - h.len()]
-        });
-    }
-    out
-}
-
-/// D5: tại chỗ `predict_many` chép, hậu tố khớp có dài ít nhất `VERIFY_LONG_MATCH` token không.
-fn long_match(history: &[u32]) -> bool {
-    let h = &history[history.len().saturating_sub(8192)..];
-    let Some((end, _)) = longest_match(h) else {
-        return false;
-    };
-    h[..end]
-        .iter()
-        .rev()
-        .zip(h.iter().rev())
-        .take(VERIFY_LONG_MATCH)
-        .take_while(|(a, b)| a == b)
-        .count()
-        >= VERIFY_LONG_MATCH
-}
-
 // Longest matching suffix, preferring the most recent continuation on ties.
-#[cfg(any(windows, test))]
-fn predict(history: &[u32]) -> Option<u32> {
-    let h = &history[history.len().saturating_sub(8192)..];
-    longest_match(h).map(|(end, _)| h[end])
-}
-
-/// Vị trí ngay sau lần khớp và độ dài khớp (2–16 ID) của hậu tố dài nhất.
-fn longest_match(h: &[u32]) -> Option<(usize, usize)> {
-    let mut best = 1;
-    let mut token = None;
-    for end in (2..h.len()).rev() {
-        if end <= best {
-            break;
-        }
-        if h[end - 1] != h[h.len() - 1] {
-            continue;
-        }
-        let len = h[..end]
-            .iter()
-            .rev()
-            .zip(h.iter().rev())
-            .take(16)
-            .take_while(|(a, b)| a == b)
-            .count();
-        if len > best {
-            best = len;
-            token = Some((end, len));
-            if best == 16 {
-                break;
-            }
-        }
-    }
-    token
-}
-
-#[test]
-fn predict_many_copies_after_longest_match() {
-    let h = [1, 2, 3, 4, 5, 6, 7, 9, 1, 2, 3, 4, 5];
-    assert_eq!(predict_many(&h, 3, 4), [6, 7, 9]);
-    assert_eq!(predict_many(&h, 3, 6), []);
-    assert_eq!(predict_many(&[1, 2, 3], 2, 2), []);
-    // Chu kỳ 3 lặp tới cuối lịch sử: đoạn chép đi tiếp qua chính phần vừa đoán.
-    let periodic = [7, 8, 9, 7, 8, 9, 7, 8, 9];
-    assert_eq!(predict_many(&periodic, 5, 4), [7, 8, 9, 7, 8]);
-    assert_eq!(predict(&periodic), Some(7));
-}
-
-#[test]
-fn speculation_waits_for_a_streak_and_resets_on_a_miss() {
-    // Chu kỳ 6: bộ đoán đúng mọi token sau chu kỳ đầu.
-    let mut h: Vec<u32> = (0..12).map(|i| i % 6).collect();
-    let mut spec = Speculation::new(14);
-    assert_eq!(spec.draft(&h, 8), []);
-    for _ in 0..VERIFY_MIN_STREAK {
-        let next = h[h.len() - 6];
-        spec.observe(&h, next);
-        h.push(next);
-    }
-    assert_eq!(spec.streak, VERIFY_MIN_STREAK);
-    // Mỗi lượt đoán tối đa nửa chuỗi đúng, trong phần context và `max_new` còn lại.
-    let next: Vec<u32> = (0..14).map(|i| h[h.len() - 6 + i % 6]).collect();
-    assert_eq!(spec.draft(&h, 14), next[..VERIFY_MIN_STREAK / 2]);
-    assert_eq!(spec.draft(&h, 2), next[..2]);
-    assert_eq!(spec.draft(&h, 0), []);
-    spec.note(8, 8);
-    assert_eq!(spec.streak, VERIFY_MIN_STREAK + 8);
-    assert_eq!(spec.draft(&h, 14).len(), (VERIFY_MIN_STREAK + 8) / 2);
-    spec.note(12, 12);
-    assert_eq!(spec.draft(&h, 99), next);
-    // Sai giữa lượt hay sai ở bước thường đều đưa về 0.
-    spec.note(6, 3);
-    assert_eq!((spec.streak, spec.rejected), (0, 1));
-    assert_eq!(spec.draft(&h, 14), []);
-    spec.observe(&h, h[h.len() - 6]);
-    assert_eq!(spec.streak, 1);
-    spec.observe(&h, 99);
-    assert_eq!(spec.streak, 0);
-    let mut off = Speculation::new(0);
-    off.observe(&h, h[h.len() - 6]);
-    assert_eq!(off.streak, 0);
-}
-
-#[test]
-fn speculation_drafts_early_on_a_long_copy() {
-    // 40 token khác nhau rồi chép lại 34 token đầu: hậu tố khớp dài 34.
-    let mut h: Vec<u32> = (0..40).collect();
-    h.extend(0..34);
-    assert!(long_match(&h));
-    assert!(!long_match(&h[..40 + 31]));
-    let mut spec = Speculation::new(14);
-    assert_eq!(
-        spec.draft(&h, 14),
-        [],
-        "chưa có token nào được bộ đoán xác nhận"
-    );
-    spec.streak = VERIFY_LONG_STREAK;
-    assert_eq!(
-        spec.draft(&h, 14),
-        (34..40).chain(0..8).collect::<Vec<u32>>()
-    );
-    assert_eq!(spec.draft(&h, 3), [34, 35, 36]);
-    // Khớp ngắn hơn ngưỡng thì vẫn phải đợi đủ `VERIFY_MIN_STREAK`.
-    assert_eq!(spec.draft(&h[..40 + 31], 14), []);
-}
-
-#[test]
-fn draft_matches_longest_recent_suffix() {
-    assert_eq!(predict(&[]), None);
-    assert_eq!(predict(&[1, 2, 1]), None);
-    assert_eq!(predict(&[1, 1, 1]), Some(1));
-    assert_eq!(predict(&[1, 2, 3, 4, 2, 3, 5, 1, 2, 3]), Some(4));
-    assert_eq!(predict(&[1, 2, 3, 1, 2, 4, 1, 2]), Some(4));
-}

@@ -8,3 +8,4 @@ description = "GGUF index, RAM planner, and expert cache for llmk"
 
 [dependencies]
 llmk-env = { path = "../llmk-env" }
+llmk-consts = { path = "../llmk-consts" }

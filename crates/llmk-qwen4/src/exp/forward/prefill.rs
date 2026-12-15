@@ -1,0 +1,402 @@
+//! Prefill và lượt kiểm theo lô của `ExpModel`, cùng bước decode trên card.
+
+use super::*;
+
+impl ExpModel {
+    /// Prefill theo lô (`LLMK_PREFILL_BATCH`): đưa cả `tokens` qua từng lớp rồi mới sang lớp kế.
+    /// Trong một lớp, HC và DeltaNet/attention vẫn đi đúng thứ tự token (KV và trạng thái
+    /// DeltaNet nhận token như chạy từng token); phần expert trượt trên CPU của cả lô gom theo
+    /// expert ở cuối lớp, mỗi expert lấy từ cache RAM một lần. Residual mỗi token ở một buffer
+    /// riêng trên card. Không tính đầu ra (prompt không cần logits). `false` khi đường card
+    /// không dùng được: chưa đổi trạng thái nào, caller chạy từng token.
+    pub fn prefill_chunk(
+        &self,
+        seq: &mut ExpSequence,
+        session: &mut Session,
+        embeds: &[Vec<f32>],
+        tokens: &[u32],
+        will_warm: bool,
+    ) -> Result<bool, ExpError> {
+        let purpose = if will_warm {
+            ChunkPurpose::BeforeWarm
+        } else {
+            ChunkPurpose::Prefill
+        };
+        self.chunk_run(seq, session, embeds, tokens, None, purpose)
+    }
+
+    /// D5: chạy `tokens` (token hiện tại rồi các token đoán) trong một lượt theo lô và trả đầu
+    /// ra HC cuối của từng vị trí cùng điểm phục hồi lấy ngay trước lượt. `None`: đường card
+    /// không kiểm được, chưa đổi trạng thái nào. Caller gọi `rewind` nếu có token đoán sai.
+    pub(crate) fn verify_chunk(
+        &self,
+        seq: &mut ExpSequence,
+        session: &mut Session,
+        embeds: &[Vec<f32>],
+        tokens: &[u32],
+    ) -> Result<Option<Verified>, ExpError> {
+        if tokens.len() < 2 || !crate::gpu::gpu_on() || !self.plan.gpu_route {
+            return Ok(None);
+        }
+        let Some(dev_kv) = crate::gpu::seq_save()? else {
+            return Ok(None);
+        };
+        let mark = SeqMark {
+            state: seq.state.mark(),
+            dev_kv,
+        };
+        let mut heads = Vec::with_capacity(tokens.len());
+        // Lỗi giữa lượt: không biết kernel nào đã ghi, trả lỗi cho caller huỷ chuỗi.
+        Ok(self
+            .chunk_decode(seq, session, embeds, tokens, Some(&mut heads))?
+            .then_some((mark, heads)))
+    }
+
+    /// D5: nạp lại phần token đã được nhận sau `rewind`, một lượt theo lô không cần LM head.
+    /// `false`: chưa đổi trạng thái nào, caller nạp từng token.
+    pub(crate) fn replay_chunk(
+        &self,
+        seq: &mut ExpSequence,
+        session: &mut Session,
+        embeds: &[Vec<f32>],
+        tokens: &[u32],
+    ) -> Result<bool, ExpError> {
+        if tokens.len() < 2 || !crate::gpu::gpu_on() || !self.plan.gpu_route {
+            return Ok(false);
+        }
+        self.chunk_decode(seq, session, embeds, tokens, None)
+    }
+
+    /// Lô nhỏ trên cache expert đã nóng: MoE như decode (trúng trên card, trượt về CPU).
+    pub(super) fn chunk_decode(
+        &self,
+        seq: &mut ExpSequence,
+        session: &mut Session,
+        embeds: &[Vec<f32>],
+        tokens: &[u32],
+        heads: Option<&mut Vec<Vec<f32>>>,
+    ) -> Result<bool, ExpError> {
+        // Danh sách làm nóng thuộc lô prefill, không phải lượt kiểm.
+        let warm = (
+            std::mem::take(&mut seq.warm_keys),
+            std::mem::take(&mut seq.warm_all),
+        );
+        let _cpu = super::super::ffn::MissOnCpu::scope();
+        let ran = self.chunk_run(seq, session, embeds, tokens, heads, ChunkPurpose::Decode);
+        (seq.warm_keys, seq.warm_all) = warm;
+        ran
+    }
+
+    /// D5: bỏ mọi token nạp sau `mark` trên cả host và card.
+    pub(crate) fn rewind(&self, seq: &mut ExpSequence, mark: SeqMark) -> Result<(), ExpError> {
+        crate::gpu::seq_restore(&mark.dev_kv)?;
+        seq.state
+            .rewind(mark.state, self.cfg.n_kv * self.cfg.head_dim);
+        Ok(())
+    }
+
+    /// D5: HC đầu ra của từng token trong lô, đọc từ residual riêng của token đó.
+    pub(super) fn chunk_heads(
+        &self,
+        session: &Session,
+        slots: &[u64],
+        bytes: usize,
+        heads: &mut Vec<Vec<f32>>,
+    ) -> Result<(), ExpError> {
+        for &slot in slots {
+            crate::gpu::res_swap(slot, bytes)?;
+            hc_dev(session, &self.cfg, &self.weights.head, false)?
+                .ok_or_else(|| ExpError::Layout("HC đầu ra rời card".into()))?;
+            let mut mixed = vec![0f32; self.cfg.hidden];
+            crate::gpu::mix_read(&mut [], Some(&mut mixed))?;
+            heads.push(mixed);
+        }
+        Ok(())
+    }
+
+    pub(super) fn chunk_run(
+        &self,
+        seq: &mut ExpSequence,
+        session: &mut Session,
+        embeds: &[Vec<f32>],
+        tokens: &[u32],
+        heads: Option<&mut Vec<Vec<f32>>>,
+        purpose: ChunkPurpose,
+    ) -> Result<bool, ExpError> {
+        let n = tokens.len();
+        if n < 2 || embeds.len() != n || !crate::gpu::gpu_on() || !self.plan.gpu_route {
+            return Ok(false);
+        }
+        if embeds.iter().any(|e| e.len() != self.cfg.hidden) {
+            return Err(ExpError::Layout("embedding không khớp hidden".into()));
+        }
+        let weights = &self.weights;
+        let bytes = self.plan.bytes.residual;
+        // Đầu ra MoE của cả lô: `hidden` f32 mỗi token.
+        let too_big = || ExpError::Layout("lô prefill quá lớn".into());
+        let ys_bytes = n.checked_mul(self.plan.bytes.hidden).ok_or_else(too_big)?;
+        let mut held = DevBufs::default();
+        let (bufs, ys): (Vec<u64>, u64) = if self.plan.arena {
+            // D3: một khối cho mọi residual và đầu ra MoE. Lát căn 256 byte để kernel đọc
+            // theo khối 16 byte không lệch; hai lát kề nhau không chồng vì stride >= bytes.
+            let stride = bytes.next_multiple_of(256);
+            let rows = n.checked_mul(stride).ok_or_else(too_big)?;
+            let base = held.alloc(rows.checked_add(ys_bytes).ok_or_else(too_big)?)?;
+            (
+                (0..n).map(|t| base + (t * stride) as u64).collect(),
+                base + rows as u64,
+            )
+        } else {
+            let mut bufs = Vec::with_capacity(n);
+            for _ in 0..n {
+                bufs.push(held.alloc(bytes)?);
+            }
+            (bufs, held.alloc(ys_bytes)?)
+        };
+        let report = purpose != ChunkPurpose::Decode;
+        if report {
+            crate::gpu::mem_report("prefill_alloc");
+        }
+        let orig = crate::gpu::res_swap(bufs[0], bytes)?;
+        let tick = (!report && profile_enabled()).then(std::time::Instant::now);
+        let mut run = self.chunk_dev(
+            seq, session, weights, embeds, tokens, &bufs, ys, bytes, purpose,
+        );
+        let body = tick.map(|tick| tick.elapsed());
+        if let Some(heads) = heads
+            && matches!(run, Ok(true))
+        {
+            run = self
+                .chunk_heads(session, &bufs, bytes, heads)
+                .map(|()| true);
+        }
+        if let (Some(tick), Some(body)) = (tick, body) {
+            let ms = |d: std::time::Duration| d.as_secs_f64() * 1000.0;
+            eprintln!(
+                "LLMK_PROFILE verify_chunk={n} body_ms={:.1} heads_ms={:.1}",
+                ms(body),
+                ms(tick.elapsed() - body)
+            );
+        }
+        if report {
+            crate::gpu::mem_report("prefill_peak");
+        }
+        // Trả residual của device trước, rồi `held` đợi stream và giải phóng vùng mượn.
+        let back = crate::gpu::res_swap(orig.0, orig.1);
+        drop(held);
+        if report {
+            crate::gpu::mem_report("prefill_end");
+        }
+        run.and_then(|ok| back.map(|_| ok).map_err(Into::into))
+    }
+
+    /// Bước 1: sau lô prefill cuối (không chạy đuôi từng token), chép expert hay dùng nhất
+    /// trong `LLMK_PREFILL_WARM` token cuối lên card, nóng nhất vào sau cùng (đầu MRU). Chỉ
+    /// lấy expert đã có trong RAM. Đường CPU và GPU có thể làm tròn khác nhau.
+    pub fn prefill_warm(
+        &self,
+        seq: &mut ExpSequence,
+        session: &mut Session,
+    ) -> Result<(), ExpError> {
+        seq.decode_cache = super::super::decode_cache::DecodeCache::configured(
+            self.cfg.n_layers,
+            !seq.warm_keys.is_empty(),
+        );
+        let keys = std::mem::take(&mut seq.warm_keys);
+        let all = std::mem::take(&mut seq.warm_all);
+        if keys.is_empty() || !crate::gpu::gpu_on() {
+            return Ok(());
+        }
+        let weights = &self.weights;
+        let tick = std::time::Instant::now();
+        let ffns: Vec<&super::super::weights::FfnWeights> =
+            weights.layers.iter().map(|l| &l.ffn).collect();
+        let ram_read = if super::super::ffn::warm_ram_on() {
+            super::super::ffn::warm_ram(session, &all)?
+        } else {
+            0
+        };
+        let ram_ms = tick.elapsed().as_secs_f64() * 1000.0;
+        let (up, touched, skipped) = super::super::ffn::warm(session, &self.cfg, &ffns, &keys)?;
+        if super::super::ffn::warm_ram_on() {
+            // Decode chỉ đọc RAM khi trượt card: expert vừa lên card xuống cuối LRU RAM, phần
+            // còn lại của cửa sổ (theo lần dùng gần nhất) về lại đầu MRU. Đều trúng, không đọc.
+            let on_card: std::collections::HashSet<llmk_core::ExpertKey> =
+                keys.iter().copied().collect();
+            let rest: Vec<llmk_core::ExpertKey> = all
+                .iter()
+                .copied()
+                .filter(|k| !on_card.contains(k) && session.expert_cache().contains(*k))
+                .collect();
+            let cap = session.expert_cache().capacity().saturating_sub(64);
+            for chunk in rest[rest.len().saturating_sub(cap)..].chunks(256) {
+                session.with_experts(chunk, |_| Ok(()))?;
+            }
+        }
+        let ram_note = session.expert_cache_mut().take_stats().note();
+        crate::gpu::mem_report("warm");
+        if profile_enabled() {
+            eprintln!(
+                "LLMK_PROFILE prefill_warm warm_ms={:.1} warm_ram_ms={ram_ms:.1} warm_ram_read={ram_read} warm_keys={} warm_up={up} warm_touch={touched} warm_skip={skipped} {} {ram_note}",
+                tick.elapsed().as_secs_f64() * 1000.0,
+                keys.len(),
+                crate::gpu::profile_note(),
+            );
+        }
+        Ok(())
+    }
+
+    /// L1: residual HC nằm trên card suốt token. HC mix và phép cộng residual chạy trên
+    /// card; host chỉ đợi card ở lần đọc mà phần CPU thật sự cần (`ba` của DeltaNet, q/k/v
+    /// của attention, logits router + `x` cho expert trượt, PLE, đầu ra). `None` khi HC
+    /// lớp đầu không chạy được trên card: chưa đổi trạng thái nào, caller dùng đường host.
+    pub(super) fn step_dev(
+        &self,
+        seq: &mut ExpSequence,
+        session: &mut Session,
+        token: u32,
+        ple: Option<&[f32]>,
+    ) -> Result<Option<Vec<f32>>, ExpError> {
+        let weights = &self.weights;
+        let cfg = &self.cfg;
+        let hidden = cfg.hidden;
+        let hc = cfg.hc;
+        if !crate::gpu::res_write(&seq.state.residual)? {
+            return Ok(None);
+        }
+        let profile = profile_enabled();
+        let mut ple_t = std::time::Duration::ZERO;
+        let mut hc_t = std::time::Duration::ZERO;
+        let mut linear_t = std::time::Duration::ZERO;
+        let mut attn_t = std::time::Duration::ZERO;
+        let mut moe_t = std::time::Duration::ZERO;
+        let mut inject = vec![0f32; hc];
+        let mut gains = vec![0f32; hc];
+        if let Some(cache) = seq.decode_cache.as_mut() {
+            cache.begin_token();
+        }
+        for (layer, lw) in self.weights.layers.iter().enumerate() {
+            if let Some(pw) = &lw.ple {
+                let ple = ple.ok_or_else(|| ExpError::Layout("thiếu PLE".into()))?;
+                let tick = profile.then(std::time::Instant::now);
+                crate::gpu::res_read(&mut seq.state.residual)?;
+                super::super::ple::apply(session, cfg, &mut seq.state, pw, ple)?;
+                crate::gpu::res_write(&seq.state.residual)?;
+                if let Some(tick) = tick {
+                    ple_t += tick.elapsed();
+                }
+            }
+            let tick = profile.then(std::time::Instant::now);
+            let Some(x_dev) = hc_dev(session, cfg, &lw.hc_attn, true)? else {
+                if layer == 0 {
+                    return Ok(None);
+                }
+                return Err(ExpError::Layout(format!("HC lớp {layer} rời card")));
+            };
+            if let Some(tick) = tick {
+                hc_t += tick.elapsed();
+            }
+            let tick = profile.then(std::time::Instant::now);
+            let queued = match &lw.block {
+                BlockWeights::Delta(w) => super::super::deltanet::step_dev(
+                    session,
+                    cfg,
+                    &seq.state,
+                    layer,
+                    w,
+                    x_dev,
+                    &mut inject,
+                )?,
+                BlockWeights::Attn(w) => super::super::attn::step_dev(
+                    session,
+                    cfg,
+                    &mut seq.state,
+                    layer,
+                    w,
+                    x_dev,
+                    &mut inject,
+                )?,
+            };
+            match queued {
+                Some(y) => {
+                    gains_of(&inject, &mut gains);
+                    crate::gpu::combine(y, None, None, &gains, hidden)?;
+                }
+                None => {
+                    let mut x = vec![0f32; hidden];
+                    crate::gpu::mix_read(&mut inject, Some(&mut x))?;
+                    let block = lw
+                        .block
+                        .host_step(session, cfg, &mut seq.state, layer, &x)?;
+                    gains_of(&inject, &mut gains);
+                    crate::gpu::combine(0, Some(&block), None, &gains, hidden)?;
+                }
+            }
+            if let Some(tick) = tick {
+                if cfg.recurrent[layer] {
+                    linear_t += tick.elapsed();
+                } else {
+                    attn_t += tick.elapsed();
+                }
+            }
+            let tick = profile.then(std::time::Instant::now);
+            let x_dev = hc_dev(session, cfg, &lw.hc_ffn, true)?
+                .ok_or_else(|| ExpError::Layout(format!("HC ffn lớp {layer} rời card")))?;
+            if let Some(tick) = tick {
+                hc_t += tick.elapsed();
+            }
+            let tick = profile.then(std::time::Instant::now);
+            match super::super::ffn::step_dev(
+                session,
+                cfg,
+                layer,
+                &weights.layers,
+                x_dev,
+                &mut inject,
+                seq.decode_cache.as_mut(),
+                &mut seq.admission,
+            )? {
+                super::super::ffn::DevFfn::Queued { y, cpu } => {
+                    gains_of(&inject, &mut gains);
+                    crate::gpu::combine(y, None, cpu.as_deref(), &gains, hidden)?;
+                }
+                super::super::ffn::DevFfn::Host { x } => {
+                    let moe = super::super::ffn::step(session, cfg, layer, &lw.ffn, &x)?;
+                    gains_of(&inject, &mut gains);
+                    crate::gpu::combine(0, Some(&moe), None, &gains, hidden)?;
+                }
+            }
+            if let Some(tick) = tick {
+                moe_t += tick.elapsed();
+            }
+        }
+        seq.state.tokens.push(token);
+        let tick = profile.then(std::time::Instant::now);
+        hc_dev(session, cfg, &weights.head, false)?
+            .ok_or_else(|| ExpError::Layout("HC đầu ra rời card".into()))?;
+        let mut mixed = vec![0f32; hidden];
+        crate::gpu::mix_read(&mut [], Some(&mut mixed))?;
+        if let Some(tick) = tick {
+            hc_t += tick.elapsed();
+            let ple_gather = super::super::ple::gather_take();
+            eprintln!(
+                "LLMK_PROFILE ple_ms={:.1} ple_gather_ms={:.2} ple_rows={} hc_ms={:.1} linear_ms={:.1} attn_ms={:.1} moe_ms={:.1} {} {} {} {} g1_mode={} g1_pf={} g1_hit={}",
+                ple_t.as_secs_f64() * 1000.0,
+                ple_gather.0,
+                ple_gather.1,
+                hc_t.as_secs_f64() * 1000.0,
+                linear_t.as_secs_f64() * 1000.0,
+                attn_t.as_secs_f64() * 1000.0,
+                moe_t.as_secs_f64() * 1000.0,
+                crate::gpu::profile_note(),
+                super::super::ffn::moe_note(),
+                super::super::attn::attn_note(),
+                session.expert_cache_mut().take_stats().note(),
+                seq.decode_cache.as_ref().map_or(0, |c| c.mode()),
+                seq.decode_cache.as_ref().map_or(0, |c| c.uploads),
+                seq.decode_cache.as_ref().map_or(0, |c| c.hits),
+            );
+        }
+        Ok(Some(mixed))
+    }
+}

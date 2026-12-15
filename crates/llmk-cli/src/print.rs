@@ -1,10 +1,8 @@
+use llmk_consts::cli::print::{GIB, MIB};
 use llmk_core::{
     ExpertMode, ExpertUnit, FilePlan, GgufIndex, PreloadRank, ProbeReport, TensorClass,
     bandwidths_from_probe, plan_token_estimate,
 };
-
-const GIB: f64 = (1u64 << 30) as f64;
-const MIB: f64 = (1u64 << 20) as f64;
 
 pub(crate) fn print_probe(report: &ProbeReport) {
     let features = &report.features;
@@ -225,9 +223,12 @@ Runtime suy luận Qwen4 MoE (GGUF). Planner, cache expert, greedy decode (mốc
   llmk plan --model MODEL --ram 24GiB [--state 256MiB] [--ssd-file-mib 1024] [--gpu]
   llmk run --model MODEL --ids-file IDS --ctx 4096 --max-new 128 --ram 24GiB [--state 256MiB] [--gpu]
   llmk bench --model MODEL --ids-file IDS --ctx 4096 --max-new 128 --ram 24GiB [--state 256MiB] [--gpu] [--json]
+  llmk bench --model MODEL --gate-list FILE --ctx 4352 --max-new 32 --ram 24GiB [--gpu] [--gate-warm]
   llmk tune --model MODEL --ids-file IDS --ctx 4096 --max-new 128 --ram 24GiB [--gpu] [--repeats 3] [--min-gain 3] [--try TÊN=GIÁ_TRỊ] [--tune-file FILE]
   llmk serve --model MODEL --ctx 4096 --ram 24GiB [--state 256MiB] [--gpu]
 
+run và bench nhận [--force-ids FILE] gồm đúng max-new ID thay cho lựa chọn greedy.
+--gate-list đọc TSV gồm đường dẫn prompt, ID ép, dump mới. --gate-warm giữ cache expert giữa các mục.
 run, bench và serve nhận thêm [--tuned] [--tune-file FILE] để dùng cấu hình đã lưu bởi tune.
 serve đọc từng dòng stdin: `gen MAX_NEW ID ID ...`, `stop`, `quit`."
     );

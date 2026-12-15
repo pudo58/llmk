@@ -3,8 +3,7 @@
 use llmk_core::GgufIndex;
 
 use crate::moe::{MoeGeom, MoeResidentNames, ggml_gemv_dtype};
-
-pub const SUBLAYERS_PER_GROUP: u32 = 4;
+pub use llmk_consts::qwen4::stack_map::SUBLAYERS_PER_GROUP;
 
 /// Lớp MoE đầu tiên trong nhóm `group` (0..9 khi 40 lớp).
 #[inline]

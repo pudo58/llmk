@@ -48,7 +48,19 @@ impl Device {
         block: u32,
         args: &mut [*mut c_void],
     ) -> Result<(), GpuError> {
-        if grid == 0 || grid_y == 0 {
+        self.enqueue_3d(func, grid, grid_y, 1, block, args)
+    }
+
+    pub(super) fn enqueue_3d(
+        &self,
+        func: usize,
+        grid: u32,
+        grid_y: u32,
+        grid_z: u32,
+        block: u32,
+        args: &mut [*mut c_void],
+    ) -> Result<(), GpuError> {
+        if grid == 0 || grid_y == 0 || grid_z == 0 {
             return Ok(());
         }
         let shape = self.kshape.replace((0, 0, 0, 0));
@@ -64,7 +76,7 @@ impl Device {
                 func as *mut c_void,
                 grid,
                 grid_y,
-                1,
+                grid_z,
                 block,
                 1,
                 1,

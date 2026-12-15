@@ -1,0 +1,141 @@
+//! Attention prefill theo lô trên card (`dense_batch`).
+
+use super::*;
+
+/// D1–D3: giữ phép chọn block chính xác trên host, gom projection và attention trên GPU.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn dense_batch(
+    session: &Session,
+    cfg: &ExpConfig,
+    state: &mut ExpState,
+    layer: usize,
+    w: &AttnWeights,
+    plan: &mut crate::gpu::DenseBatch,
+    x: u64,
+    out: u64,
+    n: usize,
+) -> Result<bool, ExpError> {
+    let Some(slot) = state.attn_slot[layer] else {
+        return Ok(false);
+    };
+    let base = state.k_cache[slot].len() / 512;
+    let compress = w.plan.compress;
+    if !w.plan.batch_allowed(base + n)
+        || state.idx_k[slot].len() != base * 128
+        || state.v_cache[slot].len() != base * 512
+    {
+        return Ok(false);
+    }
+    let t0 = cfg.indexer_topk.saturating_sub(base).min(n);
+    let since = std::time::Instant::now();
+    let mut keys = vec![0.; n * 128];
+    if !crate::gpu::try_gemv_rows_dev(
+        &[(w.proj[3].bytes(session), 128)],
+        2048,
+        (x, 2048, n),
+        &mut [&mut keys],
+    )? {
+        return Ok(false);
+    }
+    let mut q = vec![0.; (n - t0) * 512];
+    if t0 < n {
+        let qp = w.indexer()?.q.bytes(session);
+        if !crate::gpu::try_gemv_rows_dev(
+            &[(qp, 512)],
+            2048,
+            (x + t0 as u64 * 8192, 2048, n - t0),
+            &mut [&mut q],
+        )? {
+            return Ok(false);
+        }
+    }
+    let mut selected = vec![Vec::new(); n];
+    let before = state.idx_blk[slot].len();
+    state.idx_k[slot].extend_from_slice(&keys);
+    let result = (|| -> Result<bool, ExpError> {
+        if !q.is_empty() {
+            let k_norm = &w.indexer()?.k_norm;
+            let q_norm = &w.indexer()?.q_norm;
+            let blocks = (base + n) / compress;
+            indexer_blocks(
+                cfg,
+                &state.idx_k[slot],
+                &mut state.idx_blk[slot],
+                blocks,
+                compress,
+                k_norm,
+            )?;
+            let mut packed = Vec::new();
+            pack_indexer(&mut packed, &state.idx_blk[slot], blocks);
+            for (i, row) in q.as_chunks_mut::<512>().0.iter_mut().enumerate() {
+                indexer_query(cfg, row, q_norm, (base + t0 + i) as u32)?;
+            }
+            let results: Vec<_> = (t0..n).map(|_| std::sync::OnceLock::new()).collect();
+            llmk_cpu::parallel_for(n - t0, &|start, end| {
+                for i in start..end {
+                    let n_pos = base + t0 + i + 1;
+                    let scores =
+                        indexer_scores(&q[i * 512..(i + 1) * 512], &packed, n_pos / compress);
+                    let picked = select_blocks(&scores, n_pos, compress, 2048);
+                    results[i]
+                        .get_or_init(|| picked.into_iter().map(|p| p as u32).collect::<Vec<_>>());
+                }
+            });
+            state.idx_lanes[slot] = packed;
+            for (dst, src) in selected[t0..].iter_mut().zip(results) {
+                *dst = src
+                    .into_inner()
+                    .ok_or_else(|| ExpError::Layout("thiếu hàng indexer".into()))?;
+            }
+        }
+        IDX_US.fetch_add(
+            since.elapsed().as_micros() as u64,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        let mut table = Vec::with_capacity(n * cfg.rope_dim.min(256));
+        for pos in base..base + n {
+            for (s, c) in imrope_table(
+                256,
+                pos as u32,
+                cfg.rope_dim,
+                cfg.rope_base,
+                cfg.rope_sections,
+            ) {
+                table.extend_from_slice(&[s, c]);
+            }
+        }
+        let mut new_k = vec![0.; n * 512];
+        let mut new_v = vec![0.; n * 512];
+        if !crate::gpu::attention_dense(
+            plan,
+            &mut crate::gpu::DenseAttention {
+                weights: [w.proj[0], w.proj[1], w.proj[2], w.out].map(|m| m.bytes(session)),
+                norms: [session.resident(w.q_norm), session.resident(w.k_norm)],
+                slot,
+                x,
+                out,
+                table: &table,
+                eps: cfg.eps,
+                selected: &selected,
+                keys: &state.k_cache[slot],
+                values: &state.v_cache[slot],
+                new_k: &mut new_k,
+                new_v: &mut new_v,
+            },
+        )? {
+            return Ok(false);
+        }
+        for (i, row) in new_k.as_chunks::<512>().0.iter().enumerate() {
+            push_lanes(&mut state.k_lanes[slot], row, base + i, 256);
+        }
+        state.k_cache[slot].extend_from_slice(&new_k);
+        state.v_cache[slot].extend_from_slice(&new_v);
+        Ok(true)
+    })();
+    if !matches!(result, Ok(true)) {
+        state.idx_k[slot].truncate(base * 128);
+        state.idx_blk[slot].truncate(before);
+        state.idx_lanes[slot].clear();
+    }
+    result
+}

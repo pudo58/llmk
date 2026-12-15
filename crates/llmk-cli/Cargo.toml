@@ -12,5 +12,6 @@ path = "src/main.rs"
 
 [dependencies]
 llmk-env = { path = "../llmk-env" }
+llmk-consts = { path = "../llmk-consts" }
 llmk-core = { path = "../llmk-core" }
 llmk-qwen4 = { path = "../llmk-qwen4" }

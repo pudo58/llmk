@@ -1,5 +1,6 @@
 //! Replay only the device-only HC chain. No host buffers or expert tables are captured.
 use super::*;
+use llmk_consts::qwen4::gpu::drv::graph::GRAPH_CAP;
 use std::collections::HashMap;
 
 type Handle = *mut c_void;
@@ -35,9 +36,6 @@ pub(super) struct Graphs {
     /// D3: số lần xả toàn bộ vì chạm trần.
     resets: u64,
 }
-
-/// Trần số Graph mỗi device.
-const GRAPH_CAP: usize = 256;
 
 impl Device {
     pub(super) fn hc_graph(

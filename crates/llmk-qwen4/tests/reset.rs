@@ -85,7 +85,7 @@ fn reset_block_group_preserves_session() {
 #[test]
 #[ignore = "LLMK_GGUF, CUDA, fixed expert policy (see docs/D0_D1.md)"]
 fn reset_qwen_gpu_matches_fresh() {
-    let model = PathBuf::from(std::env::var_os("LLMK_GGUF").unwrap());
+    let model = PathBuf::from(llmk_env::GGUF.os().unwrap());
     let open = || GreedyDecoder::open_mode(&model, 8 << 30, 0, true).unwrap();
     let parse = |text: &str| {
         text.split_whitespace()
@@ -124,7 +124,7 @@ fn reset_qwen_gpu_matches_fresh() {
 #[test]
 #[ignore = "LLMK_GGUF, CUDA (see docs/D3.md)"]
 fn reset_cycles_keep_gpu_memory_bounded() {
-    let model = PathBuf::from(std::env::var_os("LLMK_GGUF").unwrap());
+    let model = PathBuf::from(llmk_env::GGUF.os().unwrap());
     let parse = |text: &str| {
         text.split_whitespace()
             .map(|s| s.parse().unwrap())
@@ -162,6 +162,8 @@ fn reset_cycles_keep_gpu_memory_bounded() {
         assert_eq!(idle.other, 0);
         assert_eq!(idle.graphs, 0);
         assert!(idle.slots <= idle.cap);
+        assert!(idle.slots <= idle.expert_capacity && idle.expert_capacity <= idle.cap);
+        assert!(idle.expert_unused <= idle.experts);
         assert_eq!(
             idle.live,
             idle.weights + idle.experts + idle.sequence + idle.scratch
@@ -184,9 +186,10 @@ fn reset_cycles_keep_gpu_memory_bounded() {
         seen.push(idle);
     }
     // Sau khi cả hai prompt đã chạy một lần, mọi buffer ngoài cache expert đã ở kích thước
-    // lớn nhất. Cache expert được phép đầy dần tới sức chứa, mỗi slot là một lần cấp phát.
+    // lớn nhất. Cache expert được phép đầy dần tới sức chứa; nó cấp theo khối (R8) hoặc từng
+    // slot, `expert_allocs` đếm số lần cấp đang giữ.
     let fixed =
-        |m: &llmk_qwen4::GpuMemory| (m.live - m.experts, m.allocs - m.frees - m.slots as u64);
+        |m: &llmk_qwen4::GpuMemory| (m.live - m.experts, m.allocs - m.frees - m.expert_allocs);
     for m in &seen[2..] {
         assert_eq!(fixed(m), fixed(&seen[1]));
     }
@@ -199,7 +202,7 @@ fn reset_cycles_keep_gpu_memory_bounded() {
 #[test]
 #[ignore = "LLMK_GGUF, CUDA, fixed expert policy (see docs/D3.md)"]
 fn reset_cycles_cross_kv_boundaries() {
-    let model = PathBuf::from(std::env::var_os("LLMK_GGUF").unwrap());
+    let model = PathBuf::from(llmk_env::GGUF.os().unwrap());
     let open = || GreedyDecoder::open_mode(&model, 8 << 30, 0, true).unwrap();
     let base: Vec<u32> = [
         include_str!("../../../ref/fixtures/d0/vi.txt"),
@@ -242,8 +245,8 @@ fn reset_cycles_cross_kv_boundaries() {
         assert_eq!(m.sequence, idle[0].sequence);
         assert!(m.scratch >= idle[0].scratch && m.scratch <= 64 << 20);
         assert!(
-            m.allocs - m.frees - m.slots as u64
-                <= idle[0].allocs - idle[0].frees - idle[0].slots as u64 + 4
+            m.allocs - m.frees - m.expert_allocs
+                <= idle[0].allocs - idle[0].frees - idle[0].expert_allocs + 4
         );
         assert!(
             m.slots * 4 >= idle[i % 2].slots * 3,

@@ -6,8 +6,7 @@ use crate::block_group::BlockGroupParams;
 use crate::decoder::DecoderError;
 use crate::deltanet::DeltaNetParams;
 use crate::qsa::QsaParams;
-
-const SUBLAYERS: usize = 4;
+use llmk_consts::qwen4::block_group_load::SUBLAYERS;
 
 #[derive(Clone, Debug)]
 pub struct BlockGroupHeap {

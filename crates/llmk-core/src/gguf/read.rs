@@ -8,15 +8,10 @@ use super::error::GgufError;
 use super::index::{GgufIndex, MetaValue, TensorInfo};
 use super::layout::{align_up, alignment_of, validate_ranges};
 use super::{MAGIC, VERSION};
-
-const MAX_DIMS: usize = 16;
-const MAX_STRING: u64 = 16 * 1024 * 1024;
-const MAX_ARRAY: u64 = 50_000_000;
-/// Tổng số phần tử mảng được duyệt trong toàn bộ metadata của một file.
-const MAX_META_ELEMS: u64 = 100_000_000;
-const MAX_META_DEPTH: u32 = 8;
-const MAX_TENSORS: u64 = 1_000_000;
-const MAX_KV: u64 = 1_000_000;
+use llmk_consts::engine::gguf::read::{
+    MAX_ARRAY, MAX_DIMS, MAX_KEPT_ARRAY_BYTES, MAX_KV, MAX_META_DEPTH, MAX_META_ELEMS, MAX_STRING,
+    MAX_TENSORS,
+};
 
 struct Track<R> {
     inner: R,
@@ -161,9 +156,6 @@ impl<R: Read> Track<R> {
         Ok(buf)
     }
 }
-
-/// Giữ payload mảng số tới mức này. Bảng token lớn hơn thì chỉ còn độ dài.
-const MAX_KEPT_ARRAY_BYTES: u64 = 4 * 1024 * 1024;
 
 fn scalar_bytes(ty: u32) -> Option<u64> {
     match ty {

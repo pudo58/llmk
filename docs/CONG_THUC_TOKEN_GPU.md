@@ -1,5 +1,7 @@
 # Công thức thời gian token trên đường GPU (RTX 4060 + i5-13400F)
 
+> **14/12/2026:** phần decode của tài liệu này đã lỗi thời (viết trước G1–G4). Công thức và hằng số hiện hành ở [MO_HINH_HIEU_NANG](MO_HINH_HIEU_NANG.md).
+
 Bổ sung cho [định lý thời gian token](DINH_LY_THOI_GIAN_TOKEN.md). Định lý đó tính theo byte/băng thông RAM–SSD. Trên đường `--gpu` hiện tại, byte không còn là khoản lớn nhất: số lần **CPU đợi card** mới là khoản lớn nhất. Tài liệu này là giả thuyết để Claude phản biện, chưa phải định lý đã chứng minh.
 
 ## 1. Phần cứng DESKTOP-9BN2C6F

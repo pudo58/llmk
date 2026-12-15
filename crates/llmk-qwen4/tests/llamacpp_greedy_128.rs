@@ -14,8 +14,9 @@ const MIN_AGREE: f64 = 0.85;
 #[test]
 #[ignore = "cần LLMK_QWEN4_GGUF hoặc LLMK_GGUF, và ref/fixtures/greedy_128_ids.txt"]
 fn greedy_128_matches_llamacpp_fixture() {
-    let model = std::env::var("LLMK_QWEN4_GGUF")
-        .or_else(|_| std::env::var("LLMK_GGUF"))
+    let model = llmk_env::QWEN4_GGUF
+        .os()
+        .or_else(|| llmk_env::GGUF.os())
         .expect("LLMK_QWEN4_GGUF");
     let model = PathBuf::from(model);
     let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -29,10 +30,7 @@ fn greedy_128_matches_llamacpp_fixture() {
         .map(|s| s.parse().unwrap())
         .collect();
     assert_eq!(want.len(), 128, "fixture phải có 128 id");
-    let ram: u64 = std::env::var("LLMK_RAM")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(24_u64 * 1024 * 1024 * 1024);
+    let ram: u64 = llmk_env::RAM.parse().unwrap_or(24_u64 * 1024 * 1024 * 1024);
     let mut dec = GreedyDecoder::open(&model, ram, 0).unwrap();
 
     let steps = want.len() - 1;

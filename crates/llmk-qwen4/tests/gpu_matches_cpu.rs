@@ -22,14 +22,11 @@ fn open(model: &Path, ram: u64, gpu: bool) -> GreedyDecoder {
 #[ignore = "cần LLMK_GGUF, LLMK_ACT_F32=1 và GPU"]
 fn gpu_logits_track_cpu_f32() {
     assert!(
-        std::env::var_os("LLMK_ACT_F32").is_some_and(|v| v == "1"),
+        llmk_env::ACT_F32.on(),
         "đặt LLMK_ACT_F32=1 để CPU cũng dùng activation f32"
     );
-    let model = PathBuf::from(std::env::var("LLMK_GGUF").expect("LLMK_GGUF"));
-    let ram: u64 = std::env::var("LLMK_RAM")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(24_u64 * 1024 * 1024 * 1024);
+    let model = PathBuf::from(llmk_env::GGUF.os().expect("LLMK_GGUF"));
+    let ram: u64 = llmk_env::RAM.parse().unwrap_or(24_u64 * 1024 * 1024 * 1024);
     // Đóng phiên CPU trước khi nạp GPU để chỉ giữ một bản trọng số trong RAM.
     // CPU sinh greedy STEPS token sau prompt; GPU được ép đọc đúng chuỗi đó.
     let mut ids = PROMPT.to_vec();

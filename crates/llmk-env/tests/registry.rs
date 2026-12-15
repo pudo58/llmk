@@ -70,11 +70,10 @@ fn every_name_in_source_is_registered() {
 
 #[test]
 fn only_llmk_env_reads_the_environment() {
+    // Kể cả test và ví dụ: chúng dùng `llmk_env::GGUF`, `llmk_env::scrub`...
     for (path, text) in sources() {
-        let inside = path.strip_prefix(root().join("crates")).unwrap();
-        let library = inside.components().any(|c| c.as_os_str() == "src");
         assert!(
-            !library || !text.contains("env::var"),
+            !text.contains("env::var"),
             "{} tự đọc biến môi trường, hãy dùng llmk_env",
             path.display()
         );

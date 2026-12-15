@@ -8,3 +8,4 @@ description = "Scalar GEMV kernels for llmk"
 
 [dependencies]
 llmk-env = { path = "../llmk-env" }
+llmk-consts = { path = "../llmk-consts" }

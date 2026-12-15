@@ -28,7 +28,10 @@ pub use block_group_load::{
     BlockGroupHeap, block_group_enabled, block_group_moe_enabled, meta_pairs_block_group,
 };
 pub use checksum::f32_checksum;
-pub use decode::{DecodeError, DecodeRequest, DecodeSession, DecodeTiming, decode, decode_timed};
+pub use decode::{
+    DecodeError, DecodeRequest, DecodeSession, DecodeTiming, decode, decode_timed,
+    decode_timed_with_force,
+};
 pub use decoder::{BlockGroupRunner, DecoderError, GreedyDecoder, argmax_greedy};
 pub use deltanet::{DeltaNetError, DeltaNetParams, DeltaNetState, deltanet_step};
 pub use embedding::{EmbedError, gather_embedding_f32};

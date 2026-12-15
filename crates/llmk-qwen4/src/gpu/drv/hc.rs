@@ -1,28 +1,87 @@
 //! HC (hyper-connection): residual trên card, RMS, combine, mix_sig.
 
 use super::*;
+use llmk_consts::qwen4::gpu::drv::hc::{HC_BATCH_TILE, HC_DOWN_SPLITK};
 
-/// Bước 8: số token mỗi khối của `hc_batch` (buffer tạm ~17 MB với HC 4 × 2048).
-const HC_BATCH_TILE: usize = 256;
+mod layout;
+pub(crate) use layout::*;
+mod batch;
+pub(crate) use batch::HcBatchOps;
 
-pub(crate) struct HcLaunch<'a> {
-    pub residual: &'a [f32],
-    pub norm: &'a [f32],
-    /// Bản ghim của `norm` trên card; 0 thì chép `norm` lên mỗi lần gọi.
-    pub norm_dev: u64,
-    pub down: DevMat,
-    pub up: DevMat,
-    pub hc: usize,
-    pub hidden: usize,
-    pub rank: usize,
-    pub with_inject: bool,
-    pub eps: f32,
-    pub mixed: &'a mut [f32],
-    pub inject: &'a mut [f32],
+/// HC (hyper-connection) của decode: mix, combine, residual.
+pub(crate) trait HcOps {
+    fn hc(&mut self, job: &mut HcLaunch<'_>) -> Result<(), GpuError>;
+
+    /// `HC_MIX` đọc residual đang nằm trên card, ghi `mixed`/`inject` vào `hcb`. Không đợi.
+    /// Trả con trỏ device của `mixed` (căn 16 byte, dùng thẳng làm `x` cho GEMV v2).
+    #[allow(clippy::too_many_arguments)]
+    fn hc_res(
+        &mut self,
+        norm_dev: u64,
+        down: DevMat,
+        up: DevMat,
+        hc: usize,
+        hidden: usize,
+        rank: usize,
+        with_inject: bool,
+        eps: f32,
+    ) -> Result<u64, GpuError>;
+
+    /// Đợi stream, đọc `inject` (và `mixed` nếu cần) của lần `hc_res` gần nhất. Một DtoH.
+    fn mix_read(&mut self, inject: &mut [f32], mixed: Option<&mut [f32]>) -> Result<(), GpuError>;
+
+    /// `R[s] += (src + extra) * gain[s]` trên card, nhân rồi cộng làm tròn riêng như CPU.
+    /// `src` là con trỏ device (0 thì lấy `host` chép lên). Không đợi.
+    fn hc_combine(
+        &mut self,
+        src: u64,
+        host: Option<&[f32]>,
+        extra: Option<&[f32]>,
+        gains: &[f32],
+        hidden: usize,
+    ) -> Result<(), GpuError>;
+
+    fn launch_rms(
+        &self,
+        input: u64,
+        weight: u64,
+        out: u64,
+        hidden: usize,
+        rows: usize,
+        eps: f32,
+    ) -> Result<(), GpuError>;
+
+    #[allow(clippy::too_many_arguments)]
+    fn launch_comb_rms(
+        &self,
+        src: u64,
+        extra: u64,
+        gain: u64,
+        weight: u64,
+        out: u64,
+        hidden: usize,
+        rows: usize,
+        eps: f32,
+    ) -> Result<(), GpuError>;
+
+    fn launch_scale_silu(&self, y: u64, n: usize, rank: usize, scale: f32) -> Result<(), GpuError>;
+
+    fn launch_mix_sig(
+        &self,
+        xn: u64,
+        gate: u64,
+        out: u64,
+        hidden: usize,
+        hc: usize,
+        scale: f32,
+    ) -> Result<(), GpuError>;
+
+    /// Launch `hc_combine` đang treo (nếu có) như bình thường.
+    fn flush_combine(&self) -> Result<(), GpuError>;
 }
 
-impl Device {
-    pub(crate) fn hc(&mut self, job: &mut HcLaunch<'_>) -> Result<(), GpuError> {
+impl HcOps for Device {
+    fn hc(&mut self, job: &mut HcLaunch<'_>) -> Result<(), GpuError> {
         let width = job.hc.saturating_mul(job.hidden);
         let down_rows = if job.with_inject {
             job.rank + job.hc
@@ -92,10 +151,8 @@ impl Device {
         Ok(())
     }
 
-    /// `HC_MIX` đọc residual đang nằm trên card, ghi `mixed`/`inject` vào `hcb`. Không đợi.
-    /// Trả con trỏ device của `mixed` (căn 16 byte, dùng thẳng làm `x` cho GEMV v2).
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn hc_res(
+    fn hc_res(
         &mut self,
         norm_dev: u64,
         down: DevMat,
@@ -140,6 +197,10 @@ impl Device {
         let need = (off_mixed + hidden).saturating_mul(4);
         if need > self.hcb_cap {
             let old = self.hcb;
+            if old != 0 {
+                // G3: graph đã capture có thể giữ địa chỉ `hcb` cũ.
+                self.release_graphs();
+            }
             self.hcb = 0;
             self.hcb_cap = 0;
             self.free_ptr(old);
@@ -201,12 +262,7 @@ impl Device {
         Ok(mixed)
     }
 
-    /// Đợi stream, đọc `inject` (và `mixed` nếu cần) của lần `hc_res` gần nhất. Một DtoH.
-    pub(crate) fn mix_read(
-        &mut self,
-        inject: &mut [f32],
-        mixed: Option<&mut [f32]>,
-    ) -> Result<(), GpuError> {
+    fn mix_read(&mut self, inject: &mut [f32], mixed: Option<&mut [f32]>) -> Result<(), GpuError> {
         let (off_mixed, rank, hc, hidden) = self.hc_shape;
         if self.hcb == 0 || inject.len() != hc || mixed.as_ref().is_some_and(|m| m.len() != hidden)
         {
@@ -234,9 +290,7 @@ impl Device {
         Ok(())
     }
 
-    /// `R[s] += (src + extra) * gain[s]` trên card, nhân rồi cộng làm tròn riêng như CPU.
-    /// `src` là con trỏ device (0 thì lấy `host` chép lên). Không đợi.
-    pub(crate) fn hc_combine(
+    fn hc_combine(
         &mut self,
         src: u64,
         host: Option<&[f32]>,
@@ -260,6 +314,10 @@ impl Device {
         let need = (off_v + hidden).saturating_mul(4);
         if need > self.comb_cap {
             let old = self.comb;
+            if old != 0 {
+                // G3: graph đã capture có thể giữ địa chỉ `comb` cũ.
+                self.release_graphs();
+            }
             self.comb = 0;
             self.comb_cap = 0;
             self.free_ptr(old);
@@ -290,7 +348,7 @@ impl Device {
         Ok(())
     }
 
-    pub(super) fn launch_rms(
+    fn launch_rms(
         &self,
         input: u64,
         weight: u64,
@@ -321,7 +379,7 @@ impl Device {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn launch_comb_rms(
+    fn launch_comb_rms(
         &self,
         src: u64,
         extra: u64,
@@ -356,13 +414,7 @@ impl Device {
         self.enqueue(self.kernels[K_COMB_RMS], grid, VEC, &mut args)
     }
 
-    pub(super) fn launch_scale_silu(
-        &self,
-        y: u64,
-        n: usize,
-        rank: usize,
-        scale: f32,
-    ) -> Result<(), GpuError> {
+    fn launch_scale_silu(&self, y: u64, n: usize, rank: usize, scale: f32) -> Result<(), GpuError> {
         let Some(count) = u32::try_from(n).ok() else {
             return Err(GpuError::msg("silu quá dài"));
         };
@@ -382,7 +434,7 @@ impl Device {
         self.enqueue(self.kernels[K_SCALE], count.div_ceil(VEC), VEC, &mut args)
     }
 
-    pub(super) fn launch_mix_sig(
+    fn launch_mix_sig(
         &self,
         xn: u64,
         gate: u64,
@@ -414,271 +466,7 @@ impl Device {
         self.enqueue(self.kernels[K_MIX], len.div_ceil(VEC), VEC, &mut args)
     }
 
-    /// Bước 8: `HC_MIX` cho nhiều token một lần (prefill theo lô). Residual token `t` ở
-    /// `res[t]`; `out = (x, x_stride, inj, inj_stride)`: `mixed` của token `t` ghi vào
-    /// `x + t * x_stride` f32, inject vào `inj + t * inj_stride` f32. Mỗi khối
-    /// `HC_BATCH_TILE` token: `hcb_rms`, GEMM down, `hcb_ss`, GEMM up, `hcb_mix`. Đợi card
-    /// trước khi trả (buffer tạm được giải phóng).
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn hc_batch(
-        &mut self,
-        res: &[u64],
-        norm_dev: u64,
-        down: DevMat,
-        up: DevMat,
-        hc: usize,
-        hidden: usize,
-        rank: usize,
-        eps: f32,
-        out: (u64, usize, u64, usize),
-    ) -> Result<(), GpuError> {
-        let width = hc.saturating_mul(hidden);
-        let drows = rank + hc;
-        if res.is_empty()
-            || hidden == 0
-            || hc == 0
-            || norm_dev == 0
-            || down.cols != width
-            || down.rows != drows
-            || up.cols != rank
-            || up.rows != width
-            || !matches!(down.kind, DevKind::Q4 | DevKind::Q6)
-            || !matches!(up.kind, DevKind::Q4 | DevKind::Q6)
-            || u32::try_from(res.len().saturating_mul(width.max(out.1).max(out.3))).is_err()
-        {
-            return Err(GpuError::msg("HC theo lô lệch kích thước"));
-        }
-        self.bind()?;
-        // Chỗ HC thường (`hcb`, `hc_shape`) như sau `hc_res`: caller chép [inject | mixed]
-        // của từng token vào đó cho router.
-        let off_mixed = drows.next_multiple_of(4);
-        let hcb_need = (off_mixed + hidden).saturating_mul(4);
-        if hcb_need > self.hcb_cap {
-            let old = self.hcb;
-            self.hcb = 0;
-            self.hcb_cap = 0;
-            self.free_ptr(old);
-            self.hcb = self.alloc(hcb_need)?;
-            self.hcb_cap = hcb_need;
-        }
-        self.hc_shape = (off_mixed, rank, hc, hidden);
-        let chunk = res.len().min(HC_BATCH_TILE);
-        let pad = |n: usize| (n * 4).next_multiple_of(256);
-        let off_xn = pad(chunk * 2);
-        let off_y = off_xn + pad(chunk * width);
-        let off_pack = off_y + pad(chunk * drows);
-        let off_gate = off_pack + pad(chunk * rank);
-        let total = off_gate + pad(chunk * width);
-        let buf = self.alloc(total)?;
-        let run = self.hc_batch_in(
-            buf,
-            [off_xn, off_y, off_pack, off_gate],
-            res,
-            norm_dev,
-            (down, up),
-            (hc, hidden, rank),
-            eps,
-            out,
-        );
-        let synced = self.stream_sync();
-        self.free_ptr(buf);
-        run.and(synced)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn hc_batch_in(
-        &self,
-        buf: u64,
-        offs: [usize; 4],
-        res: &[u64],
-        norm_dev: u64,
-        (down, up): (DevMat, DevMat),
-        (hc, hidden, rank): (usize, usize, usize),
-        eps: f32,
-        (x_out, x_stride, inj_out, inj_stride): (u64, usize, u64, usize),
-    ) -> Result<(), GpuError> {
-        let width = hc * hidden;
-        let drows = rank + hc;
-        let scale = 1.0 / hc as f32;
-        let [xn, y, pack, gate] = offs.map(|o| buf + o as u64);
-        for (ci, part) in res.chunks(HC_BATCH_TILE).enumerate() {
-            let t0 = ci * HC_BATCH_TILE;
-            let m = part.len();
-            let tab: Vec<u8> = part.iter().flat_map(|p| p.to_le_bytes()).collect();
-            self.htod_bytes(buf, &tab)?;
-            {
-                let mut ptab = buf;
-                let mut pw = norm_dev;
-                let mut pout = xn;
-                let mut plen = hidden as u32;
-                let mut peps = eps;
-                let mut pwidth = width as u32;
-                let mut args = [
-                    std::ptr::addr_of_mut!(ptab).cast::<c_void>(),
-                    std::ptr::addr_of_mut!(pw).cast::<c_void>(),
-                    std::ptr::addr_of_mut!(pout).cast::<c_void>(),
-                    std::ptr::addr_of_mut!(plen).cast::<c_void>(),
-                    std::ptr::addr_of_mut!(peps).cast::<c_void>(),
-                    std::ptr::addr_of_mut!(pwidth).cast::<c_void>(),
-                ];
-                self.enqueue_2d(self.kernels[K_HCB_RMS], hc as u32, m as u32, 256, &mut args)?;
-            }
-            self.launch_q2_multi(down, xn, y, m)?;
-            {
-                let total = (m * drows) as u32;
-                let mut py = y;
-                let mut ppack = pack;
-                let mut pinj = inj_out + (t0 * inj_stride * 4) as u64;
-                let mut pdrows = drows as u32;
-                let mut prank = rank as u32;
-                let mut pinjs = inj_stride as u32;
-                let mut ptotal = total;
-                let mut pscale = scale;
-                let mut args = [
-                    std::ptr::addr_of_mut!(py).cast::<c_void>(),
-                    std::ptr::addr_of_mut!(ppack).cast::<c_void>(),
-                    std::ptr::addr_of_mut!(pinj).cast::<c_void>(),
-                    std::ptr::addr_of_mut!(pdrows).cast::<c_void>(),
-                    std::ptr::addr_of_mut!(prank).cast::<c_void>(),
-                    std::ptr::addr_of_mut!(pinjs).cast::<c_void>(),
-                    std::ptr::addr_of_mut!(ptotal).cast::<c_void>(),
-                    std::ptr::addr_of_mut!(pscale).cast::<c_void>(),
-                ];
-                self.enqueue(self.kernels[K_HCB_SS], total.div_ceil(256), 256, &mut args)?;
-            }
-            self.launch_q2_multi(up, pack, gate, m)?;
-            {
-                let mut pxn = xn;
-                let mut pgate = gate;
-                let mut pout = x_out + (t0 * x_stride * 4) as u64;
-                let mut phidden = hidden as u32;
-                let mut phc = hc as u32;
-                let mut pscale = scale;
-                let mut pwidth = width as u32;
-                let mut postride = x_stride as u32;
-                let mut args = [
-                    std::ptr::addr_of_mut!(pxn).cast::<c_void>(),
-                    std::ptr::addr_of_mut!(pgate).cast::<c_void>(),
-                    std::ptr::addr_of_mut!(pout).cast::<c_void>(),
-                    std::ptr::addr_of_mut!(phidden).cast::<c_void>(),
-                    std::ptr::addr_of_mut!(phc).cast::<c_void>(),
-                    std::ptr::addr_of_mut!(pscale).cast::<c_void>(),
-                    std::ptr::addr_of_mut!(pwidth).cast::<c_void>(),
-                    std::ptr::addr_of_mut!(postride).cast::<c_void>(),
-                ];
-                self.enqueue_2d(
-                    self.kernels[K_HCB_MIX],
-                    (hidden as u32).div_ceil(256),
-                    m as u32,
-                    256,
-                    &mut args,
-                )?;
-            }
-        }
-        Ok(())
-    }
-
-    /// Bước A: `hc_combine` của cả lô prefill trong một launch (`hcb_comb`). Token `t`:
-    /// `R_t[s] += (src[t] (+ extra[t] khi flags[t] != 0)) * gains[t * hc + s]`, cùng thứ tự làm
-    /// tròn như `hc_combine` nên trùng từng bit. `host`: hàng `extra` tính trên CPU, chép vào
-    /// `extra + t * hidden` trước kernel. Đợi card trước khi trả (buffer tạm được giải phóng).
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn hcb_combine(
-        &mut self,
-        res: &[u64],
-        src: u64,
-        extra: u64,
-        flags: &[u32],
-        host: &[(usize, &[f32])],
-        gains: &[f32],
-        hidden: usize,
-    ) -> Result<(), GpuError> {
-        let n = res.len();
-        let hc = gains.len().checked_div(n).unwrap_or(0);
-        let total = hc.saturating_mul(hidden);
-        if n == 0
-            || hc == 0
-            || src == 0
-            || gains.len() != n * hc
-            || flags.len() != n
-            || total.saturating_mul(4) > self.res_cap
-            || (extra == 0 && (flags.iter().any(|&f| f != 0) || !host.is_empty()))
-            || host.iter().any(|(t, row)| *t >= n || row.len() != hidden)
-            || u32::try_from(n.saturating_mul(total)).is_err()
-        {
-            return Err(GpuError::msg("combine theo lô lệch kích thước"));
-        }
-        self.bind()?;
-        let pad = |b: usize| b.next_multiple_of(256);
-        let off_flag = pad(n * 8);
-        let off_gain = off_flag + pad(n * 4);
-        let bytes = off_gain + pad(n * hc * 4);
-        let mut table = vec![0u8; bytes];
-        for (t, p) in res.iter().enumerate() {
-            table[t * 8..t * 8 + 8].copy_from_slice(&p.to_le_bytes());
-        }
-        for (t, f) in flags.iter().enumerate() {
-            let at = off_flag + t * 4;
-            table[at..at + 4].copy_from_slice(&f.to_le_bytes());
-        }
-        for (i, g) in gains.iter().enumerate() {
-            let at = off_gain + i * 4;
-            table[at..at + 4].copy_from_slice(&g.to_le_bytes());
-        }
-        let buf = self.alloc(bytes)?;
-        let run = self.hcb_combine_in(
-            buf,
-            &table,
-            (off_flag, off_gain),
-            (src, extra),
-            host,
-            (hidden, total, n),
-        );
-        let synced = self.stream_sync();
-        self.free_ptr(buf);
-        run.and(synced)
-    }
-
-    fn hcb_combine_in(
-        &self,
-        buf: u64,
-        table: &[u8],
-        (off_flag, off_gain): (usize, usize),
-        (src, extra): (u64, u64),
-        host: &[(usize, &[f32])],
-        (hidden, total, n): (usize, usize, usize),
-    ) -> Result<(), GpuError> {
-        self.htod_bytes(buf, table)?;
-        for &(t, row) in host {
-            self.htod_bytes(extra + (t * hidden * 4) as u64, f32_bytes(row))?;
-        }
-        let mut ptab = buf;
-        let mut psrc = src;
-        let mut pextra = extra;
-        let mut pflag = buf + off_flag as u64;
-        let mut pgain = buf + off_gain as u64;
-        let mut phidden = hidden as u32;
-        let mut ptotal = total as u32;
-        let mut args = [
-            std::ptr::addr_of_mut!(ptab).cast::<c_void>(),
-            std::ptr::addr_of_mut!(psrc).cast::<c_void>(),
-            std::ptr::addr_of_mut!(pextra).cast::<c_void>(),
-            std::ptr::addr_of_mut!(pflag).cast::<c_void>(),
-            std::ptr::addr_of_mut!(pgain).cast::<c_void>(),
-            std::ptr::addr_of_mut!(phidden).cast::<c_void>(),
-            std::ptr::addr_of_mut!(ptotal).cast::<c_void>(),
-        ];
-        self.enqueue_2d(
-            self.kernels[K_HCB_COMB],
-            (total as u32).div_ceil(128),
-            n as u32,
-            128,
-            &mut args,
-        )
-    }
-
-    /// Launch `hc_combine` đang treo (nếu có) như bình thường.
-    pub(super) fn flush_combine(&self) -> Result<(), GpuError> {
+    fn flush_combine(&self) -> Result<(), GpuError> {
         let Some((src, extra, gain, hidden, total)) = self.comb_pending.take() else {
             return Ok(());
         };
@@ -704,3 +492,6 @@ impl Device {
         )
     }
 }
+
+#[cfg(test)]
+mod hc_mma_tests;

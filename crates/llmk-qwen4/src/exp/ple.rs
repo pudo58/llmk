@@ -1,7 +1,10 @@
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering::Relaxed;
+
 use llmk_core::Session;
 
 use super::ExpError;
-use super::config::ExpConfig;
+use super::config::{ExpConfig, PleMeta};
 use super::deltanet::causal_conv;
 use super::math::sigmoid;
 use super::state::ExpState;
@@ -40,16 +43,14 @@ fn row_index(ctx: &[u64], n: usize, multipliers: &[u64], vocab: u64, offset: u64
     mixed % vocab + offset
 }
 
-pub fn gather(
-    session: &mut Session,
-    table: llmk_core::GatherPlan,
-    cfg: &ExpConfig,
+/// Thêm hàng bảng PLE của `token` (sau `before`) vào `rows`: `heads` hàng, n-gram 2 trước.
+fn push_rows(
+    ple: &PleMeta,
     before: &[u32],
     token: u32,
-) -> Result<Vec<f32>, ExpError> {
-    let ple = &cfg.ple;
+    rows: &mut Vec<u32>,
+) -> Result<(), ExpError> {
     let ctx = context(before, token, ple.ngram, ple.eos);
-    let mut rows = Vec::with_capacity(ple.heads);
     for n in 2..=ple.ngram {
         let base = (n - 2) * ple.per_gram;
         for g in 0..ple.per_gram {
@@ -64,15 +65,79 @@ pub fn gather(
             rows.push(row);
         }
     }
+    Ok(())
+}
+
+/// `LLMK_PROFILE`: thời gian gom hàng PLE (ns: băm, tra cache, đọc file, giải nén) và số hàng
+/// trượt row cache (đọc qua handle file; có thể vẫn trúng page cache của hệ điều hành), cộng dồn
+/// cho cả tiến trình kể từ lần đọc trước.
+static GATHER_NS: AtomicU64 = AtomicU64::new(0);
+static GATHER_ROWS: AtomicU64 = AtomicU64::new(0);
+
+/// `(ms, số hàng trượt row cache)` của các lần gom hàng PLE kể từ lần gọi trước.
+pub(crate) fn gather_take() -> (f64, u64) {
+    (
+        GATHER_NS.swap(0, Relaxed) as f64 / 1e6,
+        GATHER_ROWS.swap(0, Relaxed),
+    )
+}
+
+/// Vector PLE (`heads × head_dim`) của từng token trong `tokens`; token thứ i đứng sau
+/// `before` và `tokens[..i]`. Mọi hàng của cả lô đi qua một lần `gather_rows`: mỗi hàng
+/// phân biệt đọc một lần, hàng thiếu đọc song song (docs/MO_HINH_HIEU_NANG.md mục 1.3).
+/// Byte giống hệt gom từng token.
+pub fn gather_many(
+    session: &mut Session,
+    table: llmk_core::GatherPlan,
+    cfg: &ExpConfig,
+    before: &[u32],
+    tokens: &[u32],
+) -> Result<Vec<Vec<f32>>, ExpError> {
+    let started = std::time::Instant::now();
+    let ple = &cfg.ple;
+    let rows = batch_rows(ple, before, tokens)?;
     let (ty, row_bytes) = (table.ty(), table.row_bytes());
     let mut raw = vec![0u8; row_bytes * rows.len()];
-    session.gather_rows(table, &rows, &mut raw)?;
-    let mut out = vec![0f32; ple.head_dim * rows.len()];
-    for (i, chunk) in raw.chunks(row_bytes).enumerate() {
-        let dst = &mut out[i * ple.head_dim..(i + 1) * ple.head_dim];
-        dequant_row(ty, chunk, dst).map_err(|_| ExpError::Layout("giải nén hàng PLE".into()))?;
+    let moved = session.gather_rows(table, &rows, &mut raw)?;
+    let per = ple.heads * ple.head_dim;
+    let mut out = Vec::with_capacity(tokens.len());
+    for chunk in raw.chunks(row_bytes * ple.heads.max(1)) {
+        let mut vec = vec![0f32; per];
+        for (i, row) in chunk.chunks(row_bytes).enumerate() {
+            let dst = &mut vec[i * ple.head_dim..(i + 1) * ple.head_dim];
+            dequant_row(ty, row, dst).map_err(|_| ExpError::Layout("giải nén hàng PLE".into()))?;
+        }
+        out.push(vec);
     }
+    out.resize_with(tokens.len(), || vec![0f32; per]);
+    GATHER_NS.fetch_add(started.elapsed().as_nanos() as u64, Relaxed);
+    GATHER_ROWS.fetch_add(moved / row_bytes.max(1) as u64, Relaxed);
     Ok(out)
+}
+
+/// Hàng bảng PLE của cả lô, `heads` hàng mỗi token theo thứ tự token.
+fn batch_rows(ple: &PleMeta, before: &[u32], tokens: &[u32]) -> Result<Vec<u32>, ExpError> {
+    let mut rows = Vec::with_capacity(ple.heads * tokens.len());
+    // `context` chỉ nhìn `ngram - 1` token trước, nên chỉ chép chừng đó (decode có `before`
+    // là cả lịch sử chuỗi).
+    let keep = before.len().saturating_sub(ple.ngram.saturating_sub(1));
+    let mut prefix = before[keep..].to_vec();
+    for &token in tokens {
+        push_rows(ple, &prefix, token, &mut rows)?;
+        prefix.push(token);
+    }
+    Ok(rows)
+}
+
+pub fn gather(
+    session: &mut Session,
+    table: llmk_core::GatherPlan,
+    cfg: &ExpConfig,
+    before: &[u32],
+    token: u32,
+) -> Result<Vec<f32>, ExpError> {
+    let mut out = gather_many(session, table, cfg, before, &[token])?;
+    Ok(out.pop().unwrap_or_default())
 }
 
 pub struct PleWeights {
@@ -394,6 +459,50 @@ mod tests {
         assert_eq!(ctx, vec![7, u64::from(eos), u64::from(eos)]);
         let ctx = context(&[eos, 3], 7, 3, eos);
         assert_eq!(ctx, vec![7, 3, u64::from(eos)]);
+    }
+
+    /// Hàng của cả lô (tiền tố cắt còn `ngram - 1` token) phải trùng cách cũ: mỗi token băm
+    /// với toàn bộ lịch sử trước nó, kể cả EOS ngay trước lô, giữa lô và lịch sử rỗng.
+    #[test]
+    fn batch_rows_match_per_token_hash() {
+        let eos = 248044u32;
+        let ple = PleMeta {
+            ngram: 3,
+            per_gram: 8,
+            heads: 16,
+            conv_k: 0,
+            eos,
+            head_dim: 0,
+            multipliers: vec![23703573157769, 20109073645365, 8052911324071],
+            offsets: (0..16u64).map(|h| h * 10_000_019).collect(),
+            vocabs: (0..16u64).map(|h| 10_000_019 + 20 * h).collect(),
+            table: String::new(),
+        };
+        let cases: [(&[u32], &[u32]); 5] = [
+            (&[], &[5, 6, 7, 8]),
+            (&[1, 2, 3, 4, 9], &[10, eos, 11, 12]),
+            (&[1, eos], &[3, 4]),
+            (&[7, 8, eos, 3], &[eos, eos, 4_000_000_000, 6]),
+            (&[42; 300], &[42, 43]),
+        ];
+        for (before, tokens) in cases {
+            let got = batch_rows(&ple, before, tokens).unwrap();
+            let mut want = Vec::new();
+            let mut history = before.to_vec();
+            for &token in tokens {
+                let ctx = context(&history, token, ple.ngram, eos);
+                for n in 2..=ple.ngram {
+                    for g in 0..ple.per_gram {
+                        let h = (n - 2) * ple.per_gram + g;
+                        let row =
+                            row_index(&ctx, n, &ple.multipliers, ple.vocabs[h], ple.offsets[h]);
+                        want.push(row as u32);
+                    }
+                }
+                history.push(token);
+            }
+            assert_eq!(got, want, "trước {before:?}, lô {tokens:?}");
+        }
     }
 
     #[test]

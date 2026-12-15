@@ -1,4 +1,5 @@
 use super::config::ExpConfig;
+use llmk_consts::qwen4::exp::state::LANES;
 
 pub struct ExpState {
     pub tokens: Vec<u32>,
@@ -85,9 +86,6 @@ pub struct StateMark {
     attn: Vec<[usize; 5]>,
     ple_hist: Vec<Vec<f32>>,
 }
-
-/// Số vị trí mỗi khối của `k_lanes` (xem `attn::push_lanes`).
-const LANES: usize = 8;
 
 impl ExpState {
     pub fn mark(&self) -> StateMark {

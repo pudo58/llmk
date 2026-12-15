@@ -1,18 +1,12 @@
 //! Pool luồng sống suốt phiên decode. Việc nhỏ chạy trên luồng gọi.
 
+use llmk_consts::cpu::pool::{CHUNKS_PER_WORKER, MIN_CHUNK_BYTES, MIN_ROWS, MIN_SPLIT_BYTES, SPIN};
 use std::cell::Cell;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
-use std::time::{Duration, Instant};
-
-/// Dưới mức này một GEMV ở lại luồng gọi. 128 vẫn chia các chiếu HC 260 hàng.
-const MIN_ROWS: usize = 128;
-
-/// Worker quay chờ job mới chừng này trước khi ngủ trên Condvar. Decode gọi GEMV liên tục,
-/// đánh thức qua Condvar tốn hàng chục µs mỗi job, nhiều hơn cả một GEMV nhỏ.
-const SPIN: Duration = Duration::from_millis(2);
+use std::time::Instant;
 
 type CallFn = unsafe fn(*const (), usize);
 
@@ -78,12 +72,6 @@ impl SrcPtr {
         self.0
     }
 }
-
-/// Byte trọng số tối thiểu để chia GEMV cho pool, và tối thiểu cho mỗi phần.
-const MIN_SPLIT_BYTES: usize = 32 * 1024;
-const MIN_CHUNK_BYTES: usize = 8 * 1024;
-/// Số phần trên mỗi worker. Nhân P và E chạy khác tốc độ; phần nhỏ hơn để luồng nhanh lấy thêm.
-const CHUNKS_PER_WORKER: usize = 4;
 
 /// Như `map_rows`, nhưng chia theo byte trọng số `weight_bytes` của cả `rows` hàng.
 /// GEMV ít hàng mà hàng dài (260×8192) vẫn được chia đủ cho mọi worker.

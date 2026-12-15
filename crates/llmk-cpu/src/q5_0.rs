@@ -2,9 +2,7 @@
 
 use super::convert::f16_to_f32;
 use super::gemv::GemvError;
-
-const QK: usize = 32;
-const BLOCK_BYTES: usize = 22;
+use llmk_consts::cpu::q5_0::{BLOCK_BYTES, QK};
 
 pub fn gemv_q5_0(
     weight: &[u8],

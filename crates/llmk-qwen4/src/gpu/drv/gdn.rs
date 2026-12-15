@@ -2,6 +2,9 @@
 
 use super::*;
 
+mod kernels;
+pub(crate) use kernels::GdnKernelOps;
+
 pub(crate) struct GdnLaunch<'a> {
     pub state: u64,
     pub q: &'a [f32],
@@ -17,8 +20,94 @@ pub(crate) struct GdnLaunch<'a> {
     pub out: &'a mut [f32],
 }
 
-impl Device {
-    pub(crate) fn gdn_heads(&mut self, job: &mut GdnLaunch<'_>) -> Result<(), GpuError> {
+/// DeltaNet (gated delta net) trên card: phase 1/2 của decode, phần đuôi theo lô.
+pub(crate) trait GdnOps {
+    fn gdn_heads(&mut self, job: &mut GdnLaunch<'_>) -> Result<(), GpuError>;
+
+    /// qkv, beta, conv, silu, L2 trên card. Chỉ kéo beta về host.
+    #[allow(clippy::too_many_arguments)]
+    fn delta_phase1(
+        &mut self,
+        qkv: DevMat,
+        beta: DevMat,
+        x: &[f32],
+        x_dev: u64,
+        conv_w: &[f32],
+        conv_dev: u64,
+        hist: u64,
+        channels: usize,
+        k: usize,
+        n_qk: usize,
+        d: usize,
+        eps: f32,
+        ba: &mut [f32],
+        inject: Option<&mut [f32]>,
+    ) -> Result<(), GpuError>;
+
+    /// GDN đọc qkv đang ở trên card, rồi nhân `proj`. Một lần đợi.
+    #[allow(clippy::too_many_arguments)]
+    fn delta_phase2(
+        &mut self,
+        proj: DevMat,
+        state: u64,
+        n_qk: usize,
+        n_v: usize,
+        d: usize,
+        eps: f32,
+        norm: &[f32],
+        g: &[f32],
+        beta_h: &[f32],
+        y: Option<&mut [f32]>,
+    ) -> Result<u64, GpuError>;
+
+    /// M4: phần còn lại của phase 1 (qkv, conv, silu, L2) rồi phase 2, không readback:
+    /// `beta`/`g` đã tính sẵn cho cả lô. Cùng kernel, cùng thứ tự với phase 1 + 2.
+    #[allow(clippy::too_many_arguments)]
+    fn delta_tail(
+        &mut self,
+        qkv: DevMat,
+        xp: u64,
+        conv_ptr: u64,
+        hist: u64,
+        channels: usize,
+        k: usize,
+        n_qk: usize,
+        d: usize,
+        eps: f32,
+        proj: DevMat,
+        state: u64,
+        n_v: usize,
+        norm: &[f32],
+        g: &[f32],
+        beta_h: &[f32],
+        qkv_pre: u64,
+        o_out: u64,
+    ) -> Result<u64, GpuError>;
+
+    /// D5: phần tuần tự của `n` token DeltaNet trong một lượt xếp lệnh, không đợi. Token `t`
+    /// có hàng `qkv · x` ở `qpre + t · qstride` (`gemm_dev`), xử lý tại chỗ; đầu vào của
+    /// `proj` ghi vào `o_out + t · ostride`. `gates` là `[g (n_v) | beta (n_v)]` mỗi token.
+    /// Cùng kernel và cùng thứ tự token với `delta_tail`, nên state và đầu ra trùng bit;
+    /// khác ở chỗ không chép hàng qkv và chỉ chép `gates` lên card một lần.
+    #[allow(clippy::too_many_arguments)]
+    fn delta_tails(
+        &mut self,
+        qpre_qstride: (u64, usize),
+        qkv_rows: usize,
+        conv_ptr: u64,
+        hist: u64,
+        channels_k_n_qk_n_v_d: (usize, usize, usize, usize, usize),
+        eps: f32,
+        state: u64,
+        norm: &[f32],
+        gates: &[f32],
+        o_out_ostride: (u64, usize),
+        n: usize,
+    ) -> Result<(), GpuError>;
+}
+
+impl GdnOps for Device {
+    fn gdn_heads(&mut self, job: &mut GdnLaunch<'_>) -> Result<(), GpuError> {
         let d = job.d;
         let n_qk = job.n_qk;
         if d != 128 || n_qk == 0 || job.state == 0 {
@@ -91,9 +180,8 @@ impl Device {
         self.dtoh_bytes(f32_bytes_mut(job.out), po)
     }
 
-    /// qkv, beta, conv, silu, L2 trên card. Chỉ kéo beta về host.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn delta_phase1(
+    fn delta_phase1(
         &mut self,
         qkv: DevMat,
         beta: DevMat,
@@ -190,9 +278,8 @@ impl Device {
         Ok(())
     }
 
-    /// GDN đọc qkv đang ở trên card, rồi nhân `proj`. Một lần đợi.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn delta_phase2(
+    fn delta_phase2(
         &mut self,
         proj: DevMat,
         state: u64,
@@ -238,10 +325,8 @@ impl Device {
         Ok(y_ptr)
     }
 
-    /// M4: phần còn lại của phase 1 (qkv, conv, silu, L2) rồi phase 2, không readback:
-    /// `beta`/`g` đã tính sẵn cho cả lô. Cùng kernel, cùng thứ tự với phase 1 + 2.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn delta_tail(
+    fn delta_tail(
         &mut self,
         qkv: DevMat,
         xp: u64,
@@ -298,13 +383,8 @@ impl Device {
         self.delta_phase2(proj, state, n_qk, n_v, d, eps, norm, g, beta_h, None)
     }
 
-    /// D5: phần tuần tự của `n` token DeltaNet trong một lượt xếp lệnh, không đợi. Token `t`
-    /// có hàng `qkv · x` ở `qpre + t · qstride` (`gemm_dev`), xử lý tại chỗ; đầu vào của
-    /// `proj` ghi vào `o_out + t · ostride`. `gates` là `[g (n_v) | beta (n_v)]` mỗi token.
-    /// Cùng kernel và cùng thứ tự token với `delta_tail`, nên state và đầu ra trùng bit;
-    /// khác ở chỗ không chép hàng qkv và chỉ chép `gates` lên card một lần.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn delta_tails(
+    fn delta_tails(
         &mut self,
         (qpre, qstride): (u64, usize),
         qkv_rows: usize,
@@ -377,212 +457,5 @@ impl Device {
             )?;
         }
         Ok(())
-    }
-
-    /// D5: `y` (`[m, rows]`) = `mat` nhân `m` vector liền nhau ở `x` (`[m, cols]`), không đợi.
-    /// Q4_K/Q6_K đọc mỗi khối lượng tử một lần cho cả lô, từng hàng trùng bit với `gemv_dev`.
-    /// `false`: kiểu ma trận không có GEMM, caller chạy GEMV từng vector.
-    pub(crate) fn gemm_dev(
-        &mut self,
-        mat: DevMat,
-        x: u64,
-        y: u64,
-        m: usize,
-    ) -> Result<bool, GpuError> {
-        if !matches!(mat.kind, DevKind::Q4 | DevKind::Q6) || !mat.cols.is_multiple_of(256) {
-            return Ok(false);
-        }
-        self.bind()?;
-        self.launch_q2_multi(mat, x, y, m)?;
-        Ok(true)
-    }
-
-    /// GEMV đầu vào/đầu ra đều trên card, không đợi.
-    pub(crate) fn gemv_dev(&mut self, mat: DevMat, x: u64, y: u64) -> Result<(), GpuError> {
-        self.bind()?;
-        self.launch_kind(mat, x, y)
-    }
-
-    /// Con trỏ device của `inject` từ lần HC gần nhất (0 khi chưa có HC).
-    pub(crate) fn hc_inject(&self) -> u64 {
-        if self.hcb == 0 {
-            return 0;
-        }
-        self.hcb + (self.hc_shape.1.saturating_mul(4) as u64)
-    }
-
-    /// Đọc f32 từ card qua buffer ghim (đợi stream).
-    pub(crate) fn read_f32(&mut self, src: u64, out: &mut [f32]) -> Result<(), GpuError> {
-        self.download_staged(src, f32_bytes_mut(out))
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn gdn_ptrs(
-        &mut self,
-        state: u64,
-        q: u64,
-        k: u64,
-        v: u64,
-        z: u64,
-        g: &[f32],
-        beta: &[f32],
-        norm: &[f32],
-        n_qk: usize,
-        n_v: usize,
-        d: usize,
-        eps: f32,
-        o: u64,
-    ) -> Result<(), GpuError> {
-        let off_g = 0usize;
-        let off_b = n_v;
-        let off_n = n_v.saturating_mul(2);
-        let need = off_n.saturating_add(d);
-        self.grow_scratch(need.saturating_mul(4))?;
-        // g, beta, norm liền nhau trong scratch: một HtoD thay vì ba.
-        let mut packed = Vec::with_capacity(need);
-        packed.extend_from_slice(g);
-        packed.extend_from_slice(beta);
-        packed.extend_from_slice(norm);
-        self.htod_bytes(self.at(off_g), f32_bytes(&packed))?;
-        self.gdn_prepared(
-            state,
-            q,
-            k,
-            v,
-            z,
-            self.at(off_g),
-            self.at(off_b),
-            self.at(off_n),
-            n_qk,
-            n_v,
-            d,
-            eps,
-            o,
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn gdn_prepared(
-        &self,
-        state: u64,
-        q: u64,
-        k: u64,
-        v: u64,
-        z: u64,
-        g: u64,
-        beta: u64,
-        norm: u64,
-        n_qk: usize,
-        n_v: usize,
-        d: usize,
-        eps: f32,
-        o: u64,
-    ) -> Result<(), GpuError> {
-        let mut ps = state;
-        let mut pq = q;
-        let mut pk = k;
-        let mut pv = v;
-        let mut pz = z;
-        let mut pg = g;
-        let mut pb = beta;
-        let mut pn = norm;
-        let mut po = o;
-        let mut pd = u32::try_from(d).unwrap_or(0);
-        let mut pnqk = u32::try_from(n_qk).unwrap_or(0);
-        let mut peps = eps;
-        let mut args = [
-            std::ptr::addr_of_mut!(ps).cast::<c_void>(),
-            std::ptr::addr_of_mut!(pq).cast::<c_void>(),
-            std::ptr::addr_of_mut!(pk).cast::<c_void>(),
-            std::ptr::addr_of_mut!(pv).cast::<c_void>(),
-            std::ptr::addr_of_mut!(pz).cast::<c_void>(),
-            std::ptr::addr_of_mut!(pg).cast::<c_void>(),
-            std::ptr::addr_of_mut!(pb).cast::<c_void>(),
-            std::ptr::addr_of_mut!(pn).cast::<c_void>(),
-            std::ptr::addr_of_mut!(po).cast::<c_void>(),
-            std::ptr::addr_of_mut!(pd).cast::<c_void>(),
-            std::ptr::addr_of_mut!(pnqk).cast::<c_void>(),
-            std::ptr::addr_of_mut!(peps).cast::<c_void>(),
-        ];
-        let grid = u32::try_from(n_v).map_err(|_| GpuError::msg("quá nhiều head"))?;
-        if d != 128 {
-            return Err(GpuError::msg("gdn2 cần d = 128"));
-        }
-        self.enqueue(self.kernels[K_GDN2], grid, 512, &mut args)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn launch_dwconv(
-        &self,
-        cur: u64,
-        hist: u64,
-        w: u64,
-        out: u64,
-        channels: usize,
-        k: usize,
-    ) -> Result<(), GpuError> {
-        let mut pcur = cur;
-        let mut ph = hist;
-        let mut pw = w;
-        let mut po = out;
-        let mut pch = u32::try_from(channels).unwrap_or(0);
-        let mut pk = u32::try_from(k).unwrap_or(0);
-        let mut args = [
-            std::ptr::addr_of_mut!(pcur).cast::<c_void>(),
-            std::ptr::addr_of_mut!(ph).cast::<c_void>(),
-            std::ptr::addr_of_mut!(pw).cast::<c_void>(),
-            std::ptr::addr_of_mut!(po).cast::<c_void>(),
-            std::ptr::addr_of_mut!(pch).cast::<c_void>(),
-            std::ptr::addr_of_mut!(pk).cast::<c_void>(),
-        ];
-        let grid = (channels as u32).div_ceil(128);
-        self.enqueue(self.kernels[K_DWCONV], grid, 128, &mut args)
-    }
-
-    pub(super) fn delta_fused(
-        &self,
-        mut x: u64,
-        mut hist: u64,
-        mut conv: u64,
-        mut eps: f32,
-    ) -> Result<(), GpuError> {
-        let mut args = [
-            std::ptr::addr_of_mut!(x).cast::<c_void>(),
-            std::ptr::addr_of_mut!(hist).cast::<c_void>(),
-            std::ptr::addr_of_mut!(conv).cast::<c_void>(),
-            std::ptr::addr_of_mut!(eps).cast::<c_void>(),
-        ];
-        self.enqueue(self.kernels[K_DELTA_FUSED], 64, 128, &mut args)
-    }
-
-    pub(super) fn launch_silu(&self, x: u64, n: usize) -> Result<(), GpuError> {
-        let mut px = x;
-        let mut pn = u32::try_from(n).unwrap_or(0);
-        let mut args = [
-            std::ptr::addr_of_mut!(px).cast::<c_void>(),
-            std::ptr::addr_of_mut!(pn).cast::<c_void>(),
-        ];
-        self.enqueue(
-            self.kernels[K_SILU],
-            (n as u32).div_ceil(128),
-            128,
-            &mut args,
-        )
-    }
-
-    pub(super) fn launch_l2(&self, x: u64, heads: usize, eps: f32) -> Result<(), GpuError> {
-        if heads == 0 {
-            return Ok(());
-        }
-        let mut px = x;
-        let mut ph = u32::try_from(heads).unwrap_or(0);
-        let mut pe = eps;
-        let mut args = [
-            std::ptr::addr_of_mut!(px).cast::<c_void>(),
-            std::ptr::addr_of_mut!(ph).cast::<c_void>(),
-            std::ptr::addr_of_mut!(pe).cast::<c_void>(),
-        ];
-        let grid = u32::try_from(heads).unwrap_or(0);
-        self.enqueue(self.kernels[K_L2], grid, 128, &mut args)
     }
 }

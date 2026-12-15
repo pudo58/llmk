@@ -8,5 +8,6 @@ description = "Qwen4 decode graph for llmk"
 
 [dependencies]
 llmk-env = { path = "../llmk-env" }
+llmk-consts = { path = "../llmk-consts" }
 llmk-core = { path = "../llmk-core" }
 llmk-cpu = { path = "../llmk-cpu" }

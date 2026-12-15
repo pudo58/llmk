@@ -1,0 +1,187 @@
+//! Bộ nhớ device qua runtime: cấp/thả, chép, lưu và phục hồi chuỗi, attention trên card.
+
+use super::*;
+
+/// Buffer device `bytes` byte cho residual/đầu ra MoE của prefill theo lô.
+pub(crate) fn dev_alloc(bytes: usize) -> Result<u64, GemvError> {
+    let mut slot = access();
+    let Some(rt) = slot.as_mut() else {
+        return Err(GemvError::Device("GPU đã tắt".into()));
+    };
+    // Bước 2: lô prefill lớn (2k-4k token) cần thêm vài trăm MB activation. Khi card đã đầy
+    // expert, tạm gỡ expert LRU không ai giữ cho tới khi cấp được.
+    loop {
+        match rt.dev.alloc(bytes) {
+            Ok(ptr) => return Ok(ptr),
+            Err(err) if err.code == CUDA_OOM => {
+                if !rt.evict_vram().map_err(|e| GemvError::Device(e.msg))? {
+                    return Err(GemvError::Device(err.msg));
+                }
+                rt.full = true;
+                rt.shrunk = true;
+            }
+            Err(err) => return Err(GemvError::Device(err.msg)),
+        }
+    }
+}
+
+/// D3: đợi mọi lệnh đã xếp (kể cả combine đang treo và copy expert) trước khi trả vùng tạm.
+/// Lỗi đồng bộ được bỏ qua ở đây: caller đang trên đường dọn dẹp và đã có lỗi gốc để trả.
+pub(crate) fn dev_settle() {
+    let mut slot = access();
+    if let Some(rt) = slot.as_mut() {
+        let _ = rt.dev.drain();
+    }
+}
+
+/// D5: lưu trạng thái tuần tự trên card (DeltaNet, convolution) và trả số vị trí KV của từng
+/// slot. `None` khi DeltaNet không chạy trên card hoặc thiếu VRAM cho bản lưu: chưa đổi gì.
+pub(crate) fn seq_save() -> Result<Option<Vec<usize>>, GemvError> {
+    let mut slot = access();
+    let Some(rt) = slot.as_mut() else {
+        return Ok(None);
+    };
+    rt.seq_save().map_err(|err| GemvError::Device(err.msg))
+}
+
+/// D5: đưa card về điểm `seq_save` gần nhất. `kv` là kết quả của lần lưu đó.
+pub(crate) fn seq_restore(kv: &[usize]) -> Result<(), GemvError> {
+    let mut slot = access();
+    let Some(rt) = slot.as_mut() else {
+        return Err(GemvError::Device("GPU đã tắt giữa lượt kiểm".into()));
+    };
+    rt.seq_restore(kv).map_err(|err| GemvError::Device(err.msg))
+}
+
+pub(crate) fn mem_stats() -> Option<super::super::GpuMemory> {
+    let mut slot = access();
+    let rt = slot.as_mut()?;
+    rt.mem_stats().ok()
+}
+
+pub(crate) fn free_dense(ptr: u64) {
+    let mut slot = access();
+    if let Some(rt) = slot.as_mut() {
+        // D3: trên đường lỗi còn kernel đã xếp đọc arena. Đợi xong rồi mới trả.
+        let _ = rt.dev.drain();
+        rt.dev.free_ptr(ptr);
+        // make_room có thể đã đánh dấu full trong lúc arena còn sống.
+        // Cho warm nạp lại tới cap nếu còn đủ VRAM.
+        rt.full = false;
+    }
+}
+
+pub(crate) fn dev_free(ptr: u64) {
+    let mut slot = access();
+    if let Some(rt) = slot.as_mut() {
+        let bytes = rt.dev.mem.size_of(ptr);
+        rt.dev.free_ptr(ptr);
+        // D3: `make_room` cũng đặt `full` khi vùng tạm của prefill chiếm chỗ, không chỉ
+        // `dev_alloc`. Trả một vùng đủ lớn thì cho cache thử lớn lại; nếu VRAM vẫn thiếu,
+        // lần chèn kế đặt lại `full` sau một lần hỏi driver.
+        if rt.shrunk || bytes >= REGROW_BYTES {
+            rt.shrunk = false;
+            rt.full = false;
+        }
+    }
+}
+
+/// R8: trả vùng tạm HC/combine của lô prefill (đợi card trước). Như `dev_free`, trả đủ lớn thì
+/// cho cache expert thử lớn lại. Lỗi thì cách ly con trỏ (nếu đã rời `Device`), đánh dấu runtime
+/// hỏng (lượt sau gặp `ensure_healthy`) và trả lỗi; không mở lại `full` khi chưa trả được.
+pub(crate) fn batch_tmp_release() -> Result<(), String> {
+    let mut slot = access();
+    let Some(rt) = slot.as_mut() else {
+        return Ok(());
+    };
+    let bytes = match rt.dev.release_batch_tmp() {
+        Ok(bytes) => bytes,
+        Err((ptr, err)) => {
+            if ptr != 0 {
+                rt.lost.push(ptr);
+            }
+            rt.broken = true;
+            return Err(format!("trả vùng tạm của lô: {}", err.msg));
+        }
+    };
+    if bytes != 0 && (rt.shrunk || bytes >= REGROW_BYTES) {
+        rt.shrunk = false;
+        rt.full = false;
+    }
+    Ok(())
+}
+
+/// Số slot expert tối đa trên card (0 khi card tắt).
+pub(crate) fn expert_slots() -> usize {
+    access().as_ref().map_or(0, |rt| rt.cap)
+}
+
+pub(crate) fn dev_copy(dst: u64, src: u64, bytes: usize) -> Result<(), GemvError> {
+    let mut slot = access();
+    let Some(rt) = slot.as_mut() else {
+        return Err(GemvError::Device("GPU đã tắt giữa lô".into()));
+    };
+    rt.dev
+        .dtod(dst, src, bytes)
+        .map_err(|err| GemvError::Device(err.msg))
+}
+
+pub(crate) fn dev_read(src: u64, out: &mut [f32]) -> Result<(), GemvError> {
+    let mut slot = access();
+    let Some(rt) = slot.as_mut() else {
+        return Err(GemvError::Device("GPU đã tắt giữa lô".into()));
+    };
+    rt.dev
+        .read_f32(src, out)
+        .map_err(|err| GemvError::Device(err.msg))
+}
+
+pub(crate) fn dev_write(dst: u64, data: &[f32]) -> Result<(), GemvError> {
+    let mut slot = access();
+    let Some(rt) = slot.as_mut() else {
+        return Err(GemvError::Device("GPU đã tắt giữa lô".into()));
+    };
+    rt.dev
+        .write_f32(dst, data)
+        .map_err(|err| GemvError::Device(err.msg))
+}
+
+/// Bước B: đặt `bytes` byte của `ptr` về 0 trên stream tính.
+pub(crate) fn dev_zero(ptr: u64, bytes: usize) -> Result<(), GemvError> {
+    let mut slot = access();
+    let Some(rt) = slot.as_mut() else {
+        return Err(GemvError::Device("GPU đã tắt giữa lô".into()));
+    };
+    rt.dev
+        .zero_dev(ptr, bytes)
+        .map_err(|err| GemvError::Device(err.msg))
+}
+
+pub(crate) fn attention_dense(
+    plan: &mut super::super::DenseBatch,
+    j: &mut super::super::DenseAttention<'_>,
+) -> Result<bool, GemvError> {
+    let mut slot = access();
+    let Some(rt) = slot.as_mut() else {
+        return Ok(false);
+    };
+    rt.attention_dense(plan, j)
+        .map_err(|e| GemvError::Device(e.msg))
+}
+
+/// L11: attention decode trên card. `None` khi trọng số không resident.
+pub(crate) fn try_attn_dev(job: AttnJob<'_>) -> Result<Option<u64>, GemvError> {
+    let mut slot = access();
+    let Some(rt) = slot.as_mut() else {
+        return Ok(None);
+    };
+    rt.attn_dev(job).map_err(|err| GemvError::Device(err.msg))
+}
+
+pub(super) fn note_oom() {
+    use std::sync::Once;
+    static ONCE: Once = Once::new();
+    ONCE.call_once(|| {
+        eprintln!("llmk: VRAM hết chỗ cho expert, phần tràn chạy trên CPU");
+    });
+}

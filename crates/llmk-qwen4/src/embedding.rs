@@ -55,6 +55,27 @@ pub(crate) fn gather_bound(
     dequant_row(ty, &raw, out).map_err(|_| EmbedError::Shape)
 }
 
+/// Embedding FP32 của từng ID trong `ids`. Mọi hàng đi qua một lần `gather_rows`: hàng lặp
+/// đọc một lần, hàng thiếu đọc song song. Byte giống hệt gọi `gather_bound` từng ID.
+pub(crate) fn gather_bound_many(
+    session: &mut Session,
+    table: llmk_core::GatherPlan,
+    ids: &[u32],
+    hidden: usize,
+) -> Result<Vec<Vec<f32>>, EmbedError> {
+    let (ty, row_bytes) = (table.ty(), table.row_bytes());
+    let mut raw = vec![0u8; row_bytes * ids.len()];
+    session.gather_rows(table, ids, &mut raw)?;
+    (0..ids.len())
+        .map(|i| {
+            let mut out = vec![0f32; hidden];
+            dequant_row(ty, &raw[i * row_bytes..(i + 1) * row_bytes], &mut out)
+                .map_err(|_| EmbedError::Shape)?;
+            Ok(out)
+        })
+        .collect()
+}
+
 pub(crate) fn dequant_row(ty: GgmlType, raw: &[u8], out: &mut [f32]) -> Result<(), ()> {
     match ty {
         GgmlType::F32 => {

@@ -3,6 +3,7 @@ use std::path::PathBuf;
 use llmk_core::parse_bytes;
 
 use crate::error::Stop;
+use llmk_consts::cli::args::FLAGS;
 
 pub(crate) enum Cmd {
     Help,
@@ -21,6 +22,11 @@ pub(crate) enum Cmd {
     },
     Run(Job),
     Bench(Job),
+    Gate {
+        job: Job,
+        list: PathBuf,
+        warm: bool,
+    },
     Tune(TuneJob),
     /// D7: giữ model trong bộ nhớ, nhận yêu cầu qua stdin. `ids` và `max_new` không dùng.
     Serve(Job),
@@ -40,6 +46,7 @@ pub(crate) struct TuneJob {
 pub(crate) struct Job {
     pub model: PathBuf,
     pub ids: PathBuf,
+    pub force_ids: Option<PathBuf>,
     pub ctx: u32,
     pub max_new: u32,
     pub ram: u64,
@@ -85,17 +92,34 @@ pub(crate) fn parse(args: &[String]) -> Result<Cmd, Stop> {
         }
         "run" => {
             reject_unknown(args)?;
-            Ok(Cmd::Run(parse_job(args)?))
+            Ok(Cmd::Run(parse_job(args, required(args, "--ids-file")?)?))
         }
         "bench" => {
             reject_unknown(args)?;
-            Ok(Cmd::Bench(parse_job(args)?))
+            let warm = flag_on(args, "--gate-warm");
+            if let Some(list) = optional_raw(args, "--gate-list")? {
+                if flag_on(args, "--ids-file") || flag_on(args, "--force-ids") {
+                    return Err(Stop::Usage(
+                        "--gate-list thay cho --ids-file và --force-ids".into(),
+                    ));
+                }
+                return Ok(Cmd::Gate {
+                    job: parse_job(args, PathBuf::new())?,
+                    list: list.into(),
+                    warm,
+                });
+            }
+            if warm {
+                return Err(Stop::Usage("--gate-warm cần --gate-list".into()));
+            }
+            Ok(Cmd::Bench(parse_job(args, required(args, "--ids-file")?)?))
         }
         "serve" => {
             reject_unknown(args)?;
             Ok(Cmd::Serve(Job {
                 model: required(args, "--model")?,
                 ids: PathBuf::new(),
+                force_ids: None,
                 ctx: required_raw(args, "--ctx")?
                     .parse()
                     .map_err(|_| Stop::Usage("ctx không phải số".into()))?,
@@ -137,7 +161,7 @@ pub(crate) fn parse(args: &[String]) -> Result<Cmd, Stop> {
                 extra.push((name.to_string(), value.to_string()));
             }
             Ok(Cmd::Tune(TuneJob {
-                job: parse_job(args)?,
+                job: parse_job(args, required(args, "--ids-file")?)?,
                 repeats,
                 min_gain: min_gain / 100.0,
                 extra,
@@ -147,10 +171,11 @@ pub(crate) fn parse(args: &[String]) -> Result<Cmd, Stop> {
     }
 }
 
-fn parse_job(args: &[String]) -> Result<Job, Stop> {
+fn parse_job(args: &[String], ids: PathBuf) -> Result<Job, Stop> {
     Ok(Job {
         model: required(args, "--model")?,
-        ids: required(args, "--ids-file")?,
+        ids,
+        force_ids: optional_raw(args, "--force-ids")?.map(PathBuf::from),
         ctx: required_raw(args, "--ctx")?
             .parse()
             .map_err(|_| Stop::Usage("ctx không phải số".into()))?,
@@ -249,15 +274,15 @@ fn ssd_file_mib(args: &[String]) -> Result<u64, Stop> {
     }
 }
 
-/// Cờ không nhận giá trị.
-const FLAGS: &[&str] = &["--json", "--gpu", "--tuned"];
-
 fn reject_unknown(args: &[String]) -> Result<(), Stop> {
     const KNOWN: &[&str] = &[
         "--model",
         "--ram",
         "--state",
         "--ids-file",
+        "--force-ids",
+        "--gate-list",
+        "--gate-warm",
         "--ctx",
         "--max-new",
         "--json",
@@ -275,7 +300,10 @@ fn reject_unknown(args: &[String]) -> Result<(), Stop> {
         if !arg.starts_with("--") {
             return Err(Stop::Usage(format!("đối số không rõ: {arg}")));
         }
-        if !KNOWN.contains(&arg.as_str()) {
+        if !KNOWN.contains(&arg.as_str())
+            || (matches!(arg.as_str(), "--gate-list" | "--gate-warm") && args[0] != "bench")
+            || (arg == "--force-ids" && !matches!(args[0].as_str(), "run" | "bench"))
+        {
             return Err(Stop::Usage(format!("cờ không rõ: {arg}")));
         }
         if FLAGS.contains(&arg.as_str()) {
@@ -299,6 +327,48 @@ mod tests {
 
     fn args(text: &str) -> Vec<String> {
         text.split_whitespace().map(str::to_string).collect()
+    }
+
+    #[test]
+    fn gate_replaces_both_id_files_only_in_bench() {
+        let opts = "--model m --ctx 32 --max-new 2 --ram 24GiB";
+        let parse_with = |s: &str| parse(&args(&format!("{s} {opts}")));
+        assert!(matches!(
+            parse_with("bench --gate-list a"),
+            Ok(Cmd::Gate { warm: false, .. })
+        ));
+        assert!(matches!(
+            parse_with("bench --gate-warm --gate-list a"),
+            Ok(Cmd::Gate { warm: true, .. })
+        ));
+        for bad in [
+            "run --gate-list a",
+            "serve --gate-list a",
+            "tune --gate-list a --ids-file b",
+            "bench --gate-list a --ids-file b",
+            "bench --gate-list a --force-ids b",
+            "bench --gate-list a --gate-list b",
+            "bench --ids-file b --gate-warm",
+        ] {
+            assert!(parse_with(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn force_ids_only_for_single_turn() {
+        let opts = "--model m --ids-file p --ctx 32 --max-new 2 --ram 8GiB";
+        let Cmd::Bench(job) = parse(&args(&format!("bench {opts} --force-ids f"))).unwrap() else {
+            panic!("expected bench");
+        };
+        assert_eq!(job.force_ids, Some(PathBuf::from("f")));
+        for bad in [
+            "run --force-ids",
+            "bench --force-ids a --force-ids b",
+            "tune --force-ids f",
+            "serve --force-ids f",
+        ] {
+            assert!(parse(&args(&format!("{bad} {opts}"))).is_err());
+        }
     }
 
     #[test]

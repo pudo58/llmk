@@ -20,7 +20,7 @@ pub use config::runtime_state_bytes;
 #[cfg(test)]
 pub(crate) use deltanet::gdn;
 pub(crate) use ffn::moe_layers_take;
-pub(crate) use forward::{ExpModel, ExpSequence};
+pub(crate) use forward::{ExpModel, ExpSequence, profile_drain};
 #[cfg(test)]
 pub(crate) use math::sigmoid;
 

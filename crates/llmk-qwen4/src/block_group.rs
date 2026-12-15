@@ -10,9 +10,7 @@ use crate::ngram::{self, NgramError};
 use crate::qsa::{QsaCache, QsaError, QsaParams, qsa_step};
 use crate::residual4::{Residual4Error, branch_mix};
 use crate::stack_map::{BlkMoeNames, block_index};
-
-const DELTANET_LAYERS: usize = 3;
-const SUBLAYERS: usize = DELTANET_LAYERS + 1;
+use llmk_consts::qwen4::block_group::{DELTANET_LAYERS, SUBLAYERS};
 
 #[derive(Debug)]
 pub enum BlockGroupError {

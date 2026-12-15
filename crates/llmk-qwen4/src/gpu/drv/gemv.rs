@@ -2,7 +2,17 @@
 
 use super::*;
 
+mod rows;
+pub(crate) use rows::GemvRowsOps;
+
 /// Số warp chia một hàng Q4_K/Q6_K của kernel v2; đo trên RTX 4060 (`gpu_timing`).
+/// `LLMK_GPU_GEMM_R` (mặc định bật): Q4_K nhiều vector chạy `q4gemmr`.
+fn gemm_r_on() -> bool {
+    use std::sync::OnceLock;
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| llmk_env::GPU_GEMM_R.on())
+}
+
 pub(super) fn split_for(cols: usize) -> u32 {
     let nblocks = cols / 256;
     if nblocks >= 32 {
@@ -14,16 +24,92 @@ pub(super) fn split_for(cols: usize) -> u32 {
     }
 }
 
+/// Số đoạn split-K liền nhau cho đối chứng FP32 đổi thứ tự cộng (`q4gemm_sk`/`q6gemm_sk`):
+/// chia `nblocks` thành `S ∈ {1, 2, 4, 8}` đoạn liên tiếp (`S = 8` cho K = 8192).
+pub(super) fn hc_fp32_splits(cols: usize) -> u32 {
+    let nblocks = cols / 256;
+    if nblocks >= 8 {
+        8
+    } else if nblocks >= 4 {
+        4
+    } else if nblocks >= 2 {
+        2
+    } else {
+        1
+    }
+}
+
 /// Một nhóm GEMV chạy chung: `tab` là bảng con trỏ trên device khi gom được.
-pub(super) struct Batch {
+pub(crate) struct Batch {
     pub(super) members: Vec<usize>,
     pub(super) tab: Option<u64>,
 }
 
-impl Device {
+/// GEMV một vector và nhiều GEMV cùng đầu vào.
+pub(crate) trait GemvOps {
     /// Giải Q4_K (`kind` 0) hoặc Q6_K (`kind` 1) vào scratch f16 và trả con trỏ đó.
     #[cfg(test)]
-    pub(crate) fn quant_f16(
+    fn quant_f16(&mut self, raw: u64, rows: usize, cols: usize, kind: u32)
+    -> Result<u64, GpuError>;
+
+    #[cfg(test)]
+    fn dequant_device(
+        &mut self,
+        src: u64,
+        dst: u64,
+        blocks: u32,
+        kind: u32,
+    ) -> Result<(), GpuError>;
+
+    fn greedy(
+        &mut self,
+        mat: DevMat,
+        x: &[f32],
+        prepare: impl FnOnce(),
+    ) -> Result<Option<u32>, GpuError>;
+
+    /// D5: argmax của `mat · x` cho `m = xs.len() / cols` vector host bằng một GEMM và `m` lượt
+    /// `greedy_tile`; chỉ tải về khoá thắng của từng tile. `None`: kiểu ma trận không có GEMM,
+    /// thiếu VRAM cho buffer tạm, hoặc có NaN (caller dùng đường từng vector).
+    fn greedy_many(&mut self, mat: DevMat, xs: &[f32]) -> Result<Option<Vec<u32>>, GpuError>;
+
+    fn gemv_kind(&mut self, mat: DevMat, x: &[f32], y: &mut [f32]) -> Result<(), GpuError>;
+
+    /// Nhiều GEMV cùng một vector `x`: một lần HtoD, một lần đợi, một lần DtoH.
+    /// Mỗi hàng tính đúng như `gemv_kind` trên từng ma trận.
+    fn gemv_many(
+        &mut self,
+        mats: &[DevMat],
+        x: &[f32],
+        x_dev: u64,
+        ys: &mut [&mut [f32]],
+    ) -> Result<(), GpuError>;
+
+    /// GEMV với `x` từ host, kết quả ở lại card (`self.y`). Không đợi.
+    fn gemv_enqueue(&mut self, mat: DevMat, x: &[f32]) -> Result<u64, GpuError>;
+
+    fn launch_kind(&self, mat: DevMat, x: u64, y: u64) -> Result<(), GpuError>;
+
+    /// Q4_K/Q6_K GEMV bản 2 (`gen_gemv2.py`): 4 warp mỗi khối, `split` warp chia một hàng.
+    /// `x` phải căn 16 byte.
+    /// Gom các GEMV của mỗi pha thành nhóm cùng loại và hình dạng, ghi bảng con trỏ của mọi
+    /// nhóm vào scratch từ `off_tab` (số f32) bằng một lần copy. Phần tử không gom được
+    /// (loại khác Q4_K/Q6_K, x lệch căn) thành nhóm một phần tử, chạy bằng `launch_kind`.
+    /// `head = Some((off, v))`: `v` nằm ở `off` (số f32), ngay trước `off_tab`; chép chung
+    /// với bảng trong một HtoD.
+    fn batch_tables(
+        &self,
+        phases: &[&[(DevMat, u64, u64)]],
+        off_tab: usize,
+        head: Option<(usize, &[f32])>,
+    ) -> Result<Vec<Vec<Batch>>, GpuError>;
+
+    fn launch_batches(&self, items: &[(DevMat, u64, u64)], plan: &[Batch]) -> Result<(), GpuError>;
+}
+
+impl GemvOps for Device {
+    #[cfg(test)]
+    fn quant_f16(
         &mut self,
         raw: u64,
         rows: usize,
@@ -49,7 +135,7 @@ impl Device {
     }
 
     #[cfg(test)]
-    pub(super) fn dequant_device(
+    fn dequant_device(
         &mut self,
         src: u64,
         dst: u64,
@@ -72,7 +158,7 @@ impl Device {
         self.stream_sync()
     }
 
-    pub(crate) fn greedy(
+    fn greedy(
         &mut self,
         mat: DevMat,
         x: &[f32],
@@ -111,14 +197,7 @@ impl Device {
         Ok((key >> 32 != u32::MAX as u64).then_some(key as u32))
     }
 
-    /// D5: argmax của `mat · x` cho `m = xs.len() / cols` vector host bằng một GEMM và `m` lượt
-    /// `greedy_tile`; chỉ tải về khoá thắng của từng tile. `None`: kiểu ma trận không có GEMM,
-    /// thiếu VRAM cho buffer tạm, hoặc có NaN (caller dùng đường từng vector).
-    pub(crate) fn greedy_many(
-        &mut self,
-        mat: DevMat,
-        xs: &[f32],
-    ) -> Result<Option<Vec<u32>>, GpuError> {
+    fn greedy_many(&mut self, mat: DevMat, xs: &[f32]) -> Result<Option<Vec<u32>>, GpuError> {
         if mat.cols == 0
             || mat.rows == 0
             || mat.rows > (u32::MAX - 1024) as usize
@@ -185,12 +264,7 @@ impl Device {
         Ok(Some(out))
     }
 
-    pub(crate) fn gemv_kind(
-        &mut self,
-        mat: DevMat,
-        x: &[f32],
-        y: &mut [f32],
-    ) -> Result<(), GpuError> {
+    fn gemv_kind(&mut self, mat: DevMat, x: &[f32], y: &mut [f32]) -> Result<(), GpuError> {
         if x.len() != mat.cols || y.len() != mat.rows {
             return Err(GpuError::msg("GEMV lệch kích thước"));
         }
@@ -206,9 +280,7 @@ impl Device {
         self.dtoh_bytes(f32_bytes_mut(y), self.y)
     }
 
-    /// Nhiều GEMV cùng một vector `x`: một lần HtoD, một lần đợi, một lần DtoH.
-    /// Mỗi hàng tính đúng như `gemv_kind` trên từng ma trận.
-    pub(crate) fn gemv_many(
+    fn gemv_many(
         &mut self,
         mats: &[DevMat],
         x: &[f32],
@@ -259,8 +331,7 @@ impl Device {
         Ok(())
     }
 
-    /// GEMV với `x` từ host, kết quả ở lại card (`self.y`). Không đợi.
-    pub(crate) fn gemv_enqueue(&mut self, mat: DevMat, x: &[f32]) -> Result<u64, GpuError> {
+    fn gemv_enqueue(&mut self, mat: DevMat, x: &[f32]) -> Result<u64, GpuError> {
         if x.len() != mat.cols || mat.rows == 0 {
             return Err(GpuError::msg("GEMV lệch kích thước"));
         }
@@ -272,7 +343,7 @@ impl Device {
         Ok(self.y)
     }
 
-    pub(super) fn launch_kind(&self, mat: DevMat, x: u64, y: u64) -> Result<(), GpuError> {
+    fn launch_kind(&self, mat: DevMat, x: u64, y: u64) -> Result<(), GpuError> {
         if self.kprof.is_some() {
             self.kshape
                 .set((mat.rows as u32, mat.cols as u32, 1, mat_bytes(&mat)));
@@ -326,14 +397,7 @@ impl Device {
         }
     }
 
-    /// Q4_K/Q6_K GEMV bản 2 (`gen_gemv2.py`): 4 warp mỗi khối, `split` warp chia một hàng.
-    /// `x` phải căn 16 byte.
-    /// Gom các GEMV của mỗi pha thành nhóm cùng loại và hình dạng, ghi bảng con trỏ của mọi
-    /// nhóm vào scratch từ `off_tab` (số f32) bằng một lần copy. Phần tử không gom được
-    /// (loại khác Q4_K/Q6_K, x lệch căn) thành nhóm một phần tử, chạy bằng `launch_kind`.
-    /// `head = Some((off, v))`: `v` nằm ở `off` (số f32), ngay trước `off_tab`; chép chung
-    /// với bảng trong một HtoD.
-    pub(super) fn batch_tables(
+    fn batch_tables(
         &self,
         phases: &[&[(DevMat, u64, u64)]],
         off_tab: usize,
@@ -400,11 +464,7 @@ impl Device {
         Ok(plans)
     }
 
-    pub(super) fn launch_batches(
-        &self,
-        items: &[(DevMat, u64, u64)],
-        plan: &[Batch],
-    ) -> Result<(), GpuError> {
+    fn launch_batches(&self, items: &[(DevMat, u64, u64)], plan: &[Batch]) -> Result<(), GpuError> {
         for batch in plan {
             match batch.tab {
                 Some(tab) => {
@@ -421,329 +481,5 @@ impl Device {
             }
         }
         Ok(())
-    }
-
-    /// `n` ma trận cùng loại và hình dạng `mat`; bảng con trỏ w, x, y trên device.
-    pub(super) fn launch_q2_batch(
-        &self,
-        mat: DevMat,
-        tab_w: u64,
-        tab_x: u64,
-        tab_y: u64,
-        n: u32,
-    ) -> Result<(), GpuError> {
-        let (Ok(rows), Ok(cols)) = (u32::try_from(mat.rows), u32::try_from(mat.cols)) else {
-            return Err(GpuError::msg("GEMV v2 quá lớn"));
-        };
-        let func = match mat.kind {
-            DevKind::Q4 => self.kernels[K_Q4V2B],
-            DevKind::Q6 => self.kernels[K_Q6V2B],
-            _ => return Err(GpuError::msg("GEMV v2 chỉ nhận Q4_K/Q6_K")),
-        };
-        if self.kprof.is_some() {
-            let bytes = mat_bytes(&mat) * u64::from(n);
-            self.kshape
-                .set((mat.rows as u32, mat.cols as u32, n, bytes));
-        }
-        let split = split_for(mat.cols);
-        let mut pw = tab_w;
-        let mut px = tab_x;
-        let mut py = tab_y;
-        let mut pcols = cols;
-        let mut prows = rows;
-        let mut psplit = split;
-        let mut args = [
-            std::ptr::addr_of_mut!(pw).cast::<c_void>(),
-            std::ptr::addr_of_mut!(px).cast::<c_void>(),
-            std::ptr::addr_of_mut!(py).cast::<c_void>(),
-            std::ptr::addr_of_mut!(pcols).cast::<c_void>(),
-            std::ptr::addr_of_mut!(prows).cast::<c_void>(),
-            std::ptr::addr_of_mut!(psplit).cast::<c_void>(),
-        ];
-        let rows_per_block = 4 / split;
-        self.enqueue_2d(func, rows.div_ceil(rows_per_block), n, 128, &mut args)
-    }
-
-    /// Như `launch_q2` nhưng `y[r] = acc·scale`, rồi `silu` khi `r < rank` (`scale_silu` gộp).
-    pub(super) fn launch_q2_ss(
-        &self,
-        mat: DevMat,
-        x: u64,
-        y: u64,
-        split: u32,
-        rank: usize,
-        scale: f32,
-    ) -> Result<(), GpuError> {
-        if !matches!(split, 1 | 2 | 4) || !mat.cols.is_multiple_of(256) || !x.is_multiple_of(16) {
-            return Err(GpuError::msg("GEMV v2: split, cột hoặc căn x không hợp lệ"));
-        }
-        let (Ok(rows), Ok(cols), Ok(rank)) = (
-            u32::try_from(mat.rows),
-            u32::try_from(mat.cols),
-            u32::try_from(rank),
-        ) else {
-            return Err(GpuError::msg("GEMV v2 quá lớn"));
-        };
-        let func = match mat.kind {
-            DevKind::Q4 => self.kernels[K_Q4V2SS],
-            DevKind::Q6 => self.kernels[K_Q6V2SS],
-            _ => return Err(GpuError::msg("GEMV v2 chỉ nhận Q4_K/Q6_K")),
-        };
-        if self.kprof.is_some() {
-            self.kshape.set((rows, cols, 1, mat_bytes(&mat)));
-        }
-        let mut pw = mat.ptr;
-        let mut px = x;
-        let mut py = y;
-        let mut pcols = cols;
-        let mut prows = rows;
-        let mut psplit = split;
-        let mut prank = rank;
-        let mut pscale = scale;
-        let mut args = [
-            std::ptr::addr_of_mut!(pw).cast::<c_void>(),
-            std::ptr::addr_of_mut!(px).cast::<c_void>(),
-            std::ptr::addr_of_mut!(py).cast::<c_void>(),
-            std::ptr::addr_of_mut!(pcols).cast::<c_void>(),
-            std::ptr::addr_of_mut!(prows).cast::<c_void>(),
-            std::ptr::addr_of_mut!(psplit).cast::<c_void>(),
-            std::ptr::addr_of_mut!(prank).cast::<c_void>(),
-            std::ptr::addr_of_mut!(pscale).cast::<c_void>(),
-        ];
-        let rows_per_block = 4 / split;
-        self.enqueue(func, rows.div_ceil(rows_per_block), 128, &mut args)
-    }
-
-    /// Bước 9: `ys[i]` (`[m, rows_i]`) = `mats[i]` nhân từng vector `x` đã ở card (vector
-    /// `t` ở `base + t * stride` f32, căn 16 byte), cùng kernel GEMV như `gemv_many` nên
-    /// trùng từng bit; đợi card một lần rồi đọc về. Buffer riêng, giải phóng trước khi trả.
-    pub(crate) fn gemv_rows_dev(
-        &mut self,
-        mats: &[DevMat],
-        (base, stride, m): (u64, usize, usize),
-        ys: &mut [&mut [f32]],
-    ) -> Result<(), GpuError> {
-        let Some(cols) = mats.first().map(|mat| mat.cols) else {
-            return Ok(());
-        };
-        if m == 0
-            || mats.len() != ys.len()
-            || !base.is_multiple_of(16)
-            || !(stride * 4).is_multiple_of(16)
-            || mats
-                .iter()
-                .zip(ys.iter())
-                .any(|(mat, y)| mat.cols != cols || y.len() != m * mat.rows)
-        {
-            return Err(GpuError::msg("GEMV theo hàng lệch kích thước"));
-        }
-        self.bind()?;
-        let pad = |n: usize| (n * 4).next_multiple_of(256);
-        let total: usize = ys.iter().map(|y| pad(y.len())).sum();
-        let buf = self.alloc(total)?;
-        let run = self.gemv_rows_in(buf, mats, (base, stride, m), ys);
-        let synced = self.stream_sync();
-        self.free_ptr(buf);
-        run.and(synced)
-    }
-
-    fn gemv_rows_in(
-        &self,
-        buf: u64,
-        mats: &[DevMat],
-        (base, stride, m): (u64, usize, usize),
-        ys: &mut [&mut [f32]],
-    ) -> Result<(), GpuError> {
-        let pad = |n: usize| (n * 4).next_multiple_of(256) as u64;
-        let mut off = 0u64;
-        for (mat, y) in mats.iter().zip(ys.iter()) {
-            if matches!(mat.kind, DevKind::F16 | DevKind::F32)
-                && super::super::dense_stage() >= 5
-                && m <= 65535
-                && u32::try_from(stride * m).is_ok()
-                && u32::try_from(y.len()).is_ok()
-            {
-                let mut w = mat.ptr;
-                let mut x = base;
-                let mut dst = buf + off;
-                let mut cols = mat.cols as u32;
-                let mut size = if matches!(mat.kind, DevKind::F16) {
-                    2u32
-                } else {
-                    4u32
-                };
-                let mut xs = stride as u32;
-                let mut rows = mat.rows as u32;
-                let mut args = [
-                    std::ptr::addr_of_mut!(w).cast::<c_void>(),
-                    std::ptr::addr_of_mut!(x).cast::<c_void>(),
-                    std::ptr::addr_of_mut!(dst).cast::<c_void>(),
-                    std::ptr::addr_of_mut!(cols).cast::<c_void>(),
-                    std::ptr::addr_of_mut!(size).cast::<c_void>(),
-                    std::ptr::addr_of_mut!(xs).cast::<c_void>(),
-                    std::ptr::addr_of_mut!(rows).cast::<c_void>(),
-                ];
-                self.enqueue_2d(self.kernels[K_GEMV_ROWS], rows, m as u32, BLOCK, &mut args)?;
-            } else {
-                for t in 0..m {
-                    let x = base + (t * stride * 4) as u64;
-                    self.launch_kind(*mat, x, buf + off + (t * mat.rows * 4) as u64)?;
-                }
-            }
-            off += pad(y.len());
-        }
-        self.stream_sync()?;
-        let mut off = 0u64;
-        for y in ys.iter_mut() {
-            let len = y.len();
-            self.dtoh_bytes(f32_bytes_mut(y), buf + off)?;
-            off += pad(len);
-        }
-        Ok(())
-    }
-
-    /// Bước 7: `ys[i] = mats[i] · xs` cho `m = xs.len() / cols` vector host (Q4_K/Q6_K,
-    /// `q4gemm8`/`q6gemm8`), đợi card rồi đọc kết quả. Buffer riêng, giải phóng trước khi trả.
-    pub(crate) fn gemm_host(
-        &mut self,
-        mats: &[DevMat],
-        xs: &[f32],
-        ys: &mut [&mut [f32]],
-    ) -> Result<(), GpuError> {
-        let Some(cols) = mats.first().map(|mat| mat.cols) else {
-            return Ok(());
-        };
-        if cols == 0 || !xs.len().is_multiple_of(cols) || mats.len() != ys.len() {
-            return Err(GpuError::msg("GEMM host lệch kích thước"));
-        }
-        let m = xs.len() / cols;
-        for (mat, y) in mats.iter().zip(ys.iter()) {
-            if mat.cols != cols || y.len() != m * mat.rows {
-                return Err(GpuError::msg("GEMM host lệch kích thước"));
-            }
-        }
-        self.bind()?;
-        let pad = |n: usize| (n * 4).next_multiple_of(256);
-        let total = pad(xs.len()) + ys.iter().map(|y| pad(y.len())).sum::<usize>();
-        let buf = self.alloc(total)?;
-        let run = self.gemm_host_in(buf, mats, xs, m, ys);
-        self.free_ptr(buf);
-        run
-    }
-
-    fn gemm_host_in(
-        &self,
-        buf: u64,
-        mats: &[DevMat],
-        xs: &[f32],
-        m: usize,
-        ys: &mut [&mut [f32]],
-    ) -> Result<(), GpuError> {
-        let pad = |n: usize| (n * 4).next_multiple_of(256) as u64;
-        self.htod_bytes(buf, f32_bytes(xs))?;
-        let mut off = pad(xs.len());
-        for (mat, y) in mats.iter().zip(ys.iter()) {
-            self.launch_q2_multi(*mat, buf, buf + off, m)?;
-            off += pad(y.len());
-        }
-        self.stream_sync()?;
-        let mut off = pad(xs.len());
-        for y in ys.iter_mut() {
-            let len = y.len();
-            self.dtoh_bytes(f32_bytes_mut(y), buf + off)?;
-            off += pad(len);
-        }
-        Ok(())
-    }
-
-    /// Q4_K/Q6_K nhân `m` vector một lần (`q4gemm8`/`q6gemm8`): x `[m, cols]`, y `[m, rows]`.
-    /// Mỗi khối lượng tử đọc một lần cho 8 vector; từng vector trùng từng bit với `launch_q2`.
-    pub(super) fn launch_q2_multi(
-        &self,
-        mat: DevMat,
-        x: u64,
-        y: u64,
-        m: usize,
-    ) -> Result<(), GpuError> {
-        let split = split_for(mat.cols);
-        if !mat.cols.is_multiple_of(256) || !x.is_multiple_of(16) {
-            return Err(GpuError::msg("GEMM v2: cột hoặc căn x không hợp lệ"));
-        }
-        let (Ok(rows), Ok(cols), Ok(count)) = (
-            u32::try_from(mat.rows),
-            u32::try_from(mat.cols),
-            u32::try_from(m),
-        ) else {
-            return Err(GpuError::msg("GEMM v2 quá lớn"));
-        };
-        let func = match mat.kind {
-            DevKind::Q4 => self.kernels[K_Q4M],
-            DevKind::Q6 => self.kernels[K_Q6M],
-            _ => return Err(GpuError::msg("GEMM v2 chỉ nhận Q4_K/Q6_K")),
-        };
-        let mut pw = mat.ptr;
-        let mut px = x;
-        let mut py = y;
-        let mut pcols = cols;
-        let mut prows = rows;
-        let mut psplit = split;
-        let mut pm = count;
-        let mut args = [
-            std::ptr::addr_of_mut!(pw).cast::<c_void>(),
-            std::ptr::addr_of_mut!(px).cast::<c_void>(),
-            std::ptr::addr_of_mut!(py).cast::<c_void>(),
-            std::ptr::addr_of_mut!(pcols).cast::<c_void>(),
-            std::ptr::addr_of_mut!(prows).cast::<c_void>(),
-            std::ptr::addr_of_mut!(psplit).cast::<c_void>(),
-            std::ptr::addr_of_mut!(pm).cast::<c_void>(),
-        ];
-        let rows_per_block = 4 / split;
-        self.enqueue_2d(
-            func,
-            rows.div_ceil(rows_per_block),
-            count.div_ceil(MULTI_TILE),
-            128,
-            &mut args,
-        )
-    }
-
-    pub(super) fn launch_q2(
-        &self,
-        mat: DevMat,
-        x: u64,
-        y: u64,
-        split: u32,
-    ) -> Result<(), GpuError> {
-        if !matches!(split, 1 | 2 | 4) || !mat.cols.is_multiple_of(256) || !x.is_multiple_of(16) {
-            return Err(GpuError::msg("GEMV v2: split, cột hoặc căn x không hợp lệ"));
-        }
-        let (Ok(rows), Ok(cols)) = (u32::try_from(mat.rows), u32::try_from(mat.cols)) else {
-            return Err(GpuError::msg("GEMV v2 quá lớn"));
-        };
-        let func = match mat.kind {
-            DevKind::Q4 => self.kernels[K_Q4V2],
-            DevKind::Q6 => self.kernels[K_Q6V2],
-            _ => return Err(GpuError::msg("GEMV v2 chỉ nhận Q4_K/Q6_K")),
-        };
-        if self.kprof.is_some() {
-            self.kshape
-                .set((mat.rows as u32, mat.cols as u32, 1, mat_bytes(&mat)));
-        }
-        let mut pw = mat.ptr;
-        let mut px = x;
-        let mut py = y;
-        let mut pcols = cols;
-        let mut prows = rows;
-        let mut psplit = split;
-        let mut args = [
-            std::ptr::addr_of_mut!(pw).cast::<c_void>(),
-            std::ptr::addr_of_mut!(px).cast::<c_void>(),
-            std::ptr::addr_of_mut!(py).cast::<c_void>(),
-            std::ptr::addr_of_mut!(pcols).cast::<c_void>(),
-            std::ptr::addr_of_mut!(prows).cast::<c_void>(),
-            std::ptr::addr_of_mut!(psplit).cast::<c_void>(),
-        ];
-        let rows_per_block = 4 / split;
-        self.enqueue(func, rows.div_ceil(rows_per_block), 128, &mut args)
     }
 }

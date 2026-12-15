@@ -1,0 +1,10 @@
+[package]
+name = "llmk-consts"
+version = "0.1.0"
+edition = "2024"
+license.workspace = true
+publish = false
+description = "Constants shared by the llmk crates"
+
+[dependencies]
+llmk-env = { path = "../llmk-env" }
