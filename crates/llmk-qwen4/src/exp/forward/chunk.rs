@@ -242,13 +242,23 @@ impl ExpModel {
             bytes,
             tokens,
         };
+        // Lớp 1 đã cộng PLE theo đoạn trong lúc gom hàng (`ple_stream`).
+        let mut ple_pre = false;
         for layer in 0..cfg.n_layers {
             let lw = &weights.layers[layer];
             let before = pending
                 .filter(|_| layer == 0)
                 .map(|table| (table, seq.state.tokens.clone()));
+            let stream = before.as_ref().and_then(|_| {
+                super::ple_stream::PleStream::plan(self.plan.ple_batch, &weights.layers, packed, n)
+            });
+            let pre = std::mem::take(&mut ple_pre) && lw.ple.is_some();
             let mut run = |session: &mut Session| {
-                let ple_done = self.chunk_ple(&mut cx, seq, session, lw, &ples)?;
+                let ple_done = if pre {
+                    true
+                } else {
+                    self.chunk_ple(&mut cx, seq, session, lw, &ples)?
+                };
                 let mut pass =
                     self.chunk_pass1(&mut cx, seq, session, layer, lw, &ples, ple_done)?;
                 if self.chunk_attn_batch(&mut cx, seq, session, layer, lw, ple_done)? {
@@ -260,22 +270,36 @@ impl ExpModel {
             if let Some((table, before)) = before {
                 let tick = profile.then(std::time::Instant::now);
                 let mut body = std::time::Duration::ZERO;
-                ples = super::super::ple::gather_while(
+                let first = stream.as_ref().map_or(n, |s| s.first());
+                let mut got = super::super::ple::gather_while(
                     session,
                     table,
                     cfg,
                     &before,
-                    tokens,
+                    &tokens[..first],
                     Some(|s: &mut Session| {
                         let start = std::time::Instant::now();
                         let result = run(s);
                         body = start.elapsed();
                         result
                     }),
-                )?
-                .into_iter()
-                .map(Some)
-                .collect();
+                )?;
+                if let Some(stream) = stream {
+                    ple_pre = stream.rest(
+                        session,
+                        cfg,
+                        table,
+                        &before,
+                        tokens,
+                        &mut seq.state,
+                        &mut got,
+                    )?;
+                    if ple_pre {
+                        // Như `chunk_ple`: residual đang dùng là của token cuối.
+                        crate::gpu::res_swap(slots[n - 1], bytes)?;
+                    }
+                }
+                ples = got.into_iter().map(Some).collect();
                 if let Some(t) = tick {
                     cx.ple_t += t.elapsed().saturating_sub(body);
                 }

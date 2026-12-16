@@ -12,6 +12,9 @@ use super::tensor::{Matrix, f32_named};
 use crate::embedding::dequant_row;
 use crate::norm::rms_norm;
 
+mod run;
+pub(crate) use run::PleRun;
+
 /// Băm n-gram u64. `before` là token đã thấy, cũ nhất trước. EOS cắt từ chỗ đó trở về trước.
 pub fn context(before: &[u32], current: u32, ngram: usize, eos: u32) -> Vec<u64> {
     let mut ctx = vec![current as u64; ngram.max(1)];
@@ -221,15 +224,28 @@ pub fn batch_kv(
             _ => return Ok(None),
         }
     }
+    kv_rows(session, cfg, weights, &xs, ples.len())
+}
+
+/// Hai GEMM key/value PLE cho `m` vector liền nhau trong `xs` (`[m, cols]`). `None` khi ma
+/// trận không ở card.
+fn kv_rows(
+    session: &Session,
+    cfg: &ExpConfig,
+    weights: &PleWeights,
+    xs: &[f32],
+    m: usize,
+) -> Result<Option<PleKv>, ExpError> {
+    let cols = xs.len() / m.max(1);
     let width = cfg.hc * cfg.hidden;
     let key_w = weights.key.bytes(session);
     let value_w = weights.value.bytes(session);
-    let mut keys = vec![0f32; ples.len() * width];
-    let mut values = vec![0f32; ples.len() * cfg.hidden];
+    let mut keys = vec![0f32; m * width];
+    let mut values = vec![0f32; m * cfg.hidden];
     if !crate::gpu::try_gemm_host(
         &[(key_w, width), (value_w, cfg.hidden)],
         cols,
-        &xs,
+        xs,
         &mut [&mut keys, &mut values],
     )? {
         return Ok(None);

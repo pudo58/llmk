@@ -12,6 +12,7 @@ mod prefill;
 use chunk::{ChunkRun, Pass1};
 mod chunk_ffn;
 mod chunk_layer;
+mod ple_stream;
 
 pub struct ExpModel {
     cfg: ExpConfig,

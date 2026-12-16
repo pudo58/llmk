@@ -14,6 +14,7 @@ Prefill trên `prompts/docs_4000.txt` tăng từ khoảng 595 lên **khoảng 77
 | MAIN41B | astra P12g: router đọc trước shared để DMA expert bắt đầu sớm, chép staging 4 luồng riêng | 777 | +4,2% (tỷ lệ cặp) |
 | MAIN42 | Neon K12d: họ kernel MoE nhanh (giải lượng tử, gate/up, down) trùng bit | 742 (buổi chiều, máy chậm hơn sáng khoảng 6%) | +2,4% (cùng binary, bật/tắt cờ) |
 | MAIN43 | Claude: `exp` nhanh trùng bit cho conv PLE | 751 | +3,4% so với MAIN42 cùng lượt (726) |
+| PS44 | Claude: PLE lớp 1 tính theo 2 đoạn, chồng với gom hàng | 774 | +3,2% so với MAIN43 cùng lượt |
 
 Mỗi bản ghép vào `main` đều qua: fmt, Clippy `-D warnings`, toàn bộ test, `cargo check` ARM, `ref/limits.py` 0 vi phạm, `accept.sh` HC0 0/14 lệch, dump m5 trùng SHA 12/12, và A/B xen kẽ có lợi. Mọi cờ mới bật mặc định, đặt `0` để quay về đường cũ (bảng biến môi trường trong README).
 
@@ -213,6 +214,31 @@ Khi 29 bit bị bỏ nằm trong ±4.096 đơn vị quanh điểm giữa, hoặc
 - HC0 0/14, m5 12/12 SHA.
 
 **A/B, 5 cặp** (`v3_1213/ps44/ab.out`, cùng lượt với PS44): MAIN42 720,6 / 731,4 / 731,3 / 720,1 / 725,7 → MAIN43 786,0 / 738,3 / 750,7 / 761,3 / 746,7 tok/s. Thắng 5/5, từng cặp 1,009–1,091, trung vị 725,7 → **750,7 tok/s** (+3,4%). Gen 38,9 so với 39,8.
+
+### PLE theo đoạn (Claude, PS44)
+
+Trước đây PLE lớp 1 chạy hoàn toàn sau khi gom xong mọi hàng PLE: đợi đọc SSD (khoảng 405 ms, chỉ chồng với lớp 0), rồi GEMM key/value, đọc residual, `pre_conv`, conv và ghi. Giờ lô được chia thành `LLMK_GPU_PLE_PARTS` đoạn token, mặc định 2:
+
+- Đoạn đầu gom cùng lúc với lớp 0.
+- Trong lúc gom đoạn k+1, đoạn k chạy GEMM key/value và `pre_conv` + conv trên bản residual ở host. Code ở `exp/ple/run.rs` (`PleRun`) và `exp/forward/ple_stream.rs`.
+- Sau đoạn cuối, residual được ghi lên card một lần và lịch sử conv đổi như `apply_batch`. Lớp 1 bỏ qua `chunk_ple`.
+
+Từng token vẫn cùng phép tính và cùng thứ tự cộng: GEMM `q4gemm8` cho từng vector trùng bit với GEMV, và conv chỉ đọc `normed` của token cũ hơn. Nếu GEMM không chạy được trên card, lớp 1 đi đường cũ, vì `PleRun` chỉ sửa bản host.
+
+**PS44** (SHA `a35c6a5438beb2ea`):
+- fmt, Clippy, ARM và limits qua; 239 test qua.
+- HC0 0/14, m5 12/12 SHA.
+
+**A/B, 5 cặp** (`v3_1213/ps44/ab.out`, prefill tok/s):
+
+| Bản | Từng lượt | Trung vị | Thắng MAIN43 | Tỷ lệ từng cặp |
+|---|---|---|---|---|
+| MAIN43 | 786,0 / 738,3 / 750,7 / 761,3 / 746,7 | 750,7 | — | — |
+| 2 đoạn | 796,9 / 758,5 / 782,1 / 774,4 / 773,5 | **774,4** (+3,2%) | 5/5 | 1,014–1,042 |
+| 3 đoạn | — | 749,9 | 2/5 | — |
+| 4 đoạn | có một lượt nhiễu 665 | 750,7 | 2/5 | — |
+
+Chia 3 hoặc 4 đoạn không lợi. Có lẽ vì mỗi đoạn còn dưới 16.384 hàng nên rơi về nhóm 16 luồng đọc thay vì 48.
 
 ## Vì sao chưa tới 1.200 tok/s
 

@@ -34,7 +34,7 @@ Measured on an i5-13400F, 32 GB DDR4, RTX 4060 8 GB (PCIe Gen4 x8) and Windows 1
 | --- | ---: | ---: |
 | Decode after a 400-token prompt, 24 GiB budget | **45.87 tok/s** | 29.14 tok/s |
 | Decode, 8 GiB RAM budget | **34.83 tok/s** | — |
-| Prefill, 3,999-token prompt | **750.7 tok/s** | not measured at this length |
+| Prefill, 3,999-token prompt | **774.4 tok/s** | not measured at this length |
 
 - **Decode:** measured at commit `6bf40dd` (2026-12-12). llama.cpp ran `llama-bench -p 0 -n 256 -d 400 -ncmoe 28 -t 10`, its best setting on this card.
 - **Prefill:** median of 5 interleaved runs on 2026-12-16 (`prompts/docs_4000.txt`, `--ctx 4352`, default settings). The optimization log is in [`docs/PREFILL_1200.md`](docs/PREFILL_1200.md).
@@ -226,6 +226,7 @@ The defaults are the fastest measured configuration. The `LLMK_*` variables belo
 | `LLMK_GPU_PLE_OVERLAP` | bật | Lô dài có lớp đầu không dùng PLE, đọc bảng PLE song song với lớp đầu. Không dùng trong verify. Đặt 0 để đọc trước như cũ. |
 | `LLMK_GPU_VEC_ASYNC` | bật | Khi đang có vùng tạm prefill, xếp chép vector norm, conv và shared gate lên stream tính qua arena host. Không đợi từng vector. Đặt 0 để chép đồng bộ như cũ. |
 | `LLMK_GPU_PLE_READ` | 48 | Số luồng tạm (2–64) khi gom từ 16.384 hàng thiếu, gồm PLE lô dài. 0 giữ nhóm LLMK_ROW_READ. |
+| `LLMK_GPU_PLE_PARTS` | 2 | Khi gom PLE song song với lớp đầu, chia lô thành chừng này đoạn (tối đa 8): đoạn sau đang gom thì PLE lớp 1 của đoạn trước đã tính. Trùng bit. Đặt 1 để tính PLE cả lô sau khi gom xong như cũ. |
 | `LLMK_GPU_INDEX_POOL` | bật | Trong attention theo lô dài, chuẩn hoá từng hàng truy vấn indexer trên cùng luồng CPU tính điểm hàng đó. Đặt 0 để chuẩn hoá tuần tự như cũ. |
 | `LLMK_GPU_ROPE_REUSE` | bật | Dùng chung bảng imRoPE giữa các lớp attention trong cùng lô, kiểm tra lại vị trí đầu mỗi lần. Đặt 0 để tính lại mỗi lớp. |
 | `LLMK_GPU_KV_TAKE` | bật | Lô attention đầu từ 2.048 token dùng trực tiếp hai vector kết quả làm cache K và V trên CPU, chừa chỗ cho decode. Đặt 0 để chép như cũ. |

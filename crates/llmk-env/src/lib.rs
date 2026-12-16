@@ -152,6 +152,7 @@ vars! {
     GPU_PLE_OVERLAP = On, "bật";
     GPU_VEC_ASYNC = On, "bật";
     GPU_PLE_READ = Int, "48";
+    GPU_PLE_PARTS = Int, "2";
     GPU_INDEX_POOL = On, "bật";
     GPU_ROPE_REUSE = On, "bật";
     GPU_KV_TAKE = On, "bật";
