@@ -383,6 +383,22 @@ Kprof (cùng binary, bật/tắt cờ): khoảng rảnh `moe_gain_b → q4gemv2b
 
 Kết luận: MoE prefill bị chặn bởi byte PCIe mỗi lớp, không phải thứ tự. Đòn bẩy lớn còn lại theo hướng KL là kernel MMA cộng dồn FP16 (thông lượng tensor gấp đôi trên GeForce Ada), đề bài cho Neon ở `v3_1213/gpt/neon-f16.md`.
 
+### Hướng qua cổng KL: MMA cộng dồn FP16 cho projection (Neon, F16a, chưa ghép)
+
+Neon viết họ kernel `mma_proj*_f16` (sinh bởi `gen_proj_f16.py`) sau cờ `LLMK_GPU_PROJ_F16ACC`. Kernel cộng dồn FP16 trong từng đoạn K rồi đổ sang bộ cộng FP32. Microbench nhanh hơn kernel FP32 28–48% (tới 41,5 TFLOPS), nhưng cổng KL v2 chặn gần hết phần lợi đó:
+
+| Cấu hình (m5) | Bước vượt trần (≤ 60) | Prompt vượt TB (≤ 4) | Lỗi top-1 mới (≤ 8) | Kết luận |
+|---|---:|---:|---:|---|
+| Mọi projection, đoạn K 32 | 68,75 | 2,00 | 5 | TRƯỢT |
+| Mọi projection, đoạn 128 | 82,25 | 6,50 | 7 | TRƯỢT |
+| Giữ HC `hi·hi` ở FP32, đoạn 32 | 68,75 | 7,50 | 6 | TRƯỢT |
+| Xả mỗi bước k=16, trừ HC `hi·hi` | 63,00 | 5,25 | 6 | TRƯỢT |
+| k=16 chỉ cho qkv, shared_dn và `hc_lo` (F16a) | 56,50 | 2,25 | 8 | ĐẠT |
+
+Phép chiếu HC tách số kiểu Dekker (`hi·hi` cộng phần hiệu chỉnh nhân 2⁻¹¹), nên hạng `hi·hi` phải cộng dồn FP32; bật FP16 cho hạng này làm số bước vượt trần tăng thêm khoảng 20.
+
+F16a đạt cổng ở cả m5 lẫn m0. Khi tắt cờ, accept trùng 0/14 và m5 trùng SHA 12/12. Nhưng kprof chỉ giảm tổng kernel 41 ms (2,817 → 2,776 s), còn A/B 5 cặp với GW56 cho trung vị 1,02 (khoảng 0,94–1,14). Lợi nằm trong vùng nhiễu, và lỗi top-1 mới chạm đúng trần, nên chưa ghép. Patch lưu ở `v3_1213/f16/F16a.patch`. Bản MoE (`F16b`) dừng giữa chừng vì Neon hết quota.
+
 ## Vì sao chưa tới 1.200 tok/s
 
 - **Kernel.** Kprof MAIN39 có tổng kernel 3.464 ms; K12c bớt thêm khoảng 190 ms, còn khoảng 3,27 s. Riêng phần này đã gần bằng ngân sách 3,34 s của mốc 1.200, nên kể cả card không nghỉ chút nào cũng chỉ quanh 1.200. Nhóm MoE (`mma_deq_grp`, `mma_dn`, `mma_gu_grp`, `mma_gu`, khoảng 1,25 s) là phần lớn nhất còn lại.
