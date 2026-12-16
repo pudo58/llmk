@@ -155,6 +155,8 @@ vars! {
     GPU_INDEX_POOL = On, "bật";
     GPU_ROPE_REUSE = On, "bật";
     GPU_KV_TAKE = On, "bật";
+    GPU_SHARED_DMA = On, "bật";
+    GPU_STAGE_THREADS = Int, "4";
     GPU_KEEP_WARM = On, "bật";
     GPU_BATCH_ASYNC = On, "bật";
     GPU_ROWS_TILE = On, "bật";

@@ -146,7 +146,7 @@ impl CopyOps for Device {
         // Chép vào buffer ghim bằng cả pool: một luồng chỉ ~10 GB/s.
         const CHUNK: usize = 128 * 1024;
         let chunks = src.len().div_ceil(CHUNK);
-        llmk_cpu::parallel_for(chunks, &|start, end| {
+        let fill = |start: usize, end: usize| {
             let from = start * CHUNK;
             let to = (end * CHUNK).min(src.len());
             // SAFETY: slot ghim đủ `src.len()`, DMA cũ của slot đã xong; các khúc không chồng.
@@ -157,7 +157,19 @@ impl CopyOps for Device {
                     to - from,
                 );
             }
+        };
+        // Chỉ chờ nhóm chép nhỏ, tránh đánh thức cả pool GEMV cho mỗi expert.
+        let pool = self.fence_frozen.get().then(|| {
+            self.stage_pool.get_or_init(|| {
+                let n = llmk_env::GPU_STAGE_THREADS.parse::<usize>().unwrap_or(4);
+                (2..=8).contains(&n).then(|| llmk_cpu::WorkerPool::new(n))
+            })
         });
+        if let Some(Some(pool)) = pool {
+            pool.install(|| llmk_cpu::parallel_for(chunks, &fill));
+        } else {
+            llmk_cpu::parallel_for(chunks, &fill);
+        }
         // SAFETY: buffer vừa ghi xong, sống đến khi slot được dùng lại sau copy_sync/event.
         let stage_bytes = unsafe { std::slice::from_raw_parts(stage.get(), src.len()) };
         let cstream = self.cstream as *mut c_void;

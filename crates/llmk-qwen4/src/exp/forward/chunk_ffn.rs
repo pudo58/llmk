@@ -19,6 +19,7 @@ impl ExpModel {
         // liền nhau ở `ffbuf`, chép vào chỗ của HC thường để router đọc như cũ.
         // Bước A2: router + shared expert của cả lô trên card, một lần đợi mỗi lớp.
         let mut route_b = false;
+        let mut fence = None;
         // D5: router theo lô báo mọi expert là trượt (đúng với prefill cache nguội). Lượt
         // kiểm chạy trên cache đã nóng nên đi đường từng token: expert trúng tính trên card
         // cùng shared như decode, chỉ expert trượt về CPU.
@@ -39,6 +40,7 @@ impl ExpModel {
             }
             if ok {
                 let tick = cx.profile.then(std::time::Instant::now);
+                let guard = super::super::ffn::CopyGuard::before_shared(cx.n)?;
                 if let Some(toks) = super::super::ffn::chunk_route_batch(
                     session,
                     cfg,
@@ -58,6 +60,7 @@ impl ExpModel {
                     // Như vòng từng token: residual đang dùng là của token cuối.
                     crate::gpu::res_swap(cx.slots[cx.n - 1], cx.bytes)?;
                     route_b = true;
+                    fence = Some(guard);
                 }
                 if let Some(tick) = tick {
                     cx.moe_t += tick.elapsed();
@@ -219,7 +222,7 @@ impl ExpModel {
             layer,
             &lw.ffn,
             &routed,
-            (self.plan.combine_batch, cx.gbuf),
+            (self.plan.combine_batch, cx.gbuf, fence),
             &mut seq.admission,
             // D5: lượt kiểm chạy trên cache đã nóng, giữ chính sách chèn của decode (G1).
             seq.decode_cache.as_mut().filter(|_| cx.verify),

@@ -197,6 +197,7 @@ impl Api {
             copy_buf: [0; COPY_SLOTS],
             copy_cap: [0; COPY_SLOTS],
             copy_at: Cell::new(0),
+            stage_pool: std::sync::OnceLock::new(),
             free_seen: Cell::new(None),
             host_pins: std::collections::HashMap::new(),
             copy_inflight: Cell::new(0),

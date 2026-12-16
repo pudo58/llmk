@@ -116,6 +116,8 @@ pub(crate) struct Device {
     copy_buf: [usize; COPY_SLOTS],
     copy_cap: [usize; COPY_SLOTS],
     copy_at: Cell<usize>,
+    /// Chỉ khởi tạo khi chép qua bộ đệm ghim trong pha trượt.
+    stage_pool: std::sync::OnceLock<Option<llmk_cpu::WorkerPool>>,
     /// `mem_free_near`: `(byte trống, byte llmk đang giữ)` ở lần hỏi driver gần nhất.
     free_seen: Cell<Option<(u64, u64)>>,
     /// `LLMK_GPU_PIN_RAM`: vùng RAM chứa expert đã đăng ký với CUDA (địa chỉ -> số byte).

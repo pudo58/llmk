@@ -1,6 +1,6 @@
 # Prefill trên 1.200 tok/s: nhật ký đêm 16/12/2026
 
-Sau một đêm, prefill trên `prompts/docs_4000.txt` tăng từ khoảng 595 lên **khoảng 739 tok/s** (+24%), logits trùng từng byte với bản cũ. **Chưa đạt mốc 1.200 tok/s** (dưới 3,34 s). Điểm xuất phát là `main` `aa1ff7f` (`REF34.exe`). Phần dưới ghi từng phương pháp, số đo và quyết định; phần cuối nói vì sao chưa tới 1.200 và việc tiếp theo.
+Prefill trên `prompts/docs_4000.txt` tăng từ khoảng 595 lên **khoảng 777 tok/s** (+30%), logits trùng từng byte với bản cũ. **Chưa đạt mốc 1.200 tok/s** (dưới 3,34 s). Điểm xuất phát là `main` `aa1ff7f` (`REF34.exe`). Phần dưới ghi từng phương pháp, số đo và quyết định; phần cuối nói vì sao chưa tới 1.200 và việc tiếp theo.
 
 ## Tóm tắt
 
@@ -11,6 +11,7 @@ Sau một đêm, prefill trên `prompts/docs_4000.txt` tăng từ khoảng 595 l
 | MAIN38 | Neon K12a: kernel projection dùng shared memory, `cp.async`, `ldmatrix` | 694 | +10,5% |
 | MAIN39 | Neon K12b2: kernel attention `part_rows8_fast` | 715 | +3,7% |
 | MAIN40 | Neon K12c: kernel hồi quy DeltaNet `recur_rows_fast` | 739 | +3,0% |
+| MAIN41B | astra P12g: router đọc trước shared để DMA expert bắt đầu sớm, chép staging 4 luồng riêng | 777 | +4,2% (tỷ lệ cặp) |
 
 Mỗi bản ghép vào `main` đều qua: fmt, Clippy `-D warnings`, toàn bộ test, `cargo check` ARM, `ref/limits.py` 0 vi phạm, `accept.sh` HC0 0/14 lệch, dump m5 trùng SHA 12/12, và A/B xen kẽ có lợi. Mọi cờ mới bật mặc định, đặt `0` để quay về đường cũ (bảng biến môi trường trong README).
 
@@ -85,12 +86,18 @@ DMA expert 17,6 GB trong 1.508 ms (11,7 GB/s); chỉ 57% thời gian DMA chồng
 
 **MAIN37** (`main` + P12b + P12e, sáu cờ bật mặc định, SHA `e6cf4671bff1bc3f`): Clippy, 233 test, ARM sạch; HC0 0/14, m5 12/12 SHA. A/B 6 cặp so với REF34 (máy có tải ngoài, gen cả hai bên chỉ 37–38 tok/s): prefill trung vị 594,5 → **628,3 tok/s**, từng cặp 1,096 / 1,052 / 1,055 / 1,008 / 1,051 / 1,067. Decode tách nhánh ở cả hai bên (từ token 2 hoặc 61), đúng hiện tượng ở `DECODE_TACH_NHANH.md`, không do thay đổi này.
 
-### Vòng 12 của astra (dừng 04:37 vì hết hạn mức, hẹn chạy lại 07:41)
+### Vòng 12 của astra (đêm 04:37 dừng vì hết hạn mức, làm tiếp từ 07:41)
 
 Đo từng lớp trên MAIN37: mỗi lớp dùng 196–252 expert (tổng 9.253) và **không expert nào có sẵn trên card khi lớp chạy**. Cache 2.719 slot bị lấp rồi xoá dần qua 40 lớp, nên prefill luôn chép đủ 17,6 GB. DMA 1.519 ms, trong đó 730 ms không chồng với kernel. Chép cả 256 expert mỗi lớp sẽ thêm 987 lần chép.
 
-- `P12f` (`LLMK_GPU_SHARED_DMA`: lấy inject trước router, đặt fence trước shared để DMA expert chạy cùng router/shared): một lượt kprof 631 tok/s so với MAIN37 618. Chưa nghiệm thu.
-- `P12g` (`STAGE_THREADS`: chép staging nhiều luồng cho phần không ghim): viết dở.
+- `P12f` (`LLMK_GPU_SHARED_DMA`): đọc inject trước router; router ghi gain từng tile vào vùng tạm HC có sẵn rồi xếp shared sau khi đọc kết quả router; đặt mốc stream chép trước router, nên DMA expert bắt đầu khi shared còn chạy (khoảng từ cuối shared tới DMA đầu 3,9 → 1,1 ms). `CopyGuard` trả mốc khi lỗi hoặc rời nhánh.
+- `P12g` (`LLMK_GPU_STAGE_THREADS`): nhóm 2–8 luồng riêng chép expert chưa ghim vào vòng 16 buffer ghim khi mốc DMA cố định, không đánh thức cả pool GEMV mỗi expert. Lớp 29–39: 6,95 → 8,22 GB/s kể cả ngắt.
+- astra đo trên nền MAIN37 với `EXPERT_CAP=2048`: P12f riêng −0,9% (loại riêng), P12f+P12g +2,41% (thắng 4/4), HC0 0/14, m5 12/12. Thứ tự cộng không đổi. Báo cáo: `v3_1213/gpt/plan-36.md`.
+
+**MAIN41/MAIN41B** (Claude ghép lên MAIN40, đo ở cấu hình mặc định 2.719 slot):
+
+- MAIN41 chỉ bật `SHARED_DMA` (SHA `5621f8cf58ff91b4`): HC0 0/14, m5 12/12. A/B 6 cặp so với MAIN40: thắng 6/6, từng cặp 1,015–1,037, trung vị 752 → 764 tok/s. Khác với đo của astra ở cap 2048, ở cap mặc định cờ này có lợi riêng.
+- MAIN41B bật thêm `STAGE_THREADS=4` mặc định (SHA `cf3e519d8682e825`): fmt, Clippy, 236 test, ARM, limits qua; HC0 0/14, m5 12/12. A/B 6 cặp so với MAIN41: 747,9 / 759,7 / 769,8 / 754,7 / 737,4 / 772,7 → 777,2 / 779,3 / 777,7 / 771,6 / 765,7 / 776,4 tok/s, thắng 6/6, trung vị 757,2 → **776,8 tok/s**. Gen trung vị tỷ lệ 0,992 (astra cũng thấy −1,4%); chưa rõ nguyên nhân, cần đo dài hơn.
 
 ### Thử ghim RAM (Claude, MAIN37, 2 lượt mỗi mức)
 
@@ -152,6 +159,6 @@ A/B so với MAIN39, hai lượt 4 cặp:
 ## Việc tiếp theo
 
 1. **Neon K12d** (đang làm, cờ `LLMK_GPU_MOE_FAST`): viết lại nhóm kernel MoE cùng cách với K12a, giữ thứ tự K nên trùng bit. Nhắm bớt 400–600 ms.
-2. **astra vòng 12** (đang làm): `P12f` `SHARED_DMA` cho DMA expert chạy cùng router/shared (một lượt kprof +2%), `P12g` `STAGE_THREADS` chép staging nhiều luồng cho lớp không ghim.
+2. **DMA**: dù có P12f/P12g, DMA vẫn chỉ bắt đầu sau khi có route, chồng khoảng 58% với kernel. Hướng tiếp: rút ngắn đoạn từ lúc có route tới DMA đầu và các khoảng ngắt khi nạp buffer staging (gợi ý của astra).
 3. **MoE tile `TILE35`**: dùng lại khi DMA đã chồng kín dưới kernel; hiện MoE đợi DMA nên tile không lợi.
 4. Để vượt 1.200 cần cả hai: kernel dưới khoảng 2,6 s **và** DMA chồng gần trọn dưới kernel. Nếu DMA vẫn là trần, hướng còn lại là giảm byte phải chép (ví dụ giữ lại expert dùng nhiều nhất giữa các lô), cần đo trước khi làm.

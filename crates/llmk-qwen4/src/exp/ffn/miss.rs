@@ -47,7 +47,24 @@ pub(super) struct GemmRows {
 }
 
 /// Lỗi giữa chừng cũng phải trả copy stream về chế độ đợi compute.
-struct CopyGuard(bool);
+pub(crate) struct CopyGuard(bool);
+
+impl CopyGuard {
+    /// Đặt mốc sau mọi lần đọc expert cũ và trước shared. Router theo lô và
+    /// shared chỉ đọc trọng số resident. Khi router từ chối, bỏ mốc trước
+    /// khi quay về đường từng token có thể đọc expert trong cache.
+    pub(crate) fn before_shared(n: usize) -> Result<Self, ExpError> {
+        let early = n >= 1024
+            && chunk_gpu_on()
+            && !chunk_gemm_on()
+            && crate::gpu::dense_stage() >= 7
+            && llmk_env::GPU_SHARED_DMA.on();
+        if early {
+            crate::gpu::copy_fence(true)?;
+        }
+        Ok(Self(early))
+    }
+}
 
 impl Drop for CopyGuard {
     fn drop(&mut self) {
@@ -71,7 +88,7 @@ pub(crate) fn chunk_cpu(
     layer: usize,
     w: &FfnWeights,
     toks: &[ChunkTok],
-    (dev_out, reused): (bool, u64),
+    (dev_out, reused, fence): (bool, u64, Option<CopyGuard>),
     admission: &mut Admission,
     cache: Option<&mut DecodeCache>,
 ) -> Result<ChunkMoe, ExpError> {
@@ -110,7 +127,7 @@ pub(crate) fn chunk_cpu(
     };
     // M6: expert trượt RAM đọc song song trong lúc expert đã có được chép lên card.
     let out = session.with_experts_stream(&unique, |stream| {
-        let flags = (dev_out, gpu_miss, budget);
+        let flags = (dev_out, gpu_miss, budget, fence);
         miss_layer(&job, stream, layer, &mut since, flags, admission, cache)
     });
     match out {
@@ -241,7 +258,7 @@ fn miss_layer(
     stream: &ExpertStream<'_>,
     layer: usize,
     since: &mut Instant,
-    (dev_out, gpu_miss, budget): (bool, bool, usize),
+    (dev_out, gpu_miss, budget, fence): (bool, bool, usize, Option<CopyGuard>),
     admission: &mut Admission,
     cache: Option<&mut DecodeCache>,
 ) -> Result<Vec<Option<Vec<f32>>>, SessionError> {
@@ -276,8 +293,8 @@ fn miss_layer(
     };
     // GEMM xếp trong vòng chỉ đọc expert đang giữ: copy không cần đợi chúng.
     let fenced = gbase.is_some() || (gpu_miss && crate::gpu::dense_stage() >= 7);
-    let mut guard = CopyGuard(false);
-    if fenced {
+    let mut guard = fence.unwrap_or(CopyGuard(false));
+    if fenced && !guard.0 {
         crate::gpu::copy_fence(true).map_err(layout_err)?;
         guard.0 = true;
     }
@@ -310,7 +327,7 @@ fn miss_layer(
     let blobs: Vec<&[u8]> = (0..unique.len())
         .map(|i| stream.get(i))
         .collect::<Result<_, _>>()?;
-    if fenced {
+    if guard.0 {
         crate::gpu::copy_fence(false).map_err(layout_err)?;
         guard.0 = false;
     }

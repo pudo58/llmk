@@ -32,7 +32,8 @@ pub(crate) trait MoeBatchOps {
     /// GEMV router từng token (`gemv_rows`, cùng phép cộng với `gemv`), `moe_route_b` (cùng
     /// softmax/top-8/gain với `moe_route`, mọi expert routed báo trượt), GEMM gate/up của
     /// shared (`q4gemm8`/`q6gemm8`), SwiGLU, GEMM down thẳng vào `ys` (`[n, hidden]`), rồi
-    /// `moe_gain_b` nhân gain tại chỗ. Đợi card một lần, đọc `rbs` rồi trả buffer tạm.
+    /// `moe_gain_b` nhân gain tại chỗ. Với SHARED_DMA, shared có thể còn chạy khi
+    /// trả rbs. ys và batch_tmp chỉ được dùng tiếp theo thứ tự stream tính.
     #[allow(clippy::too_many_arguments)]
     fn moe_route_batch(
         &mut self,
@@ -52,8 +53,11 @@ pub(crate) trait MoeBatchOps {
         router: DevMat,
         sgate: u64,
         sg_su_sd: (DevMat, DevMat, DevMat),
-        x_hidden_ys_n_expanded: (u64, usize, u64, usize, u64),
+        x_hidden_ys_n_expanded_early: (u64, usize, u64, usize, u64, bool),
     ) -> Result<(), GpuError>;
+
+    /// Nhân gain đúng tile sau khi shared ghi xong đầu ra.
+    fn shared_gain(&self, yt: u64, gain: u64, hidden: usize, m: usize) -> Result<(), GpuError>;
 
     /// Bước B: đặt `bytes` byte về 0 trên stream tính.
     fn zero_dev(&mut self, ptr: u64, bytes: usize) -> Result<(), GpuError>;
@@ -135,14 +139,25 @@ impl MoeBatchOps for Device {
         } else {
             0
         };
-        let (buf, expanded) = match self.alloc(total + extra) {
-            Ok(p) => (p, if mma { p + total as u64 } else { 0 }),
-            Err(e) if mma && e.code == CUDA_OOM => {
-                super::super::SHARED_MMA_FALLBACK
-                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                (self.alloc(total)?, 0)
+        // Shared MMA không đọc g, u, h. Mượn cả khoảng tới off_rb để
+        // giữ gain riêng từng tile. Cùng stream tính dùng lại vùng tạm HC.
+        let reuse = n >= 1024
+            && mma
+            && self.batch_tmp_cap >= total + extra
+            && n <= (off_rb - off_gain) / 4
+            && llmk_env::GPU_SHARED_DMA.on();
+        let (buf, expanded) = if reuse {
+            (self.batch_tmp, self.batch_tmp + total as u64)
+        } else {
+            match self.alloc(total + extra) {
+                Ok(p) => (p, if mma { p + total as u64 } else { 0 }),
+                Err(e) if mma && e.code == CUDA_OOM => {
+                    super::super::SHARED_MMA_FALLBACK
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    (self.alloc(total)?, 0)
+                }
+                Err(e) => return Err(e),
             }
-            Err(e) => return Err(e),
         };
         let run = self.moe_route_batch_in(
             buf,
@@ -150,7 +165,7 @@ impl MoeBatchOps for Device {
             router,
             sgate,
             shared,
-            (x, hidden, ys, n, expanded),
+            (x, hidden, ys, n, expanded, reuse),
         );
         let read = run.and_then(|()| {
             let mut host = vec![0u8; n * 128];
@@ -163,8 +178,27 @@ impl MoeBatchOps for Device {
             }
             Ok(())
         });
+        if reuse && read.is_ok() {
+            // Sau readback, cùng stream đọc gain của từng tile, giữ nguyên phép cộng.
+            let run = (|| {
+                for t0 in (0..n).step_by(tile) {
+                    let m = (n - t0).min(tile);
+                    let off = (t0 * hidden * 4) as u64;
+                    self.dense_shared(x + off, ys + off, expanded, m)?;
+                    self.shared_gain(ys + off, buf + (off_gain + t0 * 4) as u64, hidden, m)?;
+                }
+                Ok(())
+            })();
+            return run
+                .inspect_err(|_| {
+                    let _ = self.stream_sync();
+                })
+                .map_err(no_retry);
+        }
         let synced = self.stream_sync();
-        self.free_ptr(buf);
+        if !reuse {
+            self.free_ptr(buf);
+        }
         read.and(synced).map_err(no_retry)
     }
 
@@ -175,7 +209,7 @@ impl MoeBatchOps for Device {
         router: DevMat,
         sgate: u64,
         (sg, su, sd): (DevMat, DevMat, DevMat),
-        (x, hidden, ys, n, expanded): (u64, usize, u64, usize, u64),
+        (x, hidden, ys, n, expanded, early): (u64, usize, u64, usize, u64, bool),
     ) -> Result<(), GpuError> {
         let inter = sg.rows;
         let logits = buf;
@@ -198,7 +232,7 @@ impl MoeBatchOps for Device {
                 let mut psg = sgate;
                 let mut px = xt;
                 let mut prb = rb + (t0 * 128) as u64;
-                let mut pgain = gain;
+                let mut pgain = if early { gain + (t0 * 4) as u64 } else { gain };
                 let mut phid = hidden as u32;
                 let mut pxs = hidden as u32;
                 let mut args = [
@@ -212,6 +246,10 @@ impl MoeBatchOps for Device {
                 ];
                 self.enqueue(self.kernels[K_MOE_ROUTE_B], m as u32, WARP, &mut args)?;
             }
+            if early {
+                t0 += m;
+                continue;
+            }
             if expanded != 0 {
                 self.dense_shared(xt, yt, expanded, m)?;
             } else {
@@ -220,26 +258,28 @@ impl MoeBatchOps for Device {
                 self.launch_swiglu(g, u, h, m * inter)?;
                 self.launch_q2_multi(sd, h, yt, m)?;
             }
-            {
-                let mut py = yt;
-                let mut pg = gain;
-                let mut phidden = hidden as u32;
-                let mut args = [
-                    std::ptr::addr_of_mut!(py).cast::<c_void>(),
-                    std::ptr::addr_of_mut!(pg).cast::<c_void>(),
-                    std::ptr::addr_of_mut!(phidden).cast::<c_void>(),
-                ];
-                self.enqueue_2d(
-                    self.kernels[K_MOE_GAIN_B],
-                    (hidden as u32).div_ceil(VEC),
-                    m as u32,
-                    VEC,
-                    &mut args,
-                )?;
-            }
+            self.shared_gain(yt, gain, hidden, m)?;
             t0 += m;
         }
         Ok(())
+    }
+
+    fn shared_gain(&self, yt: u64, gain: u64, hidden: usize, m: usize) -> Result<(), GpuError> {
+        let mut py = yt;
+        let mut pg = gain;
+        let mut phidden = hidden as u32;
+        let mut args = [
+            std::ptr::addr_of_mut!(py).cast::<c_void>(),
+            std::ptr::addr_of_mut!(pg).cast::<c_void>(),
+            std::ptr::addr_of_mut!(phidden).cast::<c_void>(),
+        ];
+        self.enqueue_2d(
+            self.kernels[K_MOE_GAIN_B],
+            (hidden as u32).div_ceil(VEC),
+            m as u32,
+            VEC,
+            &mut args,
+        )
     }
 
     fn zero_dev(&mut self, ptr: u64, bytes: usize) -> Result<(), GpuError> {
