@@ -34,10 +34,10 @@ Máy đo: i5-13400F, RAM DDR4 32 GB, RTX 4060 8 GB (PCIe Gen4 x8), Windows 11 Pr
 | --- | ---: | ---: |
 | Decode sau prompt 400 token, ngân sách 24 GiB | **45,87 tok/s** | 29,14 tok/s |
 | Decode, ngân sách RAM 8 GiB | **34,83 tok/s** | — |
-| Prefill, prompt 3.999 token | **862,5 tok/s** | chưa đo ở độ dài này |
+| Prefill, prompt 3.999 token | **976,8 tok/s** | chưa đo ở độ dài này |
 
 - **Decode:** đo ở commit `6bf40dd` (12/12/2026). llama.cpp chạy `llama-bench -p 0 -n 256 -d 400 -ncmoe 28 -t 10`, cấu hình nhanh nhất của nó trên card này.
-- **Prefill:** trung vị 5 lượt chạy xen kẽ ngày 16/12/2026 (`prompts/docs_4000.txt`, `--ctx 4352`, cấu hình mặc định). Nhật ký tối ưu ở [`docs/PREFILL_1200.md`](docs/PREFILL_1200.md).
+- **Prefill:** trung vị 5 lượt chạy xen kẽ ngày 16/12/2026 (`prompts/docs_4000.txt`, `--ctx 4352`, cấu hình mặc định, ghim 16 GiB RAM expert như `LLMK_GPU_PIN_RAM=auto` làm khi còn ít nhất 2 GiB RAM trống; không ghim thì chậm hơn khoảng 5–8%). Nhật ký tối ưu ở [`docs/PREFILL_1200.md`](docs/PREFILL_1200.md).
 - Bảng đầy đủ: [Benchmark chi tiết](README.md#detailed-benchmarks) (tiếng Anh).
 
 ## Bắt đầu nhanh

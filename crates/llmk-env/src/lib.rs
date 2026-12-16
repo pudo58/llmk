@@ -183,6 +183,7 @@ vars! {
     GPU_GEMM_R = On, "bật";
     GPU_ATTN_GROUP = On, "bật";
     GPU_ATTN_FAST = On, "bật";
+    GPU_ATTN_SPLIT = On, "bật";
     GPU_RECUR_FAST = On, "bật";
     GPU_MOE_FAST = On, "bật";
     GPU_EXPERT_CAP = Int, "auto";
@@ -201,6 +202,7 @@ vars! {
     GPU_PREFETCH = On, "bật";
     GPU_PREFETCH_RING = Int, "4";
     GPU_PREFETCH_MAX = Int, "128";
+    GPU_PREFETCH_LATE = On, "bật";
     // Chỉ dùng trong test model thật
     GGUF = Text, "";
     QWEN4_GGUF = Text, "";

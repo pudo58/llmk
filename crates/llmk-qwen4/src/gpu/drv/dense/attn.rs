@@ -63,6 +63,8 @@ pub(crate) enum AttnRowMode {
 /// Attention của đường dense theo lô.
 pub(crate) trait DenseAttnOps {
     /// D1/D3. Từng hàng chỉ đọc prefix đến chính token đó dù KV đã ghi cả cửa sổ.
+    /// Xếp các tile `[j.from, j.upto)` (xem `DenseAttention`), trả hàng cuối đã xếp. Chia
+    /// lớp thành nhiều lần gọi giữ nguyên thứ tự kernel trên stream.
     fn attention_dense(
         &mut self,
         plan: &DenseBatch,
@@ -70,7 +72,7 @@ pub(crate) trait DenseAttnOps {
         mats: &[DevMat],
         qn: u64,
         kn: u64,
-    ) -> Result<(), GpuError>;
+    ) -> Result<usize, GpuError>;
 
     fn attention_dense_inner(
         &mut self,
@@ -79,7 +81,7 @@ pub(crate) trait DenseAttnOps {
         mats: &[DevMat],
         qn: u64,
         kn: u64,
-    ) -> Result<(), GpuError>;
+    ) -> Result<usize, GpuError>;
 
     /// E: shared expert [2048,512], cùng gate/up với B, mọi token theo thứ tự.
     fn dense_shared(&self, x: u64, y: u64, wg: u64, rows: usize) -> Result<(), GpuError>;
@@ -107,7 +109,7 @@ impl DenseAttnOps for Device {
         mats: &[DevMat],
         qn: u64,
         kn: u64,
-    ) -> Result<(), GpuError> {
+    ) -> Result<usize, GpuError> {
         self.bind()?;
         // RoPE dùng bản sao async từ j.table. Khi lỗi giữa hai lần đọc,
         // đợi stream trước khi trả quyền sở hữu bảng về cho caller.
@@ -124,14 +126,15 @@ impl DenseAttnOps for Device {
         mats: &[DevMat],
         mut qn: u64,
         mut kn: u64,
-    ) -> Result<(), GpuError> {
+    ) -> Result<usize, GpuError> {
         let (k, cap, base) = self.attn_kv[j.slot];
         let v = k + cap as u64 * 2048;
         let n = j.selected.len();
+        let last = j.upto >= n;
         if n == 0
             || base + n > cap
-            || j.new_k.len() != n * 512
-            || j.new_v.len() != n * 512
+            || (last && (j.new_k.len() != n * 512 || j.new_v.len() != n * 512))
+            || (j.fresh && (j.from != 0 || mats.len() != 4))
             || j.table.len() > n * 256
             || !j.table.len().is_multiple_of(2 * n)
         {
@@ -155,15 +158,25 @@ impl DenseAttnOps for Device {
         let mut tab = parts + tile as u64 * 133120;
         let sel = tab + tile as u64 * 1024;
         let end = wi + Self::dense_bytes(plan) as u64;
-        let mut dst = wi;
-        for &mat in &mats[..3] {
-            self.expand_dense(mat, dst)?;
-            dst += (mat.rows * mat.cols * 2) as u64;
+        if !j.from.is_multiple_of(tile) || j.from > n {
+            return Err(GpuError::msg("attention bắt đầu lệch tile"));
         }
-        self.expand_dense(mats[3], wo)?;
+        if j.fresh {
+            let mut dst = wi;
+            for &mat in &mats[..3] {
+                self.expand_dense(mat, dst)?;
+                dst += (mat.rows * mat.cols * 2) as u64;
+            }
+            self.expand_dense(mats[3], wo)?;
+        }
         let mut meta = Vec::<f32>::new();
-        for start in (0..n).step_by(tile) {
+        let mut done = j.from;
+        for start in (j.from..n).step_by(tile) {
             let m = tile.min(n - start);
+            if !last && start + m > j.upto {
+                break;
+            }
+            done = start + m;
             let count = m as u32;
             let mut ko = k + (base + start) as u64 * 2048;
             let mut vo = v + (base + start) as u64 * 2048;
@@ -219,10 +232,13 @@ impl DenseAttnOps for Device {
                 plan.wide,
             )?;
         }
+        if !last {
+            return Ok(done);
+        }
         self.read_f32(k + base as u64 * 2048, j.new_k)?;
         self.read_f32(v + base as u64 * 2048, j.new_v)?;
         self.attn_kv[j.slot].2 = base + n;
-        Ok(())
+        Ok(n)
     }
 
     fn dense_shared(

@@ -196,8 +196,11 @@ impl ExpModel {
                 }
             }
         }
-        // PF48: luồng chép trước xếp xong trước khi đường trượt dùng cache RAM.
-        if let Some(run) = cx.prefetch.take() {
+        // PF48: luồng chép trước xếp xong trước khi đường trượt dùng cache RAM. Khi bật
+        // `LLMK_GPU_PREFETCH_LATE`, chỉ đợi sau đường trượt: mỗi lần lấy expert chép trước đã
+        // đợi riêng DMA của nó, slot RAM nguồn vẫn giữ tới lúc đó.
+        let late = llmk_env::GPU_PREFETCH_LATE.on();
+        if !late && let Some(run) = cx.prefetch.take() {
             run.finish(session)?;
         }
         let tick = cx.profile.then(std::time::Instant::now);
@@ -221,7 +224,7 @@ impl ExpModel {
         {
             cx.gbuf = cx.tmp.alloc(cx.n * self.plan.bytes.hidden)?;
         }
-        let (cpu, cbuf) = super::super::ffn::chunk_cpu(
+        let cpu_cbuf = super::super::ffn::chunk_cpu(
             session,
             cfg,
             layer,
@@ -231,7 +234,11 @@ impl ExpModel {
             &mut seq.admission,
             // D5: lượt kiểm chạy trên cache đã nóng, giữ chính sách chèn của decode (G1).
             seq.decode_cache.as_mut().filter(|_| cx.verify),
-        )?;
+        );
+        if late && let Some(run) = cx.prefetch.take() {
+            run.finish(session)?;
+        }
+        let (cpu, cbuf) = cpu_cbuf?;
         if cbuf != 0 {
             // Bước A: `Some(rỗng)` = đầu ra trượt đã ở hàng `t` của `cbuf`; `Some(v)` = tính
             // trên CPU, chép vào hàng đó; `None` = không có expert trượt.

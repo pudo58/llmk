@@ -36,12 +36,21 @@ pub(crate) struct DenseAttention<'a> {
     pub values: &'a [f32],
     pub new_k: &'a mut [f32],
     pub new_v: &'a mut [f32],
+    /// Lần gọi đầu của lớp: kiểm trọng số, cấp KV và bung trọng số chiếu.
+    pub fresh: bool,
+    /// Hàng bắt đầu, bội số cỡ tile (lấy từ kết quả lần gọi trước).
+    pub from: usize,
+    /// Chỉ xếp các tile kết thúc trước `upto`; `upto == n` xếp hết, đọc KV mới về
+    /// `new_k`/`new_v` và chốt độ dài KV trên card.
+    pub upto: usize,
 }
 
+/// Xếp attention của các hàng `[from, upto)` lên card. `Some(r)`: đã xếp xong hàng `< r`;
+/// `None`: trọng số không ở card (chỉ khi `fresh`).
 pub(crate) fn attention_dense(
     plan: &mut DenseBatch,
     job: &mut DenseAttention<'_>,
-) -> Result<bool, GemvError> {
+) -> Result<Option<usize>, GemvError> {
     #[cfg(windows)]
     {
         rt::attention_dense(plan, job)
@@ -49,7 +58,7 @@ pub(crate) fn attention_dense(
     #[cfg(not(windows))]
     {
         let _ = (plan, job);
-        Ok(false)
+        Ok(None)
     }
 }
 

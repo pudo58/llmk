@@ -1,6 +1,6 @@
 # Prefill trên 1.200 tok/s: nhật ký đêm 16/12/2026
 
-Prefill trên `prompts/docs_4000.txt` tăng từ khoảng 595 lên **khoảng 863 tok/s** (+45%), logits trùng từng byte với bản cũ. **Chưa đạt mốc 1.200 tok/s** (dưới 3,34 s). Điểm xuất phát là `main` `aa1ff7f` (`REF34.exe`). Phần dưới ghi từng phương pháp, số đo và quyết định; phần cuối nói vì sao chưa tới 1.200 và việc tiếp theo.
+Prefill trên `prompts/docs_4000.txt` tăng từ khoảng 595 lên **khoảng 977 tok/s** (+64%, ghim RAM 16 GiB), logits trùng từng byte với bản cũ. **Chưa đạt mốc 1.200 tok/s** (dưới 3,34 s). Điểm xuất phát là `main` `aa1ff7f` (`REF34.exe`). Phần dưới ghi từng phương pháp, số đo và quyết định; phần cuối nói vì sao chưa tới 1.200 và việc tiếp theo.
 
 ## Tóm tắt
 
@@ -17,6 +17,7 @@ Prefill trên `prompts/docs_4000.txt` tăng từ khoảng 595 lên **khoảng 86
 | PS44 | Claude: PLE lớp 1 tính theo 2 đoạn, chồng với gom hàng | 774 | +3,2% so với MAIN43 cùng lượt |
 | NT45 | Claude: chép expert vào buffer ghim bằng lệnh ghi bỏ qua cache | 789 | +6,0% so với tắt cờ, cùng binary |
 | PF48 | Claude: chép trước 128 expert lớp kế vào vùng VRAM riêng trong lúc tính attention | 863 | +9,8% so với tắt cờ, cùng binary |
+| PJ51 | Claude: card chạy attention của 2048 hàng đầu trong lúc CPU tính indexer; mỗi expert chép trước có event riêng | 977 (ghim RAM) | +5,3% so với PIN49 cùng lượt (928) |
 
 Mỗi bản ghép vào `main` đều qua: fmt, Clippy `-D warnings`, toàn bộ test, `cargo check` ARM, `ref/limits.py` 0 vi phạm, `accept.sh` HC0 0/14 lệch, dump m5 trùng SHA 12/12, và A/B xen kẽ có lợi. Mọi cờ mới bật mặc định, đặt `0` để quay về đường cũ (bảng biến môi trường trong README).
 
@@ -311,6 +312,30 @@ Mức 128 thắng bản tắt 5/5 cặp và ổn định nhất. Gen 38,6–40,6
 Đặt số GiB để tự chọn mức, `0` để tắt. Trên máy đo (32 GB, `--ram 24GiB`), RAM trống sau khi nạp chỉ còn 1,8 GiB nên `auto` không ghim, tốc độ như PF48. Người dùng chọn giữ ngưỡng 2 GiB. Nhánh ghim theo nửa RAM chưa chạy trên máy này.
 
 **PIN49** (SHA `a6d12f90ab3c8770`): fmt, Clippy, ARM và limits qua; 240 test qua. HC0 0/14 (`accept2.sh` đặt `LLMK_GPU_PIN_RAM=0` cho các cấu hình không ghim), m5 12/12 SHA.
+
+### Attention chạy trong lúc tính indexer, event riêng cho expert chép trước (Claude, PJ51)
+
+Kprof trên main (PF48 + PIN49) chỉ ra ba khoảng card rảnh lớn: đầu MoE `moe_gain_b → q4gemv2b` 441 ms, đầu prefill (PLE) khoảng 440 ms, và `gemv_tile2 → dequant_fast` 204 ms (khoảng 20 ms mỗi lớp attention). Đo trong code: ở mỗi lớp attention, CPU mất khoảng 3 ms lập block indexer và 12 ms chấm điểm 1.951 hàng. Suốt lúc đó card không có việc.
+
+**Tách attention theo hàng** (`LLMK_GPU_ATTN_SPLIT`, mặc định bật). Hàng nằm dưới `top-k` vị trí (2.048 hàng đầu của lô đầu) không cần indexer chọn block. `dense_batch` xếp trước phần bung trọng số và các tile của những hàng này, rồi mới để CPU chấm điểm các hàng còn lại. `attention_dense` nhận thêm khoảng hàng (`fresh`, `from`, `upto`), nên một lớp có thể xếp qua hai lần gọi. Thứ tự kernel trên stream giữ nguyên, nên logits trùng bit. Bản đầu (AS50) truyền con trỏ norm bằng 0 ở lần gọi thứ hai và lỗi `CUDA_ERROR_ILLEGAL_ADDRESS`; lần gọi sau giờ tra lại `pinned_vec`.
+
+**Event riêng cho expert chép trước** (`LLMK_GPU_PREFETCH_LATE`, mặc định bật). Ở PF48, lần lấy expert chép trước đầu tiên phải join luồng phụ, và stream chép đợi event `finish` của cả lô 128 expert. Giờ luồng phụ ghi một event sau DMA của từng expert và báo tiến độ qua `Condvar`. `prefetch_take` chỉ đợi đúng expert đó. Vùng chép trước được trả sau `prefetch_drain`, tức là đồng bộ cả stream chép lẫn stream phụ. Khi cờ bật, slot RAM nguồn được thả sau đường trượt thay vì trước.
+
+A/B 5 vòng xen kẽ, cả ba bên ghim RAM 16 GiB (`LLMK_GPU_PIN_RAM=16`):
+
+| Bên | Prefill (tok/s) | Trung vị |
+|---|---|---:|
+| PIN49 (main) | 927,6 / 940,8 / 908,3 / 925,0 / 943,3 | 927,6 |
+| PJ51 | 987,5 / 976,2 / 980,8 / 976,8 / 965,7 | **976,8** |
+| PJ51, `ATTN_SPLIT=0` | 937,3 / 780,9 / 947,9 / 933,1 / 946,0 | 937,3 |
+
+PJ51 thắng cả 5 vòng. Phần lớn mức tăng đến từ tách attention; event riêng chỉ thêm khoảng +1%. Vòng 780,9 là nhiễu.
+
+**Chỉ mục LRU** (`LLMK_GPU_EXPERT_LRU_INDEX=1`, chưa đổi mặc định). A/B 4 vòng trên PIN49: 944 so với 930 (+1,5%, thắng 4/4). Lúc prefill, mỗi lần trượt cache quét LRU toàn bộ mất khoảng 115 ms (`ins_scan_ms`). Mặc định vẫn `0`, vì `docs/PREFILL_1000.md` ghi decode prompt lặp chậm 1,6% khi bật.
+
+**Đọc hàng PLE.** Gom hàng PLE đọc 21.774 + 18.747 hàng mất 214 + 155 ms. Một script Python 48 luồng đọc 40.000 hàng 88 byte ngẫu nhiên mất 214–284 ms, nên phần đọc đã gần trần IOPS của SSD. Muốn bớt thì phải chồng nó lên việc khác, không phải đọc nhanh hơn.
+
+**PJ51** (SHA `12a39398`): fmt, Clippy, ARM và limits qua; 240 test qua. HC0 0/14, m5 12/12 SHA.
 
 ## Vì sao chưa tới 1.200 tok/s
 

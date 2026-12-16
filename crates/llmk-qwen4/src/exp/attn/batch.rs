@@ -54,6 +54,64 @@ pub(crate) fn dense_batch(
     let before = state.idx_blk[slot].len();
     state.idx_k[slot].extend_from_slice(&keys);
     let result = (|| -> Result<bool, ExpError> {
+        let make_table = || {
+            let mut table = Vec::with_capacity(n * cfg.rope_dim.min(256));
+            for pos in base..base + n {
+                for (s, c) in imrope_table(
+                    256,
+                    pos as u32,
+                    cfg.rope_dim,
+                    cfg.rope_base,
+                    cfg.rope_sections,
+                ) {
+                    table.extend_from_slice(&[s, c]);
+                }
+            }
+            table
+        };
+        // Cùng ChunkRun nên n và cấu hình RoPE giống nhau ở mọi lớp.
+        let local;
+        let table = if llmk_env::GPU_ROPE_REUSE.on() {
+            if rope.as_ref().is_some_and(|(pos, _)| *pos != base) {
+                *rope = None;
+            }
+            &rope.get_or_insert_with(|| (base, make_table())).1
+        } else {
+            local = make_table();
+            &local
+        };
+        let weights = [w.proj[0], w.proj[1], w.proj[2], w.out].map(|m| m.bytes(session));
+        let norms = [session.resident(w.q_norm), session.resident(w.k_norm)];
+        // Hàng dưới `t0` không cần indexer chọn block: xếp các tile của chúng lên card trước,
+        // để card chạy trong lúc CPU chấm điểm các hàng còn lại. Thứ tự kernel không đổi.
+        let split = !q.is_empty() && t0 > 0 && llmk_env::GPU_ATTN_SPLIT.on();
+        let mut from = None;
+        if split {
+            let Some(done) = crate::gpu::attention_dense(
+                plan,
+                &mut crate::gpu::DenseAttention {
+                    weights,
+                    norms,
+                    slot,
+                    x,
+                    out,
+                    table,
+                    eps: cfg.eps,
+                    selected: &selected,
+                    keys: &state.k_cache[slot],
+                    values: &state.v_cache[slot],
+                    new_k: &mut [],
+                    new_v: &mut [],
+                    fresh: true,
+                    from: 0,
+                    upto: t0,
+                },
+            )?
+            else {
+                return Ok(false);
+            };
+            from = Some(done);
+        }
         if !q.is_empty() {
             let k_norm = &w.indexer()?.k_norm;
             let q_norm = &w.indexer()?.q_norm;
@@ -109,32 +167,6 @@ pub(crate) fn dense_batch(
             since.elapsed().as_micros() as u64,
             std::sync::atomic::Ordering::Relaxed,
         );
-        let make_table = || {
-            let mut table = Vec::with_capacity(n * cfg.rope_dim.min(256));
-            for pos in base..base + n {
-                for (s, c) in imrope_table(
-                    256,
-                    pos as u32,
-                    cfg.rope_dim,
-                    cfg.rope_base,
-                    cfg.rope_sections,
-                ) {
-                    table.extend_from_slice(&[s, c]);
-                }
-            }
-            table
-        };
-        // Cùng ChunkRun nên n và cấu hình RoPE giống nhau ở mọi lớp.
-        let local;
-        let table = if llmk_env::GPU_ROPE_REUSE.on() {
-            if rope.as_ref().is_some_and(|(pos, _)| *pos != base) {
-                *rope = None;
-            }
-            &rope.get_or_insert_with(|| (base, make_table())).1
-        } else {
-            local = make_table();
-            &local
-        };
         let take = base == 0 && n >= 2048 && llmk_env::GPU_KV_TAKE.on();
         let alloc = || {
             if take {
@@ -148,11 +180,11 @@ pub(crate) fn dense_batch(
         };
         let mut new_k = alloc();
         let mut new_v = alloc();
-        if !crate::gpu::attention_dense(
+        if crate::gpu::attention_dense(
             plan,
             &mut crate::gpu::DenseAttention {
-                weights: [w.proj[0], w.proj[1], w.proj[2], w.out].map(|m| m.bytes(session)),
-                norms: [session.resident(w.q_norm), session.resident(w.k_norm)],
+                weights,
+                norms,
                 slot,
                 x,
                 out,
@@ -163,8 +195,13 @@ pub(crate) fn dense_batch(
                 values: &state.v_cache[slot],
                 new_k: &mut new_k,
                 new_v: &mut new_v,
+                fresh: from.is_none(),
+                from: from.unwrap_or(0),
+                upto: n,
             },
-        )? {
+        )?
+        .is_none()
+        {
             return Ok(false);
         }
         for (i, row) in new_k.as_chunks::<512>().0.iter().enumerate() {

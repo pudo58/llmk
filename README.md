@@ -34,10 +34,10 @@ Measured on an i5-13400F, 32 GB DDR4, RTX 4060 8 GB (PCIe Gen4 x8) and Windows 1
 | --- | ---: | ---: |
 | Decode after a 400-token prompt, 24 GiB budget | **45.87 tok/s** | 29.14 tok/s |
 | Decode, 8 GiB RAM budget | **34.83 tok/s** | — |
-| Prefill, 3,999-token prompt | **862.5 tok/s** | not measured at this length |
+| Prefill, 3,999-token prompt | **976.8 tok/s** | not measured at this length |
 
 - **Decode:** measured at commit `6bf40dd` (2026-12-12). llama.cpp ran `llama-bench -p 0 -n 256 -d 400 -ncmoe 28 -t 10`, its best setting on this card.
-- **Prefill:** median of 5 interleaved runs on 2026-12-16 (`prompts/docs_4000.txt`, `--ctx 4352`, default settings). The optimization log is in [`docs/PREFILL_1200.md`](docs/PREFILL_1200.md).
+- **Prefill:** median of 5 interleaved runs on 2026-12-16 (`prompts/docs_4000.txt`, `--ctx 4352`, default settings, with 16 GiB of expert RAM pinned as `LLMK_GPU_PIN_RAM=auto` does when at least 2 GiB of RAM is free; without pinning it is about 5–8% slower). The optimization log is in [`docs/PREFILL_1200.md`](docs/PREFILL_1200.md).
 - Full tables are in [Detailed benchmarks](#detailed-benchmarks).
 
 ## Quick start
@@ -233,6 +233,7 @@ The defaults are the fastest measured configuration. The `LLMK_*` variables belo
 | `LLMK_GPU_SHARED_DMA` | bật | Lô từ 1.024 token có đủ vùng tạm HC và shared MMA đọc router trước shared. Ở dense stage 7, cho DMA expert đã chọn chạy song song với shared khi tính trượt trên card và tắt PREFILL_GEMM. Đặt 0 để đọc router sau shared như cũ. |
 | `LLMK_GPU_PREFETCH` | bật | Prefill theo lô từ 1.024 token: cuối MoE mỗi lớp, luồng phụ chép expert lớp kế (đã nằm trong RAM, card chưa có) vào một vùng VRAM riêng trong lúc card tính attention lớp kế. Sổ cache không đổi; tới MoE, expert được chép từ vùng đó sang ô của nó thay vì từ RAM. Thiếu VRAM cho vùng thì bỏ qua, không đẩy expert khỏi cache. Luồng phụ chép vào bộ đệm ghim bằng `LLMK_GPU_STAGE_THREADS` luồng. Đặt 0 để tắt. |
 | `LLMK_GPU_PREFETCH_MAX` | 128 | Số expert tối đa chép trước mỗi lớp, theo thứ tự ID. Phần còn lại đi đường cũ lúc MoE, chồng lên lúc card tính phần đã có. |
+| `LLMK_GPU_PREFETCH_LATE` | bật | Mỗi expert chép trước có event riêng; MoE chỉ đợi DMA của đúng expert nó nạp và chỉ đợi luồng chép trước xong sau đường trượt. `0` đợi luồng chép trước xếp xong trước đường trượt. |
 | `LLMK_GPU_PREFETCH_RING` | 4 | Số lệnh chép trước được chờ cùng lúc trên stream riêng (2–16). Ít thì lệnh chép nhỏ của attention ít phải xếp sau. |
 | `LLMK_GPU_STAGE_NT` | bật | Chép expert chưa ghim vào bộ đệm ghim bằng lệnh ghi bỏ qua cache (`movntdq`), bớt lưu lượng RAM. Byte chép không đổi. Đặt 0 để dùng `memcpy` thường. |
 | `LLMK_GPU_STAGE_THREADS` | `4` | Số luồng riêng cho chép expert chưa ghim vào vòng 16 bộ đệm lúc prefill có mốc DMA cố định. Từ 2 đến 8; đặt 0 để dùng pool cũ. |
@@ -286,6 +287,7 @@ The defaults are the fastest measured configuration. The `LLMK_*` variables belo
 | `LLMK_GPU_GEMM_R` | bật | GEMM Q4_K nhiều vector của prefill theo lô (HC và các GEMM `q4gemm8` khác) chạy `q4gemmr`: mỗi warp 4 hàng × 8 vector, x nạp một lần cho 4 hàng. Cùng thứ tự cộng với `q4gemv2` nên cùng byte. `0`: về `q4gemm8` |
 | `LLMK_GPU_ATTN_GROUP` | bật | Attention prefill theo lô chạy `part_rows8`: một block cho cả 8 head dùng chung một head KV, mỗi hàng K/V nạp một lần. Cùng thứ tự cộng với `part_rows` nên cùng byte. Chỉ dùng khi mọi đoạn split-K có tối đa 1.024 vị trí. `0`: về `part_rows` |
 | `LLMK_GPU_ATTN_FAST` | bật | `0` quay về `part_rows8`. Kernel attention prefill nhanh `part_rows8_fast` (trùng từng bit với `part_rows`/`part_rows8`) khi đoạn tối đa 320 vị trí: nạp `Q` và bảng chỉ số vào shared memory, tăng occupancy và pipeline đọc `K`/`V`. |
+| `LLMK_GPU_ATTN_SPLIT` | bật | `0` xếp attention prefill của lớp một lần sau indexer. Khi bật, các hàng chưa cần indexer chọn block (dưới `top-k` vị trí) lên card trước, card chạy trong lúc CPU chấm điểm các hàng còn lại. Thứ tự kernel không đổi nên logits trùng bit. |
 | `LLMK_GPU_RECUR_FAST` | bật | `0` quay về `recur_rows`. Kernel hồi quy DeltaNet prefill nhanh `recur_rows_fast` (trùng từng bit với `recur_rows`): sub-warp 4 luồng × 2 kênh giữ `K` trong thanh ghi (giữ nguyên cây cộng butterfly 16→8→4→2→1), 32 kênh/CTA và nạp hợp tác `Q`/`K`/`V`/`g`/`beta` 3 tầng × 4 token bằng `cp.async`. |
 | `LLMK_GPU_MOE_FAST` | bật | `0` quay về `dequant`, `mma_deq_grp`, `mma_gu`, `mma_gu_grp`, `mma_dn`. Họ kernel MoE prefill nhanh `moe_fast.ptx`, trùng từng bit với các kernel cũ: giải lượng tử Q4_K/Q6_K 1 warp mỗi khối, ghi `v4.u32`; MMA chia khối dùng `cp.async` 3 tầng, swizzle XOR và `ldmatrix.x4`, giữ đúng thứ tự K |
 | `LLMK_TIMING` | tắt | `1`: in thêm thời gian nạp model, TTFT và phân vị p50/p95 mỗi token từ token thứ hai |

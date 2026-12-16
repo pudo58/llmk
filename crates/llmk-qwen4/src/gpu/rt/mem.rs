@@ -160,10 +160,10 @@ pub(crate) fn dev_zero(ptr: u64, bytes: usize) -> Result<(), GemvError> {
 pub(crate) fn attention_dense(
     plan: &mut super::super::DenseBatch,
     j: &mut super::super::DenseAttention<'_>,
-) -> Result<bool, GemvError> {
+) -> Result<Option<usize>, GemvError> {
     let mut slot = access();
     let Some(rt) = slot.as_mut() else {
-        return Ok(false);
+        return Ok(None);
     };
     rt.attention_dense(plan, j)
         .map_err(|e| GemvError::Device(e.msg))

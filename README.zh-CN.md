@@ -34,10 +34,10 @@
 | --- | ---: | ---: |
 | 400 token 提示词之后的解码，24 GiB 预算 | **45.87 tok/s** | 29.14 tok/s |
 | 解码，8 GiB 内存预算 | **34.83 tok/s** | — |
-| 预填充（prefill），3,999 token 提示词 | **862.5 tok/s** | 未在此长度测试 |
+| 预填充（prefill），3,999 token 提示词 | **976.8 tok/s** | 未在此长度测试 |
 
 - **解码：** 在提交 `6bf40dd`（2026-12-12）上测得。llama.cpp 使用 `llama-bench -p 0 -n 256 -d 400 -ncmoe 28 -t 10`，这是它在这张显卡上最快的配置。
-- **预填充：** 2026-12-16 交替运行 5 次取中位数（`prompts/docs_4000.txt`，`--ctx 4352`，默认配置）。优化记录见 [`docs/PREFILL_1200.md`](docs/PREFILL_1200.md)。
+- **预填充：** 2026-12-16 交替运行 5 次取中位数（`prompts/docs_4000.txt`，`--ctx 4352`，默认配置；按 `LLMK_GPU_PIN_RAM=auto` 在空闲内存不少于 2 GiB 时的做法锁定 16 GiB 专家内存，不锁定时约慢 5–8%）。优化记录见 [`docs/PREFILL_1200.md`](docs/PREFILL_1200.md)。
 - 完整数据见[详细基准测试](README.md#detailed-benchmarks)（英文）。
 
 ## 快速开始

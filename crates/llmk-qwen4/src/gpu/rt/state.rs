@@ -220,7 +220,14 @@ impl Runtime {
         &mut self,
         plan: &mut super::super::DenseBatch,
         j: &mut super::super::DenseAttention<'_>,
-    ) -> Result<bool, GpuError> {
+    ) -> Result<Option<usize>, GpuError> {
+        if !j.fresh {
+            // Lần gọi tiếp của cùng lớp: trọng số đã bung, KV đã cấp ở lần đầu. Norm đã nằm
+            // trên card từ lần đầu, `pinned_vec` chỉ tra lại.
+            let qn = self.pinned_vec(j.norms[0])?;
+            let kn = self.pinned_vec(j.norms[1])?;
+            return self.dev.attention_dense(plan, j, &[], qn, kn).map(Some);
+        }
         let mut mats = Vec::with_capacity(4);
         for (w, (r, c)) in
             j.weights
@@ -228,26 +235,25 @@ impl Runtime {
                 .zip([(8192, 2048), (512, 2048), (512, 2048), (2048, 4096)])
         {
             let Some(mat) = self.resident_mat(w, r, c) else {
-                return Ok(false);
+                return Ok(None);
             };
             if !matches!(mat.kind, DevKind::Q4 | DevKind::Q6) {
-                return Ok(false);
+                return Ok(None);
             }
             mats.push(mat);
         }
         if !self.reserve_dense(plan)? {
-            return Ok(false);
+            return Ok(None);
         }
         let qn = self.pinned_vec(j.norms[0])?;
         let kn = self.pinned_vec(j.norms[1])?;
         let need = j.keys.len() / 512 + j.selected.len();
         match self.dev.attn_kv_reserve(j.slot, need, 512, false) {
-            Err(e) if e.code == CUDA_OOM => return Ok(false),
+            Err(e) if e.code == CUDA_OOM => return Ok(None),
             r => r?,
         }
         self.dev.attn_kv_sync(j.slot, j.keys, j.values, 512)?;
-        self.dev.attention_dense(plan, j, &mats, qn, kn)?;
-        Ok(true)
+        self.dev.attention_dense(plan, j, &mats, qn, kn).map(Some)
     }
 
     pub(super) fn ensure_ssm(
