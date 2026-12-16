@@ -143,6 +143,7 @@ impl CopyOps for Device {
         }
         self.grow_copy_slot(index, src.len())?;
         let stage = StagePtr(self.copy_buf[index] as *mut u8);
+        let nt = llmk_env::GPU_STAGE_NT.on();
         // Chép vào buffer ghim bằng cả pool: một luồng chỉ ~10 GB/s.
         const CHUNK: usize = 128 * 1024;
         let chunks = src.len().div_ceil(CHUNK);
@@ -151,11 +152,12 @@ impl CopyOps for Device {
             let to = (end * CHUNK).min(src.len());
             // SAFETY: slot ghim đủ `src.len()`, DMA cũ của slot đã xong; các khúc không chồng.
             unsafe {
-                std::ptr::copy_nonoverlapping(
-                    src.as_ptr().add(from),
-                    stage.get().add(from),
-                    to - from,
-                );
+                let (s, d) = (src.as_ptr().add(from), stage.get().add(from));
+                if nt {
+                    llmk_cpu::copy_stream(s, d, to - from);
+                } else {
+                    std::ptr::copy_nonoverlapping(s, d, to - from);
+                }
             }
         };
         // Chỉ chờ nhóm chép nhỏ, tránh đánh thức cả pool GEMV cho mỗi expert.

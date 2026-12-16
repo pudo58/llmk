@@ -15,6 +15,7 @@ Prefill trên `prompts/docs_4000.txt` tăng từ khoảng 595 lên **khoảng 77
 | MAIN42 | Neon K12d: họ kernel MoE nhanh (giải lượng tử, gate/up, down) trùng bit | 742 (buổi chiều, máy chậm hơn sáng khoảng 6%) | +2,4% (cùng binary, bật/tắt cờ) |
 | MAIN43 | Claude: `exp` nhanh trùng bit cho conv PLE | 751 | +3,4% so với MAIN42 cùng lượt (726) |
 | PS44 | Claude: PLE lớp 1 tính theo 2 đoạn, chồng với gom hàng | 774 | +3,2% so với MAIN43 cùng lượt |
+| NT45 | Claude: chép expert vào buffer ghim bằng lệnh ghi bỏ qua cache | 789 | +6,0% so với tắt cờ, cùng binary |
 
 Mỗi bản ghép vào `main` đều qua: fmt, Clippy `-D warnings`, toàn bộ test, `cargo check` ARM, `ref/limits.py` 0 vi phạm, `accept.sh` HC0 0/14 lệch, dump m5 trùng SHA 12/12, và A/B xen kẽ có lợi. Mọi cờ mới bật mặc định, đặt `0` để quay về đường cũ (bảng biến môi trường trong README).
 
@@ -239,6 +240,31 @@ Từng token vẫn cùng phép tính và cùng thứ tự cộng: GEMM `q4gemm8`
 | 4 đoạn | có một lượt nhiễu 665 | 750,7 | 2/5 | — |
 
 Chia 3 hoặc 4 đoạn không lợi. Có lẽ vì mỗi đoạn còn dưới 16.384 hàng nên rơi về nhóm 16 luồng đọc thay vì 48.
+
+### Chép staging bỏ qua cache (Claude, NT45)
+
+Khi không ghim RAM, mỗi expert được chép vào một trong 16 buffer ghim trước khi DMA lên card. Đo tạm trong `upload_queued` ở cấu hình mặc định:
+
+- chép 15 GB tốn khoảng 1,29 s;
+- chờ slot trống chỉ 45 ms;
+- 2 luồng chép nhanh gần bằng 4 luồng, còn 8 luồng chậm hơn.
+
+Vậy giới hạn là băng thông RAM chứ không phải số luồng. `memcpy` thường phải đọc dòng cache của đích trước khi ghi, nên mỗi byte expert đi qua RAM thêm một lượt.
+
+`llmk_cpu::copy_stream` chép phần thân bằng `movntdq` (ghi thẳng, không đọc đích), đầu và đuôi lệch căn dùng `copy_nonoverlapping`, rồi kết thúc bằng `sfence` trước khi xếp DMA. Byte chép ra không đổi. Test so với chép thường ở 20 độ lệch và 12 cỡ. Cờ `LLMK_GPU_STAGE_NT` mặc định bật; đặt 0 để về `memcpy`.
+
+**NT45** (SHA `6a327e74930819af`):
+- fmt, Clippy, ARM và limits qua.
+- HC0 0/14, m5 12/12 SHA.
+
+**A/B, 5 cặp, cùng binary** (`v3_1213/nt45/ab.out`, prefill tok/s):
+
+| Cờ | Từng lượt | Trung vị |
+|---|---|---|
+| tắt | 667,8 / 744,3 / 615,9 / 782,4 / 762,4 | 744,3 |
+| bật | 788,8 / 800,7 / 784,4 / 788,7 / 780,3 | **788,7** (+6,0%) |
+
+Bản bật thắng 5/5 cặp và ổn định hơn hẳn (780–801 so với 616–782).
 
 ## Vì sao chưa tới 1.200 tok/s
 

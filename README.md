@@ -231,6 +231,7 @@ The defaults are the fastest measured configuration. The `LLMK_*` variables belo
 | `LLMK_GPU_ROPE_REUSE` | bật | Dùng chung bảng imRoPE giữa các lớp attention trong cùng lô, kiểm tra lại vị trí đầu mỗi lần. Đặt 0 để tính lại mỗi lớp. |
 | `LLMK_GPU_KV_TAKE` | bật | Lô attention đầu từ 2.048 token dùng trực tiếp hai vector kết quả làm cache K và V trên CPU, chừa chỗ cho decode. Đặt 0 để chép như cũ. |
 | `LLMK_GPU_SHARED_DMA` | bật | Lô từ 1.024 token có đủ vùng tạm HC và shared MMA đọc router trước shared. Ở dense stage 7, cho DMA expert đã chọn chạy song song với shared khi tính trượt trên card và tắt PREFILL_GEMM. Đặt 0 để đọc router sau shared như cũ. |
+| `LLMK_GPU_STAGE_NT` | bật | Chép expert chưa ghim vào bộ đệm ghim bằng lệnh ghi bỏ qua cache (`movntdq`), bớt lưu lượng RAM. Byte chép không đổi. Đặt 0 để dùng `memcpy` thường. |
 | `LLMK_GPU_STAGE_THREADS` | `4` | Số luồng riêng cho chép expert chưa ghim vào vòng 16 bộ đệm lúc prefill có mốc DMA cố định. Từ 2 đến 8; đặt 0 để dùng pool cũ. |
 | `LLMK_GPU_KEEP_WARM` | bật | Giữ ứng viên warm trên card khi lô cuối chạy router theo lô, preload đủ RAM và tập warm đã phủ hết cache. Không dùng với đuôi từng token. Đặt 0 để giữ thứ tự LRU cũ trong lô. |
 | `LLMK_GPU_BATCH_ASYNC` | bật | Giữ gbuf suốt lô, chép metadata attention trên stream tính và đọc beta sớm để CPU tính gate trong lúc GPU chiếu QKV. Đặt 0 để đồng bộ như cũ. |

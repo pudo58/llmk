@@ -4,6 +4,7 @@ mod act;
 #[cfg(target_arch = "x86_64")]
 mod avx2;
 mod convert;
+mod copy;
 mod dispatch;
 mod gemv;
 mod pool;
@@ -14,6 +15,7 @@ mod quant;
 
 pub use act::{sigmoid_inplace, sigmoid_scalar, silu_inplace};
 pub use convert::{bf16_to_f32, f16_to_f32, f32_to_f16};
+pub use copy::copy_stream;
 pub use dispatch::{ActMode, GemvDType, gemv, gemv_mode};
 pub use gemv::{GemvError, gemv_bf16, gemv_f32, gemv_q8_0};
 pub use pool::{WorkerPool, parallel_for};
