@@ -6,6 +6,7 @@ mod gemv_cases;
 mod group_cases;
 mod hc_cases;
 mod moe_cases;
+mod proj_tile_cases;
 mod state_cases;
 
 fn check_kind(dev: &mut Device, kind: u32, block_bytes: usize, cpu: fn(&[u8], &mut [f32])) {

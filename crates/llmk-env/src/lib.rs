@@ -149,6 +149,12 @@ vars! {
     // GPU
     GPU_ROUTE = On, "bật";
     GPU_ATTN = On, "bật";
+    GPU_PLE_OVERLAP = On, "bật";
+    GPU_VEC_ASYNC = On, "bật";
+    GPU_PLE_READ = Int, "48";
+    GPU_INDEX_POOL = On, "bật";
+    GPU_ROPE_REUSE = On, "bật";
+    GPU_KV_TAKE = On, "bật";
     GPU_KEEP_WARM = On, "bật";
     GPU_BATCH_ASYNC = On, "bật";
     GPU_ROWS_TILE = On, "bật";
@@ -161,6 +167,7 @@ vars! {
     GPU_DENSE_STAGE = Int, "7";
     GPU_DENSE_WINDOW = Int, "512";
     GPU_DENSE_TILE = Text, "32x32";
+    GPU_PROJ_TILE = On, "bật";
     GPU_MOE_ROUTE_BATCH = On, "bật";
     GPU_MOE_COMB_BATCH = On, "bật";
     GPU_MOE_MMA = On, "bật";
@@ -171,6 +178,8 @@ vars! {
     GPU_EXPERT_LRU_INDEX = Int, "0";
     GPU_GEMM_R = On, "bật";
     GPU_ATTN_GROUP = On, "bật";
+    GPU_ATTN_FAST = On, "bật";
+    GPU_RECUR_FAST = On, "bật";
     GPU_EXPERT_CAP = Int, "auto";
     GPU_EXPERT_ARENA = On, "bật";
     GPU_INSERT = Int, "2";

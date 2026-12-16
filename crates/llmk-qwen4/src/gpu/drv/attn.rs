@@ -333,7 +333,7 @@ impl AttnOps for Device {
                 self.at(off_sel),
                 self.at(off_qg),
                 self.at(off_att),
-                false,
+                super::dense::AttnRowMode::Base,
             )?;
         } else {
             let (kc, vc) = if j.sel.is_empty() {

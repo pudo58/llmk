@@ -83,6 +83,12 @@ Mặc định là cấu hình nhanh nhất đã đo; các biến dưới đây d
 | `LLMK_FORCE_SCALAR` | tắt | `1`: tắt AVX2/FMA trên x86-64, chạy đường scalar |
 | `LLMK_GPU_ROUTE` | bật | `0`: tắt route MoE trên card (L16), quay về chọn expert trên host |
 | `LLMK_GPU_ATTN` | bật | `0`: tắt attention decode trên card (L11), quay về lõi CPU trùng bit |
+| `LLMK_GPU_PLE_OVERLAP` | bật | Lô dài có lớp đầu không dùng PLE, đọc bảng PLE song song với lớp đầu. Không dùng trong verify. Đặt 0 để đọc trước như cũ. |
+| `LLMK_GPU_VEC_ASYNC` | bật | Khi đang có vùng tạm prefill, xếp chép vector norm, conv và shared gate lên stream tính qua arena host. Không đợi từng vector. Đặt 0 để chép đồng bộ như cũ. |
+| `LLMK_GPU_PLE_READ` | 48 | Số luồng tạm (2–64) khi gom từ 16.384 hàng thiếu, gồm PLE lô dài. 0 giữ nhóm LLMK_ROW_READ. |
+| `LLMK_GPU_INDEX_POOL` | bật | Trong attention theo lô dài, chuẩn hoá từng hàng truy vấn indexer trên cùng luồng CPU tính điểm hàng đó. Đặt 0 để chuẩn hoá tuần tự như cũ. |
+| `LLMK_GPU_ROPE_REUSE` | bật | Dùng chung bảng imRoPE giữa các lớp attention trong cùng lô, kiểm tra lại vị trí đầu mỗi lần. Đặt 0 để tính lại mỗi lớp. |
+| `LLMK_GPU_KV_TAKE` | bật | Lô attention đầu từ 2.048 token dùng trực tiếp hai vector kết quả làm cache K và V trên CPU, chừa chỗ cho decode. Đặt 0 để chép như cũ. |
 | `LLMK_GPU_KEEP_WARM` | bật | Giữ ứng viên warm trên card khi lô cuối chạy router theo lô, preload đủ RAM và tập warm đã phủ hết cache. Không dùng với đuôi từng token. Đặt 0 để giữ thứ tự LRU cũ trong lô. |
 | `LLMK_GPU_BATCH_ASYNC` | bật | Giữ gbuf suốt lô, chép metadata attention trên stream tính và đọc beta sớm để CPU tính gate trong lúc GPU chiếu QKV. Đặt 0 để đồng bộ như cũ. |
 | `LLMK_GPU_ROWS_TILE` | bật | Router và indexer prefill 2.048 cột tính 4 token × 4 hàng mỗi CTA. Giữ thứ tự FMA và cây cộng FP32. Đặt 0 để dùng gemv_rows. |
@@ -90,6 +96,7 @@ Mặc định là cấu hình nhanh nhất đã đo; các biến dưới đây d
 | `LLMK_GPU_DENSE_STAGE` | `7` | [Prefill GPU theo lô](docs/PREFILL_GPU.md). `0` dùng đường Step B, `1–4` DeltaNet, `5` thêm attention, `6` thêm shared expert MMA, `7` giảm sao chép activation MoE. |
 | `LLMK_GPU_DENSE_WINDOW` | `512` | Số hàng activation DeltaNet mỗi cửa sổ, từ 64 đến 4096, làm tròn lên bội 64. |
 | `LLMK_GPU_DENSE_TILE` | `32x32` | `16x64` thử warp tile rộng hơn cho GEMM projection. |
+| `LLMK_GPU_PROJ_TILE` | bật | `0` quay về `mma_proj` cũ. Họ kernel MMA projection chia khối dùng shared memory, `cp.async` nhiều tầng và `ldmatrix` (trùng từng bit với `mma_proj`/`mma_proj_wide`/`mma_proj_acc`/`mma_proj_splitk`). |
 | `LLMK_GPU_EXPERT_CAP` | tự động | Giới hạn trên số expert trong VRAM để so sánh khi dung lượng trống thay đổi. |
 | `LLMK_GPU_EXPERT_ARENA` | bật | Cấp VRAM cho expert theo khối tới 32 expert. Khi số slot là giới hạn, expert vẫn được đẩy theo LRU như trước; khi thiếu VRAM thì trả cả khối. Đặt `0` để cấp riêng từng expert. |
 | `LLMK_GPU_DENSE_GEMM` | bật | Bước 7: prefill theo lô tính key/value PLE (`ple_key`, `ple_value`) của cả lô bằng GEMM `q4gemm8` trên card, phần gate/norm từng token và conv nhân quả chạy song song trên pool (cùng phép tính). `0`: PLE từng token như trước. 24 GiB `dense_ms` 2,00/7,41/14,65 s → 1,51/5,16/9,74 s, prefill 400/2.000/4.000 token 10,30/38,91/80,26 s → 9,86/36,29/74,30 s; token sinh ra giống hệt |
@@ -131,6 +138,8 @@ Mặc định là cấu hình nhanh nhất đã đo; các biến dưới đây d
 | `LLMK_GPU_MOE_OVERLAP` | bật | Prefill theo lô: chép expert trượt nguội của lớp trước, xếp chúng một lần, rồi chép expert nóng theo thứ tự và xếp GEMM của từng expert ngay khi nó lên card, để card tính trong lúc CPU chép expert kế. Cùng thứ tự cộng nên cùng byte. Cần `LLMK_GPU_MOE_COLD` và `LLMK_GPU_MOE_MMA`. `0`: chép hết rồi mới tính |
 | `LLMK_GPU_GEMM_R` | bật | GEMM Q4_K nhiều vector của prefill theo lô (HC và các GEMM `q4gemm8` khác) chạy `q4gemmr`: mỗi warp 4 hàng × 8 vector, x nạp một lần cho 4 hàng. Cùng thứ tự cộng với `q4gemv2` nên cùng byte. `0`: về `q4gemm8` |
 | `LLMK_GPU_ATTN_GROUP` | bật | Attention prefill theo lô chạy `part_rows8`: một block cho cả 8 head dùng chung một head KV, mỗi hàng K/V nạp một lần. Cùng thứ tự cộng với `part_rows` nên cùng byte. Chỉ dùng khi mọi đoạn split-K có tối đa 1.024 vị trí. `0`: về `part_rows` |
+| `LLMK_GPU_ATTN_FAST` | bật | `0` quay về `part_rows8`. Kernel attention prefill nhanh `part_rows8_fast` (trùng từng bit với `part_rows`/`part_rows8`) khi đoạn tối đa 320 vị trí: nạp `Q` và bảng chỉ số vào shared memory, tăng occupancy và pipeline đọc `K`/`V`. |
+| `LLMK_GPU_RECUR_FAST` | bật | `0` quay về `recur_rows`. Kernel hồi quy DeltaNet prefill nhanh `recur_rows_fast` (trùng từng bit với `recur_rows`): sub-warp 4 luồng × 2 kênh giữ `K` trong thanh ghi (giữ nguyên cây cộng butterfly 16→8→4→2→1), 32 kênh/CTA và nạp hợp tác `Q`/`K`/`V`/`g`/`beta` 3 tầng × 4 token bằng `cp.async`. |
 | `LLMK_TIMING` | tắt | `1`: in thêm thời gian nạp model, TTFT và phân vị p50/p95 mỗi token từ token thứ hai |
 | `LLMK_PLAN` | tắt | `1`: in [kế hoạch thực thi](docs/D2.md) từng lớp ra stderr khi mở model |
 | `LLMK_GGUF` | — | Đường dẫn GGUF cho các test `#[ignore]` (`gpu_matches_cpu`, `llamacpp_greedy_128`) |

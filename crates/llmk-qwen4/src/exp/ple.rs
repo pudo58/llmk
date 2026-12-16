@@ -93,12 +93,37 @@ pub fn gather_many(
     before: &[u32],
     tokens: &[u32],
 ) -> Result<Vec<Vec<f32>>, ExpError> {
+    gather_while(
+        session,
+        table,
+        cfg,
+        before,
+        tokens,
+        None::<fn(&mut Session) -> Result<(), ExpError>>,
+    )
+}
+
+/// Khi lớp đầu không đọc bảng PLE, chạy lớp đó trong lúc nhóm đọc gom hàng.
+pub(super) fn gather_while(
+    session: &mut Session,
+    table: llmk_core::GatherPlan,
+    cfg: &ExpConfig,
+    before: &[u32],
+    tokens: &[u32],
+    work: Option<impl FnOnce(&mut Session) -> Result<(), ExpError>>,
+) -> Result<Vec<Vec<f32>>, ExpError> {
     let started = std::time::Instant::now();
     let ple = &cfg.ple;
     let rows = batch_rows(ple, before, tokens)?;
     let (ty, row_bytes) = (table.ty(), table.row_bytes());
     let mut raw = vec![0u8; row_bytes * rows.len()];
-    let moved = session.gather_rows(table, &rows, &mut raw)?;
+    let moved = if let Some(work) = work {
+        let (bytes, done) = table.gather_while(session, &rows, &mut raw, work)?;
+        done?;
+        bytes
+    } else {
+        session.gather_rows(table, &rows, &mut raw)?
+    };
     let per = ple.heads * ple.head_dim;
     let mut out = Vec::with_capacity(tokens.len());
     for chunk in raw.chunks(row_bytes * ple.heads.max(1)) {

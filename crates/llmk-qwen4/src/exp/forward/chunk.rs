@@ -9,6 +9,7 @@ use super::*;
 /// `chunk_dev` sau `starts`, nên huỷ trước khi host bỏ residual đầu.
 pub(super) struct ChunkRun<'a> {
     pub(super) dense: crate::gpu::DenseBatch,
+    pub(super) rope: Option<(usize, Vec<f32>)>,
     /// D3: vùng tạm cấp lười trong lô.
     pub(super) tmp: DevBufs,
     pub(super) n: usize,
@@ -94,7 +95,14 @@ impl ExpModel {
         let profile = profile_enabled();
         let tick = profile.then(std::time::Instant::now);
         // Hàng PLE của cả lô gom một lần (đọc song song phần thiếu), byte như gom từng token.
-        let ples: Vec<Option<Vec<f32>>> = match self.ple_table {
+        let pending = self.ple_table.filter(|_| {
+            n >= 2048
+                && !super::super::ffn::MissOnCpu::active()
+                && weights.layers.first().is_some_and(|w| w.ple.is_none())
+                && llmk_env::GPU_PLE_OVERLAP.on()
+        });
+        let mut ples: Vec<Option<Vec<f32>>> = match self.ple_table {
+            Some(_) if pending.is_some() => Vec::new(),
             Some(table) => {
                 super::super::ple::gather_many(session, table, cfg, &seq.state.tokens, tokens)?
                     .into_iter()
@@ -187,6 +195,7 @@ impl ExpModel {
             && session.plan().file.decision.mode == llmk_core::ExpertMode::Preload;
         let mut cx = ChunkRun {
             dense,
+            rope: None,
             tmp,
             n,
             hidden,
@@ -235,13 +244,44 @@ impl ExpModel {
         };
         for layer in 0..cfg.n_layers {
             let lw = &weights.layers[layer];
-            let ple_done = self.chunk_ple(&mut cx, seq, session, lw, &ples)?;
-            let mut pass = self.chunk_pass1(&mut cx, seq, session, layer, lw, &ples, ple_done)?;
-            if self.chunk_attn_batch(&mut cx, seq, session, layer, lw, ple_done)? {
-                pass.block_done = true;
+            let before = pending
+                .filter(|_| layer == 0)
+                .map(|table| (table, seq.state.tokens.clone()));
+            let mut run = |session: &mut Session| {
+                let ple_done = self.chunk_ple(&mut cx, seq, session, lw, &ples)?;
+                let mut pass =
+                    self.chunk_pass1(&mut cx, seq, session, layer, lw, &ples, ple_done)?;
+                if self.chunk_attn_batch(&mut cx, seq, session, layer, lw, ple_done)? {
+                    pass.block_done = true;
+                }
+                self.chunk_block(&mut cx, seq, session, layer, lw, &ples, ple_done, pass)?;
+                self.chunk_ffn(&mut cx, seq, session, layer, lw)
+            };
+            if let Some((table, before)) = before {
+                let tick = profile.then(std::time::Instant::now);
+                let mut body = std::time::Duration::ZERO;
+                ples = super::super::ple::gather_while(
+                    session,
+                    table,
+                    cfg,
+                    &before,
+                    tokens,
+                    Some(|s: &mut Session| {
+                        let start = std::time::Instant::now();
+                        let result = run(s);
+                        body = start.elapsed();
+                        result
+                    }),
+                )?
+                .into_iter()
+                .map(Some)
+                .collect();
+                if let Some(t) = tick {
+                    cx.ple_t += t.elapsed().saturating_sub(body);
+                }
+            } else {
+                run(session)?;
             }
-            self.chunk_block(&mut cx, seq, session, layer, lw, &ples, ple_done, pass)?;
-            self.chunk_ffn(&mut cx, seq, session, layer, lw)?;
         }
         if cx.verify
             && let Some(cache) = &mut seq.decode_cache

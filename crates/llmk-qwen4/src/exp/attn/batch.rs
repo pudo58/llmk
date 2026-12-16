@@ -11,6 +11,7 @@ pub(crate) fn dense_batch(
     layer: usize,
     w: &AttnWeights,
     plan: &mut crate::gpu::DenseBatch,
+    rope: &mut Option<(usize, Vec<f32>)>,
     x: u64,
     out: u64,
     n: usize,
@@ -67,45 +68,86 @@ pub(crate) fn dense_batch(
             )?;
             let mut packed = Vec::new();
             pack_indexer(&mut packed, &state.idx_blk[slot], blocks);
-            for (i, row) in q.as_chunks_mut::<512>().0.iter_mut().enumerate() {
-                indexer_query(cfg, row, q_norm, (base + t0 + i) as u32)?;
+            let workers = n - t0 >= 512 && llmk_env::GPU_INDEX_POOL.on();
+            if !workers {
+                for (i, row) in q.as_chunks_mut::<512>().0.iter_mut().enumerate() {
+                    indexer_query(cfg, row, q_norm, (base + t0 + i) as u32)?;
+                }
             }
             let results: Vec<_> = (t0..n).map(|_| std::sync::OnceLock::new()).collect();
             llmk_cpu::parallel_for(n - t0, &|start, end| {
                 for i in start..end {
                     let n_pos = base + t0 + i + 1;
-                    let scores =
-                        indexer_scores(&q[i * 512..(i + 1) * 512], &packed, n_pos / compress);
-                    let picked = select_blocks(&scores, n_pos, compress, 2048);
-                    results[i]
-                        .get_or_init(|| picked.into_iter().map(|p| p as u32).collect::<Vec<_>>());
+                    results[i].get_or_init(|| -> Result<Vec<u32>, ExpError> {
+                        let row = &q[i * 512..(i + 1) * 512];
+                        // Mỗi hàng độc lập. Dùng bản sao trên stack để luồng
+                        // khác chỉ cần mượn q chung, không phải khoá từng hàng.
+                        let mut local = [0.; 512];
+                        let query = if workers {
+                            local.copy_from_slice(row);
+                            indexer_query(cfg, &mut local, q_norm, (n_pos - 1) as u32)?;
+                            &local[..]
+                        } else {
+                            row
+                        };
+                        let scores = indexer_scores(query, &packed, n_pos / compress);
+                        Ok(select_blocks(&scores, n_pos, compress, 2048)
+                            .into_iter()
+                            .map(|p| p as u32)
+                            .collect())
+                    });
                 }
             });
             state.idx_lanes[slot] = packed;
             for (dst, src) in selected[t0..].iter_mut().zip(results) {
                 *dst = src
                     .into_inner()
-                    .ok_or_else(|| ExpError::Layout("thiếu hàng indexer".into()))?;
+                    .ok_or_else(|| ExpError::Layout("thiếu hàng indexer".into()))??;
             }
         }
         IDX_US.fetch_add(
             since.elapsed().as_micros() as u64,
             std::sync::atomic::Ordering::Relaxed,
         );
-        let mut table = Vec::with_capacity(n * cfg.rope_dim.min(256));
-        for pos in base..base + n {
-            for (s, c) in imrope_table(
-                256,
-                pos as u32,
-                cfg.rope_dim,
-                cfg.rope_base,
-                cfg.rope_sections,
-            ) {
-                table.extend_from_slice(&[s, c]);
+        let make_table = || {
+            let mut table = Vec::with_capacity(n * cfg.rope_dim.min(256));
+            for pos in base..base + n {
+                for (s, c) in imrope_table(
+                    256,
+                    pos as u32,
+                    cfg.rope_dim,
+                    cfg.rope_base,
+                    cfg.rope_sections,
+                ) {
+                    table.extend_from_slice(&[s, c]);
+                }
             }
-        }
-        let mut new_k = vec![0.; n * 512];
-        let mut new_v = vec![0.; n * 512];
+            table
+        };
+        // Cùng ChunkRun nên n và cấu hình RoPE giống nhau ở mọi lớp.
+        let local;
+        let table = if llmk_env::GPU_ROPE_REUSE.on() {
+            if rope.as_ref().is_some_and(|(pos, _)| *pos != base) {
+                *rope = None;
+            }
+            &rope.get_or_insert_with(|| (base, make_table())).1
+        } else {
+            local = make_table();
+            &local
+        };
+        let take = base == 0 && n >= 2048 && llmk_env::GPU_KV_TAKE.on();
+        let alloc = || {
+            if take {
+                // Khi decode bắt đầu, không phải cấp lại ngay hai vùng vừa nhận.
+                let mut v = Vec::with_capacity((n + 256) * 512);
+                v.resize(n * 512, 0.);
+                v
+            } else {
+                vec![0.; n * 512]
+            }
+        };
+        let mut new_k = alloc();
+        let mut new_v = alloc();
         if !crate::gpu::attention_dense(
             plan,
             &mut crate::gpu::DenseAttention {
@@ -114,7 +156,7 @@ pub(crate) fn dense_batch(
                 slot,
                 x,
                 out,
-                table: &table,
+                table,
                 eps: cfg.eps,
                 selected: &selected,
                 keys: &state.k_cache[slot],
@@ -128,8 +170,13 @@ pub(crate) fn dense_batch(
         for (i, row) in new_k.as_chunks::<512>().0.iter().enumerate() {
             push_lanes(&mut state.k_lanes[slot], row, base + i, 256);
         }
-        state.k_cache[slot].extend_from_slice(&new_k);
-        state.v_cache[slot].extend_from_slice(&new_v);
+        if take {
+            state.k_cache[slot] = new_k;
+            state.v_cache[slot] = new_v;
+        } else {
+            state.k_cache[slot].extend_from_slice(&new_k);
+            state.v_cache[slot].extend_from_slice(&new_v);
+        }
         Ok(true)
     })();
     if !matches!(result, Ok(true)) {

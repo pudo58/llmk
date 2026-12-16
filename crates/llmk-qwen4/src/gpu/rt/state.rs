@@ -463,7 +463,7 @@ impl Runtime {
             return Ok(ptr);
         }
         let ptr = self.dev.alloc(bytes.len())?;
-        if let Err(err) = self.dev.upload(ptr, bytes) {
+        if let Err(err) = self.dev.upload_vector(ptr, bytes) {
             self.dev.free_ptr(ptr);
             return Err(err);
         }

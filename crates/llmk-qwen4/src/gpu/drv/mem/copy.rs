@@ -6,6 +6,9 @@ use super::*;
 pub(crate) trait CopyOps {
     fn upload(&mut self, dst: u64, src: &[u8]) -> Result<(), GpuError>;
 
+    /// Vector resident vừa cấp, giữ nguyên đến khi huỷ runtime.
+    fn upload_vector(&mut self, dst: u64, src: &[u8]) -> Result<(), GpuError>;
+
     /// Xếp bản copy expert lên stream, không đợi từng expert.
     /// Tám buffer ghim, đủ một lớp. `stream_sync` của MoE đợi cả cụm.
     /// Chép `src` lên `dst` qua buffer ghim, trên stream copy riêng. Kernel trên stream tính
@@ -106,6 +109,16 @@ impl CopyOps for Device {
             self.htod_async(dst, src)?;
             self.stream_sync()
         }
+    }
+
+    fn upload_vector(&mut self, dst: u64, src: &[u8]) -> Result<(), GpuError> {
+        if self.batch_tmp != 0 && src.len() < 256 * 1024 && llmk_env::GPU_VEC_ASYNC.on() {
+            self.bind()?;
+            // htod_bytes giữ bản sao tới stream_sync. Mọi lần đọc vector
+            // trên stream tính đã xếp sau lệnh này, kể cả khi sang decode.
+            return self.htod_bytes(dst, src);
+        }
+        self.upload(dst, src)
     }
 
     fn upload_queued(&mut self, dst: u64, src: &[u8]) -> Result<(), GpuError> {

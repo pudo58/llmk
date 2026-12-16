@@ -2,6 +2,49 @@
 
 use super::*;
 
+impl GatherPlan {
+    /// Đọc hàng trên luồng phụ trong lúc luồng gọi dùng expert và resident.
+    /// work không được dùng cache hàng vì cache đang đi cùng nhóm đọc.
+    pub fn gather_while<R>(
+        self,
+        session: &mut Session,
+        rows: &[u32],
+        dst: &mut [u8],
+        work: impl FnOnce(&mut Session) -> R,
+    ) -> Result<(u64, R), SessionError> {
+        if rows.iter().any(|&row| u64::from(row) >= self.rows) {
+            return Err(SessionError::ExpertLayout(
+                "hàng vượt kích thước bảng".into(),
+            ));
+        }
+        let Ok(mut reader) = session.expert_cache.reader_mut().reopen_buffered() else {
+            return Ok((session.gather_rows(self, rows, dst)?, work(session)));
+        };
+        let mut cache = std::mem::replace(&mut session.row_cache, RowCache::new(0));
+        let mut pool = session.row_pool.take();
+        let result = std::thread::scope(|scope| {
+            let read = std::thread::Builder::new().spawn_scoped(scope, || {
+                gather_rows_cached_by(
+                    &mut cache,
+                    self.base,
+                    self.row_bytes as u64,
+                    rows,
+                    dst,
+                    |pos, buf| read_rows(&mut reader, &mut pool, pos, buf),
+                )
+            })?;
+            let output = work(session);
+            let bytes = read
+                .join()
+                .map_err(|_| SessionError::ExpertLayout("luồng gom hàng dừng".into()))??;
+            Ok((bytes, output))
+        });
+        session.row_cache = cache;
+        session.row_pool = pool;
+        result
+    }
+}
+
 impl Session {
     /// Giữ expert trong cache, gọi `f` với byte đã nạp, rồi nhả slot.
     pub fn with_expert<R>(

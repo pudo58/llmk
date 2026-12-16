@@ -45,6 +45,21 @@ pub(crate) fn attn_group_on() -> bool {
     *ON.get_or_init(|| llmk_env::GPU_ATTN_GROUP.on())
 }
 
+/// `LLMK_GPU_ATTN_FAST` (mặc định bật): dùng `part_rows8_fast` khi đoạn dài tối đa 320 vị trí.
+pub(crate) fn attn_fast_on() -> bool {
+    use std::sync::OnceLock;
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| llmk_env::GPU_ATTN_FAST.on())
+}
+
+/// Chế độ kernel attention prefill theo hàng.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AttnRowMode {
+    Base,
+    Grouped,
+    GroupedFast,
+}
+
 /// Attention của đường dense theo lô.
 pub(crate) trait DenseAttnOps {
     /// D1/D3. Từng hàng chỉ đọc prefix đến chính token đó dù KV đã ghi cả cửa sổ.
@@ -80,7 +95,7 @@ pub(crate) trait DenseAttnOps {
         sel: u64,
         raw: u64,
         att: u64,
-        grouped: bool,
+        mode: AttnRowMode,
     ) -> Result<(), GpuError>;
 }
 
@@ -154,7 +169,13 @@ impl DenseAttnOps for Device {
             let mut vo = v + (base + start) as u64 * 2048;
             let longest =
                 attention_metadata(&mut meta, base + start, &j.selected[start..start + m])?;
-            let grouped = longest <= GROUP_CAP && attn_group_on();
+            let mode = if longest <= GROUP_FAST_CAP && attn_group_on() && attn_fast_on() {
+                AttnRowMode::GroupedFast
+            } else if longest <= GROUP_CAP && attn_group_on() {
+                AttnRowMode::Grouped
+            } else {
+                AttnRowMode::Base
+            };
             if sel + meta.len() as u64 * 4 > end {
                 return Err(GpuError::msg("attention vượt workspace"));
             }
@@ -185,7 +206,7 @@ impl DenseAttnOps for Device {
                 256,
                 &mut args![raw, rk, rv, qn, kn, tab, half, qo, ko, vo, eps, nq],
             )?;
-            self.attention_core_rows(count, qo, k, v, parts, sel, raw, att, grouped)?;
+            self.attention_core_rows(count, qo, k, v, parts, sel, raw, att, mode)?;
             self.dense(
                 att,
                 4096,
@@ -234,13 +255,17 @@ impl DenseAttnOps for Device {
             128,
             &mut args![xh, wg, wu, h, k, f],
         )?;
-        self.enqueue_2d(
-            self.kernels[K_DENSE_WIDE],
-            padded / 16,
-            8,
-            128,
-            &mut args![h, wd, y, m, k, f],
-        )
+        if proj_tile_on() {
+            self.launch_proj_tiled(h, wd, y, rows, k as usize, f as usize)
+        } else {
+            self.enqueue_2d(
+                self.kernels[K_DENSE_WIDE],
+                padded / 16,
+                8,
+                128,
+                &mut args![h, wd, y, m, k, f],
+            )
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -254,13 +279,14 @@ impl DenseAttnOps for Device {
         mut sel: u64,
         mut raw: u64,
         mut att: u64,
-        grouped: bool,
+        mode: AttnRowMode,
     ) -> Result<(), GpuError> {
-        // Mục 4: `grouped` chỉ khi mọi đoạn có tối đa `GROUP_CAP` vị trí; cùng byte với `part_rows`.
-        let (func, blocks) = if grouped {
-            (self.kernels[K_PART_ROWS8], 16)
-        } else {
-            (self.kernels[K_PART_ROWS], 128)
+        // Mục 4: `Grouped` khi đoạn <= `GROUP_CAP`, `GroupedFast` khi đoạn <= `GROUP_FAST_CAP`;
+        // cả hai cùng byte với `part_rows`.
+        let (func, blocks) = match mode {
+            AttnRowMode::GroupedFast => (self.kernels[K_PART_ROWS8_FAST], 16),
+            AttnRowMode::Grouped => (self.kernels[K_PART_ROWS8], 16),
+            AttnRowMode::Base => (self.kernels[K_PART_ROWS], 128),
         };
         self.enqueue_2d(func, blocks, count, 256, &mut args![qo, k, v, parts, sel])?;
         self.enqueue_2d(

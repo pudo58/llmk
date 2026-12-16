@@ -278,6 +278,7 @@ impl ExpModel {
                     layer,
                     w,
                     &mut cx.dense,
+                    &mut cx.rope,
                     cx.xbuf,
                     cx.ys,
                     cx.n,

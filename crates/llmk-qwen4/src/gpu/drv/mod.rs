@@ -38,7 +38,7 @@ pub(crate) use moe_group::GroupJob;
 /// `mod.rs`, `launch.rs`, `graph.rs`). Nơi gọi cần `use ...::drv::ops::*`.
 pub(crate) mod ops {
     pub(crate) use super::attn::AttnOps;
-    pub(crate) use super::dense::{DenseAttnOps, DenseOps};
+    pub(crate) use super::dense::{DenseAttnOps, DenseDeltaOps, DenseOps};
     pub(crate) use super::gdn::{GdnKernelOps, GdnOps};
     pub(crate) use super::gemv::{GemvOps, GemvRowsOps};
     pub(crate) use super::hc::{HcBatchOps, HcOps};
@@ -62,10 +62,12 @@ use llmk_consts::qwen4::gpu::kernel::{
     K_DENSE_WIDE, K_DEQUANT, K_DEQUANT_GRP, K_DEQUANT_SPLIT, K_DWCONV, K_GDN, K_GDN2, K_GEMV,
     K_GEMV_ROWS, K_GREEDY, K_HCB_COMB, K_HCB_MIX, K_HCB_RMS, K_HCB_SS, K_L2, K_MERGE_ROWS, K_MIX,
     K_MMA_DN, K_MMA_GATH, K_MMA_GATH_GRP, K_MMA_GU, K_MMA_GU_GRP, K_MMA_PROJ_ACC,
-    K_MMA_PROJ_SPLITK, K_MMA_SPLITK_REDUCE, K_MOE, K_MOE_GAIN_B, K_MOE_MIX_SEG, K_MOE_ROUTE,
-    K_MOE_ROUTE_B, K_MOE_ROUTE_N, K_PART_ROWS, K_PART_ROWS8, K_PREP_ROWS, K_Q4, K_Q4_SK, K_Q4M,
+    K_MMA_PROJ_ACC_T64, K_MMA_PROJ_SPLITK, K_MMA_PROJ_SPLITK_T64, K_MMA_PROJ_T64, K_MMA_PROJ_T128,
+    K_MMA_SPLITK_REDUCE, K_MOE, K_MOE_GAIN_B, K_MOE_MIX_SEG, K_MOE_ROUTE, K_MOE_ROUTE_B,
+    K_MOE_ROUTE_N, K_PART_ROWS, K_PART_ROWS8, K_PART_ROWS8_FAST, K_PREP_ROWS, K_Q4, K_Q4_SK, K_Q4M,
     K_Q4R, K_Q4V2, K_Q4V2B, K_Q4V2SS, K_Q6, K_Q6_SK, K_Q6M, K_Q6V2, K_Q6V2B, K_Q6V2SS, K_RECUR,
-    K_RMS, K_RMS_GATE, K_SCALE, K_SILU, K_SWIGLU, K_TILE_F16, K_TILE_F32, KERNEL_NAMES,
+    K_RECUR_FAST, K_RMS, K_RMS_GATE, K_SCALE, K_SILU, K_SWIGLU, K_TILE_F16, K_TILE_F32,
+    KERNEL_NAMES,
 };
 
 /// `hc_combine` treo: `(src, extra, gain, hidden, total)` (con trỏ device + kích thước).

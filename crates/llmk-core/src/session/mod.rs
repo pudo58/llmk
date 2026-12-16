@@ -211,6 +211,17 @@ fn read_rows(
     buf: &mut [u8],
 ) -> Result<(), crate::cache::CacheError> {
     use crate::cache::RandomRead;
+    // Chỉ tăng đồng thời cho lượt gom lớn. Không giữ thêm luồng sang decode.
+    let mut wide;
+    let pool = if positions.len() >= 16384
+        && let Some(n) =
+            Some(llmk_env::GPU_PLE_READ.parse::<usize>().unwrap_or(48)).filter(|&v| v >= 2)
+    {
+        wide = row_pool::RowPool::new(reader, n.min(64));
+        &mut wide
+    } else {
+        pool
+    };
     let n = row_reads();
     if n >= 2 && positions.len() >= 2 {
         if pool.is_none() {

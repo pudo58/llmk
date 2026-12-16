@@ -19,6 +19,9 @@ pub mod drv {
         /// Số vị trí tối đa của một đoạn để `part_rows8` giữ điểm số trong bộ nhớ chia sẻ
         /// (`CAP` trong `gen_attn.py`).
         pub const GROUP_CAP: usize = 1024;
+
+        /// Số vị trí tối đa của một đoạn để `part_rows8_fast` dùng bộ nhớ chia sẻ nhỏ (`gen_attn_fast.py`).
+        pub const GROUP_FAST_CAP: usize = 320;
     }
 
     pub mod graph {
@@ -221,7 +224,23 @@ pub mod kernel {
 
     pub const K_TILE_F32: usize = 67;
 
-    pub const KERNEL_NAMES: [&CStr; 68] = [
+    /// Họ kernel MMA projection dùng shared memory + `cp.async` + `ldmatrix` (`proj_tile.ptx`).
+    pub const K_MMA_PROJ_T64: usize = 68;
+
+    pub const K_MMA_PROJ_T128: usize = 69;
+
+    pub const K_MMA_PROJ_ACC_T64: usize = 70;
+
+    pub const K_MMA_PROJ_SPLITK_T64: usize = 71;
+
+    /// Attention prefill nhanh trùng byte cho đoạn dài tối đa 320 (`attn_fast.ptx`).
+    pub const K_PART_ROWS8_FAST: usize = 72;
+
+    /// DeltaNet recurrence prefill nhanh trùng byte (`recur_fast.ptx`, sub-warp 4 luồng × 2 kênh
+    /// giữ K trong thanh ghi, 32 kênh/CTA, lưới 128 × 64 luồng, `cp.async` 3 tầng × 4 token).
+    pub const K_RECUR_FAST: usize = 73;
+
+    pub const KERNEL_NAMES: [&CStr; 74] = [
         c"gemv",
         c"dequant",
         c"q4gemv",
@@ -290,6 +309,12 @@ pub mod kernel {
         c"q6gemm_sk",
         c"gemv_tile2",
         c"gemv_tile4",
+        c"mma_proj_t64",
+        c"mma_proj_t128",
+        c"mma_proj_acc_t64",
+        c"mma_proj_splitk_t64",
+        c"part_rows8_fast",
+        c"recur_rows_fast",
     ];
 }
 

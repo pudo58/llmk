@@ -1,0 +1,157 @@
+# Prefill trên 1.200 tok/s: nhật ký đêm 16/12/2026
+
+Sau một đêm, prefill trên `prompts/docs_4000.txt` tăng từ khoảng 595 lên **khoảng 739 tok/s** (+24%), logits trùng từng byte với bản cũ. **Chưa đạt mốc 1.200 tok/s** (dưới 3,34 s). Điểm xuất phát là `main` `aa1ff7f` (`REF34.exe`). Phần dưới ghi từng phương pháp, số đo và quyết định; phần cuối nói vì sao chưa tới 1.200 và việc tiếp theo.
+
+## Tóm tắt
+
+| Bản | Thêm gì | Prefill trung vị (tok/s) | So với bản trước |
+|---|---|---:|---:|
+| REF34 | `main` `aa1ff7f` | ~595 | |
+| MAIN37 | astra P12b + P12e: PLE chạy cùng lớp 0, chép vector bất đồng bộ, 48 luồng đọc PLE, indexer song song, dùng lại bảng RoPE, lô đầu nhận thẳng K/V | 628 | +5,5% |
+| MAIN38 | Neon K12a: kernel projection dùng shared memory, `cp.async`, `ldmatrix` | 694 | +10,5% |
+| MAIN39 | Neon K12b2: kernel attention `part_rows8_fast` | 715 | +3,7% |
+| MAIN40 | Neon K12c: kernel hồi quy DeltaNet `recur_rows_fast` | 739 | +3,0% |
+
+Mỗi bản ghép vào `main` đều qua: fmt, Clippy `-D warnings`, toàn bộ test, `cargo check` ARM, `ref/limits.py` 0 vi phạm, `accept.sh` HC0 0/14 lệch, dump m5 trùng SHA 12/12, và A/B xen kẽ có lợi. Mọi cờ mới bật mặc định, đặt `0` để quay về đường cũ (bảng biến môi trường trong README).
+
+## Cách chia việc
+
+Kprof `REF34`: span 6.124 ms, tổng kernel 4.186 ms. Wall prefill khoảng 6.700 ms. Hai nguồn chậm gần ngang nhau:
+
+- **Card rảnh** khoảng 1.940 ms trong span và khoảng 580 ms ngoài span (mở, PLE trước lớp 0, warm cuối). Giao **astra** (`ws-p12`, đề bài `gpt/prompt-35.md`): đo lại dòng thời gian, chép expert lớp sau trong lúc tính lớp hiện tại, bỏ chỗ host đợi readback router, bỏ cấp phát và đồng bộ trong lớp.
+- **Kernel chậm.** Họ `mma_proj` (projection và HC 5) mất khoảng 1.300 ms. Kernel này đọc thẳng từ global, không shared memory, nên chỉ đạt khoảng 8 TFLOPS. Giao **Neon** (`ws-p12k`, đề bài `gpt/neon-p12k.md`): viết lại với shared memory, `cp.async`, `ldmatrix`, giữ đúng thứ tự cộng theo K để trùng byte. Kernel MoE (khoảng 1.370 ms) do MoE tile (`TILE35`) của Neon xử lý.
+
+| Phần | Hiện (ms) | Mốc 1.200 (ms) |
+|---|---:|---:|
+| Kernel MoE | ~1.370 | ~800 |
+| Projection, HC (`mma_proj*`) | ~1.300 | ~700 |
+| Attention `part_rows8` | 435 | ~200 |
+| Kernel khác | ~1.080 | ~900 |
+| Card rảnh trong span | ~1.940 | ≤ 300 |
+| Ngoài span | ~580 | ≤ 400 |
+| **Tổng** | **~6.700** | **~3.300** |
+
+DMA expert khoảng 17–19 GB mỗi prompt, cận 1,5 s ở 12,7 GB/s, nên phải chạy chồng hết dưới kernel.
+
+## Quy tắc giữ trong đêm
+
+- Thay đổi lịch chạy hoặc cách chia khối mà không đổi thứ tự phép tính phải trùng byte (`accept.sh` 0/14).
+- Thay đổi số học phải qua cổng KL v2, không nới ngưỡng.
+- Mỗi thay đổi đi sau cờ `LLMK_GPU_*` riêng, mặc định tắt tới khi trùng byte (hoặc qua cổng) và A/B có lợi.
+- A/B 4 cặp xen kẽ so với `REF34.exe`; chỉ so tốc độ gen khi chuỗi ID sinh trùng (xem `DECODE_TACH_NHANH.md`).
+
+## Kết quả
+
+### Đo lại nền (astra, 02:36–02:50)
+
+`REF34.exe`, docs_4000, ghim 20 GiB: prefill 6,97 s (574 tok/s), span 6.213 ms, tổng kernel 4.189 ms. Đồng hồ prefill của bench không tính mở, ghim và đọc logits.
+
+Card rảnh 2.119 ms trong span, chia theo nguyên nhân:
+
+| Nguyên nhân | ms |
+|---|---:|
+| Sau router (`moe_gain_b`), gồm 262 ms chờ DMA, 66 ms lập plan, 48 ms cấp phát | 542 |
+| PLE | 497 |
+| Indexer attention | 250 |
+| Đợi event | 244 |
+| Sau attention | 137 |
+| Trước kernel đầu | 685 |
+
+DMA expert 17,6 GB trong 1.508 ms (11,7 GB/s); chỉ 57% thời gian DMA chồng với kernel. Lớp 29–39 nằm ngoài vùng ghim 20 GiB, DMA chỉ đạt khoảng 7,4 GB/s và mỗi lớp mất 24–33 ms trước lần đợi đầu.
+
+### Hướng lịch chạy (astra, `ws-p12`)
+
+| Bản | Cờ | Prefill 1 lượt (tok/s) | Quyết định |
+|---|---|---:|---|
+| P12a | `EARLY_EXPERT`: chép expert lớp sau thẳng vào slot | 564 | bỏ: thêm 279 lần trượt cache |
+| P12a | `PLE_PIPE`: GEMM PLE theo nhóm 256 hàng, gối CPU | 577 | bỏ: lợi 40–50 ms, trong nhiễu |
+| P12a | `ROUTE_FIRST`: CPU gom nhóm expert khi shared chạy | 578 | bỏ: như trên |
+| P12a | `PLE_OVERLAP`: đọc bảng PLE song song với lớp 0 | 592 | **giữ** |
+| P12b | `VEC_ASYNC`: chép vector norm/conv/gate lên stream tính, không đợi | 586 | **giữ** |
+| P12b | `PLE_READ=48`: 48 luồng đọc cho lượt gom PLE lớn | 590 | **giữ** |
+| P12b | ba cờ trên cùng bật | 608 | **nhận** |
+| P12c | `BLOCK_DMA`: fence trước block, gửi DMA sau HC | 597 | bỏ: thêm 279 trượt |
+| P12c | `PLE_RING`: gom gate/conv theo đoạn | 578 | bỏ: PLE chậm thêm 313 ms |
+| P12d | `PIN_SPREAD`: rải thứ tự ghim | 603 | bỏ: warm chậm 29 → 103 ms |
+| P12d | `COLD_WAVES`: `copy_done` sau mỗi 24 expert nguội | 532 | bỏ: thêm 344 launch, card rảnh 3,1 s |
+| P12e | `INDEX_POOL`: chuẩn hoá truy vấn indexer trong luồng song song; `ROPE_REUSE`: dùng chung bảng imRoPE giữa các lớp trong lô; `KV_TAKE`: lô đầu nhận thẳng vector K/V làm cache | 607–619 | **nhận** |
+
+**P12e** (P12b + ba cờ trên): trùng byte HC0 0/14, HC5 12/12, cổng v2 ĐẠT. A/B 4 cặp của astra (lúc máy rảnh): REF34 610,1, P12b 650,0, P12e **658,7 tok/s** (+7,8% so với REF34, +1,4% so với P12b, thắng 4/4 ở cả hai phép so). Phần ngoài span giảm 745 → 137 ms; card rảnh trong span còn 2.175 ms; DMA vẫn chỉ chồng 52–57% với kernel.
+
+**P12b** nghiệm thu đủ: trùng byte HC0 0/14 với `REF34`, dump HC5 trùng 12/12 với cổng m5 và cổng v2 "KẾT LUẬN: ĐẠT", fmt/Clippy/test (233 đạt, 17 bỏ qua)/ARM/limits sạch. A/B 4 cặp: trung vị 608,8 → 630,2 tok/s, từng cặp +3,5%, +4,4%, +2,5%, +5,4%. Wall prefill có `LLMK_TIMING` 6.819 → 6.522 ms. Claude ghép vào `main` và bật ba cờ mặc định (`MAIN36.exe`, SHA `9cd823189f7c31a3`):
+
+- Clippy `-D warnings`, test (233 đạt, 17 bỏ qua), ARM, build sạch. Accept HC0 0/14, dump m5 trùng SHA 12/12.
+- A/B 4 cặp so với `REF34`, docs_4000, ghim 20 GiB, 256 token: prefill trung vị 594,5 → **624,1 tok/s**. Từng cặp 593,3→623,3, 597,8→624,9, 595,8→626,9, 592,7→620,7 (+4,5% đến +5,2%). Gen 41,6 và 41,4 tok/s, ID sinh trùng hết.
+
+**MAIN37** (`main` + P12b + P12e, sáu cờ bật mặc định, SHA `e6cf4671bff1bc3f`): Clippy, 233 test, ARM sạch; HC0 0/14, m5 12/12 SHA. A/B 6 cặp so với REF34 (máy có tải ngoài, gen cả hai bên chỉ 37–38 tok/s): prefill trung vị 594,5 → **628,3 tok/s**, từng cặp 1,096 / 1,052 / 1,055 / 1,008 / 1,051 / 1,067. Decode tách nhánh ở cả hai bên (từ token 2 hoặc 61), đúng hiện tượng ở `DECODE_TACH_NHANH.md`, không do thay đổi này.
+
+### Vòng 12 của astra (dừng 04:37 vì hết hạn mức, hẹn chạy lại 07:41)
+
+Đo từng lớp trên MAIN37: mỗi lớp dùng 196–252 expert (tổng 9.253) và **không expert nào có sẵn trên card khi lớp chạy**. Cache 2.719 slot bị lấp rồi xoá dần qua 40 lớp, nên prefill luôn chép đủ 17,6 GB. DMA 1.519 ms, trong đó 730 ms không chồng với kernel. Chép cả 256 expert mỗi lớp sẽ thêm 987 lần chép.
+
+- `P12f` (`LLMK_GPU_SHARED_DMA`: lấy inject trước router, đặt fence trước shared để DMA expert chạy cùng router/shared): một lượt kprof 631 tok/s so với MAIN37 618. Chưa nghiệm thu.
+- `P12g` (`STAGE_THREADS`: chép staging nhiều luồng cho phần không ghim): viết dở.
+
+### Thử ghim RAM (Claude, MAIN37, 2 lượt mỗi mức)
+
+| `LLMK_GPU_PIN_RAM` | Prefill (tok/s) |
+|---|---|
+| 0 | 561, 587 |
+| 20 | 614, 621 |
+| 26 | 624, 615 |
+
+Ghim nhanh hơn không ghim khoảng 6%. Mức 26 không ghim thêm: cả 20 và 26 đều dừng ở 7.393/10.240 expert (14,04 GiB). Log cho thấy lý do: `cuMemHostRegister` trả mã 2 (hết bộ nhớ) ở 15,05 GiB, rồi `pin_hosts` nhả bớt để chừa 1 GiB. Đây là trần của driver trên Windows (WDDM), khoảng một nửa RAM máy 32 GB, không phải do code. Vì vậy lớp 29–39 chỉ nhanh lên được nhờ đường staging (việc của astra), không nhờ ghim thêm.
+
+### MoE tile (Neon, `TILE35`)
+
+Trùng byte ở cả hai chế độ: accept 0/14 với `LLMK_GPU_MOE_TILE=0` và `=1`; dump m5 với tile bật trùng SHA 12/12, cổng v2 ĐẠT. A/B 4 cặp (Claude chạy): prefill trung vị 586,9 → 592,9 tok/s, từng cặp 1,010 / 1,035 / 0,997 / 1,003. Trong nhiễu: kernel MoE nhanh hơn nhưng MoE đang đợi DMA expert, nên wall không đổi. **Chưa ghép** (khoảng 12 nghìn dòng, phần lớn PTX). Patch giữ ở `v3_1213/moe/Tile35.patch`, dùng lại khi DMA đã chồng kín dưới kernel.
+
+### Kernel projection (Neon, `K12a`)
+
+Kernel cũ (`gen_dense.py`, `gen_hc_split.py`) đọc A và B thẳng từ global mỗi bước K16, CTA 64×64, không shared memory, chỉ đạt khoảng 13 TFLOPS. Neon viết `gen_proj_tile.py` → `proj_tile.ptx`: khối A/B nạp vào shared memory bằng `cp.async.cg` ba tầng, BK 32, swizzle XOR tránh xung đột bank, đọc fragment bằng `ldmatrix.x4`. Vẫn dùng lệnh `mma.sync.m16n8k16` và cộng theo K tăng dần từng đoạn 16, nên mỗi phần tử đầu ra có đúng chuỗi phép tính như cũ: **trùng bit**.
+
+- Thử bốn cỡ CTA trên 7 hình dạng thật; giữ CTA 128×128 cho ma trận trọng số lớn hơn 32 MiB (`delta_qkvz` 512×12288×2048), còn lại 64×64 (4 CTA/SM). Đạt 23–33 TFLOPS. HC split-K (3 lượt hi/lo) 309 → 172 ms.
+- Cờ `LLMK_GPU_PROJ_TILE`. Nghiệm thu của Neon: accept HC0 0/14 cả cờ bật và tắt, m5 trùng 12/12, test so bit với kernel cũ. A/B 4 cặp so với REF34: prefill 595,4 → 651,0 tok/s (+9,3%, từng cặp 1,084–1,128).
+
+**MAIN38** (`MAIN37` + `K12a`, `LLMK_GPU_PROJ_TILE` bật mặc định, SHA `b87e42c8cf05bf60`): Clippy, 234 test (18 bỏ qua), ARM sạch; HC0 0/14, m5 12/12 SHA. A/B 4 cặp so với REF34: prefill trung vị 594,7 → **693,9 tok/s** (+16,7%), từng cặp 1,182 / 1,175 / 1,158 / 1,152; bốn lượt MAIN38 lệch nhau dưới 0,1%. Gen 38,0 so với 37,9 (máy có tải ngoài cả hai bên).
+
+Kprof MAIN38 (một lượt, có profile nên chậm hơn bench thường): span 5.763 ms, tổng kernel **3.601 ms** (REF34 4.186), card rảnh 2.162 ms. Kernel nặng còn lại: MoE khoảng 1.368 ms (`mma_deq_grp` 362, `mma_dn` 339, `mma_gu_grp` 332, `mma_gu` 217, `mma_gath_grp` 64, `dequant` 54), `part_rows8` 436, họ projection mới khoảng 710 (`t64` 268, `splitk_t64` 173, `t128` 163, `acc_t64` 106), `recur_rows` 252. Card rảnh giờ là phần lớn nhất.
+
+### Kernel attention prefill (Neon, `K12b2`)
+
+`part_rows8` (436 ms) chạy một block cho 8 head dùng chung một head KV, nhưng đọc Q và bảng chỉ số từ global mỗi lần và chỉ được vài block mỗi SM vì giữ điểm số đến 1.024 vị trí trong shared memory. Prefill theo lô 256 hàng có đoạn split-K dài tối đa 320, nên Neon viết `part_rows8_fast` (`gen_attn_fast.py` → `attn_fast.ptx`): shared memory chỉ cần cho 320 vị trí, Q và bảng chỉ số nạp vào shared một lần, nhiều block mỗi SM hơn, đọc K/V theo đường ống. Thứ tự cộng giữ nguyên nên trùng bit với `part_rows`. Đoạn dài hơn 320 vẫn dùng `part_rows8`. Cờ `LLMK_GPU_ATTN_FAST`.
+
+- Nghiệm thu của Neon: HC0 0/14 khi bật và khi tắt cả hai cờ, m5 12/12. Có test so bit ở các độ dài đoạn biên 0..320, causal và sparse.
+- Claude tách phần chênh `K12a` → `K12b2`, áp lên main, sinh lại PTX trùng byte, đổi doc test đo cho đúng tên kernel.
+
+**MAIN39** (`MAIN38` + `K12b2`, `LLMK_GPU_ATTN_FAST` bật mặc định, SHA `715913aea9bc903f`): fmt, Clippy, 235 test (19 bỏ qua), ARM, limits đều qua; HC0 0/14, m5 12/12 SHA. A/B 4 cặp so với MAIN38: prefill 688,2 / 691,3 / 685,4 / 701,1 → 716,5 / 714,3 / 720,8 / 704,4 tok/s, thắng 4/4, trung vị 689,7 → **715,4 tok/s** (+3,7%, từng cặp 1,005–1,052). Gen 38,0 hai bên.
+
+Kprof MAIN39 (một lượt có profile, 674 tok/s): span 5.595 ms, tổng kernel 3.464 ms, card rảnh 2.131 ms. `part_rows8_fast` 297 ms (trước 436). Kernel nặng nhất giờ là nhóm MoE (`mma_deq_grp` 362, `mma_dn` 340, `mma_gu_grp` 332, `mma_gu` 217) và `recur_rows` 253. Phía host: `pcie_upload_ms` 1.620, `moe_wait_ms` 959, `ple_ms` 887, `sync_ms` 731, `ins_up_ms` 564.
+
+
+### Kernel hồi quy DeltaNet (Neon, `K12c`)
+
+`recur_rows` (253 ms) chạy mỗi warp một kênh và mỗi bước token cộng qua 5 tầng `shfl.sync`. Neon viết `recur_rows_fast` (`gen_recur_fast.py` → `recur_fast.ptx`): sub-warp 4 luồng, mỗi sub-warp 2 kênh giữ trọn K trong thanh ghi, 32 kênh mỗi CTA (lưới 128 × 64 luồng), nạp Q/K/V/g/beta theo nhóm 4 token bằng `cp.async` ba tầng. Cây cộng butterfly 16→8→4→2→1 giữ nguyên nên trùng bit với `recur_rows` ở cả đầu ra lẫn trạng thái cuối. Microbench `M=512`: 1,234 → 0,281 ms (4,4×). Cờ `LLMK_GPU_RECUR_FAST`.
+
+- Nghiệm thu của Neon: HC0 0/14 khi bật và khi tắt, m5 12/12. A/B 4 cặp so với K12b2: 653,9 → 686,8 tok/s, thắng 4/4, ID sinh trùng đủ.
+- Claude ghép lên main, sinh lại PTX trùng byte. `dense.rs` lên 621 dòng (quá ngưỡng tách 550), nên tách ba hàm DeltaNet (`dense_ba`, `dense_delta`, `delta_window`) sang `drv/dense/delta.rs` thành trait `DenseDeltaOps`, không đổi thân hàm (chỉ thêm một cấp `super` cho `batch_async`).
+
+**MAIN40** (`MAIN39` + `K12c`, `LLMK_GPU_RECUR_FAST` bật mặc định, SHA `2ff20200d67dbcd4`): fmt, Clippy, 236 test (20 bỏ qua; gồm ba test so bit `proj_tile_matches_old_bitwise`, `grouped_attention_fast_matches_part_rows_bits`, `recur_fast_matches_old_bits`), ARM, limits đều qua; HC0 0/14, m5 12/12 SHA.
+
+A/B so với MAIN39, hai lượt 4 cặp:
+
+- Lượt 1 bị nhiễu: hai lượt lẻ tụt (MAIN39 507, MAIN40 627 tok/s), hai cặp sạch MAIN40 thắng 1,018 và 1,040.
+- Lượt 2 sạch: 728,8 / 719,8 / 714,8 / 710,0 → 732,1 / 742,6 / 735,6 / 753,2 tok/s, thắng 4/4, trung vị 717,3 → **739,1 tok/s** (+3,0%, từng cặp 1,005–1,061). Gen 38,9 so với 38,6.
+
+## Vì sao chưa tới 1.200 tok/s
+
+- **Kernel.** Kprof MAIN39 có tổng kernel 3.464 ms; K12c bớt thêm khoảng 190 ms, còn khoảng 3,27 s. Riêng phần này đã gần bằng ngân sách 3,34 s của mốc 1.200, nên kể cả card không nghỉ chút nào cũng chỉ quanh 1.200. Nhóm MoE (`mma_deq_grp`, `mma_dn`, `mma_gu_grp`, `mma_gu`, khoảng 1,25 s) là phần lớn nhất còn lại.
+- **Card rảnh** khoảng 2,1 s trong span. Phần lớn là chờ chép expert: mỗi lớp cần 196–252 expert và không expert nào còn trên card, nên prefill luôn chép đủ 17,6 GB qua PCIe (khoảng 1,5 s ở 11,7 GB/s), chỉ chồng 52–57% với kernel.
+- **Trần ghim RAM** của driver Windows (khoảng 15 GiB) để lớp 29–39 chép qua staging chậm hơn (khoảng 7,4 GB/s).
+
+## Việc tiếp theo
+
+1. **Neon K12d** (đang làm, cờ `LLMK_GPU_MOE_FAST`): viết lại nhóm kernel MoE cùng cách với K12a, giữ thứ tự K nên trùng bit. Nhắm bớt 400–600 ms.
+2. **astra vòng 12** (đang làm): `P12f` `SHARED_DMA` cho DMA expert chạy cùng router/shared (một lượt kprof +2%), `P12g` `STAGE_THREADS` chép staging nhiều luồng cho lớp không ghim.
+3. **MoE tile `TILE35`**: dùng lại khi DMA đã chồng kín dưới kernel; hiện MoE đợi DMA nên tile không lợi.
+4. Để vượt 1.200 cần cả hai: kernel dưới khoảng 2,6 s **và** DMA chồng gần trọn dưới kernel. Nếu DMA vẫn là trần, hướng còn lại là giảm byte phải chép (ví dụ giữ lại expert dùng nhiều nhất giữa các lô), cần đo trước khi làm.
