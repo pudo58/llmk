@@ -190,14 +190,11 @@ fn group_flush(
     Ok(())
 }
 
-/// Chép mọi expert trượt lên card theo `stream.order()`; khi có GEMM (M2) thì xếp GEMM của
-/// expert ngay khi nó lên card.
+/// Chép mọi expert trượt lên card theo `stream.order()`.
 pub(super) fn upload_plain(
     job: &MissJob<'_>,
     stream: &ExpertStream<'_>,
     card: &mut CardState,
-    gbase: Option<u64>,
-    rows: &GemmRows,
 ) -> Result<(), SessionError> {
     for &index in stream.order() {
         let k = job.unique[index];
@@ -205,56 +202,9 @@ pub(super) fn upload_plain(
         if let Some(hold) = hold_blob(job, k, blob)? {
             card.holds.push(hold);
             card.on_card[index] = true;
-            if let Some(base) = gbase
-                && !rows.users[index].is_empty()
-            {
-                card.gemm_done[index] = crate::gpu::multi_expert(
-                    base,
-                    rows.rows,
-                    k,
-                    rows.seg_at[index],
-                    rows.users[index].len(),
-                    job.hidden,
-                    job.intermediate,
-                )
-                .map_err(layout_err)?;
-            }
         }
     }
     Ok(())
-}
-
-/// M2: đọc kết quả GEMM theo expert và cộng thành đầu ra của từng token có mọi expert đã chạy.
-pub(super) fn gemm_outs(
-    job: &MissJob<'_>,
-    gbase: Option<u64>,
-    rows: &GemmRows,
-    gemm_done: &[bool],
-) -> Result<Vec<Option<Vec<f32>>>, SessionError> {
-    let hidden = job.hidden;
-    let mut gemm_out: Vec<Option<Vec<f32>>> = vec![None; job.toks.len()];
-    if let Some(base) = gbase {
-        let mut ys = vec![0f32; rows.rows * hidden];
-        crate::gpu::multi_finish(base, hidden, job.intermediate, &mut ys).map_err(layout_err)?;
-        for (t, plan) in job.plans.iter().enumerate() {
-            let Some((at, ids, weights)) = plan else {
-                continue;
-            };
-            if !at.iter().all(|&index| gemm_done[index]) {
-                continue;
-            }
-            let mut out = vec![0f32; hidden];
-            for (pos, &id) in ids.iter().enumerate() {
-                let w = weights[id as usize];
-                let row = rows.row_of[t][pos];
-                for (o, v) in out.iter_mut().zip(&ys[row * hidden..(row + 1) * hidden]) {
-                    *o += w * *v;
-                }
-            }
-            gemm_out[t] = Some(out);
-        }
-    }
-    Ok(gemm_out)
 }
 
 /// Đầu ra phần trượt của từng token: `Some(rỗng)` khi đã nằm ở hàng của token trong `gbuf`
@@ -264,7 +214,6 @@ pub(super) fn token_outs(
     job: &MissJob<'_>,
     blobs: &[&[u8]],
     card: &CardState,
-    gemm_out: &mut [Option<Vec<f32>>],
     (gpu_miss, overlap): (bool, bool),
     on_dev: &mut [bool],
     computed: &mut u64,
@@ -276,10 +225,6 @@ pub(super) fn token_outs(
             outs.push(None);
             continue;
         };
-        if let Some(out) = gemm_out[t].take() {
-            outs.push(Some(out));
-            continue;
-        }
         let all_on_card = at.iter().all(|&index| card.on_card[index]);
         if card.grouped[t] && all_on_card {
             on_dev[t] = true;

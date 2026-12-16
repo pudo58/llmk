@@ -6,13 +6,6 @@ mod rows;
 pub(crate) use rows::GemvRowsOps;
 
 /// Số warp chia một hàng Q4_K/Q6_K của kernel v2; đo trên RTX 4060 (`gpu_timing`).
-/// `LLMK_GPU_GEMM_R` (mặc định bật): Q4_K nhiều vector chạy `q4gemmr`.
-fn gemm_r_on() -> bool {
-    use std::sync::OnceLock;
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| llmk_env::GPU_GEMM_R.on())
-}
-
 pub(super) fn split_for(cols: usize) -> u32 {
     let nblocks = cols / 256;
     if nblocks >= 32 {

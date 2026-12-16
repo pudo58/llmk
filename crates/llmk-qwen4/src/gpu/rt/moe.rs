@@ -166,72 +166,6 @@ pub(crate) fn moe_cold(
     Ok(true)
 }
 
-/// Prefill theo lô (M2): xem `Device::multi_begin`. `None` khi GPU tắt.
-pub(crate) fn multi_begin(
-    x: &[f32],
-    hidden: usize,
-    inter: usize,
-) -> Result<Option<u64>, GemvError> {
-    let mut slot = access();
-    let Some(rt) = slot.as_mut() else {
-        return Ok(None);
-    };
-    rt.dev
-        .multi_begin(x, hidden, inter)
-        .map(Some)
-        .map_err(|err| GemvError::Device(err.msg))
-}
-
-/// Xếp expert `key` (đã giữ trên card) cho hàng `at .. at + k`. `false` khi expert không ở card
-/// hoặc kiểu không phải Q4_K/Q6_K.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn multi_expert(
-    base: u64,
-    rows: usize,
-    key: ExpertKey,
-    at: usize,
-    k: usize,
-    hidden: usize,
-    inter: usize,
-) -> Result<bool, GemvError> {
-    if !hidden.is_multiple_of(256) || !inter.is_multiple_of(256) {
-        return Ok(false);
-    }
-    let mut slot = access();
-    let Some(rt) = slot.as_mut() else {
-        return Ok(false);
-    };
-    let Some(expert) = rt.experts.get(&key) else {
-        return Ok(false);
-    };
-    let base_ptr = expert.ptr;
-    let parts = expert.parts;
-    let mut mats = [DevMat {
-        ptr: 0,
-        rows: 0,
-        cols: 0,
-        kind: DevKind::Q4,
-    }; 3];
-    for (index, dest) in mats.iter_mut().enumerate() {
-        let part = parts[index];
-        let kind = match part.kind {
-            0 => DevKind::Q4,
-            1 => DevKind::Q6,
-            _ => return Ok(false),
-        };
-        *dest = DevMat {
-            ptr: base_ptr.saturating_add(part.offset as u64),
-            rows: part.rows,
-            cols: part.cols,
-            kind,
-        };
-    }
-    rt.dev
-        .multi_expert(base, rows, mats, at, k, hidden, inter)
-        .map_err(|err| GemvError::Device(err.msg))?;
-    Ok(true)
-}
-
 /// M3: kết quả router hoãn (xem `Device::route_slots_read`).
 pub(crate) fn route_slot_bytes() -> usize {
     access().as_ref().map_or(0, |rt| rt.dev.route_slot_bytes())
@@ -271,25 +205,6 @@ pub(crate) fn copy_fence(freeze: bool) -> Result<(), GemvError> {
     rt.dev
         .copy_fence(freeze)
         .map_err(|err| GemvError::Device(err.msg))
-}
-
-pub(crate) fn multi_finish(
-    base: u64,
-    hidden: usize,
-    inter: usize,
-    out: &mut [f32],
-) -> Result<(), GemvError> {
-    let mut slot = access();
-    let Some(rt) = slot.as_mut() else {
-        return Err(GemvError::Device("GPU đã tắt giữa lô".into()));
-    };
-    let started = std::time::Instant::now();
-    let result = rt
-        .dev
-        .multi_finish(base, hidden, inter, out)
-        .map_err(|err| GemvError::Device(err.msg));
-    WAIT_US.fetch_add(started.elapsed().as_micros() as u64, Relaxed);
-    result
 }
 
 /// Đợi MoE đã xếp bằng `moe_routed_begin` và đọc kết quả.

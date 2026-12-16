@@ -197,7 +197,8 @@ impl DenseOps for Device {
                     if self.kprof.is_some() {
                         self.kshape.set((pn, pk, term, w_bytes));
                     }
-                    if proj_tile_on() && (width / splits).is_multiple_of(32) {
+                    // Kernel cũ `mma_proj_splitk` chỉ còn cho đoạn K không chia hết 32.
+                    if (width / splits).is_multiple_of(32) {
                         self.launch_proj_splitk_tiled(
                             xa,
                             wb,
@@ -236,28 +237,9 @@ impl DenseOps for Device {
                         self.kshape.set((pn, pk, term, w_bytes));
                     }
                     if acc {
-                        if proj_tile_on() {
-                            self.launch_proj_acc_tiled(xa, wb, py, rows, cols, width, alpha)
-                        } else {
-                            let mut palpha = alpha;
-                            self.enqueue_2d(
-                                self.kernels[K_MMA_PROJ_ACC],
-                                gx,
-                                gy,
-                                128,
-                                &mut args![xa, wb, py, pm, pn, pk, palpha],
-                            )
-                        }
-                    } else if proj_tile_on() {
-                        self.launch_proj_tiled(xa, wb, py, rows, cols, width)
+                        self.launch_proj_acc_tiled(xa, wb, py, rows, cols, width, alpha)
                     } else {
-                        self.enqueue_2d(
-                            self.kernels[K_DENSE],
-                            gx,
-                            gy,
-                            128,
-                            &mut args![xa, wb, py, pm, pn, pk],
-                        )
+                        self.launch_proj_tiled(xa, wb, py, rows, cols, width)
                     }
                 }
             };
@@ -275,8 +257,8 @@ impl DenseOps for Device {
         &self,
         mut x: u64,
         stride: usize,
-        mut w: u64,
-        mut y: u64,
+        w: u64,
+        y: u64,
         mut x16: u64,
         rows: usize,
         cols: usize,
@@ -284,11 +266,7 @@ impl DenseOps for Device {
         wide: bool,
         shaped: bool,
     ) -> Result<(), GpuError> {
-        let (tile_m, tile_n, kernel) = if wide {
-            (16, 256, K_DENSE_WIDE)
-        } else {
-            (64, 64, K_DENSE)
-        };
+        let (tile_m, tile_n) = if wide { (16, 256) } else { (64, 64) };
         if rows == 0
             || rows > 32768
             || stride < width
@@ -299,7 +277,7 @@ impl DenseOps for Device {
             return Err(GpuError::msg("dense lệch kích thước"));
         }
         let mut m = rows as u32;
-        let mut n = cols as u32;
+        let n = cols as u32;
         let mut k = width as u32;
         let mut s = stride as u32;
         if shaped && self.kprof.is_some() {
@@ -315,17 +293,7 @@ impl DenseOps for Device {
         if shaped && self.kprof.is_some() {
             self.kshape.set((n, k, m, (cols * width * 2) as u64));
         }
-        if proj_tile_on() {
-            self.launch_proj_tiled(x16, w, y, rows, cols, width)
-        } else {
-            self.enqueue_2d(
-                self.kernels[kernel],
-                rows.div_ceil(tile_m) as u32,
-                n / tile_n as u32,
-                128,
-                &mut args![x16, w, y, m, n, k],
-            )
-        }
+        self.launch_proj_tiled(x16, w, y, rows, cols, width)
     }
 
     fn dense_bytes(plan: &DenseBatch) -> usize {

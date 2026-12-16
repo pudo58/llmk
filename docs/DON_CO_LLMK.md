@@ -1,0 +1,105 @@
+# Dọn biến `LLMK_*`: danh sách đề xuất
+
+Registry `llmk-env` có 80 biến. 46 biến là cờ bật/tắt (38 mặc định bật, 7 mặc định tắt, 1 bật khi có mặt). Đề xuất:
+
+- **Xoá 26 cờ.** Chỉ 5 cờ trong số đó kéo theo xoá được code cũ đáng kể (khoảng 400 dòng). 21 cờ còn lại có đường cũ vẫn chạy tự động ở trường hợp khác, nên chỉ bớt được điều kiện 1–10 dòng mỗi cờ.
+- **Giữ 13 cờ** vì chúng đổi kết quả và được dùng làm chuẩn so hoặc chính sách cố định.
+- **Giữ 5 cờ debug:** `PROFILE`, `TIMING`, `PLAN`, `GPU_KERNEL_PROFILE`, `GPU_MEM`.
+- **Giữ 2 cờ mới** của PJ51 tới hết vòng tối ưu này.
+
+Biến số và chuỗi (34 biến) không thuộc đợt này.
+
+Không cờ "quay về đường cũ" nào nằm trong ma trận `accept` hay cổng m5. Accept chỉ đặt `PREFILL_TAIL`, `GPU_HC_MMA`, `GPU_MOE_GROUP`, `GPU_EXPERT_CAP` và `GPU_PIN_RAM`. Vì vậy đường tắt của các cờ này hiện không được kiểm thường xuyên.
+
+## A. Xoá cờ và xoá code cũ (5 cờ)
+
+Đường cũ chỉ đi được qua cờ.
+
+| Cờ | Đường cũ | Code xoá được | Ghi chú |
+|---|---|---|---|
+| `PREFILL_GEMM` (mặc định tắt) | Bật lên là GEMM theo expert (`multi_begin`/`multi_expert`/`multi_finish`) | Khoảng 300 dòng: `GemmRows` và nhánh gemm trong `exp/ffn/miss.rs`, `gemm_outs` trong `miss_card.rs`, `gpu/moe_api.rs:275-367`, `gpu/rt/moe.rs`, `gpu/drv/moe/many.rs` | Chậm hơn 2–5% trên RTX 4060. Khi bật còn tắt prefetch và fence DMA. Ứng viên tốt nhất. |
+| `GPU_GEMM_R` | Kernel `q4gemm8` (`K_Q4M`) cho Q4 | Khoảng 5 dòng Rust và kernel trong PTX sinh từ `gen_gemv2.py` | Trùng bit. Q6 vẫn dùng `q6gemm8`. |
+| `GPU_RECUR_FAST` | Kernel `recur_rows` (`K_RECUR`) | Khoảng 10 dòng Rust ở `gpu/drv/dense/delta.rs:238-245` | Test `recur_fast_matches_old_bits` dùng `recur_rows` làm chuẩn. Nên giữ kernel cho test, chỉ xoá nhánh chạy thật. |
+| `GPU_PROJ_TILE` | `mma_proj`, `mma_proj_wide`, `mma_proj_acc` | Khoảng 40 dòng Rust. `mma_proj_splitk` phải giữ vì vẫn dùng khi `(width/splits) % 32 ≠ 0` | Test `proj_tile_cases.rs` dùng kernel cũ làm chuẩn: giữ kernel cho test. |
+| `PREFILL_WARM_RAM` | Bỏ bước nạp trước expert vào RAM | Thật ra cờ này tắt một tính năng (`warm_ram`, khoảng 30 dòng). Xoá cờ thì giữ tính năng, không xoá code. | Tắt có thể đổi thứ tự LRU RAM. Agent không chắc logits có đổi không. |
+
+**Đợt 1 đã làm** (16/12/2026): xoá `PREFILL_GEMM`, `GPU_GEMM_R`, `GPU_RECUR_FAST`, `GPU_PROJ_TILE`. Kết quả:
+
+- 17 file, bớt 494 dòng, thêm 44.
+- Đường GEMM theo expert (`multi_begin`/`multi_expert`/`multi_finish`, `GemmRows`, `gemm_outs`) đã bỏ hẳn.
+- Kernel cũ `recur_rows`, `mma_proj`, `mma_proj_wide`, `mma_proj_acc` vẫn ở trong PTX và chỉ được nhập trong `#[cfg(test)]`, vì test so bit dùng chúng làm chuẩn.
+- `q4gemm8` (`K_Q4M`) giờ không còn chỗ nào gọi, kể cả test. Gỡ nó khỏi PTX và `KERNEL_NAMES` để một đợt sau, vì phải sinh lại PTX và dời chỉ số kernel.
+
+## B. Xoá cờ, giữ code (21 cờ)
+
+Đường cũ vẫn chạy tự động trong ít nhất một trường hợp: decode, lô nhỏ, hình dạng lệch, thiếu VRAM, máy không phải Windows. Xoá cờ chỉ bỏ một điều kiện. Lợi ích:
+
+- README và registry bớt dòng;
+- bớt tổ hợp phải nghĩ tới khi sửa code;
+- không còn đường tắt mà không ai kiểm.
+
+| Cờ | Đường cũ vẫn chạy khi | Trùng bit |
+|---|---|---|
+| `GPU_ROPE_REUSE` | Không (chỉ là dựng lại bảng mỗi lớp, khoảng 5 dòng) | có |
+| `GPU_KV_TAKE` | `base > 0` hoặc `n < 2048` | có |
+| `GPU_INDEX_POOL` | `n − t0 < 512` | có |
+| `GPU_VEC_ASYNC` | Không có `batch_tmp`, vector từ 256 KiB | có |
+| `GPU_STAGE_NT` | Máy không phải x86, phần đầu và đuôi buffer | có |
+| `GPU_KEEP_WARM` | Không (nhánh 5 dòng) | có |
+| `GPU_BATCH_ASYNC` | DeltaNet `n < 512`; các chỗ khác chủ yếu chỉ qua cờ (khoảng 30–40 dòng ở 6 chỗ) | có |
+| `GPU_PLE_OVERLAP` | `n < 2048`, lượt kiểm, PLE ở lớp 0 | có |
+| `PREFILL_STREAM` | `PAR_READ < 2`, ít hơn 2 khoá, khoá trùng | có |
+| `PREFILL_ARENA` | Đường residual từng token với hình dạng khác | không ghi |
+| `PREFILL_DEFER` | `rslot_bytes ≤ 128`, router theo lô tắt hoặc lỗi | token |
+| `GPU_MOE_OVERLAP` | Hàng không liền, thiếu `expert_room`, `min = 0` | có |
+| `GPU_MOE_COLD` | `xd == 0`, token bỏ qua, `moe_cold` trả `false` | có |
+| `GPU_ATTN_FAST` | `320 < đoạn dài nhất ≤ 1024` dùng `part_rows8` | có |
+| `GPU_ATTN_GROUP` | Đoạn dài nhất trên 1024, decode | có |
+| `GPU_ROWS_TILE` | `cols ≠ 2048`, `rows % 4 ≠ 0`, `m < 4` | có |
+| `GPU_MOE_FAST` | Hình dạng lệch căn (fallback trong `fast.rs`); chỉ `mma_gu_grp` là chỉ qua cờ | có |
+| `GPU_EXPERT_ARENA` | Cỡ blob khác cỡ ô trên card | có |
+| `GPU_PREFETCH` | `n < 1024`, thiếu VRAM | có |
+| `GPU_SHARED_DMA` | `n < 1024`, OOM | có |
+| `DIRECT_IO` | Chế độ preload, máy không phải Windows | cùng byte |
+
+Hai cờ trong nhóm B có số đo nghiêng về đường cũ:
+
+- **`GPU_SHARED_DMA`:** riêng P12f ở `EXPERT_CAP=2048` chậm 0,9%. Ở cap mặc định nó thắng 6/6 cặp (+1,5–3,7%).
+- **`GPU_EXPERT_ARENA`:** ở giới hạn VRAM 3000 MiB, tắt chạy 9,26 s, bật chạy 9,44 s, trong vùng nhiễu.
+
+Không đủ lý do để giữ cờ, nhưng nên ghi lại trong commit xoá.
+
+## C. Giữ (13 cờ)
+
+Đường tắt của các cờ này đổi kết quả và có người dùng.
+
+| Cờ | Vì sao giữ |
+|---|---|
+| `PREFILL_GPU` | Lượt kiểm D5 (`MissOnCpu`) và chính sách `FIXED` của `llmk tune` dùng đường CPU. Có test (`verify.rs`, `g4_verify.rs`). |
+| `ACT_F32` | Chế độ tham chiếu f32 so với llama.cpp, đo KL. `gpu_matches_cpu.rs` cần nó. |
+| `FORCE_SCALAR` | Kiểm đường scalar dùng trên ARM và CPU không có AVX2. |
+| `GPU_ROUTE`, `GPU_ATTN`, `GPU_ATTN_SPARSE`, `GPU_HC_BATCH` | Đường host cần cho chế độ CPU và model khác hình dạng. Tắt đổi logits (KL đến khoảng 4e-4), nên đây là công tắc chức năng, không phải đường lùi. |
+| `GPU_IDX_BATCH`, `GPU_DENSE_GEMM`, `GPU_MOE_ROUTE_BATCH`, `GPU_MOE_COMB_BATCH`, `GPU_MOE_MMA`, `GPU_DELTANET` | Prefill theo lô không trùng bit với prefill từng token (`docs/PREFILL_GPU.md`, KL đến khoảng 1e-3). Các cờ này chọn giữa hai cách tính, không chỉ giữa nhanh và chậm. Có thể gom thành một biến chế độ ở đợt sau. |
+
+Phần lớn các cờ trong hàng cuối chỉ để so prefill theo lô với từng token. Gom chúng thành một biến, ví dụ `LLMK_PREFILL_MODE=batch|token`, sẽ bớt thêm 6 dòng README. Cần đọc kỹ hơn trước khi làm.
+
+## D. Hai cờ mới của PJ51
+
+`GPU_ATTN_SPLIT` và `GPU_PREFETCH_LATE` mới vào `main`. Đề xuất giữ tới hết vòng tối ưu prefill hiện tại, vì A/B trên cùng binary còn cần chúng, rồi xoá theo nhóm B.
+
+## Ngoài đợt này
+
+- **`GPU_EXPERT_LRU_INDEX`** (số, mặc định `0`): ngược với các cờ trên, đường mặc định lại là đường thua ở prefill (+1,5% khi bật). Decode prompt lặp chậm 1,6% khi bật. Cần quyết định riêng: bật chỉ cho prefill, hoặc xoá.
+- **`GPU_G1`–`GPU_G4`, `GPU_INSERT`, `GPU_ADMIT`:** tham số chính sách cache, nên xem cùng `llmk tune`.
+
+## Cách làm khi xoá
+
+1. Mỗi đợt một commit, không lẫn thay đổi phép tính.
+2. Xoá dòng README cùng lúc. Test `crates/llmk-env/tests/registry.rs` (`readme_table_matches_registry`) kiểm bảng README khớp registry.
+3. Xoá đường không mặc định không đổi cấu hình mặc định, nên kiểm bằng accept HC0 0/14 và m5 12/12 SHA là đủ. Kèm fmt, Clippy, test, ARM, `ref/limits.py`.
+4. Thứ tự đề xuất:
+   - đợt 1: nhóm A trừ `PREFILL_WARM_RAM`;
+   - đợt 2: 21 cờ nhóm B;
+   - đợt 3: xem lại hàng cuối nhóm C và `GPU_EXPERT_LRU_INDEX`.
+
+Nguồn: phân loại đọc từ chỗ dùng trong code (agent đọc, tôi kiểm lại `K_RECUR`, `K_Q4M`, `warm_ram`), bảng README, `docs/PREFILL_1000.md`, `docs/PREFILL_1200.md`. Ngày lập: 16/12/2026, trên `main` `e307275`.

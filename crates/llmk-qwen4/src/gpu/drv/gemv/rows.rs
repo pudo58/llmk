@@ -385,9 +385,10 @@ impl GemvRowsOps for Device {
         ) else {
             return Err(GpuError::msg("GEMM v2 quá lớn"));
         };
-        let func = match mat.kind {
-            DevKind::Q4 => self.kernels[K_Q4M],
-            DevKind::Q6 => self.kernels[K_Q6M],
+        // Mục 3: Q4_K đi `q4gemmr` (mỗi warp 4 hàng), cùng bit với `q4gemm8`.
+        let (func, rows_per_block) = match mat.kind {
+            DevKind::Q4 => (self.kernels[K_Q4R], 4 / split * GEMM_R_ROWS),
+            DevKind::Q6 => (self.kernels[K_Q6M], 4 / split),
             _ => return Err(GpuError::msg("GEMM v2 chỉ nhận Q4_K/Q6_K")),
         };
         if self.kprof.is_some() {
@@ -410,12 +411,6 @@ impl GemvRowsOps for Device {
             std::ptr::addr_of_mut!(psplit).cast::<c_void>(),
             std::ptr::addr_of_mut!(pm).cast::<c_void>(),
         ];
-        // Mục 3: Q4_K đi `q4gemmr` (mỗi warp 4 hàng), cùng bit với `q4gemm8`.
-        let (func, rows_per_block) = if matches!(mat.kind, DevKind::Q4) && gemm_r_on() {
-            (self.kernels[K_Q4R], 4 / split * GEMM_R_ROWS)
-        } else {
-            (func, 4 / split)
-        };
         self.enqueue_2d(
             func,
             rows.div_ceil(rows_per_block),

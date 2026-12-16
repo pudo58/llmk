@@ -250,7 +250,7 @@ pub(crate) fn chunk_route_batch(
     }
     // F: bỏ DtoH của toàn bộ activation nếu cả hai đường expert dùng x_dev.
     // Hàng nào thực sự rơi về CPU được lấy riêng ngay trước routed_batched.
-    let lazy = crate::gpu::dense_stage() >= 7 && chunk_gpu_on() && !chunk_gemm_on();
+    let lazy = crate::gpu::dense_stage() >= 7 && chunk_gpu_on();
     let mut mixed = Vec::new();
     if !lazy {
         mixed.resize(n * hidden, 0.);

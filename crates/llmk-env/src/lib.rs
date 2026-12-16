@@ -143,7 +143,6 @@ vars! {
     PREFILL_WARM_RAM = On, "bật";
     PREFILL_STREAM = On, "bật";
     PREFILL_GPU = On, "bật";
-    PREFILL_GEMM = Off, "tắt";
     PREFILL_DEFER = On, "bật";
     PREFILL_ARENA = On, "bật";
     // GPU
@@ -171,7 +170,6 @@ vars! {
     GPU_DENSE_STAGE = Int, "7";
     GPU_DENSE_WINDOW = Int, "512";
     GPU_DENSE_TILE = Text, "32x32";
-    GPU_PROJ_TILE = On, "bật";
     GPU_MOE_ROUTE_BATCH = On, "bật";
     GPU_MOE_COMB_BATCH = On, "bật";
     GPU_MOE_MMA = On, "bật";
@@ -180,11 +178,9 @@ vars! {
     GPU_MOE_OVERLAP = On, "bật";
     GPU_MOE_GROUP = Int, "3";
     GPU_EXPERT_LRU_INDEX = Int, "0";
-    GPU_GEMM_R = On, "bật";
     GPU_ATTN_GROUP = On, "bật";
     GPU_ATTN_FAST = On, "bật";
     GPU_ATTN_SPLIT = On, "bật";
-    GPU_RECUR_FAST = On, "bật";
     GPU_MOE_FAST = On, "bật";
     GPU_EXPERT_CAP = Int, "auto";
     GPU_EXPERT_ARENA = On, "bật";

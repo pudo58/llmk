@@ -82,15 +82,6 @@ fn cold_batch_on() -> bool {
     *ON.get_or_init(|| llmk_env::GPU_MOE_COLD.on())
 }
 
-/// `LLMK_PREFILL_GEMM=1` (mặc định tắt): expert trượt của lô chạy GEMM nhiều vector theo expert.
-/// Đo trên RTX 4060 (PCIe x8): chậm hơn 2-5% so với đường từng token vì thời gian prefill nằm ở
-/// việc chép expert lên card, không ở phép nhân; giữ làm tuỳ chọn.
-fn chunk_gemm_on() -> bool {
-    use std::sync::OnceLock;
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| llmk_env::PREFILL_GEMM.on())
-}
-
 /// Bước B: `LLMK_GPU_MOE_MMA` (mặc định bật; `0` về đường từng token của Bước A2) và
 /// `LLMK_GPU_MOE_MMA_MIN` (mặc định 16, đo trên RTX 4060): expert trượt có từ ngần ấy token của lô chạy GEMM FP16
 /// Tensor Core trên card. 0 là tắt.

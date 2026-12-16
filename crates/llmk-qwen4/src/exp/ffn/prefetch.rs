@@ -12,7 +12,6 @@ pub(crate) fn prefetch_on(cfg: &ExpConfig, n: usize, w: &FfnWeights) -> bool {
         && llmk_env::GPU_PREFETCH.on()
         && llmk_env::GPU_SHARED_DMA.on()
         && chunk_gpu_on()
-        && !chunk_gemm_on()
         && crate::gpu::dense_stage() >= 7
         && crate::gpu::expert_room(4 * cfg.experts, w.part_lens.iter().sum())
 }

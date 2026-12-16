@@ -271,44 +271,6 @@ pub(crate) fn moe_routed_finish(src: u64, y: &mut [f32]) -> Result<(), GemvError
     }
 }
 
-/// Prefill theo lô (M2): GEMM nhiều vector cho expert trên card (`rt::multi_*`).
-pub(crate) fn multi_begin(
-    x: &[f32],
-    hidden: usize,
-    inter: usize,
-) -> Result<Option<u64>, GemvError> {
-    #[cfg(windows)]
-    {
-        rt::multi_begin(x, hidden, inter)
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = (x, hidden, inter);
-        Ok(None)
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn multi_expert(
-    base: u64,
-    rows: usize,
-    key: ExpertKey,
-    at: usize,
-    k: usize,
-    hidden: usize,
-    inter: usize,
-) -> Result<bool, GemvError> {
-    #[cfg(windows)]
-    {
-        rt::multi_expert(base, rows, key, at, k, hidden, inter)
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = (base, rows, key, at, k, hidden, inter);
-        Ok(false)
-    }
-}
-
 /// M3: kết quả router hoãn cho prefill theo lô (`rt::route_slots_read`).
 pub(crate) fn route_slot_bytes() -> usize {
     #[cfg(windows)]
@@ -353,23 +315,6 @@ pub(crate) fn copy_fence(freeze: bool) -> Result<(), GemvError> {
     {
         let _ = freeze;
         Ok(())
-    }
-}
-
-pub(crate) fn multi_finish(
-    base: u64,
-    hidden: usize,
-    inter: usize,
-    out: &mut [f32],
-) -> Result<(), GemvError> {
-    #[cfg(windows)]
-    {
-        rt::multi_finish(base, hidden, inter, out)
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = (base, hidden, inter, out);
-        Err(GemvError::Device("GPU cần Windows".into()))
     }
 }
 

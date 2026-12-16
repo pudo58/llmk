@@ -241,15 +241,9 @@ impl DenseAttnOps for Device {
         Ok(n)
     }
 
-    fn dense_shared(
-        &self,
-        mut x: u64,
-        mut y: u64,
-        mut wg: u64,
-        rows: usize,
-    ) -> Result<(), GpuError> {
+    fn dense_shared(&self, mut x: u64, y: u64, mut wg: u64, rows: usize) -> Result<(), GpuError> {
         let mut wu = wg + 2048 * 512 * 2;
-        let mut wd = wu + 2048 * 512 * 2;
+        let wd = wu + 2048 * 512 * 2;
         let mut xh = wd + 2048 * 512 * 2;
         let padded = rows.next_multiple_of(16) as u32;
         let mut h = xh + padded as u64 * 2048 * 2;
@@ -276,17 +270,7 @@ impl DenseAttnOps for Device {
                 &mut args![xh, wg, wu, h, k, f],
             )?;
         }
-        if proj_tile_on() {
-            self.launch_proj_tiled(h, wd, y, rows, k as usize, f as usize)
-        } else {
-            self.enqueue_2d(
-                self.kernels[K_DENSE_WIDE],
-                padded / 16,
-                8,
-                128,
-                &mut args![h, wd, y, m, k, f],
-            )
-        }
+        self.launch_proj_tiled(h, wd, y, rows, k as usize, f as usize)
     }
 
     #[allow(clippy::too_many_arguments)]

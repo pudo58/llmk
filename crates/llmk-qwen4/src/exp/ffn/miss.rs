@@ -31,19 +31,8 @@ pub(super) struct CardState {
     pub(super) on_card: Vec<bool>,
     /// Bước B: expert chạy GEMM FP16 (`moe_mma`), cộng thẳng vào `gbuf`.
     pub(super) hot: Vec<bool>,
-    pub(super) gemm_done: Vec<bool>,
     /// Token đã xếp phần nguội theo lô (`cold_batch`).
     pub(super) grouped: Vec<bool>,
-}
-
-/// M2: hàng x của lô xếp theo expert (expert i dùng hàng `seg_at[i] .. + users[i].len()`), để
-/// mỗi expert chạy một lần GEMM nhiều vector ngay khi vừa lên card.
-pub(super) struct GemmRows {
-    pub(super) users: Vec<Vec<(usize, usize)>>,
-    pub(super) row_of: Vec<Vec<usize>>,
-    pub(super) seg_at: Vec<usize>,
-    pub(super) xs: Vec<f32>,
-    pub(super) rows: usize,
 }
 
 /// Lỗi giữa chừng cũng phải trả copy stream về chế độ đợi compute.
@@ -56,7 +45,6 @@ impl CopyGuard {
     pub(crate) fn before_shared(n: usize) -> Result<Self, ExpError> {
         let early = n >= 1024
             && chunk_gpu_on()
-            && !chunk_gemm_on()
             && crate::gpu::dense_stage() >= 7
             && llmk_env::GPU_SHARED_DMA.on();
         if early {
@@ -213,44 +201,6 @@ fn moe_hist(layer: usize, experts: usize, plans: &[Option<MissPlan>]) {
     );
 }
 
-impl GemmRows {
-    fn new(job: &MissJob<'_>, gemm: bool) -> Self {
-        let mut users: Vec<Vec<(usize, usize)>> = vec![Vec::new(); job.unique.len()];
-        let mut row_of: Vec<Vec<usize>> = job
-            .plans
-            .iter()
-            .map(|plan| plan.as_ref().map_or(Vec::new(), |p| vec![0; p.0.len()]))
-            .collect();
-        let mut seg_at = vec![0usize; job.unique.len()];
-        let mut xs = Vec::new();
-        let mut rows = 0usize;
-        if gemm {
-            for (t, plan) in job.plans.iter().enumerate() {
-                if let Some((at, _, _)) = plan {
-                    for (pos, &index) in at.iter().enumerate() {
-                        users[index].push((t, pos));
-                    }
-                }
-            }
-            for (index, list) in users.iter().enumerate() {
-                seg_at[index] = rows;
-                for &(t, pos) in list {
-                    xs.extend_from_slice(&job.toks[t].x);
-                    row_of[t][pos] = rows;
-                    rows += 1;
-                }
-            }
-        }
-        Self {
-            users,
-            row_of,
-            seg_at,
-            xs,
-            rows,
-        }
-    }
-}
-
 /// Phần trượt của một lớp khi expert của lớp đã đọc (hoặc đang đọc) từ RAM: chép lên card, tính
 /// từng token, rồi (đường CPU) nhận expert mới vào cache card.
 fn miss_layer(
@@ -277,22 +227,14 @@ fn miss_layer(
     // mọi token tính xong, rồi tính phần "trượt" của từng token trên card (cùng kernel với
     // expert trúng). Token nào có expert không lên được card thì tính trên CPU như cũ.
     // CPU chép expert kế trong lúc card tính expert trước.
-    let gemm = gpu_miss && chunk_gemm_on();
-    let rows = GemmRows::new(job, gemm);
-    let gbase = if gemm && rows.rows > 0 {
-        crate::gpu::multi_begin(&rows.xs, hidden, intermediate).map_err(layout_err)?
-    } else {
-        None
-    };
     let mut card = CardState {
         holds: Vec::new(),
         on_card: vec![false; unique.len()],
         hot: vec![false; unique.len()],
-        gemm_done: vec![false; unique.len()],
         grouped: vec![false; toks.len()],
     };
     // GEMM xếp trong vòng chỉ đọc expert đang giữ: copy không cần đợi chúng.
-    let fenced = gbase.is_some() || (gpu_miss && crate::gpu::dense_stage() >= 7);
+    let fenced = gpu_miss && crate::gpu::dense_stage() >= 7;
     let mut guard = fence.unwrap_or(CopyGuard(false));
     if fenced && !guard.0 {
         crate::gpu::copy_fence(true).map_err(layout_err)?;
@@ -310,7 +252,6 @@ fn miss_layer(
             .all(|(t, tok)| tok.xd == xbase + (t * hidden * 4) as u64);
     // PREFILL_1000 mục 5: xem `upload_overlap`.
     let overlap = gpu_miss
-        && !gemm
         && min > 0
         && contiguous
         && fenced
@@ -321,7 +262,7 @@ fn miss_layer(
     if overlap {
         upload_overlap(job, stream, &mut card, min, xbase)?;
     } else if gpu_miss {
-        upload_plain(job, stream, &mut card, gbase, &rows)?;
+        upload_plain(job, stream, &mut card)?;
     }
     PCIE_US.fetch_add(pcie_tick.elapsed().as_micros() as u64, Ordering::Relaxed);
     let blobs: Vec<&[u8]> = (0..unique.len())
@@ -331,9 +272,7 @@ fn miss_layer(
         crate::gpu::copy_fence(false).map_err(layout_err)?;
         guard.0 = false;
     }
-    let mut gemm_out = gemm_outs(job, gbase, &rows, &card.gemm_done)?;
-    drop(rows);
-    if !overlap && gpu_miss && !gemm && min > 0 && contiguous {
+    if !overlap && gpu_miss && min > 0 && contiguous {
         let lists = expert_lists(plans, unique.len());
         for (index, (list, wts)) in lists.into_iter().enumerate() {
             if card.on_card[index] && list.len() >= min {
@@ -347,14 +286,13 @@ fn miss_layer(
     }
     let mut on_dev = vec![false; toks.len()];
     if !overlap && gpu_miss && cold_batch_on() {
-        let skip: Vec<bool> = gemm_out.iter().map(Option::is_some).collect();
-        card.grouped = cold_batch(job, &card.hot, &card.on_card, &skip)?;
+        let none = vec![false; toks.len()];
+        card.grouped = cold_batch(job, &card.hot, &card.on_card, &none)?;
     }
     let mut outs = token_outs(
         job,
         &blobs,
         &card,
-        &mut gemm_out,
         (gpu_miss, overlap),
         &mut on_dev,
         &mut computed,

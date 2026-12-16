@@ -56,33 +56,6 @@ pub(crate) trait MoeManyOps {
         mixed: &mut [f32],
     ) -> Result<(), GpuError>;
 
-    /// Prefill theo lô (M2): cấp buffer cho `rows` hàng và chép `x` (`[rows, hidden]`) lên card.
-    /// Bố cục: x, gate, up, h, y. `x` phải sống tới `multi_finish`.
-    fn multi_begin(&mut self, x: &[f32], hidden: usize, inter: usize) -> Result<u64, GpuError>;
-
-    /// Xếp một expert (`[gate, up, down]` trên card) cho các hàng `at .. at + k`: GEMM nhiều
-    /// vector gate/up, SwiGLU, GEMM down. Không đợi.
-    #[allow(clippy::too_many_arguments)]
-    fn multi_expert(
-        &mut self,
-        base: u64,
-        rows: usize,
-        mats: [DevMat; 3],
-        at: usize,
-        k: usize,
-        hidden: usize,
-        inter: usize,
-    ) -> Result<(), GpuError>;
-
-    /// Đợi stream, đọc `y` (`[rows, hidden]`) về `out` rồi trả buffer.
-    fn multi_finish(
-        &mut self,
-        base: u64,
-        hidden: usize,
-        inter: usize,
-        out: &mut [f32],
-    ) -> Result<(), GpuError>;
-
     fn launch_swiglu(&self, gate: u64, up: u64, h: u64, n: usize) -> Result<(), GpuError>;
 
     fn launch_mix_experts(
@@ -367,74 +340,6 @@ impl MoeManyOps for Device {
             }
         }
         Ok(())
-    }
-
-    fn multi_begin(&mut self, x: &[f32], hidden: usize, inter: usize) -> Result<u64, GpuError> {
-        if hidden == 0 || !x.len().is_multiple_of(hidden) || x.is_empty() {
-            return Err(GpuError::msg("expert nhiều vector lệch kích thước"));
-        }
-        let rows = x.len() / hidden;
-        self.bind()?;
-        let base = self.alloc(rows * (2 * hidden + 3 * inter) * 4)?;
-        // Qua buffer ghim: bản pageable ~17 MB mỗi lớp trên WDDM chỉ ~1 GB/s.
-        if let Err(err) = self.upload_staged(base, f32_bytes(x)) {
-            self.free_ptr(base);
-            return Err(err);
-        }
-        Ok(base)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn multi_expert(
-        &mut self,
-        base: u64,
-        rows: usize,
-        mats: [DevMat; 3],
-        at: usize,
-        k: usize,
-        hidden: usize,
-        inter: usize,
-    ) -> Result<(), GpuError> {
-        let ok = mats[0].rows == inter
-            && mats[0].cols == hidden
-            && mats[1].rows == inter
-            && mats[1].cols == hidden
-            && mats[2].rows == hidden
-            && mats[2].cols == inter
-            && at + k <= rows
-            && k > 0;
-        if !ok {
-            return Err(GpuError::msg("expert nhiều vector lệch kích thước"));
-        }
-        self.bind()?;
-        // Expert vừa chép trên luồng copy: kernel đợi bản copy xong.
-        self.wait_copies()?;
-        let bx = base;
-        let bg = bx + (rows * hidden * 4) as u64;
-        let bu = bg + (rows * inter * 4) as u64;
-        let bh = bu + (rows * inter * 4) as u64;
-        let by = bh + (rows * inter * 4) as u64;
-        let off_i = (at * inter * 4) as u64;
-        let off_h = (at * hidden * 4) as u64;
-        self.launch_q2_multi(mats[0], bx + off_h, bg + off_i, k)?;
-        self.launch_q2_multi(mats[1], bx + off_h, bu + off_i, k)?;
-        self.launch_swiglu(bg + off_i, bu + off_i, bh + off_i, k * inter)?;
-        self.launch_q2_multi(mats[2], bh + off_i, by + off_h, k)
-    }
-
-    fn multi_finish(
-        &mut self,
-        base: u64,
-        hidden: usize,
-        inter: usize,
-        out: &mut [f32],
-    ) -> Result<(), GpuError> {
-        let rows = out.len() / hidden.max(1);
-        let by = base + (rows * (hidden + 3 * inter) * 4) as u64;
-        let result = self.download_staged(by, f32_bytes_mut(out));
-        // cuMemFree đồng bộ cả card; stream đã đợi ở trên.
-        self.free_ptr(base);
-        result
     }
 
     fn launch_swiglu(&self, gate: u64, up: u64, h: u64, n: usize) -> Result<(), GpuError> {

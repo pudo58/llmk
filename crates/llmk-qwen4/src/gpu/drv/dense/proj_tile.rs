@@ -4,13 +4,6 @@
 
 use super::*;
 
-/// `LLMK_GPU_PROJ_TILE` (mặc định bật): họ kernel MMA projection chia khối.
-pub(crate) fn proj_tile_on() -> bool {
-    use std::sync::OnceLock;
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| llmk_env::GPU_PROJ_TILE.on())
-}
-
 /// Chọn CTA `128×128` khi ma trận trọng số vượt L2 24 MiB và không lãng phí đuôi M (`512×12288`).
 /// Các hình dạng còn lại dùng CTA `64×64` (4 CTA/SM = 16 warp/SM, ít lãng phí đuôi M, đạt 25–33 TFLOPS).
 fn use_proj_t128(rows: usize, cols: usize, width: usize) -> bool {

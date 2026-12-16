@@ -2,13 +2,6 @@
 
 use super::*;
 
-/// `LLMK_GPU_RECUR_FAST` (mặc định bật): dùng kernel hồi quy DeltaNet prefill nhanh trùng bit.
-pub(crate) fn recur_fast_on() -> bool {
-    use std::sync::OnceLock;
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| llmk_env::GPU_RECUR_FAST.on())
-}
-
 /// DeltaNet của đường dense theo lô.
 pub(crate) trait DenseDeltaOps {
     #[allow(clippy::too_many_arguments)]
@@ -228,21 +221,13 @@ impl DenseDeltaOps for Device {
             self.launch_l2(qk, m * 32, eps)?;
         }
         if stage >= 4 {
-            if recur_fast_on() {
-                self.enqueue(
-                    self.kernels[K_RECUR_FAST],
-                    128,
-                    64,
-                    &mut args![state, qk, v, g0, r, count],
-                )?;
-            } else {
-                self.enqueue(
-                    self.kernels[K_RECUR],
-                    1024,
-                    128,
-                    &mut args![state, qk, v, g0, r, count],
-                )?;
-            }
+            // `recur_rows_fast` trùng bit với `recur_rows` (test `recur_fast_matches_old_bits`).
+            self.enqueue(
+                self.kernels[K_RECUR_FAST],
+                128,
+                64,
+                &mut args![state, qk, v, g0, r, count],
+            )?;
             let mut z = raw + 32768;
             self.enqueue_2d(
                 self.kernels[K_RMS_GATE],
