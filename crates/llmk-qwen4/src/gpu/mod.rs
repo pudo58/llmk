@@ -12,6 +12,8 @@ mod dense_api;
 pub(crate) use dense_api::*;
 mod dev_api;
 pub use dev_api::*;
+mod ple_api;
+pub(crate) use ple_api::*;
 mod layout;
 pub(crate) use layout::*;
 

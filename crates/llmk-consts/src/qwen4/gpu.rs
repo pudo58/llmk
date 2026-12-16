@@ -257,7 +257,16 @@ pub mod kernel {
 
     pub const K_MMA_DN_T64: usize = 81;
 
-    pub const KERNEL_NAMES: [&CStr; 82] = [
+    /// PLE lớp 1 theo lô trên card (`ple.ptx`): cổng, norm, conv + SiLU, vá ca khó.
+    pub const K_PLE_GATE: usize = 82;
+
+    pub const K_PLE_NORM: usize = 83;
+
+    pub const K_PLE_CONV: usize = 84;
+
+    pub const K_PLE_FIX: usize = 85;
+
+    pub const KERNEL_NAMES: [&CStr; 86] = [
         c"gemv",
         c"dequant",
         c"q4gemv",
@@ -340,6 +349,10 @@ pub mod kernel {
         c"mma_gu_grp_t64",
         c"mma_dn_t32",
         c"mma_dn_t64",
+        c"ple_gate",
+        c"ple_norm",
+        c"ple_conv",
+        c"ple_fix",
     ];
 }
 
@@ -347,6 +360,11 @@ pub mod rt {
     pub mod arena {
         /// Khối lớn nhất. `used` là `u64` nên không vượt 64.
         pub const MAX_BLOCK: usize = 32;
+    }
+
+    pub mod ple {
+        /// Số ca `exp` khó tối đa mỗi kernel PLE; mỗi đoạn 2.000 token thường có vài trăm ca.
+        pub const HARD_CAP: usize = 1 << 18;
     }
 
     pub mod idle_lru {

@@ -223,6 +223,7 @@ The defaults are the fastest measured configuration. The `LLMK_*` variables belo
 | `LLMK_GPU_ROUTE` | bật | `0`: tắt route MoE trên card (L16), quay về chọn expert trên host |
 | `LLMK_GPU_ATTN` | bật | `0`: tắt attention decode trên card (L11), quay về lõi CPU trùng bit |
 | `LLMK_GPU_PLE_READ` | 48 | Số luồng tạm (2–64) khi gom từ 16.384 hàng thiếu, gồm PLE lô dài. 0 giữ nhóm LLMK_ROW_READ. |
+| `LLMK_GPU_PLE_DEV` | bật | PLE lớp 1 của lô gom song song (`LLMK_GPU_PLE_PARTS` > 1) tính trên card, cộng thẳng vào residual trên card thay vì đọc về host. Trùng bit; ca `exp` sát ranh giới làm tròn do CPU tính. Đặt 0 để tính trên CPU như cũ. |
 | `LLMK_GPU_PLE_PARTS` | 2 | Khi gom PLE song song với lớp đầu, chia lô thành chừng này đoạn (tối đa 8): đoạn sau đang gom thì PLE lớp 1 của đoạn trước đã tính. Trùng bit. Đặt 1 để tính PLE cả lô sau khi gom xong như cũ. |
 | `LLMK_GPU_PREFETCH_MAX` | 128 | Số expert tối đa chép trước mỗi lớp, theo thứ tự ID. Phần còn lại đi đường cũ lúc MoE, chồng lên lúc card tính phần đã có. |
 | `LLMK_GPU_PREFETCH_LATE` | bật | Mỗi expert chép trước có event riêng; MoE chỉ đợi DMA của đúng expert nó nạp và chỉ đợi luồng chép trước xong sau đường trượt. `0` đợi luồng chép trước xếp xong trước đường trượt. |

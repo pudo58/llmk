@@ -1,6 +1,6 @@
 # Prefill trên 1.200 tok/s: nhật ký đêm 16/12/2026
 
-Prefill trên `prompts/docs_4000.txt` tăng từ khoảng 595 lên **khoảng 1.019 tok/s** (+71%, ghim RAM 16 GiB), logits trùng từng byte với bản cũ. **Chưa đạt mốc 1.200 tok/s** (dưới 3,34 s). Điểm xuất phát là `main` `aa1ff7f` (`REF34.exe`). Phần dưới ghi từng phương pháp, số đo và quyết định; phần cuối nói vì sao chưa tới 1.200 và việc tiếp theo.
+Prefill trên `prompts/docs_4000.txt` tăng từ khoảng 595 lên **khoảng 1.019–1.041 tok/s** (+71–75%, ghim RAM 16 GiB), logits trùng từng byte với bản cũ. **Chưa đạt mốc 1.200 tok/s** (dưới 3,34 s). Điểm xuất phát là `main` `aa1ff7f` (`REF34.exe`). Phần dưới ghi từng phương pháp, số đo và quyết định; phần cuối nói vì sao chưa tới 1.200 và việc tiếp theo.
 
 ## Tóm tắt
 
@@ -20,6 +20,7 @@ Prefill trên `prompts/docs_4000.txt` tăng từ khoảng 595 lên **khoảng 1.
 | PJ51 | Claude: card chạy attention của 2048 hàng đầu trong lúc CPU tính indexer; mỗi expert chép trước có event riêng | 977 (ghim RAM) | +5,3% so với PIN49 cùng lượt (928) |
 | GW56 | Claude: DeltaNet tính gate/beta theo từng cửa sổ 512 token, chồng với card | 988 (ghim RAM) | +1,9% so với CL53 cùng lượt (970) |
 | PW59 | Claude: nạp sẵn expert lớp 1–7 vào ô trống của card trong lúc đợi gom PLE | 1.019 (ghim RAM) | +2,9% so với GW56 cùng lượt (990) |
+| PD61 | Claude: PLE lớp 1 (cổng, norm, conv, SiLU) tính trên card, trùng bit | 1.009 (máy có tải ngoài) | +4,1% so với PW59 cùng lượt (970) |
 
 Mỗi bản ghép vào `main` đều qua: fmt, Clippy `-D warnings`, toàn bộ test, `cargo check` ARM, `ref/limits.py` 0 vi phạm, `accept.sh` HC0 0/14 lệch, dump m5 trùng SHA 12/12, và A/B xen kẽ có lợi. Mọi cờ mới bật mặc định, đặt `0` để quay về đường cũ (bảng biến môi trường trong README).
 
@@ -420,6 +421,46 @@ PW59 (`exp/ffn/prewarm.rs`) dùng khoảng này. Sau lớp 0, trong lúc gom PLE
 Bản PW59C nạp 1.855 expert (lớp 1 tới khoảng lớp 7), host mất 58 ms, cuối pha PLE không phải đợi DMA. Không đẩy expert nào, nên sổ cache sau đó và kết quả như cũ: accept 0/14 lệch, m5 trùng SHA 12/12. A/B 7 cặp xen kẽ với GW56 (docs_4000, ghim 16 GiB), prefill: 977,8 / 1.003,8 / 987,2 / 846,9 / 999,3 / 990,1 / 992,3 → 1.019,1 / 1.009,1 / 1.008,2 / 1.020,4 / 1.018,6 / 1.020,0 / 1.005,7 tok/s. Thắng 7/7, trung vị 990,1 → **1.018,6 tok/s** (+2,9%; tỷ lệ cặp trung vị 1,021). Gen 41,0 so với 41,2.
 
 Giới hạn: chỉ dùng ô trống, nên khi cache card đã đầy từ lượt trước (dùng nhiều lượt trong một tiến trình) thì không nạp gì.
+
+### PLE lớp 1 trên card (Claude, PD61)
+
+Đo trong tiến trình (bản dò `TR60G`), lô 3.999 token chia hai đoạn:
+
+| Bước | ms |
+|---|---:|
+| Đọc hàng PLE đoạn 1 (21.774 hàng trượt) | 214–226 |
+| Đọc hàng PLE đoạn 2 (18.747 hàng) | 160–174 |
+| `PleRun::start`: đọc residual cả lô về host (131 MB) | 48–55 |
+| Mỗi đoạn: GEMM key/value và chép về host | 58–66 |
+| Mỗi đoạn: `pre_conv` trên CPU | 13–20 |
+| Mỗi đoạn: conv + SiLU trên CPU | 41–58 |
+| `finish`: ghi residual lên card | 20–25 |
+
+Phần tính của đoạn 1 (khoảng 200 ms) dài hơn lần đọc đoạn 2, và phần tính của đoạn 2 cộng `finish` (khoảng 150 ms) nằm thẳng trước lớp 1. Card rảnh trong cả quãng này.
+
+PD61 chuyển bước tính sang card (`gen_ple.py` → `ple.ptx`, `drv/ple.rs`, `rt/ple.rs`, `LLMK_GPU_PLE_DEV`, mặc định bật):
+
+- GEMM key/value dùng `launch_q2_multi` như cũ, nhưng kết quả giữ trên card.
+- `ple_gate`, `ple_norm`, `ple_conv` cộng thẳng vào residual của lô trên card.
+- Lịch sử conv nằm trong một vòng `normed` trên card, chỉ đọc về `hist` hàng cuối.
+- Không còn đọc và ghi 131 MB residual.
+
+Để trùng bit, mỗi kernel giữ đúng thứ tự phép tính của bản CPU: `rms_norm` cộng tuần tự trên một luồng, nhân và cộng `.rn` không gộp FMA, `sqrt`/chia IEEE. `exp` tính bằng cùng công thức Taylor f64 với `math::exp_neg`. Có hai loại ca mà `exp_neg` gọi `x.exp()` của CRT: đối số ngoài (-87, 0], và kết quả f64 sát ranh giới làm tròn f32. Với các ca này, kernel ghi (chỉ số, đối số) vào danh sách khó. Host tính lại bằng `math::sigmoid`/`silu` rồi vá: cổng vá trước `ple_norm`, còn phần cộng của conv do `ple_fix` làm. Mỗi đoạn có khoảng vài trăm ca như vậy. Hai lần đọc nhỏ mỗi đoạn để lấy danh sách khó là chỗ đồng bộ duy nhất.
+
+Kết quả:
+- Trùng byte: accept 0/14 lệch, m5 trùng SHA 12/12.
+- 240 test đạt. Fmt, Clippy, ARM và `limits` sạch.
+- `ple_ms` giảm từ khoảng 600 xuống 450 ms.
+- A/B 9 cặp xen kẽ với `MAIN60` (main có PW59), docs_4000, ghim 16 GiB, prefill tok/s:
+
+| Bản | Cặp 1–9 | Trung vị |
+|---|---|---:|
+| MAIN60 | 793,0 / 971,9 / 973,0 / 969,5 / 980,5 / 980,8 / 960,1 / 966,2 / 955,3 | 969,5 |
+| PD61 | 982,4 / 1.008,8 / 1.012,2 / 1.007,1 / 1.014,9 / 931,4 / 995,7 / 1.010,6 / 1.017,2 | **1.008,8** |
+
+  PD61 thắng 8/9 cặp, trung vị +4,1%, tỷ lệ cặp trung vị 1,039. Lượt này máy có tải ngoài (Teams, trình duyệt), nên số tuyệt đối thấp hơn các lượt trước. Lượt A/B 7 cặp trước đó còn nhiễu hơn (cả hai bên có lượt dưới 800, gen chỉ 35 tok/s), nên đã bỏ.
+
+Phần đọc hàng vẫn là nút thắt của quãng PLE. Trong tiến trình, đọc 40.521 hàng mất 360–400 ms, dù dùng 48 hay 128 luồng. Bài đo riêng ngoài tiến trình (`tools/rowbench.rs`) đọc 40.000 hàng ngẫu nhiên nguội mất 250 ms với 48 luồng và 186 ms với 128 luồng. Các cách đọc khác đều không nhanh hơn: đọc không đệm 4 KiB (317 ms), mmap không gọi `PrefetchVirtualMemory` (738 ms), mmap có gọi (290 ms). Chưa rõ vì sao đọc trong tiến trình chậm hơn.
 
 ## Vì sao chưa tới 1.200 tok/s
 

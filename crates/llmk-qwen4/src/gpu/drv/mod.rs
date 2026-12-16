@@ -13,6 +13,7 @@ mod launch;
 mod mem;
 mod moe;
 mod moe_group;
+mod ple;
 #[cfg(test)]
 mod tests;
 
@@ -33,6 +34,7 @@ pub(crate) use gdn::GdnLaunch;
 pub(crate) use hc::HcLaunch;
 pub(crate) use moe::{ColdPair, MmaJob, MoeLaunch};
 pub(crate) use moe_group::GroupJob;
+pub(crate) use ple::PleLaunch;
 
 /// Method của `Device` theo nhóm, mỗi file `drv` một trait (`Device` giữ phần lõi trong
 /// `mod.rs`, `launch.rs`, `graph.rs`). Nơi gọi cần `use ...::drv::ops::*`.
@@ -45,6 +47,7 @@ pub(crate) mod ops {
     pub(crate) use super::mem::{CopyOps, MemOps, PrefetchOps, PrewarmOps};
     pub(crate) use super::moe::{MoeBatchOps, MoeFastOps, MoeManyOps, MoeOps};
     pub(crate) use super::moe_group::MoeGroupOps;
+    pub(crate) use super::ple::PleOps;
 }
 use ops::*;
 

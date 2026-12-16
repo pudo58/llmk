@@ -57,6 +57,10 @@ impl<'w> PleStream<'w> {
     ) -> Result<bool, ExpError> {
         let mut run: Option<PleRun> = None;
         let mut ok = true;
+        let part_max = (0..self.ends.len())
+            .map(|k| self.ends[k] - if k == 0 { 0 } else { self.ends[k - 1] })
+            .max()
+            .unwrap_or(0);
         for k in 0..self.ends.len() {
             let a = if k == 0 { 0 } else { self.ends[k - 1] };
             let b = self.ends[k];
@@ -68,11 +72,12 @@ impl<'w> PleStream<'w> {
                     }
                     if run.is_none() {
                         run = Some(PleRun::start(
+                            s,
                             cfg,
                             state,
                             self.weights,
                             self.base,
-                            tokens.len(),
+                            (tokens.len(), part_max),
                         )?);
                     }
                     if let Some(r) = run.as_mut() {

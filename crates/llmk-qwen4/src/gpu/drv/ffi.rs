@@ -282,7 +282,9 @@ pub(super) fn load_module(api: &Api) -> Result<*mut c_void, GpuError> {
         "\n",
         include_str!("../recur_fast.ptx"),
         "\n",
-        include_str!("../moe_fast.ptx")
+        include_str!("../moe_fast.ptx"),
+        "\n",
+        include_str!("../ple.ptx")
     )
     .as_bytes()
     .to_vec();

@@ -4,8 +4,10 @@
 
 use super::*;
 
-/// PLE của một lô tính theo đoạn. Chỉ sửa bản residual trên host; `finish` mới ghi lên card
-/// và đổi lịch sử conv, nên bỏ giữa chừng (caller về đường cũ) không để lại dấu.
+/// PLE của một lô tính theo đoạn. Đường CPU chỉ sửa bản residual trên host; `finish` mới ghi lên
+/// card và đổi lịch sử conv, nên bỏ giữa chừng (caller về đường cũ) không để lại dấu. Đường card
+/// (`LLMK_GPU_PLE_DEV`) cộng thẳng vào residual trên card, cùng phép tính và thứ tự cộng; chỉ đoạn
+/// đầu còn được bỏ, lỗi ở đoạn sau là lỗi của cả lô.
 pub(crate) struct PleRun {
     /// Residual `[n, hc * hidden]` của cả lô sau lớp trước, cộng PLE tại chỗ.
     residuals: Vec<f32>,
@@ -15,16 +17,20 @@ pub(crate) struct PleRun {
     init: Vec<f32>,
     /// Số token đầu lô đã tính xong.
     done: usize,
+    /// Đường card: residual, `normed` và lịch sử conv nằm trên card.
+    dev: Option<crate::gpu::PleDev>,
 }
 
 impl PleRun {
-    /// Đọc residual của `n` token từ `base` (đợi card chạy xong lớp trước).
+    /// Đường card nếu chạy được, không thì đọc residual của `n` token từ `base` (đợi card chạy
+    /// xong lớp trước). `part_max` là số token lớn nhất của một đoạn.
     pub(crate) fn start(
+        session: &Session,
         cfg: &ExpConfig,
         state: &ExpState,
         weights: &PleWeights,
         base: u64,
-        n: usize,
+        (n, part_max): (usize, usize),
     ) -> Result<Self, ExpError> {
         let width = cfg.hc * cfg.hidden;
         let kernel = cfg.ple.conv_k;
@@ -33,6 +39,35 @@ impl PleRun {
         if kernel == 0 || init.len() != hist * width || weights.conv.len() < kernel * width {
             return Err(ExpError::Layout("PLE conv lô lệch kích thước".into()));
         }
+        if llmk_env::GPU_PLE_DEV.on() {
+            let spec = crate::gpu::PleSpec {
+                key_w: weights.key.bytes(session),
+                value_w: weights.value.bytes(session),
+                cols: cfg.ple.heads * cfg.ple.head_dim,
+                hc: cfg.hc,
+                hidden: cfg.hidden,
+                eps: cfg.eps,
+                kern: kernel,
+                dil: cfg.ple.ngram.max(1),
+                norm_key: &weights.norms.key,
+                norm_query: &weights.norms.query,
+                norm_conv: &weights.norms.conv,
+                conv: &weights.conv,
+                init: &init,
+                base,
+                n,
+                part_max,
+            };
+            if let Some(dev) = crate::gpu::ple_dev_begin(&spec)? {
+                return Ok(Self {
+                    residuals: Vec::new(),
+                    normed: Vec::new(),
+                    init: Vec::new(),
+                    done: 0,
+                    dev: Some(dev),
+                });
+            }
+        }
         let mut residuals = vec![0f32; n * width];
         crate::gpu::dev_read(base, &mut residuals)?;
         Ok(Self {
@@ -40,6 +75,7 @@ impl PleRun {
             normed: vec![0f32; n * width],
             init,
             done: 0,
+            dev: None,
         })
     }
 
@@ -59,15 +95,24 @@ impl PleRun {
         let hidden = cfg.hidden;
         let width = cfg.hc * hidden;
         let (a, b) = (self.done, self.done + m);
-        if b * width > self.residuals.len() {
+        if self.dev.is_none() && b * width > self.residuals.len() {
             return Err(ExpError::Layout("đoạn PLE vượt lô".into()));
         }
         let mut xs = Vec::with_capacity(m * cols);
         for p in ples {
             if p.len() != cols {
+                if self.dev.is_some() && self.done > 0 {
+                    return Err(ExpError::Layout("vector PLE lệch cỡ giữa lô".into()));
+                }
                 return Ok(false);
             }
             xs.extend_from_slice(p);
+        }
+        if let Some(dev) = self.dev.as_mut() {
+            use super::super::math::{sigmoid, silu};
+            dev.part(&xs, m, sigmoid, silu)?;
+            self.done = b;
+            return Ok(true);
         }
         let Some((keys, values)) = super::kv_rows(session, cfg, weights, &xs, m)? else {
             return Ok(false);
@@ -77,6 +122,7 @@ impl PleRun {
             normed,
             init,
             done,
+            ..
         } = self;
         let norms = &weights.norms;
         let mut gated = vec![0f32; m * width];
@@ -156,6 +202,15 @@ impl PleRun {
         base: u64,
     ) -> Result<(), ExpError> {
         let width = cfg.hc * cfg.hidden;
+        if let Some(dev) = self.dev {
+            let hist = cfg.ple.conv_k.saturating_sub(1) * cfg.ple.ngram.max(1);
+            let next = dev.finish()?;
+            if next.len() != hist * width {
+                return Err(ExpError::Layout("lịch sử PLE trên card lệch cỡ".into()));
+            }
+            state.ple_hist[weights.slot] = next;
+            return Ok(());
+        }
         let n = self.done;
         if n * width != self.residuals.len() {
             return Err(ExpError::Layout("PLE theo đoạn chưa đủ lô".into()));

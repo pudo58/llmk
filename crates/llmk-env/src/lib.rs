@@ -146,6 +146,7 @@ vars! {
     GPU_ATTN = On, "bật";
     GPU_PLE_READ = Int, "48";
     GPU_PLE_PARTS = Int, "2";
+    GPU_PLE_DEV = On, "bật";
     GPU_STAGE_THREADS = Int, "4";
     GPU_ATTN_SPARSE = On, "bật";
     GPU_DELTANET = On, "bật";
