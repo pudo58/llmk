@@ -3,8 +3,10 @@
 use super::*;
 
 mod batch;
+mod fast;
 mod many;
 pub(crate) use batch::*;
+pub(crate) use fast::*;
 pub(crate) use many::MoeManyOps;
 
 pub(super) use llmk_consts::qwen4::gpu::drv::moe::COLD_CHUNK;

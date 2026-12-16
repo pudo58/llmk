@@ -240,7 +240,24 @@ pub mod kernel {
     /// giữ K trong thanh ghi, 32 kênh/CTA, lưới 128 × 64 luồng, `cp.async` 3 tầng × 4 token).
     pub const K_RECUR_FAST: usize = 73;
 
-    pub const KERNEL_NAMES: [&CStr; 74] = [
+    /// K12d: giải lượng tử Q4_K/Q6_K vector hoá + họ MMA MoE chia khối trùng byte (`moe_fast.ptx`).
+    pub const K_DEQUANT_FAST: usize = 74;
+
+    pub const K_DEQUANT_GRP_FAST: usize = 75;
+
+    pub const K_MMA_GU_T32: usize = 76;
+
+    pub const K_MMA_GU_T64: usize = 77;
+
+    pub const K_MMA_GU_GRP_T32: usize = 78;
+
+    pub const K_MMA_GU_GRP_T64: usize = 79;
+
+    pub const K_MMA_DN_T32: usize = 80;
+
+    pub const K_MMA_DN_T64: usize = 81;
+
+    pub const KERNEL_NAMES: [&CStr; 82] = [
         c"gemv",
         c"dequant",
         c"q4gemv",
@@ -315,6 +332,14 @@ pub mod kernel {
         c"mma_proj_splitk_t64",
         c"part_rows8_fast",
         c"recur_rows_fast",
+        c"dequant_fast",
+        c"mma_deq_grp_fast",
+        c"mma_gu_t32",
+        c"mma_gu_t64",
+        c"mma_gu_grp_t32",
+        c"mma_gu_grp_t64",
+        c"mma_dn_t32",
+        c"mma_dn_t64",
     ];
 }
 

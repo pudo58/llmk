@@ -305,6 +305,9 @@ impl MoeBatchOps for Device {
     }
 
     fn launch_dequant(&self, src: u64, dst: u64, blocks: u32, kind: u32) -> Result<(), GpuError> {
+        if moe_fast_on() {
+            return self.launch_dequant_fast(src, dst, blocks, kind);
+        }
         let mut psrc = src;
         let mut pdst = dst;
         let mut pkind = kind;
@@ -409,7 +412,10 @@ impl MoeBatchOps for Device {
             let mut pu = w[1];
             let mut ph = hbuf;
             let mut pint = int32;
-            {
+            if moe_fast_on() {
+                let use_t64 = mp32 >= 192 && mp32.div_ceil(64).is_multiple_of(3);
+                self.launch_mma_gu_fast(pxh, pg, pu, ph, mp32, phid, pint, use_t64)?;
+            } else {
                 let mut args = [
                     std::ptr::addr_of_mut!(pxh).cast::<c_void>(),
                     std::ptr::addr_of_mut!(pg).cast::<c_void>(),
@@ -428,7 +434,9 @@ impl MoeBatchOps for Device {
             }
             let mut pd = w[2];
             let mut pout = out;
-            {
+            if moe_fast_on() {
+                self.launch_mma_dn_fast(ph, pd, pidx, pwt, pout, pint, phid, pm, pm > 64)?;
+            } else {
                 let mut args = [
                     std::ptr::addr_of_mut!(ph).cast::<c_void>(),
                     std::ptr::addr_of_mut!(pd).cast::<c_void>(),

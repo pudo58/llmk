@@ -182,6 +182,7 @@ vars! {
     GPU_ATTN_GROUP = On, "bật";
     GPU_ATTN_FAST = On, "bật";
     GPU_RECUR_FAST = On, "bật";
+    GPU_MOE_FAST = On, "bật";
     GPU_EXPERT_CAP = Int, "auto";
     GPU_EXPERT_ARENA = On, "bật";
     GPU_INSERT = Int, "2";

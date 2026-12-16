@@ -248,13 +248,18 @@ impl DenseAttnOps for Device {
             128,
             &mut args![x, xh, m, k, s],
         )?;
-        self.enqueue_2d(
-            self.kernels[K_MMA_GU],
-            4,
-            padded / 16,
-            128,
-            &mut args![xh, wg, wu, h, k, f],
-        )?;
+        if super::super::moe::moe_fast_on() {
+            // Shared expert (`m` 160 hoặc 256): `t32` cho 64 CTA, nhanh hơn `t64` (32 CTA).
+            self.launch_mma_gu_fast(xh, wg, wu, h, padded, k, f, false)?;
+        } else {
+            self.enqueue_2d(
+                self.kernels[K_MMA_GU],
+                4,
+                padded / 16,
+                128,
+                &mut args![xh, wg, wu, h, k, f],
+            )?;
+        }
         if proj_tile_on() {
             self.launch_proj_tiled(h, wd, y, rows, k as usize, f as usize)
         } else {

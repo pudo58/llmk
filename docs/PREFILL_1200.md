@@ -12,6 +12,7 @@ Prefill trên `prompts/docs_4000.txt` tăng từ khoảng 595 lên **khoảng 77
 | MAIN39 | Neon K12b2: kernel attention `part_rows8_fast` | 715 | +3,7% |
 | MAIN40 | Neon K12c: kernel hồi quy DeltaNet `recur_rows_fast` | 739 | +3,0% |
 | MAIN41B | astra P12g: router đọc trước shared để DMA expert bắt đầu sớm, chép staging 4 luồng riêng | 777 | +4,2% (tỷ lệ cặp) |
+| MAIN42 | Neon K12d: họ kernel MoE nhanh (giải lượng tử, gate/up, down) trùng bit | 742 (buổi chiều, máy chậm hơn sáng khoảng 6%) | +2,4% (cùng binary, bật/tắt cờ) |
 
 Mỗi bản ghép vào `main` đều qua: fmt, Clippy `-D warnings`, toàn bộ test, `cargo check` ARM, `ref/limits.py` 0 vi phạm, `accept.sh` HC0 0/14 lệch, dump m5 trùng SHA 12/12, và A/B xen kẽ có lợi. Mọi cờ mới bật mặc định, đặt `0` để quay về đường cũ (bảng biến môi trường trong README).
 
@@ -150,6 +151,29 @@ A/B so với MAIN39, hai lượt 4 cặp:
 - Lượt 1 bị nhiễu: hai lượt lẻ tụt (MAIN39 507, MAIN40 627 tok/s), hai cặp sạch MAIN40 thắng 1,018 và 1,040.
 - Lượt 2 sạch: 728,8 / 719,8 / 714,8 / 710,0 → 732,1 / 742,6 / 735,6 / 753,2 tok/s, thắng 4/4, trung vị 717,3 → **739,1 tok/s** (+3,0%, từng cặp 1,005–1,061). Gen 38,9 so với 38,6.
 
+### Kernel MoE (Neon, `K12d`)
+
+Nhóm MoE (`mma_deq_grp`, `dequant`, `mma_gu`, `mma_gu_grp`, `mma_dn`) chiếm khoảng 1,3 s kernel. Neon viết họ kernel mới trong `moe_fast.ptx`, sinh từ `gen_moe_fast.py`, `moe_fast_deq.py` và `moe_fast_mma.py`. Cờ là `LLMK_GPU_MOE_FAST`.
+
+- **Giải lượng tử:** mỗi khối 256 phần tử do một warp làm, mỗi làn giải 8 phần tử rồi ghi một lần `st.global.v4.u32`.
+- **gate/up và down:** chia khối 32×64 hoặc 64×64, dùng `cp.async` ba tầng, swizzle XOR và `ldmatrix.x4`, giữ đúng thứ tự K16 và phần epilogue nên trùng bit với kernel cũ.
+- **Không tốn thêm VRAM:** bố cục `batch_tmp` giữ nguyên.
+
+Theo kprof của Neon, nhóm MoE giảm từ 1.301 xuống 764 ms (1,70×) và tổng kernel từ 3.276 xuống 2.747 ms.
+
+**Nghiệm thu.** Claude ghép lên MAIN41B. Hàm shared expert `dense_shared` trong `dense/attn.rs` gọi `launch_mma_gu_fast` (t32) khi cờ bật. PTX sinh lại trùng byte.
+
+**MAIN42** (SHA `04885ed1fd08983a`):
+- fmt, Clippy, ARM và limits qua; 238 test qua (21 bỏ qua), gồm hai test so bit `moe_fast_dequant_matches_old_bits` và `moe_fast_mma_matches_old_bits`.
+- HC0 0/14, m5 12/12 SHA.
+
+**A/B.**
+- So với MAIN41B, 6 cặp: lượt này nhiễu (cặp 6 rơi xuống 613). Trung vị 731,9 → 711,7, MAIN42 thắng 2/6.
+- Cô lập trên cùng `MAIN42.exe`, `MOE_FAST=0` so với mặc định, 6 cặp: 724,5 / 718,4 / 729,9 / 716,2 / 725,6 / 725,1 → 750,3 / 754,3 / 721,3 / 743,5 / 741,4 / 723,6 tok/s. Thắng 4/6; hai cặp thua là 0,988 và 0,998. Trung vị 724,8 → **742,4 tok/s** (+2,4%). Gen 39,2 so với 38,9.
+- Buổi chiều mọi bản đều chậm hơn sáng khoảng 6%: MAIN41B đo 777 lúc sáng, 732 lúc chiều. Ổ C khi đó gần đầy, Windows phải nới `pagefile`.
+
+**Vì sao lợi ít hơn kprof.** Kernel giảm khoảng 530 ms nhưng prefill chỉ nhanh khoảng 80 ms, vì MoE phần lớn đứng chờ DMA expert. Từ đây, trần là đường chép chứ không còn là kernel.
+
 ## Vì sao chưa tới 1.200 tok/s
 
 - **Kernel.** Kprof MAIN39 có tổng kernel 3.464 ms; K12c bớt thêm khoảng 190 ms, còn khoảng 3,27 s. Riêng phần này đã gần bằng ngân sách 3,34 s của mốc 1.200, nên kể cả card không nghỉ chút nào cũng chỉ quanh 1.200. Nhóm MoE (`mma_deq_grp`, `mma_dn`, `mma_gu_grp`, `mma_gu`, khoảng 1,25 s) là phần lớn nhất còn lại.
@@ -158,7 +182,7 @@ A/B so với MAIN39, hai lượt 4 cặp:
 
 ## Việc tiếp theo
 
-1. **Neon K12d** (đang làm, cờ `LLMK_GPU_MOE_FAST`): viết lại nhóm kernel MoE cùng cách với K12a, giữ thứ tự K nên trùng bit. Nhắm bớt 400–600 ms.
+1. **DMA là trần chính** sau K12d: kernel còn khoảng 2,75 s nhưng prefill vẫn quanh 4,5–5,5 s. astra hết hạn mức tới 20/12, nên hướng rút ngắn đoạn từ route tới DMA đầu tạm dừng.
 2. **DMA**: dù có P12f/P12g, DMA vẫn chỉ bắt đầu sau khi có route, chồng khoảng 58% với kernel. Hướng tiếp: rút ngắn đoạn từ lúc có route tới DMA đầu và các khoảng ngắt khi nạp buffer staging (gợi ý của astra).
 3. **MoE tile `TILE35`**: dùng lại khi DMA đã chồng kín dưới kernel; hiện MoE đợi DMA nên tile không lợi.
 4. Để vượt 1.200 cần cả hai: kernel dưới khoảng 2,6 s **và** DMA chồng gần trọn dưới kernel. Nếu DMA vẫn là trần, hướng còn lại là giảm byte phải chép (ví dụ giữ lại expert dùng nhiều nhất giữa các lô), cần đo trước khi làm.

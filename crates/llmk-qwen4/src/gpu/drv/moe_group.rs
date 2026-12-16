@@ -16,7 +16,8 @@ use super::{
     K_MMA_GU_GRP, no_retry,
 };
 // Kernel gộp nhận đúng ba bộ con trỏ; `GROUP_ROWS` là cỡ vùng `XH`/`H`.
-use super::ops::CopyOps;
+use super::moe::moe_fast_on;
+use super::ops::{CopyOps, MoeFastOps};
 use crate::gpu::{GROUP_MAX, GROUP_ROWS};
 use llmk_consts::qwen4::gpu::drv::moe_group::{META_BYTES, SHAPE};
 
@@ -298,33 +299,57 @@ impl MoeGroupOps for Device {
                 gu[2 * j] = wbase + (2 * jj * lay.w) as u64;
                 gu[2 * j + 1] = wbase + ((2 * jj + 1) * lay.w) as u64;
             }
-            let [mut g0, mut u0, mut g1, mut u1, mut g2, mut u2] = gu;
-            let mut ph = hbuf;
-            let mut pk = hidden as u32;
-            let mut pn = inter as u32;
-            let mut t1 = bound(1, 16);
-            let mut t2 = bound(2, 16);
-            let mut args = [
-                std::ptr::addr_of_mut!(pa).cast::<c_void>(),
-                std::ptr::addr_of_mut!(g0).cast::<c_void>(),
-                std::ptr::addr_of_mut!(u0).cast::<c_void>(),
-                std::ptr::addr_of_mut!(g1).cast::<c_void>(),
-                std::ptr::addr_of_mut!(u1).cast::<c_void>(),
-                std::ptr::addr_of_mut!(g2).cast::<c_void>(),
-                std::ptr::addr_of_mut!(u2).cast::<c_void>(),
-                std::ptr::addr_of_mut!(ph).cast::<c_void>(),
-                std::ptr::addr_of_mut!(pk).cast::<c_void>(),
-                std::ptr::addr_of_mut!(pn).cast::<c_void>(),
-                std::ptr::addr_of_mut!(t1).cast::<c_void>(),
-                std::ptr::addr_of_mut!(t2).cast::<c_void>(),
-            ];
-            self.enqueue_2d(
-                self.kernels[K_MMA_GU_GRP],
-                (inter / 128) as u32,
-                (total / 16) as u32,
-                128,
-                &mut args,
-            )?;
+            if moe_fast_on() {
+                let mut m_pads = [0usize; GROUP_MAX];
+                let mut t64_tiles = 0usize;
+                let mut min_mp = usize::MAX;
+                for (j, job) in jobs.iter().enumerate() {
+                    let mp = job.m.next_multiple_of(16);
+                    m_pads[j] = mp;
+                    t64_tiles += mp.div_ceil(64);
+                    min_mp = min_mp.min(mp);
+                }
+                let use_t64 = t64_tiles >= 3 && min_mp >= 48;
+                self.launch_mma_gu_grp_fast(
+                    pa,
+                    gu,
+                    hbuf,
+                    hidden as u32,
+                    inter as u32,
+                    row_at,
+                    m_pads,
+                    g,
+                    use_t64,
+                )?;
+            } else {
+                let [mut g0, mut u0, mut g1, mut u1, mut g2, mut u2] = gu;
+                let mut ph = hbuf;
+                let mut pk = hidden as u32;
+                let mut pn = inter as u32;
+                let mut t1 = bound(1, 16);
+                let mut t2 = bound(2, 16);
+                let mut args = [
+                    std::ptr::addr_of_mut!(pa).cast::<c_void>(),
+                    std::ptr::addr_of_mut!(g0).cast::<c_void>(),
+                    std::ptr::addr_of_mut!(u0).cast::<c_void>(),
+                    std::ptr::addr_of_mut!(g1).cast::<c_void>(),
+                    std::ptr::addr_of_mut!(u1).cast::<c_void>(),
+                    std::ptr::addr_of_mut!(g2).cast::<c_void>(),
+                    std::ptr::addr_of_mut!(u2).cast::<c_void>(),
+                    std::ptr::addr_of_mut!(ph).cast::<c_void>(),
+                    std::ptr::addr_of_mut!(pk).cast::<c_void>(),
+                    std::ptr::addr_of_mut!(pn).cast::<c_void>(),
+                    std::ptr::addr_of_mut!(t1).cast::<c_void>(),
+                    std::ptr::addr_of_mut!(t2).cast::<c_void>(),
+                ];
+                self.enqueue_2d(
+                    self.kernels[K_MMA_GU_GRP],
+                    (inter / 128) as u32,
+                    (total / 16) as u32,
+                    128,
+                    &mut args,
+                )?;
+            }
         }
 
         // 4. down của mọi expert, đè lên vùng gate/up (GU đã xếp trước trên cùng stream).
@@ -336,7 +361,7 @@ impl MoeGroupOps for Device {
         }
         self.launch_deq_grp(wbase, lay.w, srcs, kinds, blocks, g)?;
 
-        // 5. `mma_dn` cũ cho từng expert theo thứ tự: cộng `w * y` vào hàng token của `out`.
+        // 5. `mma_dn` cho từng expert theo thứ tự: cộng `w * y` vào hàng token của `out`.
         for (j, job) in jobs.iter().enumerate() {
             let mp = job.m.next_multiple_of(16);
             let mut ph = hbuf + (row_at[j] * inter * 2) as u64;
@@ -347,23 +372,27 @@ impl MoeGroupOps for Device {
             let mut pint = inter as u32;
             let mut phid = hidden as u32;
             let mut pm = job.m as u32;
-            let mut args = [
-                std::ptr::addr_of_mut!(ph).cast::<c_void>(),
-                std::ptr::addr_of_mut!(pd).cast::<c_void>(),
-                std::ptr::addr_of_mut!(pidx).cast::<c_void>(),
-                std::ptr::addr_of_mut!(pwt).cast::<c_void>(),
-                std::ptr::addr_of_mut!(pout).cast::<c_void>(),
-                std::ptr::addr_of_mut!(pint).cast::<c_void>(),
-                std::ptr::addr_of_mut!(phid).cast::<c_void>(),
-                std::ptr::addr_of_mut!(pm).cast::<c_void>(),
-            ];
-            self.enqueue_2d(
-                self.kernels[K_MMA_DN],
-                (hidden / 256) as u32,
-                (mp / 16) as u32,
-                128,
-                &mut args,
-            )?;
+            if moe_fast_on() {
+                self.launch_mma_dn_fast(ph, pd, pidx, pwt, pout, pint, phid, pm, pm > 64)?;
+            } else {
+                let mut args = [
+                    std::ptr::addr_of_mut!(ph).cast::<c_void>(),
+                    std::ptr::addr_of_mut!(pd).cast::<c_void>(),
+                    std::ptr::addr_of_mut!(pidx).cast::<c_void>(),
+                    std::ptr::addr_of_mut!(pwt).cast::<c_void>(),
+                    std::ptr::addr_of_mut!(pout).cast::<c_void>(),
+                    std::ptr::addr_of_mut!(pint).cast::<c_void>(),
+                    std::ptr::addr_of_mut!(phid).cast::<c_void>(),
+                    std::ptr::addr_of_mut!(pm).cast::<c_void>(),
+                ];
+                self.enqueue_2d(
+                    self.kernels[K_MMA_DN],
+                    (hidden / 256) as u32,
+                    (mp / 16) as u32,
+                    128,
+                    &mut args,
+                )?;
+            }
         }
         Ok(())
     }
@@ -377,6 +406,9 @@ impl MoeGroupOps for Device {
         blocks: u32,
         count: usize,
     ) -> Result<(), GpuError> {
+        if moe_fast_on() {
+            return self.launch_deq_grp_fast(dst, stride, srcs, kinds, blocks, count);
+        }
         let mut pdst = dst;
         let mut pstride = stride as u64;
         let [mut s0, mut s1, mut s2, mut s3, mut s4, mut s5] = srcs;
