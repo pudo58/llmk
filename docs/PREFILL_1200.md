@@ -1,6 +1,6 @@
 # Prefill trên 1.200 tok/s: nhật ký đêm 16/12/2026
 
-Prefill trên `prompts/docs_4000.txt` tăng từ khoảng 595 lên **khoảng 977 tok/s** (+64%, ghim RAM 16 GiB), logits trùng từng byte với bản cũ. **Chưa đạt mốc 1.200 tok/s** (dưới 3,34 s). Điểm xuất phát là `main` `aa1ff7f` (`REF34.exe`). Phần dưới ghi từng phương pháp, số đo và quyết định; phần cuối nói vì sao chưa tới 1.200 và việc tiếp theo.
+Prefill trên `prompts/docs_4000.txt` tăng từ khoảng 595 lên **khoảng 988 tok/s** (+66%, ghim RAM 16 GiB), logits trùng từng byte với bản cũ. **Chưa đạt mốc 1.200 tok/s** (dưới 3,34 s). Điểm xuất phát là `main` `aa1ff7f` (`REF34.exe`). Phần dưới ghi từng phương pháp, số đo và quyết định; phần cuối nói vì sao chưa tới 1.200 và việc tiếp theo.
 
 ## Tóm tắt
 
@@ -18,6 +18,7 @@ Prefill trên `prompts/docs_4000.txt` tăng từ khoảng 595 lên **khoảng 97
 | NT45 | Claude: chép expert vào buffer ghim bằng lệnh ghi bỏ qua cache | 789 | +6,0% so với tắt cờ, cùng binary |
 | PF48 | Claude: chép trước 128 expert lớp kế vào vùng VRAM riêng trong lúc tính attention | 863 | +9,8% so với tắt cờ, cùng binary |
 | PJ51 | Claude: card chạy attention của 2048 hàng đầu trong lúc CPU tính indexer; mỗi expert chép trước có event riêng | 977 (ghim RAM) | +5,3% so với PIN49 cùng lượt (928) |
+| GW56 | Claude: DeltaNet tính gate/beta theo từng cửa sổ 512 token, chồng với card | 988 (ghim RAM) | +1,9% so với CL53 cùng lượt (970) |
 
 Mỗi bản ghép vào `main` đều qua: fmt, Clippy `-D warnings`, toàn bộ test, `cargo check` ARM, `ref/limits.py` 0 vi phạm, `accept.sh` HC0 0/14 lệch, dump m5 trùng SHA 12/12, và A/B xen kẽ có lợi. Mọi cờ mới bật mặc định, đặt `0` để quay về đường cũ (bảng biến môi trường trong README).
 
@@ -336,6 +337,37 @@ PJ51 thắng cả 5 vòng. Phần lớn mức tăng đến từ tách attention;
 **Đọc hàng PLE.** Gom hàng PLE đọc 21.774 + 18.747 hàng mất 214 + 155 ms. Một script Python 48 luồng đọc 40.000 hàng 88 byte ngẫu nhiên mất 214–284 ms, nên phần đọc đã gần trần IOPS của SSD. Muốn bớt thì phải chồng nó lên việc khác, không phải đọc nhanh hơn.
 
 **PJ51** (SHA `12a39398`): fmt, Clippy, ARM và limits qua; 240 test qua. HC0 0/14, m5 12/12 SHA.
+
+### Gate/beta DeltaNet theo cửa sổ (Claude, GW56)
+
+Kprof trên CL53 (`1380cdb`, ghim 16 GiB, span 4,21 s, tổng kernel 2,83 s) còn khoảng 1,38 s card rảnh:
+
+| Khoảng rảnh | ms | Nguyên nhân |
+|---|---:|---|
+| Đầu prefill, lớp 0–1 (`→ q4gemmr`, `→ dequant_split`) | ~400 | gom 40.521 hàng PLE |
+| `moe_gain_b → q4gemv2b` | 368 | đầu MoE mỗi lớp: chép expert nguội |
+| `mma_proj_t128 → conv_rows` | 118 | DeltaNet: host tính gate/beta |
+| `mma_proj_t64 → hcb_comb` | 84 | đầu lớp attention |
+| DMA giữa MoE, các khoảng nhỏ | ~250 | |
+
+Ở mỗi lớp DeltaNet, `dense_ba` đọc `ba` của cả lô về host. Host tính `softplus`/`sigmoid` cho 3.999 × 64 phần tử (CRT `expf`/`logf`, khoảng 14 ms một luồng, 3,5–4,5 ms trên pool), rồi mới xếp cửa sổ đầu. Trong lúc đó card chỉ có phép chiếu cửa sổ đầu để chạy. Giờ `dense_delta` nhận closure `gb(t0, dst)` và gọi nó cho từng cửa sổ 512 token, ngay sau khi xếp phép chiếu của cửa sổ đó. gb của cửa sổ ghi đè `ba` của chính cửa sổ ấy. Card chạy cửa sổ trước trong lúc host tính cửa sổ sau, nên chỉ còn phải đợi gb của cửa sổ đầu. Mỗi phần tử vẫn tính bằng đúng hàm cũ, nên kết quả trùng bit; khúc pool giảm từ 128 xuống 32 token để một cửa sổ chia được 16 tác vụ.
+
+A/B 5 vòng xen kẽ, ghim RAM 16 GiB:
+
+| Bên | Prefill (tok/s) | Trung vị |
+|---|---|---:|
+| CL53 (main) | 979,4 / 949,1 / 972,2 / 969,5 / 939,6 | 969,5 |
+| GW56 | 980,0 / 991,1 / 993,5 / 987,7 / 984,8 | **987,7** |
+
+Tỷ lệ từng cặp 1,001 / 1,044 / 1,022 / 1,019 / 1,048, thắng cả 5. Tốc độ sinh không đổi (38,7 → 39,6).
+
+**GW56**: fmt, Clippy, ARM và limits qua; 240 test qua. HC0 0/14, m5 12/12 SHA.
+
+**Đã thử, bỏ (cùng đợt):**
+
+- **Ghim theo thứ tự mới** (`PN54`). Driver dừng ghim ở 15,05 GiB (7.393/10.240 expert), nên lớp 28–39 chép qua staging (9–16 ms mỗi lớp thay vì 1,5–5 ms). Bản thử ghim trước expert ID ≥ 128 (phần luồng chính tự chép) ở mọi lớp. Đầu MoE lớp 28–39 nhanh hơn, nhưng luồng chép trước (ID < 128) giờ chép staging nên không kịp ở lớp 18–38. Tổng thời gian chép nguội 227 → 254 ms; A/B trung vị 0,99 (0,94–1,06).
+- **Warm theo chỗ thật của cache** (`WK54X`, `WK55X`). Trong prefill cache chỉ có 2.159–2.164 ô (vùng chép trước và workspace chiếm VRAM) thay vì 2.719. Giữ sớm hay chọn warm theo số ô thật đều không nhanh hơn: `warm_up` 1.489 → 1.250 hoặc 1.712, prefill 954–973 so với 961–968.
+- **Gom PLE nhanh hơn.** Bảng `per_layer_token_embd` là 160 triệu hàng 88 byte (14 GB) chọn bằng băm n-gram, nên 40.521 lần đọc ngẫu nhiên là trần IOPS của SSD (đo 100–107 nghìn IOPS, có hay không đệm, 16–256 luồng). Khoảng ~350 ms này chỉ bớt được nếu có việc khác cho card làm trước lớp 1.
 
 ## Vì sao chưa tới 1.200 tok/s
 

@@ -17,6 +17,8 @@ pub(crate) trait DenseDeltaOps {
     ) -> Result<(), GpuError>;
 
     /// Chỉ chia activation theo cửa sổ. Giải lượng tử hai ma trận một lần mỗi lớp.
+    /// `gb(t0, dst)` ghi gate/beta của `dst.len() / 64` token từ `t0`; gọi một lần mỗi cửa sổ,
+    /// sau khi chiếu cửa sổ đó, để host tính cửa sổ kế trong lúc card chạy cửa sổ trước.
     #[allow(clippy::too_many_arguments)]
     fn dense_delta(
         &mut self,
@@ -24,7 +26,8 @@ pub(crate) trait DenseDeltaOps {
         qkv_proj: [DevMat; 2],
         x: u64,
         ba: u64,
-        gb: &[f32],
+        n: usize,
+        gb: &mut dyn FnMut(usize, &mut [f32]),
         conv: u64,
         hist: u64,
         state: u64,
@@ -121,7 +124,8 @@ impl DenseDeltaOps for Device {
         [_, proj]: [DevMat; 2],
         x: u64,
         ba: u64,
-        gb: &[f32],
+        n: usize,
+        gb: &mut dyn FnMut(usize, &mut [f32]),
         conv: u64,
         hist: u64,
         state: u64,
@@ -129,16 +133,15 @@ impl DenseDeltaOps for Device {
         eps: f32,
         out: u64,
     ) -> Result<(), GpuError> {
-        let n = gb.len() / 64;
         let cap = plan.window as u64;
         let wi = plan.ptr;
         let wo = wi + QKVZ_W as u64;
         let raw = wo + PROJ_W as u64;
         let tmp = raw + cap * 12288 * 4;
         let r = tmp + cap * 4096 * 2;
-        self.htod_bytes(ba, f32_bytes(gb))?;
-        // htod_bytes giữ bản sao gb, mọi vùng còn lại sống hết lô.
-        // `dense_ba` đã bung hai ma trận và chiếu cửa sổ đầu trong lúc host tính gb.
+        let mut win = vec![0f32; plan.window.min(n) * 64];
+        // `dense_ba` đã bung hai ma trận và chiếu cửa sổ đầu. gb của cửa sổ ghi đè `ba` của
+        // chính nó; htod_bytes giữ bản sao, mọi vùng còn lại sống hết lô.
         let run = (|| {
             for t0 in (0..n).step_by(plan.window) {
                 let m = (n - t0).min(plan.window);
@@ -147,6 +150,8 @@ impl DenseDeltaOps for Device {
                 if t0 != 0 {
                     self.dense(x0, 2048, wi, raw, tmp, m, 12288, 2048, plan.wide)?;
                 }
+                gb(t0, &mut win[..m * 64]);
+                self.htod_bytes(ba + t0 as u64 * 256, f32_bytes(&win[..m * 64]))?;
                 self.delta_window(
                     plan.stage,
                     m,

@@ -232,7 +232,6 @@ pub(crate) fn delta_dense(
         }
         rt.dev
             .dense_ba(beta, job.x_dev, bab, n, host, plan, [qkv, proj])?;
-        let mut gb = vec![0f32; n * 64];
         let compute = |src: &[f32], dst: &mut [f32]| {
             for (ba, row) in src
                 .as_chunks::<64>()
@@ -246,24 +245,31 @@ pub(crate) fn delta_dense(
                 }
             }
         };
-        if n >= 512 {
-            // Mỗi khúc có một tác vụ, không gọi runtime từ pool.
-            const CHUNK: usize = 128 * 64;
-            let chunks: Vec<_> = gb.chunks_mut(CHUNK).map(std::sync::Mutex::new).collect();
-            llmk_cpu::parallel_for(chunks.len(), &|a, b| {
-                for i in a..b {
-                    compute(&host[i * CHUNK..], &mut chunks[i].lock().unwrap());
-                }
-            });
-        } else {
-            compute(host, &mut gb);
-        }
+        // gb tính theo cửa sổ của `dense_delta`: card chạy cửa sổ trước trong lúc host tính
+        // cửa sổ kế. Mỗi phần tử tính độc lập nên cách chia không đổi kết quả.
+        let host: &[f32] = host;
+        let mut fill = |t0: usize, dst: &mut [f32]| {
+            let src = &host[t0 * 64..];
+            if dst.len() >= 128 * 64 {
+                // Mỗi khúc có một tác vụ, không gọi runtime từ pool.
+                const CHUNK: usize = 32 * 64;
+                let chunks: Vec<_> = dst.chunks_mut(CHUNK).map(std::sync::Mutex::new).collect();
+                llmk_cpu::parallel_for(chunks.len(), &|a, b| {
+                    for i in a..b {
+                        compute(&src[i * CHUNK..], &mut chunks[i].lock().unwrap());
+                    }
+                });
+            } else {
+                compute(src, dst);
+            }
+        };
         rt.dev.dense_delta(
             plan,
             [qkv, proj],
             job.x_dev,
             bab,
-            &gb,
+            n,
+            &mut fill,
             conv,
             hist,
             state,
