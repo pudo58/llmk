@@ -1,10 +1,60 @@
 pub fn sigmoid(x: f32) -> f32 {
     if x >= 0.0 {
-        let z = (-x).exp();
+        let z = exp_neg(-x);
         1.0 / (1.0 + z)
     } else {
-        let z = x.exp();
+        let z = exp_neg(x);
         z / (1.0 + z)
+    }
+}
+
+/// `x.exp()` cho `x <= 0`, trùng bit với `expf` của UCRT nhưng nhanh hơn khoảng 4 lần.
+/// `expf` của UCRT bằng `exp` f64 làm tròn về f32 trên mọi f32 (đã so hết 2^32 giá trị),
+/// nên ở đây tính `exp` f64 đủ chính xác rồi làm tròn. Khi phần bị cắt quá gần điểm giữa
+/// hai f32 (sai số đa thức có thể đổi chiều làm tròn) hoặc `x` ngoài khoảng thì gọi
+/// `x.exp()`. Nền khác giữ `x.exp()` vì `expf` của libc không chắc làm tròn đúng.
+#[inline]
+pub fn exp_neg(x: f32) -> f32 {
+    #[cfg(windows)]
+    {
+        if !(x > -87.0 && x <= 0.0) {
+            return x.exp();
+        }
+        // 1.5 * 2^52: cộng rồi trừ để làm tròn về số nguyên gần nhất.
+        const SHIFT: f64 = 6_755_399_441_055_744.0;
+        // ln 2 tách hai phần, `n * LN2_HI` chính xác với |n| < 2^11.
+        const LN2_HI: f64 = 6.931_471_803_691_238e-1;
+        const LN2_LO: f64 = 1.908_214_929_270_587_7e-10;
+        let xd = f64::from(x);
+        let n = (xd * std::f64::consts::LOG2_E + SHIFT) - SHIFT;
+        let r = (xd - n * LN2_HI) - n * LN2_LO;
+        // Taylor bậc 10 trên |r| <= ln2/2: sai số tương đối dưới 3e-13.
+        let mut p = 1.0 / 3_628_800.0;
+        for c in [
+            1.0 / 362_880.0,
+            1.0 / 40_320.0,
+            1.0 / 5_040.0,
+            1.0 / 720.0,
+            1.0 / 120.0,
+            1.0 / 24.0,
+            1.0 / 6.0,
+            0.5,
+            1.0,
+            1.0,
+        ] {
+            p = p * r + c;
+        }
+        let y = p * f64::from_bits(((1023 + n as i64) as u64) << 52);
+        // 29 bit thấp của mantissa f64 bị bỏ khi làm tròn về f32 thường.
+        let low = y.to_bits() & 0x1FFF_FFFF;
+        if low.wrapping_sub(0x1000_0000 - 4096) <= 8192 {
+            return x.exp();
+        }
+        y as f32
+    }
+    #[cfg(not(windows))]
+    {
+        x.exp()
     }
 }
 
@@ -24,5 +74,44 @@ pub fn l2_norm(x: &mut [f32], eps: f32) {
     let inv = 1.0 / (sum_sq + eps).sqrt();
     for v in x.iter_mut() {
         *v *= inv;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    /// Mẫu thưa trên mọi f32 âm; bản quét đủ 2^31 giá trị ở `exp_neg_all_bits`.
+    #[test]
+    fn exp_neg_matches_exp_sampled() {
+        for b in (0x8000_0000u32..=0xFFFF_FFFF).step_by(251) {
+            let x = f32::from_bits(b);
+            let (a, f) = (x.exp(), super::exp_neg(x));
+            assert!(
+                a.to_bits() == f.to_bits() || (a.is_nan() && f.is_nan()),
+                "x={x:e}"
+            );
+        }
+        assert_eq!(super::exp_neg(0.0).to_bits(), 1f32.to_bits());
+    }
+
+    #[test]
+    #[ignore = "quét hết 2^31 f32 âm, khoảng 10 s trên 16 luồng"]
+    fn exp_neg_all_bits() {
+        let bad = std::sync::atomic::AtomicU64::new(0);
+        std::thread::scope(|s| {
+            for k in 0..16u64 {
+                let bad = &bad;
+                s.spawn(move || {
+                    let lo = 0x8000_0000u64 + (k << 27);
+                    for b in lo..lo + (1 << 27) {
+                        let x = f32::from_bits(b as u32);
+                        let (a, f) = (x.exp(), super::exp_neg(x));
+                        if a.to_bits() != f.to_bits() && !(a.is_nan() && f.is_nan()) {
+                            bad.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        }
+                    }
+                });
+            }
+        });
+        assert_eq!(bad.into_inner(), 0);
     }
 }

@@ -13,6 +13,7 @@ Prefill trên `prompts/docs_4000.txt` tăng từ khoảng 595 lên **khoảng 77
 | MAIN40 | Neon K12c: kernel hồi quy DeltaNet `recur_rows_fast` | 739 | +3,0% |
 | MAIN41B | astra P12g: router đọc trước shared để DMA expert bắt đầu sớm, chép staging 4 luồng riêng | 777 | +4,2% (tỷ lệ cặp) |
 | MAIN42 | Neon K12d: họ kernel MoE nhanh (giải lượng tử, gate/up, down) trùng bit | 742 (buổi chiều, máy chậm hơn sáng khoảng 6%) | +2,4% (cùng binary, bật/tắt cờ) |
+| MAIN43 | Claude: `exp` nhanh trùng bit cho conv PLE | 751 | +3,4% so với MAIN42 cùng lượt (726) |
 
 Mỗi bản ghép vào `main` đều qua: fmt, Clippy `-D warnings`, toàn bộ test, `cargo check` ARM, `ref/limits.py` 0 vi phạm, `accept.sh` HC0 0/14 lệch, dump m5 trùng SHA 12/12, và A/B xen kẽ có lợi. Mọi cờ mới bật mặc định, đặt `0` để quay về đường cũ (bảng biến môi trường trong README).
 
@@ -173,6 +174,45 @@ Theo kprof của Neon, nhóm MoE giảm từ 1.301 xuống 764 ms (1,70×) và t
 - Buổi chiều mọi bản đều chậm hơn sáng khoảng 6%: MAIN41B đo 777 lúc sáng, 732 lúc chiều. Ổ C khi đó gần đầy, Windows phải nới `pagefile`.
 
 **Vì sao lợi ít hơn kprof.** Kernel giảm khoảng 530 ms nhưng prefill chỉ nhanh khoảng 80 ms, vì MoE phần lớn đứng chờ DMA expert. Từ đây, trần là đường chép chứ không còn là kernel.
+
+### Chép trước expert lớp kế (Claude, `PF43`, bỏ)
+
+Thử chép trước expert của lớp L+1 ngay cuối lớp L, trong lúc card chạy attention lớp kế: đóng băng mốc copy sau MoE và combine, rồi giữ (`hold_expert`) mọi expert chưa có trên card.
+
+- Bản đầu chép cả expert đi qua staging. Lượt không ghim: hit 9.016, miss 10.221, `moe_wait` giảm từ khoảng 710 xuống 163 ms, nhưng prefill chậm hơn (607 và 679 so với 685 và 673 tok/s).
+- Bản sau (`PF43B`) chỉ chép expert đã ghim RAM. Kprof với `PIN_RAM=20`: span 4.949 → 5.230 ms, tổng kernel gần như không đổi (2.770 → 2.731 ms), prefill 759 → 716 tok/s.
+
+Nguyên nhân là DMA chép trước chiếm copy engine đúng lúc stream tính cần chép nhỏ của chính nó. Ví dụ `q4gemmr` đã xếp ngay sau `hcb_mix`, nhưng card đợi thêm khoảng 18 ms mỗi lớp (19 lần, 346 ms). Code đã gỡ; patch lưu ở `v3_1213/pf43/prefetch_gapdbg.patch`.
+
+### Đo khoảng card rảnh (Claude)
+
+Tạm thêm vào kprof: mỗi launch ghi giờ host lúc xếp lệnh; khi flush thì gộp khoảng trống giữa hai kernel liền nhau theo cặp tên, và in những khoảng trên 3 ms kèm giờ host. Nếu giờ host xếp kernel sau gần bằng giờ card chạy nó thì khoảng trống đó do host. Kết quả trên MAIN42 + `PIN_RAM=20` (tổng rảnh khoảng 2,0–2,4 s trong span 5 s):
+
+| Khoảng rảnh | ms | Nguyên nhân |
+|---|---|---|
+| Đầu prefill, `hcb_comb → q4gemmr` | 320 | Đợi gom hàng PLE (đọc ngẫu nhiên SSD khoảng 405 ms, chỉ chồng với lớp 0 khoảng 85 ms) |
+| Đầu prefill, `q4gemmr → dequant_split` | 417 | PLE lớp 1 trên CPU: đọc residual 32, `pre_conv` 26, conv 286, ghi 24 ms |
+| Đầu MoE mỗi lớp, `moe_gain_b → q4gemv2b` | 250–570 | Kernel expert nguội đợi DMA của toàn bộ expert nguội; thứ tự này quyết định thứ tự cộng nên không đảo được |
+| Lớp attention, `gemv_tile2 → dequant_fast` và `mma_proj_t64 → hcb_comb` | 270 | Host bận (indexer, attention CPU) |
+| Trong MoE, `mma_dn → mma_deq_grp_fast` | 210 | Nhóm expert đợi DMA |
+
+Conv PLE chậm vì `expf` của UCRT tốn khoảng 30–40 ns một lần, trong khi conv gọi `silu` 32,8 triệu lần (3.999 token × 8.192).
+
+### `exp` nhanh trùng bit (Claude, MAIN43)
+
+So toàn bộ 2^32 giá trị f32 cho thấy `expf` của UCRT luôn bằng `exp` f64 làm tròn về f32. `math::exp_neg` (cho `x <= 0`, dùng trong `sigmoid`) tính:
+
+1. rút gọn theo ln2 hai phần;
+2. đa thức Taylor bậc 10 trên f64;
+3. làm tròn về f32.
+
+Khi 29 bit bị bỏ nằm trong ±4.096 đơn vị quanh điểm giữa, hoặc khi `x` ngoài khoảng (-87, 0], hàm gọi lại `x.exp()`. Test `exp_neg_all_bits` quét đủ 2^31 giá trị âm: 0 lệch. Hàm nhanh hơn khoảng 4,3 lần. Nền khác Windows giữ `x.exp()`, vì `expf` của glibc không chắc làm tròn đúng.
+
+**MAIN43** (SHA `d6dcff52870cd719`):
+- fmt, Clippy, ARM và limits qua; 239 test qua.
+- HC0 0/14, m5 12/12 SHA.
+
+**A/B, 5 cặp** (`v3_1213/ps44/ab.out`, cùng lượt với PS44): MAIN42 720,6 / 731,4 / 731,3 / 720,1 / 725,7 → MAIN43 786,0 / 738,3 / 750,7 / 761,3 / 746,7 tok/s. Thắng 5/5, từng cặp 1,009–1,091, trung vị 725,7 → **750,7 tok/s** (+3,4%). Gen 38,9 so với 39,8.
 
 ## Vì sao chưa tới 1.200 tok/s
 
