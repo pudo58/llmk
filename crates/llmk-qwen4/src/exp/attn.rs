@@ -69,12 +69,16 @@ pub fn step(
     let mut v = vec![0f32; kv_dim];
     // q, k, v và khoá indexer cùng đọc `x`: gộp một lần đợi card thay vì bốn.
     let mut idx_raw = vec![0f32; cfg.indexer_dim];
-    super::tensor::gemv_many(
-        session,
-        &w.proj,
-        x,
-        &mut [&mut qg, &mut k, &mut v, &mut idx_raw],
-    )?;
+    if w.idx_k.is_some() {
+        super::tensor::gemv_many(
+            session,
+            &w.proj4()?,
+            x,
+            &mut [&mut qg, &mut k, &mut v, &mut idx_raw],
+        )?;
+    } else {
+        super::tensor::gemv_many(session, &w.proj, x, &mut [&mut qg, &mut k, &mut v])?;
+    }
     let attn = core(session, cfg, state, w, slot, x, &qg, k, v, &idx_raw)?;
     let mut out = vec![0f32; cfg.hidden];
     w.out.gemv(session, &attn, &mut out)?;
@@ -143,7 +147,7 @@ pub fn indexer_batch(
     let mut q = vec![0f32; m * qd];
     let mut k = vec![0f32; m * cfg.indexer_dim];
     let ok = crate::gpu::try_gemv_rows_dev(
-        &[(qp, qd), (w.proj[3].bytes(session), cfg.indexer_dim)],
+        &[(qp, qd), (w.proj4()?[3].bytes(session), cfg.indexer_dim)],
         cfg.hidden,
         (x_base, stride, m),
         &mut [&mut q, &mut k],
@@ -199,7 +203,10 @@ pub fn step_dev_pre(
                 q_raw.copy_from_slice(q);
                 idx_new.copy_from_slice(k);
             } else if !crate::gpu::try_gemv_many_dev(
-                &[(qp, heads_dim), (w.proj[3].bytes(session), cfg.indexer_dim)],
+                &[
+                    (qp, heads_dim),
+                    (w.proj4()?[3].bytes(session), cfg.indexer_dim),
+                ],
                 x_dev,
                 cfg.hidden,
                 &mut [&mut q_raw, &mut idx_new],
@@ -227,9 +234,10 @@ pub fn step_dev_pre(
         let k_norm = session.resident(w.k_norm);
         let mut kv_new = vec![0f32; 2 * kv_dim + cfg.indexer_dim];
         let mut since = std::time::Instant::now();
+        let mats = w.proj4()?;
         let proj: [(&[u8], usize); 4] = std::array::from_fn(|i| {
             (
-                w.proj[i].bytes(session),
+                mats[i].bytes(session),
                 [q_dim, kv_dim, kv_dim, cfg.indexer_dim][i],
             )
         });
@@ -312,7 +320,8 @@ pub fn step_dev_pre(
         }
     }
     let rows = [q_dim, kv_dim, kv_dim, cfg.indexer_dim];
-    let weights: [(&[u8], usize); 4] = std::array::from_fn(|i| (w.proj[i].bytes(session), rows[i]));
+    let mats = w.proj4()?;
+    let weights: [(&[u8], usize); 4] = std::array::from_fn(|i| (mats[i].bytes(session), rows[i]));
     let out_w = w.out.bytes(session);
     let mut qg = vec![0f32; q_dim];
     let mut k = vec![0f32; kv_dim];

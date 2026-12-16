@@ -2,6 +2,8 @@ use llmk_core::{GgmlType, GgufIndex};
 
 use crate::moe::ggml_gemv_dtype;
 
+mod qwen35;
+
 #[derive(Clone, Debug)]
 pub struct PleMeta {
     pub ngram: usize,
@@ -16,8 +18,17 @@ pub struct PleMeta {
     pub table: String,
 }
 
+/// Kiến trúc của file. `Qwen35Moe` không có HC, PLE, indexer: residual một luồng, norm trước
+/// mỗi khối và `output_norm` ở cuối.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Arch {
+    Qwen4Exp,
+    Qwen35Moe,
+}
+
 #[derive(Clone, Debug)]
 pub struct ExpConfig {
+    pub arch: Arch,
     pub hidden: usize,
     pub vocab: usize,
     pub n_layers: usize,
@@ -47,6 +58,11 @@ pub struct ExpConfig {
 }
 
 impl ExpConfig {
+    /// Residual một luồng, không HC (`qwen35moe`).
+    pub fn plain(&self) -> bool {
+        self.arch == Arch::Qwen35Moe
+    }
+
     pub fn qkv_dim(&self) -> usize {
         self.n_qk * self.ssm_d * 2 + self.n_v * self.ssm_d
     }
@@ -77,8 +93,11 @@ impl ExpConfig {
         let arch = index
             .meta_str("general.architecture")
             .ok_or_else(|| "thiếu general.architecture".to_string())?;
+        if arch == "qwen35moe" {
+            return qwen35::load(index);
+        }
         if arch != "qwen4exp" {
-            return Err(format!("architecture {arch}, cần qwen4exp"));
+            return Err(format!("architecture {arch}, cần qwen4exp hoặc qwen35moe"));
         }
         let blocks = need_usize(index, "qwen4exp.block_count")?;
         let nextn = need_usize(index, "qwen4exp.nextn_predict_layers")?;
@@ -166,6 +185,7 @@ impl ExpConfig {
             }
         }
         let cfg = Self {
+            arch: Arch::Qwen4Exp,
             hidden,
             vocab,
             n_layers,
@@ -252,49 +272,7 @@ impl ExpConfig {
                 Kind::Mat,
             )?;
             expect(index, &p("hc_ffn_up.weight"), &[rank, width], Kind::Mat)?;
-            expect(
-                index,
-                &p("ffn_gate_inp.weight"),
-                &[h, self.experts as u64],
-                Kind::Mat,
-            )?;
-            expect(index, &p("ffn_gate_inp_shexp.weight"), &[h], Kind::F32)?;
-            expect(
-                index,
-                &p("ffn_gate_shexp.weight"),
-                &[h, self.ffn as u64],
-                Kind::Mat,
-            )?;
-            expect(
-                index,
-                &p("ffn_up_shexp.weight"),
-                &[h, self.ffn as u64],
-                Kind::Mat,
-            )?;
-            expect(
-                index,
-                &p("ffn_down_shexp.weight"),
-                &[self.ffn as u64, h],
-                Kind::Mat,
-            )?;
-            expect(
-                index,
-                &p("ffn_gate_exps.weight"),
-                &[h, self.ffn as u64, self.experts as u64],
-                Kind::Mat,
-            )?;
-            expect(
-                index,
-                &p("ffn_up_exps.weight"),
-                &[h, self.ffn as u64, self.experts as u64],
-                Kind::Mat,
-            )?;
-            expect(
-                index,
-                &p("ffn_down_exps.weight"),
-                &[self.ffn as u64, h, self.experts as u64],
-                Kind::Mat,
-            )?;
+            check_ffn(index, self, layer)?;
             if self.recurrent[layer] {
                 expect(index, &p("attn_qkv_gate.weight"), &[h, qkv + z], Kind::Mat)?;
                 expect(
@@ -303,58 +281,9 @@ impl ExpConfig {
                     &[h, self.n_v as u64 * 2],
                     Kind::Mat,
                 )?;
-                expect(index, &p("ssm_a"), &[self.n_v as u64], Kind::F32)?;
-                expect(index, &p("ssm_dt.bias"), &[self.n_v as u64], Kind::F32)?;
-                expect(
-                    index,
-                    &p("ssm_conv1d.weight"),
-                    &[self.ssm_k as u64, qkv],
-                    Kind::Conv,
-                )?;
-                expect(
-                    index,
-                    &p("ssm_norm.weight"),
-                    &[self.ssm_d as u64],
-                    Kind::F32,
-                )?;
-                expect(index, &p("ssm_out.weight"), &[z, h], Kind::Mat)?;
+                check_ssm(index, self, layer)?;
             } else {
-                expect(
-                    index,
-                    &p("attn_q.weight"),
-                    &[h, self.n_q as u64 * self.head_dim as u64 * 2],
-                    Kind::Mat,
-                )?;
-                expect(
-                    index,
-                    &p("attn_k.weight"),
-                    &[h, self.n_kv as u64 * self.head_dim as u64],
-                    Kind::Mat,
-                )?;
-                expect(
-                    index,
-                    &p("attn_v.weight"),
-                    &[h, self.n_kv as u64 * self.head_dim as u64],
-                    Kind::Mat,
-                )?;
-                expect(
-                    index,
-                    &p("attn_q_norm.weight"),
-                    &[self.head_dim as u64],
-                    Kind::F32,
-                )?;
-                expect(
-                    index,
-                    &p("attn_k_norm.weight"),
-                    &[self.head_dim as u64],
-                    Kind::F32,
-                )?;
-                expect(
-                    index,
-                    &p("attn_output.weight"),
-                    &[self.n_q as u64 * self.head_dim as u64, h],
-                    Kind::Mat,
-                )?;
+                check_attn(index, self, layer)?;
                 expect(
                     index,
                     &p("indexer.k_proj.weight"),
@@ -396,6 +325,118 @@ impl ExpConfig {
         }
         Ok(())
     }
+}
+
+/// Phần DeltaNet sau chiếu vào: `ssm_a`, bias dt, conv, norm và chiếu ra.
+fn check_ssm(index: &GgufIndex, cfg: &ExpConfig, layer: usize) -> Result<(), String> {
+    let h = cfg.hidden as u64;
+    let qkv = cfg.qkv_dim() as u64;
+    let z = cfg.z_dim() as u64;
+    let p = |rest: &str| format!("blk.{layer}.{rest}");
+    expect(index, &p("ssm_a"), &[cfg.n_v as u64], Kind::F32)?;
+    expect(index, &p("ssm_dt.bias"), &[cfg.n_v as u64], Kind::F32)?;
+    expect(
+        index,
+        &p("ssm_conv1d.weight"),
+        &[cfg.ssm_k as u64, qkv],
+        Kind::Conv,
+    )?;
+    expect(index, &p("ssm_norm.weight"), &[cfg.ssm_d as u64], Kind::F32)?;
+    expect(index, &p("ssm_out.weight"), &[z, h], Kind::Mat)?;
+    Ok(())
+}
+
+/// Router, shared expert và expert trượt của một lớp: chung cho mọi kiến trúc.
+fn check_ffn(index: &GgufIndex, cfg: &ExpConfig, layer: usize) -> Result<(), String> {
+    let h = cfg.hidden as u64;
+    let p = |rest: &str| format!("blk.{layer}.{rest}");
+    expect(
+        index,
+        &p("ffn_gate_inp.weight"),
+        &[h, cfg.experts as u64],
+        Kind::Mat,
+    )?;
+    expect(index, &p("ffn_gate_inp_shexp.weight"), &[h], Kind::F32)?;
+    expect(
+        index,
+        &p("ffn_gate_shexp.weight"),
+        &[h, cfg.ffn as u64],
+        Kind::Mat,
+    )?;
+    expect(
+        index,
+        &p("ffn_up_shexp.weight"),
+        &[h, cfg.ffn as u64],
+        Kind::Mat,
+    )?;
+    expect(
+        index,
+        &p("ffn_down_shexp.weight"),
+        &[cfg.ffn as u64, h],
+        Kind::Mat,
+    )?;
+    expect(
+        index,
+        &p("ffn_gate_exps.weight"),
+        &[h, cfg.ffn as u64, cfg.experts as u64],
+        Kind::Mat,
+    )?;
+    expect(
+        index,
+        &p("ffn_up_exps.weight"),
+        &[h, cfg.ffn as u64, cfg.experts as u64],
+        Kind::Mat,
+    )?;
+    expect(
+        index,
+        &p("ffn_down_exps.weight"),
+        &[cfg.ffn as u64, h, cfg.experts as u64],
+        Kind::Mat,
+    )?;
+    Ok(())
+}
+
+/// q (kèm cổng), k, v, norm q/k và output của một lớp attention đầy đủ.
+fn check_attn(index: &GgufIndex, cfg: &ExpConfig, layer: usize) -> Result<(), String> {
+    let h = cfg.hidden as u64;
+    let p = |rest: &str| format!("blk.{layer}.{rest}");
+    expect(
+        index,
+        &p("attn_q.weight"),
+        &[h, cfg.n_q as u64 * cfg.head_dim as u64 * 2],
+        Kind::Mat,
+    )?;
+    expect(
+        index,
+        &p("attn_k.weight"),
+        &[h, cfg.n_kv as u64 * cfg.head_dim as u64],
+        Kind::Mat,
+    )?;
+    expect(
+        index,
+        &p("attn_v.weight"),
+        &[h, cfg.n_kv as u64 * cfg.head_dim as u64],
+        Kind::Mat,
+    )?;
+    expect(
+        index,
+        &p("attn_q_norm.weight"),
+        &[cfg.head_dim as u64],
+        Kind::F32,
+    )?;
+    expect(
+        index,
+        &p("attn_k_norm.weight"),
+        &[cfg.head_dim as u64],
+        Kind::F32,
+    )?;
+    expect(
+        index,
+        &p("attn_output.weight"),
+        &[cfg.n_q as u64 * cfg.head_dim as u64, h],
+        Kind::Mat,
+    )?;
+    Ok(())
 }
 
 pub fn runtime_state_bytes(index: &GgufIndex, ctx: u64) -> u64 {
@@ -457,72 +498,4 @@ fn vocab_of(index: &GgufIndex) -> Result<usize, String> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use llmk_core::{OutValue, TensorOut, open, write_gguf};
-
-    #[test]
-    fn names_the_missing_key() {
-        let meta = vec![(
-            "general.architecture".into(),
-            OutValue::Str("qwen4exp".into()),
-        )];
-        let tensors = vec![TensorOut {
-            name: "token_embd.weight".into(),
-            dims: vec![4, 8],
-            ty: GgmlType::F32,
-            data: vec![0; 128],
-        }];
-        let bytes = write_gguf(&meta, &tensors).unwrap();
-        let path =
-            std::env::temp_dir().join(format!("llmk-qwen4exp-meta-{}.gguf", std::process::id()));
-        std::fs::write(&path, bytes).unwrap();
-        let index = open(&path).unwrap();
-        let _ = std::fs::remove_file(&path);
-        let err = ExpConfig::load(&index).unwrap_err();
-        assert!(err.contains("qwen4exp.block_count"), "{err}");
-        assert_eq!(runtime_state_bytes(&index, 16), 0);
-    }
-
-    #[test]
-    #[ignore = "cần LLMK_QWEN4_GGUF, chỉ đọc header"]
-    fn real_header_matches_qwen4exp() {
-        let path = llmk_env::QWEN4_GGUF.raw().expect("LLMK_QWEN4_GGUF");
-        let index = open(std::path::Path::new(&path)).unwrap();
-        let cfg = ExpConfig::load(&index).unwrap();
-        assert_eq!(cfg.hidden, 2048);
-        assert_eq!(cfg.vocab, 248_320);
-        assert_eq!(cfg.n_layers, 40);
-        assert_eq!(cfg.hc, 4);
-        assert_eq!(cfg.rank, 256);
-        assert_eq!(cfg.experts, 256);
-        assert_eq!(cfg.top_k, 8);
-        assert_eq!(cfg.ffn, 512);
-        assert_eq!(cfg.n_q, 16);
-        assert_eq!(cfg.n_kv, 2);
-        assert_eq!(cfg.head_dim, 256);
-        assert_eq!(cfg.rope_dim, 64);
-        assert_eq!(cfg.rope_sections, [11, 11, 10, 0]);
-        assert_eq!(cfg.ssm_d, 128);
-        assert_eq!(cfg.n_qk, 16);
-        assert_eq!(cfg.n_v, 32);
-        assert_eq!(cfg.indexer_heads, 4);
-        assert_eq!(cfg.indexer_dim, 128);
-        assert_eq!(cfg.indexer_topk, 2048);
-        assert_eq!(cfg.ple_layers, vec![1]);
-        assert_eq!(cfg.ple.eos, 248_044);
-        assert_eq!(cfg.ple.heads, 16);
-        assert_eq!(cfg.ple.head_dim, 128);
-        let linear = cfg.recurrent.iter().filter(|flag| **flag).count();
-        assert_eq!(linear, 30);
-        let attn: Vec<usize> = cfg
-            .recurrent
-            .iter()
-            .enumerate()
-            .filter(|(_, flag)| !**flag)
-            .map(|(layer, _)| layer)
-            .collect();
-        assert_eq!(attn, vec![3, 7, 11, 15, 19, 23, 27, 31, 35, 39]);
-        assert!(cfg.state_bytes(4096) > 60 * 1024 * 1024);
-    }
-}
+mod tests;

@@ -217,7 +217,8 @@ impl GreedyDecoder {
             .transpose()?
             .filter(|w| w.len() == cfg.hidden);
 
-        let exp = if session.index().meta_str("general.architecture") == Some("qwen4exp") {
+        let arch = session.index().meta_str("general.architecture");
+        let exp = if matches!(arch, Some("qwen4exp" | "qwen35moe")) {
             let model = ExpModel::load(&session, use_gpu)
                 .map_err(|err| DecoderError::Layout(err.to_string()))?;
             if model.vocab() != cfg.vocab {
@@ -228,6 +229,11 @@ impl GreedyDecoder {
                 )));
             }
             Some(model)
+        } else if let Some(arch) = arch {
+            // File thật của kiến trúc khác: báo lỗi thay vì chạy stack thu nhỏ ra token sai.
+            return Err(DecoderError::Layout(format!(
+                "architecture {arch} chưa hỗ trợ (cần qwen4exp hoặc qwen35moe)"
+            )));
         } else {
             None
         };

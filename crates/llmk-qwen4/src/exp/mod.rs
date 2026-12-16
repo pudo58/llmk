@@ -1,4 +1,4 @@
-//! Forward Qwen4-35B-A3B (`general.architecture = qwen4exp`).
+//! Forward Qwen4-35B-A3B (`general.architecture = qwen4exp`) và Qwen3.5/3.6 MoE (`qwen35moe`).
 //! Bản thu nhỏ `llmk.block_group` giữ nguyên ở các module bên ngoài.
 
 mod attn;
@@ -9,6 +9,7 @@ mod ffn;
 mod forward;
 mod hc;
 mod math;
+mod plain;
 mod plan;
 mod ple;
 mod rope;

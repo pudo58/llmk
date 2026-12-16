@@ -31,7 +31,7 @@ pub(crate) fn dense_batch(
     let since = std::time::Instant::now();
     let mut keys = vec![0.; n * 128];
     if !crate::gpu::try_gemv_rows_dev(
-        &[(w.proj[3].bytes(session), 128)],
+        &[(w.proj4()?[3].bytes(session), 128)],
         2048,
         (x, 2048, n),
         &mut [&mut keys],

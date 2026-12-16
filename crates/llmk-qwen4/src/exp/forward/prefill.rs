@@ -105,7 +105,7 @@ impl ExpModel {
     ) -> Result<(), ExpError> {
         for &slot in slots {
             crate::gpu::res_swap(slot, bytes)?;
-            hc_dev(session, &self.cfg, &self.weights.head, false)?
+            hc_dev(session, &self.cfg, self.weights.head()?, false)?
                 .ok_or_else(|| ExpError::Layout("HC đầu ra rời card".into()))?;
             let mut mixed = vec![0f32; self.cfg.hidden];
             crate::gpu::mix_read(&mut [], Some(&mut mixed))?;
@@ -366,7 +366,7 @@ impl ExpModel {
         }
         seq.state.tokens.push(token);
         let tick = profile.then(std::time::Instant::now);
-        hc_dev(session, cfg, &weights.head, false)?
+        hc_dev(session, cfg, weights.head()?, false)?
             .ok_or_else(|| ExpError::Layout("HC đầu ra rời card".into()))?;
         let mut mixed = vec![0f32; hidden];
         crate::gpu::mix_read(&mut [], Some(&mut mixed))?;
