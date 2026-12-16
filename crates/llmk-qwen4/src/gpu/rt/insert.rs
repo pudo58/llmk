@@ -64,7 +64,15 @@ pub(super) fn insert_expert(
     };
     INS_ROOM_US.fetch_add(room_tick.elapsed().as_micros() as u64, Relaxed);
     let up_tick = std::time::Instant::now();
-    if let Err(err) = rt.dev.upload_queued(ptr, raw) {
+    let staged = rt
+        .dev
+        .prefetch_take(super::prefetch::prefetch_tag(job.key), ptr, raw.len());
+    let sent = match staged {
+        Ok(true) => Ok(()),
+        Ok(false) => rt.dev.upload_queued(ptr, raw),
+        Err(err) => Err(err),
+    };
+    if let Err(err) = sent {
         // DMA có thể đã xếp trước khi lỗi. Chỉ trả ô khi đợi được cả hai stream; không thì cách
         // ly ô và đánh dấu runtime hỏng, để không expert nào khác nhận vùng còn DMA dở.
         if let Err(sync) = rt.dev.drain() {

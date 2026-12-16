@@ -64,6 +64,8 @@ pub(super) struct ChunkRun<'a> {
     pub(super) ys: u64,
     pub(super) bytes: usize,
     pub(super) tokens: &'a [u32],
+    /// PF47: expert lớp này đang được chép trước từ cuối lớp trước.
+    pub(super) prefetch: Option<super::super::ffn::Prefetch>,
 }
 
 /// Kết quả lượt 1 DeltaNet của một lớp.
@@ -241,6 +243,7 @@ impl ExpModel {
             ys,
             bytes,
             tokens,
+            prefetch: None,
         };
         // Lớp 1 đã cộng PLE theo đoạn trong lúc gom hàng (`ple_stream`).
         let mut ple_pre = false;
@@ -265,7 +268,8 @@ impl ExpModel {
                     pass.block_done = true;
                 }
                 self.chunk_block(&mut cx, seq, session, layer, lw, &ples, ple_done, pass)?;
-                self.chunk_ffn(&mut cx, seq, session, layer, lw)
+                let next = weights.layers.get(layer + 1);
+                self.chunk_ffn(&mut cx, seq, session, layer, (lw, next))
             };
             if let Some((table, before)) = before {
                 let tick = profile.then(std::time::Instant::now);
@@ -307,6 +311,7 @@ impl ExpModel {
                 run(session)?;
             }
         }
+        crate::gpu::prefetch_release()?;
         if cx.verify
             && let Some(cache) = &mut seq.decode_cache
         {

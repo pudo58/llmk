@@ -5,13 +5,14 @@ use super::*;
 
 impl ExpModel {
     /// HC trước FFN, router (theo lô, nhiều token hoặc từng token), expert trượt và combine.
+    /// `next` là trọng số lớp kế (để chép trước expert của nó), `None` ở lớp cuối.
     pub(super) fn chunk_ffn(
         &self,
         cx: &mut ChunkRun<'_>,
         seq: &mut ExpSequence,
         session: &mut Session,
         layer: usize,
-        lw: &LayerWeights,
+        (lw, next): (&LayerWeights, Option<&LayerWeights>),
     ) -> Result<(), ExpError> {
         let cfg = &self.cfg;
         let mut routed = Vec::with_capacity(cx.n);
@@ -195,6 +196,10 @@ impl ExpModel {
                 }
             }
         }
+        // PF48: luồng chép trước xếp xong trước khi đường trượt dùng cache RAM.
+        if let Some(run) = cx.prefetch.take() {
+            run.finish(session)?;
+        }
         let tick = cx.profile.then(std::time::Instant::now);
         if cx.warm > 0 {
             for (t, tok) in routed.iter().enumerate().skip(cx.warm_from) {
@@ -295,6 +300,12 @@ impl ExpModel {
             if !keys.is_empty() {
                 crate::gpu::restamp_experts(&keys);
             }
+        }
+        if let Some(next) = next
+            && route_b
+            && super::super::ffn::prefetch_on(cfg, cx.n, &next.ffn)
+        {
+            cx.prefetch = super::super::ffn::Prefetch::start(session, cfg, layer + 1, &next.ffn)?;
         }
         if let Some(tick) = tick {
             cx.moe_t += tick.elapsed();

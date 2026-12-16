@@ -215,6 +215,43 @@ pub(crate) fn expert_room(count: usize, bytes: usize) -> bool {
     }
 }
 
+/// PF48: chép trước các expert `srcs` vào vùng VRAM riêng. Trả số expert đã giao.
+pub(crate) fn prefetch_kick(srcs: &[(ExpertKey, &[u8])]) -> Result<usize, GemvError> {
+    #[cfg(windows)]
+    {
+        rt::prefetch_kick(srcs).map_err(|err| GemvError::Device(err.msg))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = srcs;
+        Ok(0)
+    }
+}
+
+/// PF48: đợi luồng chép trước xếp xong; lệnh chép expert xếp sau đợi DMA của nó.
+pub(crate) fn prefetch_join() -> Result<(), GemvError> {
+    #[cfg(windows)]
+    {
+        rt::prefetch_join().map_err(|err| GemvError::Device(err.msg))
+    }
+    #[cfg(not(windows))]
+    {
+        Ok(())
+    }
+}
+
+/// PF48: trả vùng chép trước khi hết lô prefill.
+pub(crate) fn prefetch_release() -> Result<(), GemvError> {
+    #[cfg(windows)]
+    {
+        rt::prefetch_release().map_err(|err| GemvError::Device(err.msg))
+    }
+    #[cfg(not(windows))]
+    {
+        Ok(())
+    }
+}
+
 pub(crate) fn restamp_experts(keys: &[ExpertKey]) {
     #[cfg(windows)]
     rt::restamp_experts(keys);

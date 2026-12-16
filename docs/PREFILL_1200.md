@@ -1,6 +1,6 @@
 # Prefill trên 1.200 tok/s: nhật ký đêm 16/12/2026
 
-Prefill trên `prompts/docs_4000.txt` tăng từ khoảng 595 lên **khoảng 777 tok/s** (+30%), logits trùng từng byte với bản cũ. **Chưa đạt mốc 1.200 tok/s** (dưới 3,34 s). Điểm xuất phát là `main` `aa1ff7f` (`REF34.exe`). Phần dưới ghi từng phương pháp, số đo và quyết định; phần cuối nói vì sao chưa tới 1.200 và việc tiếp theo.
+Prefill trên `prompts/docs_4000.txt` tăng từ khoảng 595 lên **khoảng 863 tok/s** (+45%), logits trùng từng byte với bản cũ. **Chưa đạt mốc 1.200 tok/s** (dưới 3,34 s). Điểm xuất phát là `main` `aa1ff7f` (`REF34.exe`). Phần dưới ghi từng phương pháp, số đo và quyết định; phần cuối nói vì sao chưa tới 1.200 và việc tiếp theo.
 
 ## Tóm tắt
 
@@ -16,6 +16,7 @@ Prefill trên `prompts/docs_4000.txt` tăng từ khoảng 595 lên **khoảng 77
 | MAIN43 | Claude: `exp` nhanh trùng bit cho conv PLE | 751 | +3,4% so với MAIN42 cùng lượt (726) |
 | PS44 | Claude: PLE lớp 1 tính theo 2 đoạn, chồng với gom hàng | 774 | +3,2% so với MAIN43 cùng lượt |
 | NT45 | Claude: chép expert vào buffer ghim bằng lệnh ghi bỏ qua cache | 789 | +6,0% so với tắt cờ, cùng binary |
+| PF48 | Claude: chép trước 128 expert lớp kế vào vùng VRAM riêng trong lúc tính attention | 863 | +9,8% so với tắt cờ, cùng binary |
 
 Mỗi bản ghép vào `main` đều qua: fmt, Clippy `-D warnings`, toàn bộ test, `cargo check` ARM, `ref/limits.py` 0 vi phạm, `accept.sh` HC0 0/14 lệch, dump m5 trùng SHA 12/12, và A/B xen kẽ có lợi. Mọi cờ mới bật mặc định, đặt `0` để quay về đường cũ (bảng biến môi trường trong README).
 
@@ -266,6 +267,40 @@ Vậy giới hạn là băng thông RAM chứ không phải số luồng. `memcp
 
 Bản bật thắng 5/5 cặp và ổn định hơn hẳn (780–801 so với 616–782).
 
+### Chép trước expert lớp kế (Claude, PF47 bỏ, PF48)
+
+PF43 hỏng vì DMA chép trước chiếm copy engine trên chính stream tính. Lần này việc chép chạy trên một luồng phụ với stream riêng. Luồng phụ có vòng 4 buffer ghim, mỗi lúc chỉ giữ tối đa 4 lệnh chép đang chờ, nên các lệnh chép nhỏ của attention không phải xếp sau cả lớp expert. Luồng phụ chép vào buffer ghim bằng `copy_stream` (như NT45).
+
+**Đo trong lúc chạy.** Chép trước đủ 256 expert một lớp (453–522 MB) mất 68–110 ms, tức chỉ khoảng 6 GB/s. Đo riêng (`upload_bandwidth`, `register_bandwidth`) thì DMA đạt 12,6 GB/s. Ngay cả khi RAM đã ghim (không phải chép vào buffer), lúc chạy vẫn chỉ khoảng 7–9 GB/s, nên giới hạn nằm ở việc chung băng thông với attention, không phải ở số luồng chép. Đổi 2–8 luồng chép hay vòng 4–8 buffer chỉ xê dịch vài phần trăm. Vì vậy chép trước cả lớp làm luồng chính phải đợi tổng cộng khoảng 0,8 s. Giới hạn số expert mỗi lớp (một lượt mỗi mức, bản PF47):
+
+| Số expert chép trước mỗi lớp | 96 | 128 | 160 | 192 | 256 |
+|---|---|---|---|---|---|
+| Prefill (tok/s) | 876 | 896 | 890 | 858 | 849 |
+| Luồng chính đợi tổng (ms) | 21 | 49 | 206 | 471 | ~800 |
+
+**PF47 (bỏ).** Bản đầu giữ (`hold_expert`) expert lớp kế ngay cuối lớp trước, nên sổ cache ghi chúng sớm hơn, kể cả khoảng 10% expert rốt cuộc không dùng. Kiểm HC0 lệch 2/14 (`tail128`, `tail128-pin`): 128 token cuối nạp từng token, nên kết quả phụ thuộc expert nào còn trên card. m5 vẫn trùng 12/12.
+
+**PF48.** Luồng phụ chép vào một vùng VRAM riêng ngoài cache expert (khoảng 260 MB cho 128 expert). Sổ cache không đổi gì: tới MoE lớp kế, expert vẫn là cache trượt và được cấp ô, chọn nạn nhân, ghi dấu LRU như cũ. Chỉ có lệnh chép vào ô đi từ vùng này (`cuMemcpyDtoDAsync`, device → device) thay vì từ RAM. Lô mới chỉ ghi đè vùng sau mọi lệnh đọc vùng đã xếp trên stream chép. Nếu không cấp được vùng thì bỏ qua, không đẩy expert khỏi cache. Hết lô prefill thì trả vùng. Mọi cổng kiểm đều đặt `LLMK_GPU_EXPERT_CAP` tối đa 2048, nên VRAM còn khoảng 450 MB. Ở cấu hình mặc định không giới hạn, vùng này làm cache trong prefill nhỏ đi khoảng 130 ô.
+
+Cờ: `LLMK_GPU_PREFETCH` (bật), `LLMK_GPU_PREFETCH_MAX` (128), `LLMK_GPU_PREFETCH_RING` (4).
+
+**PF48** (SHA `1bb29e9173ef660c`):
+- fmt, Clippy, ARM và limits qua; 240 test qua.
+- HC0 0/14 (kể cả `tail128`), m5 12/12 SHA.
+
+**A/B, 5 cặp, cùng binary** (`v3_1213/pf48/ab.out`, prefill tok/s):
+
+| Cờ | Từng lượt | Trung vị |
+|---|---|---|
+| tắt | 761,2 / 818,0 / 785,8 / 796,3 / 654,4 | 785,8 |
+| 128 expert (mặc định) | 879,7 / 884,7 / 860,3 / 862,5 / 857,2 | **862,5** (+9,8%) |
+| 112 expert | 771,3 / 877,3 / 884,3 / 859,9 / 789,3 | 859,9 |
+| 160 expert | 744,7 / 861,7 / 824,0 / 854,5 / 792,9 | 824,0 |
+
+Mức 128 thắng bản tắt 5/5 cặp và ổn định nhất. Gen 38,6–40,6 tok/s, ngang bản tắt.
+
+**Khoảng card rảnh còn lại** (PF47B, kprof, khoảng 1,82 s): đầu MoE mỗi lớp `moe_gain_b → q4gemv2b` 429 ms (kernel expert nguội đợi DMA của toàn bộ expert nguội), host bận lúc attention khoảng 360 ms (`gemv_tile2 → dequant_fast` 216, `mma_proj_t64 → hcb_comb` 90, `hcb_comb → dequant_split` 50), đầu prefill (PLE) khoảng 420 ms, `mma_proj_t128 → conv_rows` 129 ms, giữa MoE đợi DMA khoảng 184 ms.
+
 ## Vì sao chưa tới 1.200 tok/s
 
 - **Kernel.** Kprof MAIN39 có tổng kernel 3.464 ms; K12c bớt thêm khoảng 190 ms, còn khoảng 3,27 s. Riêng phần này đã gần bằng ngân sách 3,34 s của mốc 1.200, nên kể cả card không nghỉ chút nào cũng chỉ quanh 1.200. Nhóm MoE (`mma_deq_grp`, `mma_dn`, `mma_gu_grp`, `mma_gu`, khoảng 1,25 s) là phần lớn nhất còn lại.
@@ -278,3 +313,4 @@ Bản bật thắng 5/5 cặp và ổn định hơn hẳn (780–801 so với 61
 2. **DMA**: dù có P12f/P12g, DMA vẫn chỉ bắt đầu sau khi có route, chồng khoảng 58% với kernel. Hướng tiếp: rút ngắn đoạn từ lúc có route tới DMA đầu và các khoảng ngắt khi nạp buffer staging (gợi ý của astra).
 3. **MoE tile `TILE35`**: dùng lại khi DMA đã chồng kín dưới kernel; hiện MoE đợi DMA nên tile không lợi.
 4. Để vượt 1.200 cần cả hai: kernel dưới khoảng 2,6 s **và** DMA chồng gần trọn dưới kernel. Nếu DMA vẫn là trần, hướng còn lại là giảm byte phải chép (ví dụ giữ lại expert dùng nhiều nhất giữa các lô), cần đo trước khi làm.
+5. **Sau PF48** (khoảng 863 tok/s, cần 3,33 s cho 3.999 token): tổng kernel khoảng 2,64 s, nên trần khi card không nghỉ là khoảng 1.400–1.500 tok/s. Thứ tự làm tiếp: cho kernel expert nguội đợi theo từng nhóm thay vì cả lớp (429 ms), chồng phần host của attention lên kernel (khoảng 360 ms), rồi đầu prefill (khoảng 420 ms).

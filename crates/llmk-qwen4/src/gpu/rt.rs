@@ -41,6 +41,8 @@ mod mem;
 pub(crate) use mem::*;
 mod insert;
 use insert::*;
+mod prefetch;
+pub(crate) use prefetch::*;
 mod cache;
 use cache::ExpertCache;
 mod state;

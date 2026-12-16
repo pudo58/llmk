@@ -42,7 +42,7 @@ pub(crate) mod ops {
     pub(crate) use super::gdn::{GdnKernelOps, GdnOps};
     pub(crate) use super::gemv::{GemvOps, GemvRowsOps};
     pub(crate) use super::hc::{HcBatchOps, HcOps};
-    pub(crate) use super::mem::{CopyOps, MemOps};
+    pub(crate) use super::mem::{CopyOps, MemOps, PrefetchOps};
     pub(crate) use super::moe::{MoeBatchOps, MoeFastOps, MoeManyOps, MoeOps};
     pub(crate) use super::moe_group::MoeGroupOps;
 }
@@ -183,11 +183,15 @@ pub(crate) struct Device {
     pub(crate) mem: mem::Ledger,
     /// D3: residual do `res_write` cấp. `res` khác giá trị này khi lô prefill đang mượn lát.
     res_own: u64,
+    /// PF47: đang hoãn lệnh chép expert để giao cho luồng chép trước (`PrefetchOps`).
+    prefetcher: Option<mem::Prefetcher>,
 }
 
 impl Drop for Device {
     fn drop(&mut self) {
         let _ = self.bind();
+        // Luồng chép trước còn ghi vào ô device: dừng nó trước khi đợi và trả mọi thứ khác.
+        self.prefetch_shutdown();
         let _ = self.stream_sync();
         self.release_graphs();
         // Trước khi huỷ stream chép: `unpin_hosts` đợi DMA còn đọc RAM đã ghim.

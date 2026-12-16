@@ -34,7 +34,7 @@ Measured on an i5-13400F, 32 GB DDR4, RTX 4060 8 GB (PCIe Gen4 x8) and Windows 1
 | --- | ---: | ---: |
 | Decode after a 400-token prompt, 24 GiB budget | **45.87 tok/s** | 29.14 tok/s |
 | Decode, 8 GiB RAM budget | **34.83 tok/s** | — |
-| Prefill, 3,999-token prompt | **774.4 tok/s** | not measured at this length |
+| Prefill, 3,999-token prompt | **862.5 tok/s** | not measured at this length |
 
 - **Decode:** measured at commit `6bf40dd` (2026-12-12). llama.cpp ran `llama-bench -p 0 -n 256 -d 400 -ncmoe 28 -t 10`, its best setting on this card.
 - **Prefill:** median of 5 interleaved runs on 2026-12-16 (`prompts/docs_4000.txt`, `--ctx 4352`, default settings). The optimization log is in [`docs/PREFILL_1200.md`](docs/PREFILL_1200.md).
@@ -231,6 +231,9 @@ The defaults are the fastest measured configuration. The `LLMK_*` variables belo
 | `LLMK_GPU_ROPE_REUSE` | bật | Dùng chung bảng imRoPE giữa các lớp attention trong cùng lô, kiểm tra lại vị trí đầu mỗi lần. Đặt 0 để tính lại mỗi lớp. |
 | `LLMK_GPU_KV_TAKE` | bật | Lô attention đầu từ 2.048 token dùng trực tiếp hai vector kết quả làm cache K và V trên CPU, chừa chỗ cho decode. Đặt 0 để chép như cũ. |
 | `LLMK_GPU_SHARED_DMA` | bật | Lô từ 1.024 token có đủ vùng tạm HC và shared MMA đọc router trước shared. Ở dense stage 7, cho DMA expert đã chọn chạy song song với shared khi tính trượt trên card và tắt PREFILL_GEMM. Đặt 0 để đọc router sau shared như cũ. |
+| `LLMK_GPU_PREFETCH` | bật | Prefill theo lô từ 1.024 token: cuối MoE mỗi lớp, luồng phụ chép expert lớp kế (đã nằm trong RAM, card chưa có) vào một vùng VRAM riêng trong lúc card tính attention lớp kế. Sổ cache không đổi; tới MoE, expert được chép từ vùng đó sang ô của nó thay vì từ RAM. Thiếu VRAM cho vùng thì bỏ qua, không đẩy expert khỏi cache. Luồng phụ chép vào bộ đệm ghim bằng `LLMK_GPU_STAGE_THREADS` luồng. Đặt 0 để tắt. |
+| `LLMK_GPU_PREFETCH_MAX` | 128 | Số expert tối đa chép trước mỗi lớp, theo thứ tự ID. Phần còn lại đi đường cũ lúc MoE, chồng lên lúc card tính phần đã có. |
+| `LLMK_GPU_PREFETCH_RING` | 4 | Số lệnh chép trước được chờ cùng lúc trên stream riêng (2–16). Ít thì lệnh chép nhỏ của attention ít phải xếp sau. |
 | `LLMK_GPU_STAGE_NT` | bật | Chép expert chưa ghim vào bộ đệm ghim bằng lệnh ghi bỏ qua cache (`movntdq`), bớt lưu lượng RAM. Byte chép không đổi. Đặt 0 để dùng `memcpy` thường. |
 | `LLMK_GPU_STAGE_THREADS` | `4` | Số luồng riêng cho chép expert chưa ghim vào vòng 16 bộ đệm lúc prefill có mốc DMA cố định. Từ 2 đến 8; đặt 0 để dùng pool cũ. |
 | `LLMK_GPU_KEEP_WARM` | bật | Giữ ứng viên warm trên card khi lô cuối chạy router theo lô, preload đủ RAM và tập warm đã phủ hết cache. Không dùng với đuôi từng token. Đặt 0 để giữ thứ tự LRU cũ trong lô. |

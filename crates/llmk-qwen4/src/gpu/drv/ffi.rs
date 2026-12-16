@@ -234,6 +234,7 @@ impl Api {
             mma_host: Vec::new(),
             mem: Default::default(),
             res_own: 0,
+            prefetcher: None,
         })
     }
 }

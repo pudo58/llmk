@@ -198,6 +198,9 @@ vars! {
     GPU_MEM = Off, "tắt";
     GPU_VRAM_LIMIT = Int, "tắt";
     GPU_PIN_RAM = Int, "tắt";
+    GPU_PREFETCH = On, "bật";
+    GPU_PREFETCH_RING = Int, "4";
+    GPU_PREFETCH_MAX = Int, "128";
     // Chỉ dùng trong test model thật
     GGUF = Text, "";
     QWEN4_GGUF = Text, "";
