@@ -371,6 +371,18 @@ Tỷ lệ từng cặp 1,001 / 1,044 / 1,022 / 1,019 / 1,048, thắng cả 5. T�
 - **Khoảng rảnh trước `hcb_comb` ở lớp attention** (khoảng 85 ms, 10 lớp) vẫn còn khi tắt chép trước (`LLMK_GPU_PREFETCH_MAX=0`: 86 ms), nên không do DMA chép trước chiếm copy engine. Host gọi combine ngay sau đường trượt, chưa rõ card đợi gì; cần đo bằng event.
 - **Gom PLE nhanh hơn.** Bảng `per_layer_token_embd` là 160 triệu hàng 88 byte (14 GB) chọn bằng băm n-gram, nên 40.521 lần đọc ngẫu nhiên là trần IOPS của SSD (đo 100–107 nghìn IOPS, có hay không đệm, 16–256 luồng). Khoảng ~350 ms này chỉ bớt được nếu có việc khác cho card làm trước lớp 1.
 
+### Hướng qua cổng KL: expert sẵn sàng xếp trước (Claude, RF58, bỏ)
+
+Chủ dự án chọn thử hướng không trùng bit, nghiệm thu bằng cổng KL v2. Bản đầu (`LLMK_GPU_MOE_READY_FIRST`, kernel mới `moe_mix_seg_add`) đổi thứ tự trong MoE:
+1. Xếp trước GEMM của expert nóng đã có trên card hoặc trong vùng chép trước.
+2. Chép expert nguội.
+3. Xếp expert nóng còn phải qua PCIe.
+4. Expert nguội cộng dồn ở cuối thay vì ghi đè trước.
+
+Kprof (cùng binary, bật/tắt cờ): khoảng rảnh `moe_gain_b → q4gemv2b` 373 ms biến mất (còn khoảng 34 ms ở chỗ khác), nhưng span gần như không đổi (4,17 s bật, 4,12 s tắt). Chờ DMA chỉ dời xuống giữa MoE, vì mỗi lớp phải chép đủ số byte qua PCIe trước khi tính xong. Chạy đơn với `LLMK_GPU_PREFETCH_MAX` 128/160/192 cho 942–1.009 tok/s so với 992–995 khi tắt cờ, trong vùng nhiễu. Không chạy cổng KL vì không có lợi; patch lưu ở `v3_1213/rf58/rf58.patch`.
+
+Kết luận: MoE prefill bị chặn bởi byte PCIe mỗi lớp, không phải thứ tự. Đòn bẩy lớn còn lại theo hướng KL là kernel MMA cộng dồn FP16 (thông lượng tensor gấp đôi trên GeForce Ada), đề bài cho Neon ở `v3_1213/gpt/neon-f16.md`.
+
 ## Vì sao chưa tới 1.200 tok/s
 
 - **Kernel.** Kprof MAIN39 có tổng kernel 3.464 ms; K12c bớt thêm khoảng 190 ms, còn khoảng 3,27 s. Riêng phần này đã gần bằng ngân sách 3,34 s của mốc 1.200, nên kể cả card không nghỉ chút nào cũng chỉ quanh 1.200. Nhóm MoE (`mma_deq_grp`, `mma_dn`, `mma_gu_grp`, `mma_gu`, khoảng 1,25 s) là phần lớn nhất còn lại.
