@@ -229,15 +229,8 @@ impl GemvRowsOps for Device {
         stride: usize,
         m: usize,
     ) -> Result<(), GpuError> {
-        static TILE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        self.rows_impl(
-            mat,
-            x,
-            y,
-            stride,
-            m,
-            *TILE.get_or_init(|| llmk_env::GPU_ROWS_TILE.on()),
-        )
+        // `tile = false` chỉ còn làm chuẩn so bit trong test.
+        self.rows_impl(mat, x, y, stride, m, true)
     }
 
     fn rows_impl(

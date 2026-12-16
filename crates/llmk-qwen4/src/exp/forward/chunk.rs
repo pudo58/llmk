@@ -101,7 +101,6 @@ impl ExpModel {
             n >= 2048
                 && !super::super::ffn::MissOnCpu::active()
                 && weights.layers.first().is_some_and(|w| w.ple.is_none())
-                && llmk_env::GPU_PLE_OVERLAP.on()
         });
         let mut ples: Vec<Option<Vec<f32>>> = match self.ple_table {
             Some(_) if pending.is_some() => Vec::new(),
@@ -193,7 +192,6 @@ impl ExpModel {
             && cap > cfg.experts
             && self.plan.route_batch
             && super::super::ffn::chunk_gpu_on()
-            && llmk_env::GPU_KEEP_WARM.on()
             && session.plan().file.decision.mode == llmk_core::ExpertMode::Preload;
         let mut cx = ChunkRun {
             dense,

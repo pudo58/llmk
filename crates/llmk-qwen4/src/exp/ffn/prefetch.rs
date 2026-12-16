@@ -9,8 +9,6 @@ use super::*;
 /// Lô prefill đủ lớn, đi đường DMA có mốc cố định, và cache card đủ chỗ cho vài lớp.
 pub(crate) fn prefetch_on(cfg: &ExpConfig, n: usize, w: &FfnWeights) -> bool {
     n >= 1024
-        && llmk_env::GPU_PREFETCH.on()
-        && llmk_env::GPU_SHARED_DMA.on()
         && chunk_gpu_on()
         && crate::gpu::dense_stage() >= 7
         && crate::gpu::expert_room(4 * cfg.experts, w.part_lens.iter().sum())

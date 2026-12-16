@@ -136,9 +136,9 @@ impl ExpModel {
         let too_big = || ExpError::Layout("lô prefill quá lớn".into());
         let ys_bytes = n.checked_mul(self.plan.bytes.hidden).ok_or_else(too_big)?;
         let mut held = DevBufs::default();
-        let (bufs, ys): (Vec<u64>, u64) = if self.plan.arena {
-            // D3: một khối cho mọi residual và đầu ra MoE. Lát căn 256 byte để kernel đọc
-            // theo khối 16 byte không lệch; hai lát kề nhau không chồng vì stride >= bytes.
+        // D3: một khối cho mọi residual và đầu ra MoE. Lát căn 256 byte để kernel đọc theo khối
+        // 16 byte không lệch; hai lát kề nhau không chồng vì stride >= bytes.
+        let (bufs, ys): (Vec<u64>, u64) = {
             let stride = bytes.next_multiple_of(256);
             let rows = n.checked_mul(stride).ok_or_else(too_big)?;
             let base = held.alloc(rows.checked_add(ys_bytes).ok_or_else(too_big)?)?;
@@ -146,12 +146,6 @@ impl ExpModel {
                 (0..n).map(|t| base + (t * stride) as u64).collect(),
                 base + rows as u64,
             )
-        } else {
-            let mut bufs = Vec::with_capacity(n);
-            for _ in 0..n {
-                bufs.push(held.alloc(bytes)?);
-            }
-            (bufs, held.alloc(ys_bytes)?)
         };
         let report = purpose != ChunkPurpose::Decode;
         if report {

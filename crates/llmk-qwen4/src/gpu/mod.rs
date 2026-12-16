@@ -15,11 +15,6 @@ pub use dev_api::*;
 mod layout;
 pub(crate) use layout::*;
 
-pub(crate) fn batch_async() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| llmk_env::GPU_BATCH_ASYNC.on())
-}
-
 #[cfg(windows)]
 mod drv;
 #[cfg(windows)]

@@ -241,7 +241,7 @@ pub(crate) fn chunk_route_batch(
     let router = w.router.bytes(session);
     let mut rbs = vec![[0u32; 25]; n];
     // Lấy inject trước, tránh dev_read xả stream sau khi đã xếp shared.
-    let early = n >= 1024 && llmk_env::GPU_SHARED_DMA.on();
+    let early = n >= 1024;
     if early {
         crate::gpu::dev_read(inj, inject)?;
     }

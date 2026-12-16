@@ -43,10 +43,7 @@ impl CopyGuard {
     /// shared chỉ đọc trọng số resident. Khi router từ chối, bỏ mốc trước
     /// khi quay về đường từng token có thể đọc expert trong cache.
     pub(crate) fn before_shared(n: usize) -> Result<Self, ExpError> {
-        let early = n >= 1024
-            && chunk_gpu_on()
-            && crate::gpu::dense_stage() >= 7
-            && llmk_env::GPU_SHARED_DMA.on();
+        let early = n >= 1024 && chunk_gpu_on() && crate::gpu::dense_stage() >= 7;
         if early {
             crate::gpu::copy_fence(true)?;
         }
@@ -255,8 +252,6 @@ fn miss_layer(
         && min > 0
         && contiguous
         && fenced
-        && cold_batch_on()
-        && overlap_on()
         && crate::gpu::expert_room(unique.len(), part_lens.iter().sum());
     let pcie_tick = Instant::now();
     if overlap {
@@ -285,7 +280,7 @@ fn miss_layer(
         }
     }
     let mut on_dev = vec![false; toks.len()];
-    if !overlap && gpu_miss && cold_batch_on() {
+    if !overlap && gpu_miss {
         let none = vec![false; toks.len()];
         card.grouped = cold_batch(job, &card.hot, &card.on_card, &none)?;
     }

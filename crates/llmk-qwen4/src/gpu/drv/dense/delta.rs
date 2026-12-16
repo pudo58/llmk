@@ -71,9 +71,6 @@ impl DenseDeltaOps for Device {
                 self.launch_kind(beta, x + t * 8192, ba + t * 256)?;
             }
         }
-        if !super::super::super::batch_async() {
-            return self.read_f32(ba, host);
-        }
         // R9: DtoH cả beta và inject. Trong lúc host tính gb, card đã có
         // hai lần giải lượng tử và projection cửa sổ đầu tiên để chạy.
         let bytes = std::mem::size_of_val(host);
@@ -121,7 +118,7 @@ impl DenseDeltaOps for Device {
     fn dense_delta(
         &mut self,
         plan: &DenseBatch,
-        [qkv, proj]: [DevMat; 2],
+        [_, proj]: [DevMat; 2],
         x: u64,
         ba: u64,
         gb: &[f32],
@@ -141,19 +138,13 @@ impl DenseDeltaOps for Device {
         let r = tmp + cap * 4096 * 2;
         self.htod_bytes(ba, f32_bytes(gb))?;
         // htod_bytes giữ bản sao gb, mọi vùng còn lại sống hết lô.
-        let early = super::super::super::batch_async();
+        // `dense_ba` đã bung hai ma trận và chiếu cửa sổ đầu trong lúc host tính gb.
         let run = (|| {
-            if !early {
-                self.expand_dense(qkv, wi)?;
-                if plan.stage >= 2 {
-                    self.expand_dense(proj, wo)?;
-                }
-            }
             for t0 in (0..n).step_by(plan.window) {
                 let m = (n - t0).min(plan.window);
                 let x0 = x + t0 as u64 * 8192;
                 let y0 = out + t0 as u64 * 8192;
-                if !early || t0 != 0 {
+                if t0 != 0 {
                     self.dense(x0, 2048, wi, raw, tmp, m, 12288, 2048, plan.wide)?;
                 }
                 self.delta_window(
@@ -179,11 +170,11 @@ impl DenseDeltaOps for Device {
             }
             Ok(())
         })();
-        if early && run.is_ok() {
-            run
-        } else {
-            run.and(self.stream_sync())
+        if run.is_err() {
+            // Lỗi giữa chừng: đợi stream trước khi trả vùng tạm cho caller.
+            let _ = self.stream_sync();
         }
+        run
     }
 
     #[allow(clippy::too_many_arguments)]

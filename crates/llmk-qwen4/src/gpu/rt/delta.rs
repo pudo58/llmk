@@ -246,7 +246,7 @@ pub(crate) fn delta_dense(
                 }
             }
         };
-        if super::super::batch_async() && n >= 512 {
+        if n >= 512 {
             // Mỗi khúc có một tác vụ, không gọi runtime từ pool.
             const CHUNK: usize = 128 * 64;
             let chunks: Vec<_> = gb.chunks_mut(CHUNK).map(std::sync::Mutex::new).collect();

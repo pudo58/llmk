@@ -82,8 +82,6 @@ pub struct ExecutionPlan {
     pub delta_batch: bool,
     pub route_batch: bool,
     pub combine_batch: bool,
-    /// D3: residual và đầu ra MoE của lô prefill nằm trong một khối device.
-    pub arena: bool,
     pub dense: DenseOptions,
     pub bytes: Workspace,
 }
@@ -111,7 +109,6 @@ impl ExecutionPlan {
             delta_batch: gpu_route && deltanet::chunk_on(),
             route_batch: hc_batch && ffn::route_batch_on(),
             combine_batch: gpu_route && ffn::comb_batch_on(),
-            arena: llmk_env::PREFILL_ARENA.on(),
             dense: DenseOptions::load(),
             bytes: Workspace {
                 residual: cfg.hc * cfg.hidden * 4,
@@ -168,7 +165,7 @@ impl ExecutionPlan {
     pub fn report(&self, weights: &Weights) {
         let b = &self.bytes;
         eprintln!(
-            "LLMK_PLAN gpu={} prefill_batch={} stage={} window={} wide={} hc_batch={} hc_mma={} idx_batch={} route_batch={} combine_batch={} arena={} g2={} verify=unsupported",
+            "LLMK_PLAN gpu={} prefill_batch={} stage={} window={} wide={} hc_batch={} hc_mma={} idx_batch={} route_batch={} combine_batch={} g2={} verify=unsupported",
             self.gpu,
             self.gpu_route,
             self.dense.stage,
@@ -179,7 +176,6 @@ impl ExecutionPlan {
             self.idx_batch,
             self.route_batch,
             self.combine_batch,
-            self.arena,
             self.g2
         );
         eprintln!(

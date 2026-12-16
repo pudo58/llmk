@@ -112,7 +112,7 @@ impl CopyOps for Device {
     }
 
     fn upload_vector(&mut self, dst: u64, src: &[u8]) -> Result<(), GpuError> {
-        if self.batch_tmp != 0 && src.len() < 256 * 1024 && llmk_env::GPU_VEC_ASYNC.on() {
+        if self.batch_tmp != 0 && src.len() < 256 * 1024 {
             self.bind()?;
             // htod_bytes giữ bản sao tới stream_sync. Mọi lần đọc vector
             // trên stream tính đã xếp sau lệnh này, kể cả khi sang decode.
@@ -143,7 +143,6 @@ impl CopyOps for Device {
         }
         self.grow_copy_slot(index, src.len())?;
         let stage = StagePtr(self.copy_buf[index] as *mut u8);
-        let nt = llmk_env::GPU_STAGE_NT.on();
         // Chép vào buffer ghim bằng cả pool: một luồng chỉ ~10 GB/s.
         const CHUNK: usize = 128 * 1024;
         let chunks = src.len().div_ceil(CHUNK);
@@ -153,11 +152,7 @@ impl CopyOps for Device {
             // SAFETY: slot ghim đủ `src.len()`, DMA cũ của slot đã xong; các khúc không chồng.
             unsafe {
                 let (s, d) = (src.as_ptr().add(from), stage.get().add(from));
-                if nt {
-                    llmk_cpu::copy_stream(s, d, to - from);
-                } else {
-                    std::ptr::copy_nonoverlapping(s, d, to - from);
-                }
+                llmk_cpu::copy_stream(s, d, to - from);
             }
         };
         // Chỉ chờ nhóm chép nhỏ, tránh đánh thức cả pool GEMV cho mỗi expert.

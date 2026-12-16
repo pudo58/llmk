@@ -134,7 +134,7 @@ impl Session {
     /// M6: như `with_experts`, nhưng gọi `f` ngay sau khi giữ chỗ, trong lúc các luồng đọc
     /// (`LLMK_PAR_READ`) còn đọc expert trượt theo thứ tự (lớp, ID). `ExpertStream::get` đợi
     /// đúng expert cần; `order` là thứ tự nên dùng (trúng trước, rồi trượt theo thứ tự đọc).
-    /// Slot, thứ tự LRU và byte giống hệt `with_experts`. `LLMK_PREFILL_STREAM=0` tắt.
+    /// Slot, thứ tự LRU và byte giống hệt `with_experts`.
     pub fn with_experts_stream<R>(
         &mut self,
         keys: &[ExpertKey],
@@ -145,7 +145,7 @@ impl Session {
             let mut seen = std::collections::HashSet::with_capacity(keys.len());
             keys.iter().all(|k| seen.insert(*k))
         };
-        if par < 2 || keys.len() < 2 || !distinct || !stream_on() {
+        if par < 2 || keys.len() < 2 || !distinct {
             return self.with_experts(keys, |blobs| f(&ExpertStream::ready(blobs)));
         }
         let catalog = self.catalog.as_ref().ok_or_else(|| {

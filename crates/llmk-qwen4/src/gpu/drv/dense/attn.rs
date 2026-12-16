@@ -38,20 +38,6 @@ pub(crate) fn attention_metadata(
     Ok(longest)
 }
 
-/// `LLMK_GPU_ATTN_GROUP` (mặc định bật): attention prefill chạy `part_rows8`.
-pub(crate) fn attn_group_on() -> bool {
-    use std::sync::OnceLock;
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| llmk_env::GPU_ATTN_GROUP.on())
-}
-
-/// `LLMK_GPU_ATTN_FAST` (mặc định bật): dùng `part_rows8_fast` khi đoạn dài tối đa 320 vị trí.
-pub(crate) fn attn_fast_on() -> bool {
-    use std::sync::OnceLock;
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| llmk_env::GPU_ATTN_FAST.on())
-}
-
 /// Chế độ kernel attention prefill theo hàng.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum AttnRowMode {
@@ -182,9 +168,10 @@ impl DenseAttnOps for Device {
             let mut vo = v + (base + start) as u64 * 2048;
             let longest =
                 attention_metadata(&mut meta, base + start, &j.selected[start..start + m])?;
-            let mode = if longest <= GROUP_FAST_CAP && attn_group_on() && attn_fast_on() {
+            // Ba kernel trùng bit; chọn theo đoạn dài nhất của tile.
+            let mode = if longest <= GROUP_FAST_CAP {
                 AttnRowMode::GroupedFast
-            } else if longest <= GROUP_CAP && attn_group_on() {
+            } else if longest <= GROUP_CAP {
                 AttnRowMode::Grouped
             } else {
                 AttnRowMode::Base
@@ -192,12 +179,8 @@ impl DenseAttnOps for Device {
             if sel + meta.len() as u64 * 4 > end {
                 return Err(GpuError::msg("attention vượt workspace"));
             }
-            if super::super::super::batch_async() {
-                // htod_bytes sao chép meta vào arena của Device tới lần sync kế tiếp.
-                self.htod_bytes(sel, f32_bytes(&meta))?;
-            } else {
-                self.upload_staged(sel, f32_bytes(&meta))?;
-            }
+            // htod_bytes sao chép meta vào arena của Device tới lần sync kế tiếp.
+            self.htod_bytes(sel, f32_bytes(&meta))?;
             if width != 0 {
                 self.htod_bytes(tab, f32_bytes(&j.table[start * width..(start + m) * width]))?;
             }
@@ -241,16 +224,16 @@ impl DenseAttnOps for Device {
         Ok(n)
     }
 
-    fn dense_shared(&self, mut x: u64, y: u64, mut wg: u64, rows: usize) -> Result<(), GpuError> {
-        let mut wu = wg + 2048 * 512 * 2;
+    fn dense_shared(&self, mut x: u64, y: u64, wg: u64, rows: usize) -> Result<(), GpuError> {
+        let wu = wg + 2048 * 512 * 2;
         let wd = wu + 2048 * 512 * 2;
         let mut xh = wd + 2048 * 512 * 2;
         let padded = rows.next_multiple_of(16) as u32;
-        let mut h = xh + padded as u64 * 2048 * 2;
+        let h = xh + padded as u64 * 2048 * 2;
         let mut m = rows as u32;
         let mut k = 2048u32;
         let mut s = k;
-        let mut f = 512u32;
+        let f = 512u32;
         self.enqueue_2d(
             self.kernels[K_CAST_ROWS],
             8,
@@ -258,18 +241,8 @@ impl DenseAttnOps for Device {
             128,
             &mut args![x, xh, m, k, s],
         )?;
-        if super::super::moe::moe_fast_on() {
-            // Shared expert (`m` 160 hoặc 256): `t32` cho 64 CTA, nhanh hơn `t64` (32 CTA).
-            self.launch_mma_gu_fast(xh, wg, wu, h, padded, k, f, false)?;
-        } else {
-            self.enqueue_2d(
-                self.kernels[K_MMA_GU],
-                4,
-                padded / 16,
-                128,
-                &mut args![xh, wg, wu, h, k, f],
-            )?;
-        }
+        // Shared expert (`m` 160 hoặc 256): `t32` cho 64 CTA, nhanh hơn `t64` (32 CTA).
+        self.launch_mma_gu_fast(xh, wg, wu, h, padded, k, f, false)?;
         self.launch_proj_tiled(h, wd, y, rows, k as usize, f as usize)
     }
 

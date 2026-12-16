@@ -69,17 +69,11 @@ pub(crate) fn dense_batch(
             }
             table
         };
-        // Cùng ChunkRun nên n và cấu hình RoPE giống nhau ở mọi lớp.
-        let local;
-        let table = if llmk_env::GPU_ROPE_REUSE.on() {
-            if rope.as_ref().is_some_and(|(pos, _)| *pos != base) {
-                *rope = None;
-            }
-            &rope.get_or_insert_with(|| (base, make_table())).1
-        } else {
-            local = make_table();
-            &local
-        };
+        // Cùng ChunkRun nên n và cấu hình RoPE giống nhau ở mọi lớp: dựng bảng một lần.
+        if rope.as_ref().is_some_and(|(pos, _)| *pos != base) {
+            *rope = None;
+        }
+        let table = &rope.get_or_insert_with(|| (base, make_table())).1;
         let weights = [w.proj[0], w.proj[1], w.proj[2], w.out].map(|m| m.bytes(session));
         let norms = [session.resident(w.q_norm), session.resident(w.k_norm)];
         // Hàng dưới `t0` không cần indexer chọn block: xếp các tile của chúng lên card trước,
@@ -126,7 +120,7 @@ pub(crate) fn dense_batch(
             )?;
             let mut packed = Vec::new();
             pack_indexer(&mut packed, &state.idx_blk[slot], blocks);
-            let workers = n - t0 >= 512 && llmk_env::GPU_INDEX_POOL.on();
+            let workers = n - t0 >= 512;
             if !workers {
                 for (i, row) in q.as_chunks_mut::<512>().0.iter_mut().enumerate() {
                     indexer_query(cfg, row, q_norm, (base + t0 + i) as u32)?;
@@ -167,7 +161,7 @@ pub(crate) fn dense_batch(
             since.elapsed().as_micros() as u64,
             std::sync::atomic::Ordering::Relaxed,
         );
-        let take = base == 0 && n >= 2048 && llmk_env::GPU_KV_TAKE.on();
+        let take = base == 0 && n >= 2048;
         let alloc = || {
             if take {
                 // Khi decode bắt đầu, không phải cấp lại ngay hai vùng vừa nhận.

@@ -69,6 +69,16 @@ Hai cờ trong nhóm B có số đo nghiêng về đường cũ:
 
 Không đủ lý do để giữ cờ, nhưng nên ghi lại trong commit xoá.
 
+**Đợt 2 đã làm** (16/12/2026): xoá cả 21 cờ nhóm B. Registry bớt 21 biến, README bớt 21 dòng. 25 file, bớt 407 dòng, thêm 109. Điều kiện tự động trong bảng trên giữ nguyên; code chỉ còn tới được qua cờ thì bỏ:
+
+- `GPU_BATCH_ASYNC`: bỏ nhánh đồng bộ ở `dense_ba` (đọc beta), `dense_delta` (bung trọng số trước vòng cửa sổ), `hcb_combine` (`stream_sync` sau combine) và metadata attention (`upload_staged`). Riêng DeltaNet `n < 512` vẫn tính gate trên một luồng.
+- `GPU_ROPE_REUSE`, `GPU_STAGE_NT`, `PREFILL_ARENA`: bỏ nhánh cũ (dựng bảng RoPE mỗi lớp, `memcpy` thường, cấp residual từng token). Trường `ExecutionPlan::arena` và mục `arena=` trong `LLMK_PLAN` cũng bỏ.
+- `GPU_MOE_FAST`: bỏ nhánh gọi thẳng `dequant`, `mma_deq_grp`, `mma_gu`, `mma_gu_grp`, `mma_dn`. Các hàm `*_fast` vẫn tự rơi về kernel cũ khi hình dạng hoặc căn lề không hợp, trừ `mma_gu_grp`. Kernel này giờ chỉ được nhập trong `#[cfg(test)]`.
+- `GPU_ROWS_TILE`: `launch_rows` luôn gọi `rows_impl(.., true)`. Tham số `tile` giữ lại vì test so bit dùng `false` làm chuẩn.
+- `DIRECT_IO`: chế độ LRU luôn đọc không đệm. Dòng đo `LLMK_DIRECT_IO=0` trong bảng RAM của README đổi thành "page cache (no Direct I/O)" để giữ lý do.
+
+Kiểm tra: accept lệch 0/14, m5 trùng 12/12, `cargo test` 240 đạt / 0 lỗi, clippy sạch, `limits.py` 0. Cảnh báo ARM giống hệt `main`.
+
 ## C. Giữ (13 cờ)
 
 Đường tắt của các cờ này đổi kết quả và có người dùng.

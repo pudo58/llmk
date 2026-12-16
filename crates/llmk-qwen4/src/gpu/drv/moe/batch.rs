@@ -141,11 +141,8 @@ impl MoeBatchOps for Device {
         };
         // Shared MMA không đọc g, u, h. Mượn cả khoảng tới off_rb để
         // giữ gain riêng từng tile. Cùng stream tính dùng lại vùng tạm HC.
-        let reuse = n >= 1024
-            && mma
-            && self.batch_tmp_cap >= total + extra
-            && n <= (off_rb - off_gain) / 4
-            && llmk_env::GPU_SHARED_DMA.on();
+        let reuse =
+            n >= 1024 && mma && self.batch_tmp_cap >= total + extra && n <= (off_rb - off_gain) / 4;
         let (buf, expanded) = if reuse {
             (self.batch_tmp, self.batch_tmp + total as u64)
         } else {
@@ -305,18 +302,7 @@ impl MoeBatchOps for Device {
     }
 
     fn launch_dequant(&self, src: u64, dst: u64, blocks: u32, kind: u32) -> Result<(), GpuError> {
-        if moe_fast_on() {
-            return self.launch_dequant_fast(src, dst, blocks, kind);
-        }
-        let mut psrc = src;
-        let mut pdst = dst;
-        let mut pkind = kind;
-        let mut args = [
-            std::ptr::addr_of_mut!(psrc).cast::<c_void>(),
-            std::ptr::addr_of_mut!(pdst).cast::<c_void>(),
-            std::ptr::addr_of_mut!(pkind).cast::<c_void>(),
-        ];
-        self.enqueue(self.kernels[K_DEQUANT], blocks, DEQUANT_BLOCK, &mut args)
+        self.launch_dequant_fast(src, dst, blocks, kind)
     }
 
     fn mma_layer(
@@ -391,7 +377,7 @@ impl MoeBatchOps for Device {
                 };
             }
             let mut pidx = base + (off_meta + at * 4) as u64;
-            let mut pwt = base + (off_meta + (total + at) * 4) as u64;
+            let pwt = base + (off_meta + (total + at) * 4) as u64;
             at += m;
             let mut pm = u32::try_from(m).map_err(|_| bad("quá nhiều token"))?;
             let mp32 = u32::try_from(mp).map_err(|_| bad("quá nhiều token"))?;
@@ -408,53 +394,15 @@ impl MoeBatchOps for Device {
                 ];
                 self.enqueue(self.kernels[K_MMA_GATH], mp32, 256, &mut args)?;
             }
-            let mut pg = w[0];
-            let mut pu = w[1];
-            let mut ph = hbuf;
-            let mut pint = int32;
-            if moe_fast_on() {
-                let use_t64 = mp32 >= 192 && mp32.div_ceil(64).is_multiple_of(3);
-                self.launch_mma_gu_fast(pxh, pg, pu, ph, mp32, phid, pint, use_t64)?;
-            } else {
-                let mut args = [
-                    std::ptr::addr_of_mut!(pxh).cast::<c_void>(),
-                    std::ptr::addr_of_mut!(pg).cast::<c_void>(),
-                    std::ptr::addr_of_mut!(pu).cast::<c_void>(),
-                    std::ptr::addr_of_mut!(ph).cast::<c_void>(),
-                    std::ptr::addr_of_mut!(phid).cast::<c_void>(),
-                    std::ptr::addr_of_mut!(pint).cast::<c_void>(),
-                ];
-                self.enqueue_2d(
-                    self.kernels[K_MMA_GU],
-                    int32 / 128,
-                    mp32 / 16,
-                    128,
-                    &mut args,
-                )?;
-            }
-            let mut pd = w[2];
-            let mut pout = out;
-            if moe_fast_on() {
-                self.launch_mma_dn_fast(ph, pd, pidx, pwt, pout, pint, phid, pm, pm > 64)?;
-            } else {
-                let mut args = [
-                    std::ptr::addr_of_mut!(ph).cast::<c_void>(),
-                    std::ptr::addr_of_mut!(pd).cast::<c_void>(),
-                    std::ptr::addr_of_mut!(pidx).cast::<c_void>(),
-                    std::ptr::addr_of_mut!(pwt).cast::<c_void>(),
-                    std::ptr::addr_of_mut!(pout).cast::<c_void>(),
-                    std::ptr::addr_of_mut!(pint).cast::<c_void>(),
-                    std::ptr::addr_of_mut!(phid).cast::<c_void>(),
-                    std::ptr::addr_of_mut!(pm).cast::<c_void>(),
-                ];
-                self.enqueue_2d(
-                    self.kernels[K_MMA_DN],
-                    hid32 / 256,
-                    mp32 / 16,
-                    128,
-                    &mut args,
-                )?;
-            }
+            let pg = w[0];
+            let pu = w[1];
+            let ph = hbuf;
+            let pint = int32;
+            let use_t64 = mp32 >= 192 && mp32.div_ceil(64).is_multiple_of(3);
+            self.launch_mma_gu_fast(pxh, pg, pu, ph, mp32, phid, pint, use_t64)?;
+            let pd = w[2];
+            let pout = out;
+            self.launch_mma_dn_fast(ph, pd, pidx, pwt, pout, pint, phid, pm, pm > 64)?;
         }
         Ok(())
     }

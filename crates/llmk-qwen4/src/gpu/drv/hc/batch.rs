@@ -525,14 +525,9 @@ impl HcBatchOps for Device {
             host,
             (hidden, total, n),
         );
-        // htod_bytes giữ bản sao của hàng host. Chỉ đường đồng bộ mới trả
-        // cbuf ngay sau combine. Lỗi sau khi có thể ghi residual không được thử lại.
-        let synced = if extra != 0 && !super::super::super::batch_async() {
-            self.stream_sync()
-        } else {
-            Ok(())
-        };
-        run.and(synced).map_err(no_retry)
+        // htod_bytes giữ bản sao của hàng host. Lỗi sau khi có thể ghi residual không được
+        // thử lại.
+        run.map_err(no_retry)
     }
 
     fn hcb_combine_in(

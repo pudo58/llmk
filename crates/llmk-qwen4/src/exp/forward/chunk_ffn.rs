@@ -154,7 +154,7 @@ impl ExpModel {
                     cx.hc_t += tick.elapsed();
                 }
                 let tick = cx.profile.then(std::time::Instant::now);
-                if cx.rslots == 0 && super::super::ffn::chunk_defer_on() {
+                if cx.rslots == 0 {
                     // Kích thước ô router chỉ biết sau HC đầu tiên trên card.
                     cx.rslot_bytes = crate::gpu::route_slot_bytes();
                     if cx.rslot_bytes > 128 {
@@ -217,11 +217,7 @@ impl ExpModel {
                 }
             }
         }
-        if cx.gbuf == 0
-            && crate::gpu::batch_async()
-            && self.plan.combine_batch
-            && super::super::ffn::chunk_gpu_on()
-        {
+        if cx.gbuf == 0 && self.plan.combine_batch && super::super::ffn::chunk_gpu_on() {
             cx.gbuf = cx.tmp.alloc(cx.n * self.plan.bytes.hidden)?;
         }
         let cpu_cbuf = super::super::ffn::chunk_cpu(

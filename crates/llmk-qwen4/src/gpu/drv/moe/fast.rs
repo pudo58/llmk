@@ -1,17 +1,11 @@
-//! K12d: họ kernel MoE prefill nhanh trùng byte (`moe_fast.ptx`, cờ `LLMK_GPU_MOE_FAST`).
+//! K12d: họ kernel MoE prefill nhanh trùng byte (`moe_fast.ptx`). Hình dạng hoặc căn lề không
+//! hợp thì rơi về kernel cũ ngay trong từng hàm.
 //!
 //! - `dequant_fast` / `mma_deq_grp_fast`: giải lượng tử Q4_K/Q6_K 1 warp/khối, ghi `v4.u32`.
 //! - `mma_gu_t32/t64`, `mma_gu_grp_t32/t64`: gate/up + SiLU dùng `cp.async` + swizzle XOR + `ldmatrix`.
 //! - `mma_dn_t32/t64`: chiếu down + scatter-FMA dùng `cp.async` + swizzle XOR + `ldmatrix`.
 
 use super::*;
-
-/// `LLMK_GPU_MOE_FAST` (mặc định bật, `0` tắt): dùng họ kernel MoE prefill nhanh trùng byte.
-pub(crate) fn moe_fast_on() -> bool {
-    use std::sync::OnceLock;
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| llmk_env::GPU_MOE_FAST.on())
-}
 
 /// Kiểm tra căn lề cho đường giải lượng tử vector hoá (Q4_K cần nguồn căn 16 byte, Q6_K căn 2 byte).
 fn deq_aligned(src: u64, dst: u64, kind: u32) -> bool {

@@ -235,7 +235,7 @@ pub(crate) struct Runtime {
     shrunk: bool,
     /// D5: bản lưu trạng thái DeltaNet và convolution trước lượt kiểm nhiều token.
     ckpt: [u64; 2],
-    /// R8: khối VRAM chứa expert. `None` khi `LLMK_GPU_EXPERT_ARENA=0`: cấp từng expert như R7.
+    /// R8: khối VRAM chứa expert. `None` khi cỡ catalog khác slot: cấp từng expert như R7.
     arena: Option<Arena>,
     /// R8: chép expert lỗi và đợi card cũng lỗi. Ô đích có thể còn DMA dở nên không cấp lại;
     /// runtime từ chối chèn expert và reset từ đây.
@@ -305,7 +305,7 @@ pub(super) fn open(session: &Session) -> Result<Runtime, GpuError> {
     // R8: ô arena cỡ `layout.slot` làm tròn 256. Catalog (nguồn blob chép lên card) tính cỡ
     // theo cách khác (gồm cả lớp nextn); khác `layout.slot` thì tắt arena, cấp từng expert như R7.
     let catalog = session.catalog().ok().map(|c| c.per_expert_bytes as u64);
-    if llmk_env::GPU_EXPERT_ARENA.on() && catalog.is_some_and(|c| c != layout.slot) {
+    if catalog.is_some_and(|c| c != layout.slot) {
         eprintln!(
             "llmk: tắt arena expert: blob catalog {:?} byte khác slot GPU {} byte",
             catalog, layout.slot
@@ -313,7 +313,7 @@ pub(super) fn open(session: &Session) -> Result<Runtime, GpuError> {
     }
     rt.arena = usize::try_from(layout.slot)
         .ok()
-        .filter(|&slot| slot > 0 && llmk_env::GPU_EXPERT_ARENA.on())
+        .filter(|&slot| slot > 0)
         .filter(|_| catalog.is_none_or(|c| c == layout.slot))
         .and_then(|slot| slot.checked_next_multiple_of(256))
         .map(Arena::new);

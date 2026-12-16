@@ -53,33 +53,12 @@ pub(crate) fn route_batch_on() -> bool {
     *ON.get_or_init(|| llmk_env::GPU_MOE_ROUTE_BATCH.on())
 }
 
-/// M3: `LLMK_PREFILL_DEFER` (mặc định bật): prefill theo lô không đợi router từng token.
-pub(crate) fn chunk_defer_on() -> bool {
-    use std::sync::OnceLock;
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| llmk_env::PREFILL_DEFER.on())
-}
-
 /// Bước A: `LLMK_GPU_MOE_COMB_BATCH` (mặc định bật): combine MoE vào residual của cả lô prefill
 /// trong một launch, đầu ra expert trượt dùng thẳng trên card. `0` về combine từng token.
 pub(crate) fn comb_batch_on() -> bool {
     use std::sync::OnceLock;
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| llmk_env::GPU_MOE_COMB_BATCH.on())
-}
-
-/// `LLMK_GPU_MOE_OVERLAP` (mặc định bật): chép expert trượt chồng lên lúc tính (mục 5).
-fn overlap_on() -> bool {
-    use std::sync::OnceLock;
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| llmk_env::GPU_MOE_OVERLAP.on())
-}
-
-/// `LLMK_GPU_MOE_COLD` (mặc định bật): expert trượt nguội của cả lô xếp chung (`moe_cold`).
-fn cold_batch_on() -> bool {
-    use std::sync::OnceLock;
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| llmk_env::GPU_MOE_COLD.on())
 }
 
 /// Bước B: `LLMK_GPU_MOE_MMA` (mặc định bật; `0` về đường từng token của Bước A2) và

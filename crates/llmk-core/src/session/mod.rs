@@ -27,17 +27,6 @@ pub struct SessionPlan {
     pub file: FilePlan,
 }
 
-/// `LLMK_DIRECT_IO=0` tắt đọc không đệm cho cache expert LRU (mặc định bật).
-fn direct_io_wanted() -> bool {
-    llmk_env::DIRECT_IO.on()
-}
-
-/// `LLMK_PREFILL_STREAM` (mặc định bật): `with_experts_stream` tính trong lúc còn đọc.
-fn stream_on() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| llmk_env::PREFILL_STREAM.on())
-}
-
 /// Một lần đọc của `with_experts_stream`: (chỉ số trượt, khóa, buffer) mỗi expert.
 type RunJob = Vec<(usize, ExpertKey, Vec<u8>)>;
 
@@ -294,11 +283,8 @@ impl Session {
         // LRU đọc expert từ đĩa trong lúc decode: đọc không đệm để page cache của hệ điều
         // hành không giữ thêm một bản expert ngoài ngân sách `--ram`. Preload đọc một lần
         // rồi giữ trong RAM nên vẫn đọc qua page cache.
-        if file.decision.mode == ExpertMode::Lru
-            && direct_io_wanted()
-            && reader.enable_direct(path)?
-        {
-            eprintln!("llmk: cache expert LRU đọc không đệm (LLMK_DIRECT_IO=0 để tắt)");
+        if file.decision.mode == ExpertMode::Lru && reader.enable_direct(path)? {
+            eprintln!("llmk: cache expert LRU đọc không đệm");
         }
         let expert_cache = ExpertCache::new(reader, slots);
         let row_cache = RowCache::new(file.decision.ngram_cache_bytes);

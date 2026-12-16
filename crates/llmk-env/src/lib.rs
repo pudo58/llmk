@@ -131,7 +131,6 @@ vars! {
     ACT_F32 = Off, "tắt";
     FORCE_SCALAR = Off, "tắt";
     // Cache expert RAM và đọc SSD
-    DIRECT_IO = On, "bật";
     PAR_READ = Int, "4";
     READ_GAP = Int, "1";
     READ_RUN = Int, "16";
@@ -141,26 +140,13 @@ vars! {
     PREFILL_TAIL = Int, "auto";
     PREFILL_WARM = Int, "128";
     PREFILL_WARM_RAM = On, "bật";
-    PREFILL_STREAM = On, "bật";
     PREFILL_GPU = On, "bật";
-    PREFILL_DEFER = On, "bật";
-    PREFILL_ARENA = On, "bật";
     // GPU
     GPU_ROUTE = On, "bật";
     GPU_ATTN = On, "bật";
-    GPU_PLE_OVERLAP = On, "bật";
-    GPU_VEC_ASYNC = On, "bật";
     GPU_PLE_READ = Int, "48";
     GPU_PLE_PARTS = Int, "2";
-    GPU_INDEX_POOL = On, "bật";
-    GPU_ROPE_REUSE = On, "bật";
-    GPU_KV_TAKE = On, "bật";
-    GPU_SHARED_DMA = On, "bật";
-    GPU_STAGE_NT = On, "bật";
     GPU_STAGE_THREADS = Int, "4";
-    GPU_KEEP_WARM = On, "bật";
-    GPU_BATCH_ASYNC = On, "bật";
-    GPU_ROWS_TILE = On, "bật";
     GPU_ATTN_SPARSE = On, "bật";
     GPU_DELTANET = On, "bật";
     GPU_HC_BATCH = On, "bật";
@@ -174,16 +160,10 @@ vars! {
     GPU_MOE_COMB_BATCH = On, "bật";
     GPU_MOE_MMA = On, "bật";
     GPU_MOE_MMA_MIN = Int, "16";
-    GPU_MOE_COLD = On, "bật";
-    GPU_MOE_OVERLAP = On, "bật";
     GPU_MOE_GROUP = Int, "3";
     GPU_EXPERT_LRU_INDEX = Int, "0";
-    GPU_ATTN_GROUP = On, "bật";
-    GPU_ATTN_FAST = On, "bật";
     GPU_ATTN_SPLIT = On, "bật";
-    GPU_MOE_FAST = On, "bật";
     GPU_EXPERT_CAP = Int, "auto";
-    GPU_EXPERT_ARENA = On, "bật";
     GPU_INSERT = Int, "2";
     GPU_ADMIT = Int, "16";
     GPU_G1 = Int, "auto";
@@ -195,7 +175,6 @@ vars! {
     GPU_MEM = Off, "tắt";
     GPU_VRAM_LIMIT = Int, "tắt";
     GPU_PIN_RAM = Int, "auto";
-    GPU_PREFETCH = On, "bật";
     GPU_PREFETCH_RING = Int, "4";
     GPU_PREFETCH_MAX = Int, "128";
     GPU_PREFETCH_LATE = On, "bật";
