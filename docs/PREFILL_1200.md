@@ -462,6 +462,16 @@ Kết quả:
 
 Phần đọc hàng vẫn là nút thắt của quãng PLE. Trong tiến trình, đọc 40.521 hàng mất 360–400 ms, dù dùng 48 hay 128 luồng. Bài đo riêng ngoài tiến trình (`tools/rowbench.rs`) đọc 40.000 hàng ngẫu nhiên nguội mất 250 ms với 48 luồng và 186 ms với 128 luồng. Các cách đọc khác đều không nhanh hơn: đọc không đệm 4 KiB (317 ms), mmap không gọi `PrefetchVirtualMemory` (738 ms), mmap có gọi (290 ms). Chưa rõ vì sao đọc trong tiến trình chậm hơn.
 
+### Thứ tự ghim theo cửa sổ chép trước (astra, PW14, chưa ghép)
+
+Cờ `LLMK_GPU_PIN_WINDOW`: giữ ghim lớp 0–7, rồi ưu tiên ghim expert nằm ngoài lô chép trước, sau đó ghim xen ID chẵn/lẻ trong lô, ưu tiên các lớp cuối. Tổng số expert ghim không đổi (7.393/10.240, 14,04 GiB); chỉ đổi expert nào được ghim.
+
+- Trùng bit: nghiệm thu HC0 lệch 0/14. Sau warm (cap 2048), cache trùng khoá, LRU và số byte với bản cũ; chỉ khác vị trí ô.
+- Trace cap 2048: chờ DMA đầu MoE lớp 28–39 giảm từ 174 xuống 128 ms, và số lệnh staging ở các lớp này từ 435 xuống 0. Đổi lại, CPU mất 407 ms điền buffer chép trước ở lớp 8–27, nơi bản cũ không tốn gì. Chỗ chờ chỉ dời lên các lớp trước.
+- A/B: 7 cặp nhưng chỉ 2 cặp sạch (gen ≥ 37) vì máy thiếu RAM. Cả hai cặp B đều chậm hơn: prefill −1,25% và −0,76%, gen −3,8% và −1,5%. Lượt đo lại bị ngắt để bench Qwen3.6; lượt sau không lấy được khoá GPU.
+
+Không ghép. Khoảng chờ ở lớp 28–39 không đến từ thiếu cửa sổ chép trước, mà từ việc CPU nạp buffer staging không kịp trong thời gian ngắn của các lớp hồi quy. Muốn bớt phần này phải giảm số byte qua staging, chứ không phải đổi thứ tự ghim.
+
 ## Vì sao chưa tới 1.200 tok/s
 
 - **Kernel.** Kprof MAIN39 có tổng kernel 3.464 ms; K12c bớt thêm khoảng 190 ms, còn khoảng 3,27 s. Riêng phần này đã gần bằng ngân sách 3,34 s của mốc 1.200, nên kể cả card không nghỉ chút nào cũng chỉ quanh 1.200. Nhóm MoE (`mma_deq_grp`, `mma_dn`, `mma_gu_grp`, `mma_gu`, khoảng 1,25 s) là phần lớn nhất còn lại.
