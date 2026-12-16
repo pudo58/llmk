@@ -301,6 +301,17 @@ Mức 128 thắng bản tắt 5/5 cặp và ổn định nhất. Gen 38,6–40,6
 
 **Khoảng card rảnh còn lại** (PF47B, kprof, khoảng 1,82 s): đầu MoE mỗi lớp `moe_gain_b → q4gemv2b` 429 ms (kernel expert nguội đợi DMA của toàn bộ expert nguội), host bận lúc attention khoảng 360 ms (`gemv_tile2 → dequant_fast` 216, `mma_proj_t64 → hcb_comb` 90, `hcb_comb → dequant_split` 50), đầu prefill (PLE) khoảng 420 ms, `mma_proj_t128 → conv_rows` 129 ms, giữa MoE đợi DMA khoảng 184 ms.
 
+### Ghim RAM tự động (Claude, PIN49)
+
+`LLMK_GPU_PIN_RAM` mặc định đổi từ tắt sang `auto`:
+- chỉ ghim khi mọi expert đã nạp vào RAM (preload); máy ít RAM chạy LRU nên không đổi gì;
+- ghim tối đa nửa RAM vật lý, phần còn lại Windows vẫn đẩy ra đĩa được khi ứng dụng khác cần;
+- RAM trống lúc nạp xong dưới 2 GiB thì không ghim và in một dòng báo.
+
+Đặt số GiB để tự chọn mức, `0` để tắt. Trên máy đo (32 GB, `--ram 24GiB`), RAM trống sau khi nạp chỉ còn 1,8 GiB nên `auto` không ghim, tốc độ như PF48. Người dùng chọn giữ ngưỡng 2 GiB. Nhánh ghim theo nửa RAM chưa chạy trên máy này.
+
+**PIN49** (SHA `a6d12f90ab3c8770`): fmt, Clippy, ARM và limits qua; 240 test qua. HC0 0/14 (`accept2.sh` đặt `LLMK_GPU_PIN_RAM=0` cho các cấu hình không ghim), m5 12/12 SHA.
+
 ## Vì sao chưa tới 1.200 tok/s
 
 - **Kernel.** Kprof MAIN39 có tổng kernel 3.464 ms; K12c bớt thêm khoảng 190 ms, còn khoảng 3,27 s. Riêng phần này đã gần bằng ngân sách 3,34 s của mốc 1.200, nên kể cả card không nghỉ chút nào cũng chỉ quanh 1.200. Nhóm MoE (`mma_deq_grp`, `mma_dn`, `mma_gu_grp`, `mma_gu`, khoảng 1,25 s) là phần lớn nhất còn lại.

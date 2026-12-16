@@ -359,6 +359,13 @@ pub mod rt {
 
     pub const LRU_INDEX_DEFAULT: u32 = 0;
 
+    /// `LLMK_GPU_PIN_RAM=auto`: ghim tối đa `1 / PIN_AUTO_SHARE` RAM vật lý của máy, phần còn lại
+    /// Windows vẫn đẩy ra đĩa được khi ứng dụng khác cần.
+    pub const PIN_AUTO_SHARE: u64 = 2;
+
+    /// `LLMK_GPU_PIN_RAM=auto`: RAM trống dưới mức này lúc nạp xong thì không ghim gì.
+    pub const PIN_AUTO_MIN_FREE: u64 = 2 << 30;
+
     /// Vùng tạm từ cỡ này trở lên đủ chỗ cho ít nhất một expert của model thử (1,9 MiB).
     pub const REGROW_BYTES: usize = 1 << 20;
 

@@ -24,7 +24,8 @@ mod idle_lru;
 use arena::{Arena, Backing};
 use idle_lru::{IdleLru, Pick, SlotView};
 use llmk_consts::qwen4::gpu::rt::{
-    ETAB_EXPERTS, ETAB_LAYERS, LRU_INDEX_DEFAULT, REGROW_BYTES, SSM_BUDGET,
+    ETAB_EXPERTS, ETAB_LAYERS, LRU_INDEX_DEFAULT, PIN_AUTO_MIN_FREE, PIN_AUTO_SHARE, REGROW_BYTES,
+    SSM_BUDGET,
 };
 
 mod gemv;

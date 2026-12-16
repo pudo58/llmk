@@ -4,6 +4,8 @@ use std::io;
 pub struct MemoryStatus {
     pub rss_bytes: u64,
     pub available_bytes: u64,
+    /// RAM vật lý của máy.
+    pub total_bytes: u64,
 }
 
 pub fn memory_status() -> io::Result<MemoryStatus> {
@@ -32,9 +34,12 @@ fn linux_memory() -> io::Result<MemoryStatus> {
     let avail_kb = find_kb(&info, "MemAvailable:")
         .or_else(|| find_kb(&info, "MemFree:"))
         .ok_or_else(|| io::Error::other("không thấy MemAvailable"))?;
+    let total_kb =
+        find_kb(&info, "MemTotal:").ok_or_else(|| io::Error::other("không thấy MemTotal"))?;
     Ok(MemoryStatus {
         rss_bytes: rss_kb * 1024,
         available_bytes: avail_kb * 1024,
+        total_bytes: total_kb * 1024,
     })
 }
 
@@ -125,5 +130,6 @@ fn windows_memory() -> io::Result<MemoryStatus> {
     Ok(MemoryStatus {
         rss_bytes: counters.working_set_size as u64,
         available_bytes: status.avail_phys,
+        total_bytes: status.total_phys,
     })
 }

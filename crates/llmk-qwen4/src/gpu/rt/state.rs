@@ -3,23 +3,45 @@
 use super::*;
 
 impl Runtime {
-    /// `LLMK_GPU_PIN_RAM=<GiB>`: ghim tối đa chừng đó RAM chứa expert đã preload, để card đọc
-    /// thẳng qua DMA thay vì CPU chép sang buffer ghim trung gian. Mặc định tắt. Chế độ LRU
-    /// không có expert preload nên không ghim gì.
+    /// `LLMK_GPU_PIN_RAM`: ghim RAM chứa expert đã preload, để card đọc thẳng qua DMA thay vì
+    /// CPU chép sang buffer ghim trung gian. Chế độ LRU không có expert preload nên không ghim.
+    /// - `<GiB>`: ghim tối đa chừng đó; `0` tắt.
+    /// - `auto` (mặc định): ghim tối đa nửa RAM vật lý, và chỉ khi RAM trống lúc này còn ít nhất
+    ///   `PIN_AUTO_MIN_FREE`. Phần không ghim Windows vẫn đẩy ra đĩa được khi ứng dụng khác cần.
     pub(super) fn pin_ram(&mut self, session: &Session) -> Result<(), GpuError> {
-        let Some(gib) = llmk_env::GPU_PIN_RAM.parse::<usize>().filter(|&v| v > 0) else {
-            return Ok(());
-        };
-        let blobs = session.preloaded_experts();
-        if blobs.is_empty() {
-            eprintln!("llmk: LLMK_GPU_PIN_RAM bỏ qua, expert không preload vào RAM");
+        let fixed = llmk_env::GPU_PIN_RAM.parse::<u64>();
+        if fixed == Some(0) {
             return Ok(());
         }
+        let blobs = session.preloaded_experts();
+        if blobs.is_empty() {
+            if fixed.is_some() {
+                eprintln!("llmk: LLMK_GPU_PIN_RAM bỏ qua, expert không preload vào RAM");
+            }
+            return Ok(());
+        }
+        let limit = match fixed {
+            Some(gib) => gib.saturating_mul(1 << 30),
+            None => {
+                let Ok(mem) = llmk_core::memory_status() else {
+                    return Ok(());
+                };
+                if mem.available_bytes < PIN_AUTO_MIN_FREE {
+                    eprintln!(
+                        "llmk: không ghim RAM: chỉ còn {:.1} GiB trống",
+                        mem.available_bytes as f64 / (1u64 << 30) as f64
+                    );
+                    return Ok(());
+                }
+                mem.total_bytes / PIN_AUTO_SHARE
+            }
+        };
+        let limit = usize::try_from(limit).unwrap_or(usize::MAX);
         let tick = std::time::Instant::now();
         // SAFETY: cache preload đủ slot cho mọi expert nên không slot nào bị thu hồi hay cấp
         // lại (`Session::preloaded_experts`); decoder huỷ runtime GPU trước `Session`, và
         // `Device::drop` huỷ đăng ký sau khi stream chép đã xong.
-        let (count, bytes) = unsafe { self.dev.pin_hosts(&blobs, gib.saturating_mul(1 << 30))? };
+        let (count, bytes) = unsafe { self.dev.pin_hosts(&blobs, limit)? };
         eprintln!(
             "llmk: ghim {count}/{} expert trong RAM ({:.2} GiB) mất {:.0} ms",
             blobs.len(),
