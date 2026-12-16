@@ -1,0 +1,153 @@
+<div align="center">
+
+# LLM Kernel
+
+**Chạy model MoE 35B lớn hơn cả RAM của máy, trên một card đồ hoạ phổ thông 8 GB.**
+
+Runtime suy luận lai CPU + CUDA cho Qwen4 MoE, viết bằng Rust, không dùng crate ngoài nào.
+
+[![CI](https://github.com/pudo58/llmk/actions/workflows/ci.yml/badge.svg)](https://github.com/pudo58/llmk/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![Rust 1.98.1](https://img.shields.io/badge/rust-1.98.1-orange.svg?logo=rust)](rust-toolchain.toml)
+[![Dependencies: 0](https://img.shields.io/badge/crates.io%20deps-0-brightgreen.svg)](Cargo.lock)
+[![CUDA sm_80+](https://img.shields.io/badge/CUDA-sm__80%2B-76B900.svg?logo=nvidia)](#nền-tảng)
+
+[English](README.md) · **Tiếng Việt** · [简体中文](README.zh-CN.md)
+
+</div>
+
+---
+
+## Điểm chính
+
+- **Lập kế hoạch trước khi chạy.** Planner dựa trên băng thông RAM và SSD đo được để quyết định trọng số nào nằm trên VRAM, nằm trong RAM hay đọc từ SSD, trước khi chạy đồ thị decode. Model 33,6 GiB chạy được trên máy 32 GB.
+- **Không cần CUDA toolkit.** Backend GPU nạp CUDA Driver API từ `nvcuda.dll` lúc chạy. Mọi kernel là PTX viết tay, nhúng trong binary.
+- **Trùng bit.** Đường GPU ra đúng từng token như đường CPU. Mỗi bước tối ưu chỉ được nhận khi dump logits trùng từng byte.
+- **Không phụ thuộc ngoài.** Workspace gồm sáu crate, không lấy gì từ crates.io. Đọc GGUF, GEMV lượng tử, pool luồng và lớp gọi CUDA đều nằm trong repo.
+- **Chạy được khi thiếu RAM.** Khi ngân sách RAM nhỏ hơn model, expert đi qua cache LRU, đọc SSD song song bằng Direct I/O. Với ngân sách 8 GiB, decode vẫn đạt 34,8 tok/s.
+
+## Hiệu năng
+
+Máy đo: i5-13400F, RAM DDR4 32 GB, RTX 4060 8 GB (PCIe Gen4 x8), Windows 11 Pro. Model `Qwen4-35B-A3B-Q4_K_M.gguf` nặng 33,60 GiB, lớn hơn RAM vật lý.
+
+| Tác vụ | LLM Kernel | llama.cpp b13171 |
+| --- | ---: | ---: |
+| Decode sau prompt 400 token, ngân sách 24 GiB | **45,87 tok/s** | 29,14 tok/s |
+| Decode, ngân sách RAM 8 GiB | **34,83 tok/s** | — |
+| Prefill, prompt 3.999 token | **750,7 tok/s** | chưa đo ở độ dài này |
+
+- **Decode:** đo ở commit `6bf40dd` (12/12/2026). llama.cpp chạy `llama-bench -p 0 -n 256 -d 400 -ncmoe 28 -t 10`, cấu hình nhanh nhất của nó trên card này.
+- **Prefill:** trung vị 5 lượt chạy xen kẽ ngày 16/12/2026 (`prompts/docs_4000.txt`, `--ctx 4352`, cấu hình mặc định). Nhật ký tối ưu ở [`docs/PREFILL_1200.md`](docs/PREFILL_1200.md).
+- Bảng đầy đủ: [Benchmark chi tiết](README.md#detailed-benchmarks) (tiếng Anh).
+
+## Bắt đầu nhanh
+
+**Cần:** Rust 1.98.1 (ghim trong `rust-toolchain.toml`). Muốn dùng `--gpu` thì cần Windows x86-64, driver NVIDIA và card kiến trúc Ampere trở lên (RTX 30xx/40xx).
+
+```bash
+git clone https://github.com/pudo58/llmk
+cd llmk
+cargo build --release
+
+# Đo băng thông RAM và SSD mà planner dùng
+target/release/llmk probe
+
+# Xem từng tensor sẽ nằm ở đâu với ngân sách RAM 24 GiB
+target/release/llmk plan --model Qwen4-35B-A3B-Q4_K_M.gguf --ram 24GiB --gpu
+
+# Sinh 128 token từ prompt dạng token id
+target/release/llmk run --model Qwen4-35B-A3B-Q4_K_M.gguf --ids-file prompt.ids \
+    --ctx 4096 --max-new 128 --ram 24GiB --gpu
+```
+
+> [!NOTE]
+> Chưa có tokenizer. `run`, `bench` và `serve` nhận token id: tệp văn bản chứa các số thập phân cách nhau bằng khoảng trắng.
+
+## Lệnh
+
+```text
+llmk probe  [--ssd-file-mib 1024]
+llmk tensors --model MODEL
+llmk plan   --model MODEL --ram 24GiB [--state 256MiB] [--ssd-file-mib 1024] [--gpu]
+llmk run    --model MODEL --ids-file IDS --ctx 4096 --max-new 128 --ram 24GiB [--state 256MiB] [--gpu]
+llmk bench  --model MODEL --ids-file IDS --ctx 4096 --max-new 128 --ram 24GiB [--state 256MiB] [--json] [--gpu]
+llmk tune   --model MODEL --ids-file IDS --ctx 4096 --max-new 128 --ram 24GiB [--gpu] [--repeats 3] [--min-gain 3] [--try TÊN=GIÁ_TRỊ] [--tune-file FILE]
+llmk serve  --model MODEL --ctx 4096 --ram 24GiB [--state 256MiB] [--gpu]
+```
+
+| Lệnh | Việc làm |
+| --- | --- |
+| `probe` | Đo băng thông RAM một luồng và nhiều luồng, cùng tốc độ đọc đĩa tuần tự và ngẫu nhiên. Planner dùng băng thông RAM nhiều luồng và tốc độ đọc ngẫu nhiên. Tệp thử SSD mặc định 1 GiB. |
+| `plan` | In kế hoạch đặt tensor, không chạy model. |
+| `run` / `bench` | Sinh greedy từ tệp token id. `bench --json` in một dòng JSON kèm thời gian. Thêm `--tuned` để dùng cấu hình `tune` đã lưu. |
+| `tune` | Đo vài tuỳ chọn `LLMK_*` đang tắt mặc định ([D6](docs/D6.md)). Chỉ giữ tuỳ chọn sinh đúng ID và nhanh hơn mặc định ở mọi lượt, rồi lưu vào `MODEL.llmk-tune` theo card, driver, model và ngân sách RAM. Biến bạn tự đặt luôn thắng. |
+| `serve` | Mở model một lần, nhận từng dòng `gen MAX_NEW ID ID ...` trên stdin và trả `ok ID ...` trên stdout ([D7](docs/D7.md)). Mỗi yêu cầu bắt đầu từ chuỗi rỗng; `stop` dừng yêu cầu đang chạy, `quit` thoát. Mỗi lúc chỉ chạy một chuỗi. |
+
+Cách so logits (`--force-ids`, `--gate-list`) xem [README tiếng Anh](README.md#commands).
+
+## Nền tảng
+
+| Nền tảng | CPU | GPU (`--gpu`) |
+| --- | --- | --- |
+| Windows x86-64 | ✅ AVX2/FMA, có đường scalar dự phòng | ✅ CUDA Driver API nạp từ `nvcuda.dll`, không cần toolkit |
+| Linux x86-64 | ✅ | ❌ Backend GPU đang `#[cfg(windows)]`, `--gpu` trả lỗi |
+| Linux aarch64 | ✅ Biên dịch được (CI chạy `cargo check`), đường scalar | ❌ |
+
+PTX khai báo `.target sm_80`, nên `--gpu` cần GPU NVIDIA từ Ampere trở lên. Card cũ hơn (RTX 20xx, GTX 16xx) sẽ lỗi khi nạp module.
+
+## Kiến trúc
+
+| Crate | Vai trò |
+| --- | --- |
+| `llmk-env` | Registry biến `LLMK_*`, nơi duy nhất đọc môi trường |
+| `llmk-consts` | Mọi hằng số cấp module, gồm chỉ số kernel GPU |
+| `llmk-core` | GGUF, planner, cache expert, đo băng thông |
+| `llmk-cpu` | GEMV CPU, tích vô hướng kiểu llama.cpp, pool luồng |
+| `llmk-qwen4` | Đồ thị Qwen4, greedy và backend GPU (`src/gpu/`: `drv/` driver CUDA, `rt.rs` runtime, kernel PTX) |
+| `llmk-cli` | Lệnh `llmk` |
+
+Forward thật nằm ở `llmk-qwen4`: `exp/` là đường Qwen4-35B-A3B, `block_group` là cấu hình thu nhỏ của mốc 6. `Session::step_token` trong `llmk-core` cố ý trả `ForwardPending`.
+
+## Build và test
+
+```bash
+cargo build --release
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace --release
+python -X utf8 ref/limits.py   # giới hạn code, CI kiểm
+```
+
+Test cần model thật hoặc GPU đều `#[ignore]`; CI chỉ chạy cấu hình thu nhỏ. Lệnh chạy chúng xem [README tiếng Anh](README.md#build-and-test).
+
+## Cấu hình
+
+Mặc định là cấu hình nhanh nhất đã đo. Các biến `LLMK_*` dùng để A/B, gỡ lỗi và chạy test; bảng đầy đủ nằm trong [README.md](README.md#configuration). Mọi biến khai báo một lần trong `crates/llmk-env`.
+
+## Tài liệu
+
+Phần lớn tài liệu thiết kế viết bằng tiếng Việt:
+
+- **Hiện hành:**
+  - [`docs/CONG_THUC_TOKEN_GPU.md`](docs/CONG_THUC_TOKEN_GPU.md): đường GPU, nhật ký tối ưu L1–L17
+  - [`docs/PREFILL_1200.md`](docs/PREFILL_1200.md): nhật ký tối ưu prefill
+  - [`docs/REFACTOR_V3.md`](docs/REFACTOR_V3.md): cấu trúc code
+  - [`docs/KE_HOACH_KERNEL_RUST.md`](docs/KE_HOACH_KERNEL_RUST.md) và [`docs/KE_HOACH_FORWARD.md`](docs/KE_HOACH_FORWARD.md)
+  - các định lý `docs/DINH_LY_*.md`
+- **Lưu trữ** (thiết kế C17/Linux/Qwen3 ban đầu, không còn khớp code): `docs/THIET_KE_KERNEL_LINUX.md`, `docs/KE_HOACH_KERNEL_MOE_80B.md`, `docs/llm_kernel_ides.md`.
+
+## Đóng góp
+
+CI kiểm các quy tắc trong [`docs/QUY_TAC_CODE.md`](docs/QUY_TAC_CODE.md):
+
+- **Giới hạn cỡ:** mỗi file `.rs`/`.py` tối đa 650 dòng, mỗi kiểu tối đa 25 method.
+- **Hằng số:** hằng số cấp module chỉ nằm trong `llmk-consts`.
+- **Biến môi trường:** biến `LLMK_*` chỉ đọc qua `llmk-env`. Biến mới thì thêm một dòng vào bảng trong `README.md`.
+
+Chạy `python -X utf8 ref/limits.py` trước khi gửi thay đổi; lệnh phải báo 0 vi phạm. Thay đổi về hiệu năng phải giữ logits trùng từng byte và kèm A/B theo cặp (trung vị và khoảng, không lấy lượt nhanh nhất).
+
+LLM Kernel là bản hiện thực độc lập. llama.cpp chỉ là mốc tham chiếu bên ngoài về độ đúng và tốc độ.
+
+## Giấy phép
+
+[MIT](LICENSE) © 2026 Thọ Lã Văn (pudo58)

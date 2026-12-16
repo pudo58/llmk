@@ -1,0 +1,137 @@
+<div align="center">
+
+# LLM Kernel
+
+**在一块 8 GB 消费级显卡上，运行比内存还大的 35B MoE 模型。**
+
+面向 Qwen4 MoE 的 CPU + CUDA 混合推理运行时，使用 Rust 编写，不依赖任何外部 crate。
+
+[![CI](https://github.com/pudo58/llmk/actions/workflows/ci.yml/badge.svg)](https://github.com/pudo58/llmk/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![Rust 1.98.1](https://img.shields.io/badge/rust-1.98.1-orange.svg?logo=rust)](rust-toolchain.toml)
+[![Dependencies: 0](https://img.shields.io/badge/crates.io%20deps-0-brightgreen.svg)](Cargo.lock)
+[![CUDA sm_80+](https://img.shields.io/badge/CUDA-sm__80%2B-76B900.svg?logo=nvidia)](#平台支持)
+
+[English](README.md) · [Tiếng Việt](README.vi.md) · **简体中文**
+
+</div>
+
+---
+
+## 特点
+
+- **先规划，再运行。** 在执行解码图之前，规划器根据实测的内存与 SSD 带宽，决定哪些权重放在显存、哪些留在内存、哪些从 SSD 读取。33.6 GiB 的模型可以在 32 GB 内存的机器上运行。
+- **无需 CUDA Toolkit。** GPU 后端在运行时从 `nvcuda.dll` 加载 CUDA Driver API，所有内核均为手写 PTX，嵌入在可执行文件中。
+- **逐位一致。** GPU 路径与 CPU 路径逐 token 输出相同。每一项优化只有在 logits 转储逐字节一致时才会被接受。
+- **零外部依赖。** 工作区共六个 crate，不使用 crates.io 上的任何包；GGUF 解析、量化 GEMV、线程池和 CUDA 绑定都在仓库内实现。
+- **内存不足也能运行。** 当内存预算小于模型时，专家权重经由 LRU 缓存，并以 Direct I/O 并行读取 SSD。在 8 GiB 预算下，解码仍可达 34.8 tok/s。
+
+## 性能
+
+测试平台：i5-13400F、32 GB DDR4、RTX 4060 8 GB（PCIe Gen4 x8）、Windows 11 Pro。模型 `Qwen4-35B-A3B-Q4_K_M.gguf` 为 33.60 GiB，大于物理内存。
+
+| 场景 | LLM Kernel | llama.cpp b13171 |
+| --- | ---: | ---: |
+| 400 token 提示词之后的解码，24 GiB 预算 | **45.87 tok/s** | 29.14 tok/s |
+| 解码，8 GiB 内存预算 | **34.83 tok/s** | — |
+| 预填充（prefill），3,999 token 提示词 | **750.7 tok/s** | 未在此长度测试 |
+
+- **解码：** 在提交 `6bf40dd`（2026-12-12）上测得。llama.cpp 使用 `llama-bench -p 0 -n 256 -d 400 -ncmoe 28 -t 10`，这是它在这张显卡上最快的配置。
+- **预填充：** 2026-12-16 交替运行 5 次取中位数（`prompts/docs_4000.txt`，`--ctx 4352`，默认配置）。优化记录见 [`docs/PREFILL_1200.md`](docs/PREFILL_1200.md)。
+- 完整数据见[详细基准测试](README.md#detailed-benchmarks)（英文）。
+
+## 快速开始
+
+**环境要求：** Rust 1.98.1（已固定在 `rust-toolchain.toml`）。使用 `--gpu` 需要 Windows x86-64、NVIDIA 驱动，以及 Ampere 或更新架构的显卡（RTX 30xx/40xx）。
+
+```bash
+git clone https://github.com/pudo58/llmk
+cd llmk
+cargo build --release
+
+# 测量规划器使用的内存与 SSD 带宽
+target/release/llmk probe
+
+# 查看 24 GiB 内存预算下每个张量的放置位置
+target/release/llmk plan --model Qwen4-35B-A3B-Q4_K_M.gguf --ram 24GiB --gpu
+
+# 以 token id 形式的提示词生成 128 个 token
+target/release/llmk run --model Qwen4-35B-A3B-Q4_K_M.gguf --ids-file prompt.ids \
+    --ctx 4096 --max-new 128 --ram 24GiB --gpu
+```
+
+> [!NOTE]
+> 目前还没有分词器。`run`、`bench` 和 `serve` 接收 token id：一个以空白分隔的十进制数字文本文件。
+
+## 命令
+
+| 命令 | 作用 |
+| --- | --- |
+| `probe` | 测量单线程与多线程内存带宽，以及磁盘顺序读和随机读速度。规划器使用多线程内存带宽与随机读速度。SSD 测试文件默认 1 GiB。 |
+| `plan` | 打印放置方案，不运行模型。 |
+| `run` / `bench` | 从 token id 文件进行贪心生成。`bench --json` 输出一行带耗时的 JSON。加 `--tuned` 使用 `tune` 保存的配置。 |
+| `tune` | 测试部分默认关闭的 `LLMK_*` 选项（[D6](docs/D6.md)），只保留生成 id 相同且每轮都快于默认值的配置，按显卡、驱动、模型和内存预算保存到 `MODEL.llmk-tune`。你手动设置的变量始终优先。 |
+| `serve` | 只加载一次模型，从 stdin 读取 `gen MAX_NEW ID ID ...`，在 stdout 返回 `ok ID ...`（[D7](docs/D7.md)）。每个请求从空序列开始；`stop` 停止当前请求，`quit` 退出。同一时间只运行一个序列。 |
+
+完整参数与 logits 对比方法（`--force-ids`、`--gate-list`）见[英文 README](README.md#commands)。
+
+## 平台支持
+
+| 平台 | CPU | GPU（`--gpu`） |
+| --- | --- | --- |
+| Windows x86-64 | ✅ AVX2/FMA，带标量回退 | ✅ 从 `nvcuda.dll` 加载 CUDA Driver API，无需 Toolkit |
+| Linux x86-64 | ✅ | ❌ GPU 后端目前为 `#[cfg(windows)]`，`--gpu` 会报错 |
+| Linux aarch64 | ✅ 可编译（CI 运行 `cargo check`），标量路径 | ❌ |
+
+PTX 目标为 `sm_80`，因此 `--gpu` 需要 Ampere 或更新的 NVIDIA 显卡。更旧的显卡（RTX 20xx、GTX 16xx）在加载模块时会失败。
+
+## 架构
+
+| Crate | 职责 |
+| --- | --- |
+| `llmk-env` | `LLMK_*` 环境变量注册表，也是唯一读取环境变量的地方 |
+| `llmk-consts` | 所有模块级常量，包括 GPU 内核编号 |
+| `llmk-core` | GGUF、规划器、专家缓存、带宽探测 |
+| `llmk-cpu` | CPU GEMV、llama.cpp 风格点积、线程池 |
+| `llmk-qwen4` | Qwen4 计算图、贪心采样与 GPU 后端（`src/gpu/`：`drv/` CUDA 驱动、`rt.rs` 运行时、PTX 内核） |
+| `llmk-cli` | `llmk` 命令行 |
+
+## 构建与测试
+
+```bash
+cargo build --release
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace --release
+python -X utf8 ref/limits.py   # CI 检查的代码规模限制
+```
+
+需要真实模型或 GPU 的测试均标记为 `#[ignore]`，CI 只运行缩小配置。运行方法见[英文 README](README.md#build-and-test)。
+
+## 配置
+
+默认值即为实测最快的配置。`LLMK_*` 环境变量用于 A/B 测试、调试和测试，完整列表见 [README.md](README.md#configuration)。所有变量都在 `crates/llmk-env` 中统一声明。
+
+## 文档
+
+设计文档大多使用越南语撰写。当前文档包括：
+
+- [`docs/CONG_THUC_TOKEN_GPU.md`](docs/CONG_THUC_TOKEN_GPU.md)：GPU 路径与 L1–L17 优化记录
+- [`docs/PREFILL_1200.md`](docs/PREFILL_1200.md)：预填充优化记录
+- [`docs/REFACTOR_V3.md`](docs/REFACTOR_V3.md)：代码结构
+
+## 参与贡献
+
+CI 会检查 [`docs/QUY_TAC_CODE.md`](docs/QUY_TAC_CODE.md) 中的规则：
+
+- **规模限制：** 每个 `.rs`/`.py` 文件最多 650 行，每个类型最多 25 个方法。
+- **常量：** 模块级常量只能放在 `llmk-consts`。
+- **环境变量：** `LLMK_*` 变量只能通过 `llmk-env` 读取；新增变量需在 `README.md` 的表格中加一行。
+
+提交前请运行 `python -X utf8 ref/limits.py`，结果必须为零违规。性能相关的修改必须保持 logits 逐字节一致，并附上成对的 A/B 测试结果（中位数与范围，而非最快的一次）。
+
+LLM Kernel 是独立实现，llama.cpp 仅作为正确性与速度的外部参照。
+
+## 许可证
+
+[MIT](LICENSE) © 2026 Thọ Lã Văn (pudo58)

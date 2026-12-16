@@ -1,80 +1,220 @@
-# llmk
+<div align="center">
 
-Hybrid CPU + GPU (CUDA) inference runtime for Qwen4 MoE, written in Rust with no external crates. The planner decides what stays in RAM/VRAM before the decode graph runs. Current target: **Qwen4-35B-A3B Q4_K_M**, about **45.9 tok/s** greedy decode on an RTX 4060 8 GB + i5-13400F + 32 GB DDR4 (`--gpu`, 656 tokens bit-identical to the CPU path). This is not a llama.cpp clone; llama.cpp is only the external reference.
+# LLM Kernel
 
-Runtime suy luận lai CPU + GPU (CUDA) cho Qwen4 MoE, viết bằng Rust, không dùng crate ngoài. Planner quyết định phần nào nằm trên RAM/VRAM trước khi chạy đồ thị decode. Forward thật nằm ở `llmk-qwen4` (`exp/` là đường Qwen4-35B-A3B thật, `block_group` là đường cấu hình thu nhỏ của mốc 6). `Session::step_token` trong `llmk-core` cố ý trả `ForwardPending`.
+**Run a 35B-parameter MoE model larger than your RAM on a single 8 GB consumer GPU.**
 
-## Nền tảng
+A hybrid CPU + CUDA inference runtime for Qwen4 MoE, written in Rust with zero external crates.
 
-| Nền tảng | CPU | GPU (`--gpu`) |
-| --- | --- | --- |
-| Windows x86-64 | Có (AVX2/FMA, fallback scalar) | Có: CUDA Driver API nạp động từ `nvcuda.dll`, không cần CUDA toolkit; kernel là PTX viết tay nhúng trong binary |
-| Linux x86-64 | Có | Chưa: backend GPU đang `#[cfg(windows)]`, `--gpu` trả lỗi |
-| Linux aarch64 | Biên dịch được (CI `cargo check`), đường scalar | Chưa |
+[![CI](https://github.com/pudo58/llmk/actions/workflows/ci.yml/badge.svg)](https://github.com/pudo58/llmk/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![Rust 1.98.1](https://img.shields.io/badge/rust-1.98.1-orange.svg?logo=rust)](rust-toolchain.toml)
+[![Dependencies: 0](https://img.shields.io/badge/crates.io%20deps-0-brightgreen.svg)](Cargo.lock)
+[![CUDA sm_80+](https://img.shields.io/badge/CUDA-sm__80%2B-76B900.svg?logo=nvidia)](#platform-support)
 
-`--gpu` cần GPU NVIDIA kiến trúc Ampere trở lên (RTX 30xx/40xx, A-series tương ứng) vì PTX khai báo `.target sm_80`. Card cũ hơn (RTX 20xx, GTX 16xx) sẽ lỗi khi nạp module.
+**English** · [Tiếng Việt](README.vi.md) · [简体中文](README.zh-CN.md)
 
-## Crate
+</div>
 
-| Crate | Vai trò |
-| --- | --- |
-| `llmk-env` | Registry biến môi trường `LLMK_*` |
-| `llmk-core` | GGUF, planner, cache expert, probe băng thông |
-| `llmk-cpu` | GEMV CPU, dot kiểu llama.cpp, pool luồng |
-| `llmk-qwen4` | Đồ thị decode Qwen4, greedy, backend GPU (`src/gpu/`: `drv/` driver CUDA, `rt.rs` runtime, `gemv.ptx` kernel) |
-| `llmk-cli` | Lệnh `llmk` |
+---
 
-## Lệnh
+## Why LLM Kernel
 
-```text
-llmk probe [--ssd-file-mib 1024]
-llmk tensors --model MODEL
-llmk plan --model MODEL --ram 24GiB [--state 256MiB] [--ssd-file-mib 1024] [--gpu]
-llmk run --model MODEL --ids-file IDS --ctx 4096 --max-new 128 --ram 24GiB [--state 256MiB] [--gpu]
-llmk bench --model MODEL --ids-file IDS --ctx 4096 --max-new 128 --ram 24GiB [--state 256MiB] [--json] [--gpu]
-llmk tune --model MODEL --ids-file IDS --ctx 4096 --max-new 128 --ram 24GiB [--gpu] [--repeats 3] [--min-gain 3] [--try TÊN=GIÁ_TRỊ] [--tune-file FILE]
-llmk serve --model MODEL --ctx 4096 --ram 24GiB [--state 256MiB] [--gpu]
+- **Planner first.** Before the decode graph runs, a planner uses measured RAM and SSD bandwidth to decide which weights live in VRAM, which stay in RAM and which are streamed from SSD. The 33.6 GiB model runs on a 32 GB machine.
+- **No CUDA toolkit.** The GPU backend loads the CUDA Driver API from `nvcuda.dll` at runtime. All kernels are hand-written PTX embedded in the binary.
+- **Bit-exact by design.** The GPU path reproduces the CPU path token for token. Every optimization is accepted only when the logits dumps stay byte-identical.
+- **Zero dependencies.** The workspace has six crates and nothing from crates.io: GGUF parsing, quantized GEMV, thread pool and CUDA bindings are all in-tree.
+- **Low-RAM mode.** With a RAM budget below the model size, experts go through an LRU cache with Direct I/O and parallel SSD reads. It still decodes at 34.8 tok/s with an 8 GiB budget.
+
+## Performance
+
+Measured on an i5-13400F, 32 GB DDR4, RTX 4060 8 GB (PCIe Gen4 x8) and Windows 11 Pro, using `Qwen4-35B-A3B-Q4_K_M.gguf` (33.60 GiB). This file is larger than physical RAM.
+
+| Workload | LLM Kernel | llama.cpp b13171 |
+| --- | ---: | ---: |
+| Decode after a 400-token prompt, 24 GiB budget | **45.87 tok/s** | 29.14 tok/s |
+| Decode, 8 GiB RAM budget | **34.83 tok/s** | — |
+| Prefill, 3,999-token prompt | **750.7 tok/s** | not measured at this length |
+
+- **Decode:** measured at commit `6bf40dd` (2026-12-12). llama.cpp ran `llama-bench -p 0 -n 256 -d 400 -ncmoe 28 -t 10`, its best setting on this card.
+- **Prefill:** median of 5 interleaved runs on 2026-12-16 (`prompts/docs_4000.txt`, `--ctx 4352`, default settings). The optimization log is in [`docs/PREFILL_1200.md`](docs/PREFILL_1200.md).
+- Full tables are in [Detailed benchmarks](#detailed-benchmarks).
+
+## Quick start
+
+**Requirements:** Rust 1.98.1 (pinned in `rust-toolchain.toml`). For `--gpu`: Windows x86-64, an NVIDIA driver and an Ampere or newer GPU (RTX 30xx/40xx).
+
+```bash
+git clone https://github.com/pudo58/llmk
+cd llmk
+cargo build --release
+
+# Measure RAM and SSD bandwidth used by the planner
+target/release/llmk probe
+
+# Show where every tensor will live for a 24 GiB RAM budget
+target/release/llmk plan --model Qwen4-35B-A3B-Q4_K_M.gguf --ram 24GiB --gpu
+
+# Generate 128 tokens from a prompt given as token ids
+target/release/llmk run --model Qwen4-35B-A3B-Q4_K_M.gguf --ids-file prompt.ids \
+    --ctx 4096 --max-new 128 --ram 24GiB --gpu
 ```
 
-`tune` ([D6](docs/D6.md)) đo vài cấu hình `LLMK_*` đang mặc định tắt bằng chính lệnh `bench`, chỉ nhận cấu hình sinh đúng ID và nhanh hơn mặc định ở mọi lượt, rồi lưu vào `MODEL.llmk-tune` theo card, driver, model và trần RAM. `run`/`bench` thêm `--tuned` để dùng cấu hình đó; biến `LLMK_*` bạn tự đặt luôn thắng giá trị tune.
+> [!NOTE]
+> There is no tokenizer yet. `run`, `bench` and `serve` take token ids: a text file of whitespace-separated decimal ids.
 
-`serve` ([D7](docs/D7.md)) mở model một lần rồi nhận từng dòng `gen MAX_NEW ID ID ...` trên stdin và trả `ok ID ...` trên stdout. Mỗi yêu cầu bắt đầu từ chuỗi rỗng; `stop` dừng yêu cầu đang chạy, `quit` thoát. Chỉ một chuỗi chạy tại một thời điểm.
-
-`probe` in băng thông RAM một luồng và nhiều luồng, cùng đọc đĩa tuần tự và ngẫu nhiên. Planner dùng RAM nhiều luồng và tốc độ đọc ngẫu nhiên. File thử SSD mặc định 1 GiB. Chưa có tokenizer: `run`/`bench` nhận file token id (`--ids-file`).
-
-Để so logits trên cùng lịch sử, thêm `--force-ids FILE` vào `run` hoặc `bench` và đặt `LLMK_LOGITS_DUMP` tới tệp mới. FILE chứa đúng `--max-new` ID thập phân cách nhau bằng khoảng trắng. Bước đầu nhận ID cuối prompt. Mỗi bước tính logits rồi nối ID ép vào kết quả và dùng nó cho bước kế. Vì vậy `token_ids` chứa prompt và chuỗi ép. Khi chấm top-1, lấy argmax từ từng hàng logits. Chế độ này tắt G4 và VERIFY.
-
-Để chấm nhiều prompt trong một tiến trình, chạy `llmk bench --model MODEL --gate-list jobs.tsv --ctx 4352 --max-new 32 --ram 24GiB --gpu --json`. Mỗi dòng UTF-8 gồm ba đường dẫn cách nhau bằng tab theo thứ tự tệp ID prompt, tệp ID ép và tệp dump mới. Đường dẫn tương đối tính từ thư mục chạy lệnh. Bỏ dòng trắng. Không đặt `LLMK_LOGITS_DUMP` hoặc thêm `--ids-file`, `--force-ids`. Mỗi mục in một dòng JSON theo thứ tự danh sách và ghi logits f32 little-endian. Lệnh dừng khi gặp lỗi, kể cả khi tệp đích đã tồn tại. Bỏ kết quả dở dang nếu lệnh lỗi.
-
-Giữa các mục, decoder đặt lại chuỗi và bỏ cache expert động trong VRAM và RAM. Trọng số đã preload vẫn ở nguyên trong RAM. Cờ thử nghiệm `--gate-warm` giữ cả cache expert động như `serve`, có thể đổi nơi tính expert và làm lệch logits.
-
-## Build, test, bench
+## Commands
 
 ```text
+llmk probe  [--ssd-file-mib 1024]
+llmk tensors --model MODEL
+llmk plan   --model MODEL --ram 24GiB [--state 256MiB] [--ssd-file-mib 1024] [--gpu]
+llmk run    --model MODEL --ids-file IDS --ctx 4096 --max-new 128 --ram 24GiB [--state 256MiB] [--gpu]
+llmk bench  --model MODEL --ids-file IDS --ctx 4096 --max-new 128 --ram 24GiB [--state 256MiB] [--json] [--gpu]
+llmk tune   --model MODEL --ids-file IDS --ctx 4096 --max-new 128 --ram 24GiB [--gpu] [--repeats 3] [--min-gain 3] [--try NAME=VALUE] [--tune-file FILE]
+llmk serve  --model MODEL --ctx 4096 --ram 24GiB [--state 256MiB] [--gpu]
+```
+
+| Command | What it does |
+| --- | --- |
+| `probe` | Measures single- and multi-thread RAM bandwidth plus sequential and random disk reads. The planner uses multi-thread RAM bandwidth and random-read speed. The SSD test file is 1 GiB by default. |
+| `plan` | Prints the placement plan without running the model. |
+| `run` / `bench` | Generate greedily from a token-id file. `bench --json` prints one JSON line with timings. Add `--tuned` to use the settings saved by `tune`. |
+| `tune` | Benchmarks some `LLMK_*` options that are off by default ([D6](docs/D6.md)). It keeps a setting only if it produces the same ids and beats the default in every run, then saves it to `MODEL.llmk-tune` keyed by GPU, driver, model and RAM budget. Variables you set yourself always win. |
+| `serve` | Loads the model once, reads `gen MAX_NEW ID ID ...` lines on stdin and answers `ok ID ...` on stdout ([D7](docs/D7.md)). Each request starts from an empty sequence; `stop` cancels the running request and `quit` exits. One sequence runs at a time. |
+
+<details>
+<summary><b>Comparing logits</b></summary>
+
+- **One history:** to compare logits on a fixed history, add `--force-ids FILE` to `run` or `bench` and set `LLMK_LOGITS_DUMP` to a new file. FILE holds exactly `--max-new` decimal ids. The first step takes the last prompt id. Each step computes logits, then appends the forced id and feeds it to the next step, so `token_ids` contains the prompt plus the forced ids. For top-1 scoring, take the argmax of each logits row. This mode disables G4 and VERIFY.
+- **Many prompts in one process:** run `llmk bench --model MODEL --gate-list jobs.tsv --ctx 4352 --max-new 32 --ram 24GiB --gpu --json`.
+  - Each UTF-8 line of `jobs.tsv` has three tab-separated paths: prompt ids, forced ids and a new dump file. Relative paths are resolved from the working directory, and blank lines are skipped.
+  - Do not set `LLMK_LOGITS_DUMP`, `--ids-file` or `--force-ids` in this mode.
+  - Each job prints one JSON line in list order and writes little-endian f32 logits. The command stops on the first error, including an existing target file; discard partial output in that case.
+  - Between jobs the decoder resets the sequence and drops the dynamic expert caches in VRAM and RAM. Preloaded weights stay in RAM. The experimental `--gate-warm` flag keeps the dynamic caches like `serve` does; this can move experts between devices and change the logits.
+
+</details>
+
+## Platform support
+
+| Platform | CPU | GPU (`--gpu`) |
+| --- | --- | --- |
+| Windows x86-64 | ✅ AVX2/FMA with scalar fallback | ✅ CUDA Driver API loaded from `nvcuda.dll`, no toolkit needed |
+| Linux x86-64 | ✅ | ❌ The GPU backend is `#[cfg(windows)]`; `--gpu` returns an error |
+| Linux aarch64 | ✅ Builds (CI runs `cargo check`), scalar path | ❌ |
+
+The PTX targets `sm_80`, so `--gpu` needs an Ampere or newer NVIDIA GPU. Older cards (RTX 20xx, GTX 16xx) fail when the module is loaded.
+
+## Architecture
+
+```text
+                 ┌────────────┐
+  GGUF file ───► │ llmk-core  │  GGUF reader, planner, expert cache, bandwidth probe
+                 └─────┬──────┘
+                       │ placement plan (VRAM / RAM / SSD)
+                 ┌─────▼──────┐     ┌────────────┐
+                 │ llmk-qwen4 │ ──► │ CUDA (PTX) │  Qwen4 forward, prefill and decode
+                 └─────┬──────┘     └────────────┘
+                       │ CPU path
+                 ┌─────▼──────┐
+                 │  llmk-cpu  │  quantized GEMV, thread pool
+                 └────────────┘
+```
+
+| Crate | Role |
+| --- | --- |
+| `llmk-env` | Registry of the `LLMK_*` environment variables; the only place that reads the environment |
+| `llmk-consts` | All module-level constants, including GPU kernel indices |
+| `llmk-core` | GGUF, planner, expert cache, bandwidth probe |
+| `llmk-cpu` | CPU GEMV, llama.cpp-style dot products, thread pool |
+| `llmk-qwen4` | Qwen4 graph, greedy sampling and the GPU backend (`src/gpu/`: `drv/` CUDA driver, `rt.rs` runtime, PTX kernels) |
+| `llmk-cli` | The `llmk` command |
+
+The real forward pass lives in `llmk-qwen4`: `exp/` is the Qwen4-35B-A3B path and `block_group` is the scaled-down configuration from milestone 6. `Session::step_token` in `llmk-core` deliberately returns `ForwardPending`.
+
+## Build and test
+
+```bash
 cargo build --release
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace --release
+python -X utf8 ref/limits.py   # code limits enforced by CI
 ```
 
-Test cần model thật hoặc GPU đều `#[ignore]` (CI chỉ chạy cấu hình thu nhỏ):
+Tests that need the real model or a GPU are `#[ignore]`; CI runs only the scaled-down configuration.
 
-```text
-# GPU khớp CPU (44/44 top-1), cần GPU + file GGUF
-LLMK_GGUF=/path/Qwen4-35B-A3B-Q4_K_M.gguf LLMK_ACT_F32=1 cargo test --release -p llmk-qwen4 --test gpu_matches_cpu -- --ignored --nocapture
-# 128 token greedy so với llama.cpp (tiêu chí khớp: ref/LLAMACPP_BASELINE.md)
-LLMK_GGUF=/path/Qwen4-35B-A3B-Q4_K_M.gguf cargo test --release -p llmk-qwen4 --test llamacpp_greedy_128 -- --ignored --nocapture
-# Bench decode trên GPU
-LLMK_PROFILE=1 target/release/llmk bench --model /path/Qwen4-35B-A3B-Q4_K_M.gguf --ids-file ids.txt --ctx 4096 --max-new 256 --ram 24GiB --gpu
+```bash
+# GPU matches CPU (44/44 top-1); needs a GPU and the GGUF file
+LLMK_GGUF=/path/Qwen4-35B-A3B-Q4_K_M.gguf LLMK_ACT_F32=1 \
+  cargo test --release -p llmk-qwen4 --test gpu_matches_cpu -- --ignored --nocapture
+
+# 128 greedy tokens against llama.cpp (criteria: ref/LLAMACPP_BASELINE.md)
+LLMK_GGUF=/path/Qwen4-35B-A3B-Q4_K_M.gguf \
+  cargo test --release -p llmk-qwen4 --test llamacpp_greedy_128 -- --ignored --nocapture
+
+# GPU decode benchmark with per-phase timings
+LLMK_PROFILE=1 target/release/llmk bench --model /path/Qwen4-35B-A3B-Q4_K_M.gguf \
+  --ids-file ids.txt --ctx 4096 --max-new 256 --ram 24GiB --gpu
 ```
 
-`crates/llmk-qwen4/src/gpu/gemv.ptx` có phần sinh bởi `gen_gemv2.py`. Sửa kernel v2 thì sửa script rồi chạy `python3 crates/llmk-qwen4/src/gpu/gen_gemv2.py`; CI kiểm tra `gemv.ptx` khớp script. File PTX và script luôn dùng LF (`.gitattributes`).
+Part of `crates/llmk-qwen4/src/gpu/gemv.ptx` is generated by `gen_gemv2.py`. To change a v2 kernel, edit the script and run `python3 crates/llmk-qwen4/src/gpu/gen_gemv2.py`. CI checks that the PTX matches its generator. PTX files and generators always use LF line endings (`.gitattributes`).
 
-## Biến môi trường `LLMK_*`
+## Detailed benchmarks
 
-Mặc định là cấu hình nhanh nhất đã đo; các biến dưới đây dùng để A/B, gỡ lỗi hoặc chạy test. Mọi biến khai báo một lần trong `crates/llmk-env`, và đó là nơi duy nhất đọc môi trường. Test `registry` của crate này báo lỗi khi bảng dưới lệch với code. Lệnh `llmk` cảnh báo ra stderr khi gặp tên `LLMK_*` lạ hoặc giá trị sai kiểu, rồi dùng mặc định.
+### RAM budget below the model size
 
-| Biến | Mặc định | Tác dụng |
+Settings: commit `6bf40dd` (2026-12-12/13), `bench --ctx 4096 --max-new 256 --gpu`, a 399-token prompt plus 256 generated tokens. All `LLMK_*` variables were cleared, then `LLMK_PROFILE=1` was set. Every run produced the same 656 tokens (hash `BB-48-08-02-5A-F8`). Prefill numbers in this table predate the prefill rewrite; see [Performance](#performance) for current prefill.
+
+| `--ram` | Planner mode (RAM expert slots) | Prefill tok/s | Decode tok/s | RAM read during decode (MiB/token) | Standby List before → after (peak), GiB |
+| --- | --- | ---: | ---: | ---: | --- |
+| 24 GiB | Preload, 10,240 experts = 19.45 GiB | 39.59 | **45.87** | 0 | 1.09 → 1.07 (10.93) |
+| 20 GiB | LRU, 9,598 | 24.32 | **41.27** | 2.38 | 1.72 → 1.73 (3.20) |
+| 20 GiB, `LLMK_DIRECT_IO=0` | LRU, 9,598 | 25.49 | 39.74 | 2.38 | 1.73 → **8.03** (11.19) |
+| 16 GiB | LRU, 7,493 | 24.75 | **41.43** | 2.38 | 0.32 → 0.33 (1.80) |
+| 8 GiB | LRU, 3,282 | 18.91 | **34.83** | 6.24 | 0.33 → 0.35 (1.83) |
+
+- LRU rows use Direct I/O, the default, except the row marked `LLMK_DIRECT_IO=0`. The Standby List (the Windows page cache) comes from `Win32_PerfRawData_PerfOS_Memory`.
+- 20 GiB is still in LRU mode, so it behaves almost like 16 GiB. The planner switches to Preload somewhere between 20 and 24 GiB.
+- Direct I/O keeps the Standby List flat. Turning it off at 20 GiB speeds prefill up a little (24.32 → 25.49 tok/s) through the page cache, but the Standby List grows to 8.03 GiB and decode drops to 39.74 tok/s.
+- The VRAM expert cache is an LRU of 2,719 slots (1.52 GiB pinned). About 20 experts per token miss VRAM and run on the CPU.
+
+### Against llama.cpp
+
+llama.cpp prebuilt **b13171** (commit `88405c1af`, CUDA 12.4), same GGUF file, `llama-bench -p 400 -n 256 -ngl 99`, default mmap loading.
+
+| Configuration | Prefill tok/s | Decode tok/s |
+| --- | ---: | ---: |
+| `-ot exps=CPU -t 6` | 146.00 | 26.86 |
+| `-ncmoe 36 -t 6` | 248.77 | 29.82 |
+| `-ncmoe 32 -t 6` | 303.19 | 33.41 |
+| **`-ncmoe 28 -t 10`** | 106.32 | **35.91** |
+| `-ncmoe 28 -t 10 -lm none` / `-lm dio` | 124.62 / 126.12 | 34.61 / 35.78 |
+| **`-ncmoe 28 -t 10 -p 0 -n 256 -d 400`** (decode after a 400-token prompt, same as `llmk`) | — | **29.14** |
+| `-ncmoe 27` / `26` / `25` / `22` / `20`, `-t 6` | 42–58 | 16.62 / 19.56 / 17.35 / 13.70 / 11.52 |
+
+- With `-ncmoe <= 27`, the 8 GB of VRAM spills into system RAM and speed collapses.
+- **Decode after a prompt:** LLM Kernel is **+57%** at 24 GiB (45.87 vs 29.14 tok/s), +42% at 16 GiB and +20% at 8 GiB. Against llama.cpp decoding from an empty context (35.91 tok/s), it is about 28% faster at 24 GiB.
+- **Caveats:** `llama-bench` sets the context to the test length rather than 4096. llama.cpp has no RAM cap and relies on the page cache through mmap. The two runtimes quantize activations differently.
+
+### Known limits of the low-RAM path
+
+- **LRU prefill** must read about 11.35 GB of experts from SSD on the first batch; the upload to the GPU does not fully overlap with the reads.
+- **LRU decode** is slower than Preload: 41.3–41.4 tok/s at 16/20 GiB (1.22 RAM misses per token) and 34.83 at 8 GiB (3.21 per token).
+- Without Direct I/O, the Windows page cache makes real RAM use exceed `--ram`, which is why Direct I/O is on by default in LRU mode. Linux has no Direct I/O support yet.
+
+## Configuration
+
+The defaults are the fastest measured configuration. The `LLMK_*` variables below exist for A/B testing, debugging and tests.
+
+- Every variable is declared once in `crates/llmk-env`, which is the only code that reads the environment.
+- The crate's `registry` test fails if this table and the code disagree.
+- `llmk` warns on stderr about unknown `LLMK_*` names or values of the wrong type, then uses the default.
+
+<details>
+<summary><b>Environment variables (<code>LLMK_*</code>)</b>. Descriptions are maintained in Vietnamese.</summary>
+
+| Variable | Default | Effect |
 | --- | --- | --- |
 | `LLMK_THREADS` | 3/4 số luồng logic | Số luồng decode CPU (cũng dùng cho `examples/gemv_bench`) |
 | `LLMK_PROFILE` | tắt | Đặt (giá trị bất kỳ) để in thời gian từng phần mỗi token, kèm bộ đếm cache expert RAM (`ram_hit`, `ram_miss`, `ram_read_mib`, `ram_io_ms`, `ram_alloc_ms`, `ram_evict_ms`) |
@@ -149,63 +289,33 @@ Mặc định là cấu hình nhanh nhất đã đo; các biến dưới đây d
 | `LLMK_QWEN4_GGUF` | — | Như `LLMK_GGUF`, được ưu tiên trong `llamacpp_greedy_128` và test cấu hình `exp` |
 | `LLMK_RAM` | 24 GiB | Ngân sách RAM (byte) cho các test model thật |
 
-## Hiệu năng
+</details>
 
-Máy đo: i5-13400F, RAM 32 GB (31,8 GiB dùng được), RTX 4060 8 GB (PCIe Gen4 x8), Windows 11 Pro. Model `Qwen4-35B-A3B-Q4_K_M.gguf` nặng 36.078.191.840 byte (33,60 GiB), **lớn hơn RAM vật lý**. Lệnh `llmk`: `bench --ctx 4096 --max-new 256 --gpu`, prompt 399 token + sinh 256 token, xoá mọi biến `LLMK_*` rồi đặt `LLMK_PROFILE=1`. Prefill mặc định theo lô (`LLMK_PREFILL_BATCH=4096`): ở 24/20/16 GiB cả prompt đi một lô rồi làm nóng cache card (`LLMK_PREFILL_WARM`), ở 8 GiB vẫn một lô 271 token + 128 token đuôi (số đo bảng dưới là bản `6bf40dd`; bản Bước 1+2 xem commit kế). Mọi lần chạy `llmk` đều ra 656 token trùng từng byte (hash `BB-48-08-02-5A-F8`). Số đo bản `6bf40dd`, ngày 2026-12-12/13.
+## Documentation
 
-### `llmk` với ngân sách RAM nhỏ hơn model
+- **Current:**
+  - [`docs/CONG_THUC_TOKEN_GPU.md`](docs/CONG_THUC_TOKEN_GPU.md): the GPU path and the L1–L17 optimization log
+  - [`docs/PREFILL_1200.md`](docs/PREFILL_1200.md): prefill optimization log
+  - [`docs/REFACTOR_V3.md`](docs/REFACTOR_V3.md): code layout
+  - [`docs/KE_HOACH_KERNEL_RUST.md`](docs/KE_HOACH_KERNEL_RUST.md) and [`docs/KE_HOACH_FORWARD.md`](docs/KE_HOACH_FORWARD.md)
+  - `docs/DINH_LY_*.md`: the cost theorems
+- **Archived:** the original C17/Linux/Qwen3 design, which no longer matches the code: `docs/THIET_KE_KERNEL_LINUX.md`, `docs/KE_HOACH_KERNEL_MOE_80B.md`, `docs/llm_kernel_ides.md`.
+- llama.cpp fixtures and baselines live in `ref/`.
 
-| `--ram` | Chế độ planner (slot expert RAM) | Prefill tok/s | Decode tok/s | Đọc RAM khi decode (MiB/tok) | Standby List trước → sau (đỉnh), GiB |
-| --- | --- | ---: | ---: | ---: | --- |
-| 24 GiB | Preload, 10.240 expert = 19,45 GiB | **39,59** | **45,87** | 0 | 1,09 → 1,07 (10,93) |
-| 20 GiB | LRU, 9.598 | 24,32 | **41,27** | 2,38 | 1,72 → 1,73 (3,20) |
-| 20 GiB, `LLMK_DIRECT_IO=0` | LRU, 9.598 | 25,49 | 39,74 | 2,38 | 1,73 → **8,03** (11,19) |
-| 16 GiB | LRU, 7.493 | **24,75** | **41,43** | 2,38 | 0,32 → 0,33 (1,80) |
-| 8 GiB | LRU, 3.282 | 18,91 | **34,83** | 6,24 | 0,33 → 0,35 (1,83) |
+Most design documents are written in Vietnamese.
 
-Các dòng LRU dùng Direct I/O mặc định trừ dòng ghi rõ `LLMK_DIRECT_IO=0`. Standby List (page cache của Windows) lấy từ `Win32_PerfRawData_PerfOS_Memory`; "Đọc RAM khi decode" là `ram_read_mib` trung bình trên 256 token sinh.
+## Contributing
 
-- 20 GiB vẫn ở chế độ LRU (9.598/10.240 expert), nên gần như ngang 16 GiB: lô đầu 271 token trượt cả 5.834 expert vì cache lạnh. Ngưỡng planner chuyển sang Preload nằm giữa 20 và 24 GiB.
-- Direct I/O giữ Standby List gần như không đổi ở LRU (20/16/8 GiB). Tắt Direct I/O ở 20 GiB giúp prefill nhích 24,32 → 25,49 tok/s nhờ page cache, nhưng Standby List tăng lên 8,03 GiB (đỉnh 11,19) và decode giảm 41,27 → 39,74 tok/s.
-- VRAM cache expert là LRU (2.817 slot theo planner, thực tế 2.719), ghim 1,52 GiB; khoảng 20 expert miss VRAM mỗi token chạy trên CPU, `moe_wait` khoảng 5,9 ms.
-- Các bước tối ưu prefill LRU (Direct I/O, cùng phiên đo): đọc song song + gộp expert liền nhau (`LLMK_PAR_READ`) đưa 16 GiB 18,23 → 22,41 tok/s, 8 GiB 15,87 → 17,50; chép lên card chồng với đọc SSD (`LLMK_PREFILL_STREAM`) đưa tiếp 16 GiB 21,43 → **24,75**, 8 GiB 17,47 → **18,91**. 24 GiB (Preload) gần như không đổi.
+Contributions are welcome. CI enforces the rules in [`docs/QUY_TAC_CODE.md`](docs/QUY_TAC_CODE.md):
 
-### So với llama.cpp
+- **Size limits:** at most 650 lines per `.rs`/`.py` file and at most 25 methods per type.
+- **Constants:** module-level constants live only in `llmk-consts`.
+- **Environment:** `LLMK_*` variables are read only through `llmk-env`. A new variable also gets a row in the table above.
 
-llama.cpp bản dựng sẵn **b13171** (commit `88405c1af`, CUDA 12.4) vì bản `d521ac5` có sẵn trên máy chỉ dựng cho CPU. Lệnh: `llama-bench -m <cùng file GGUF> -p 400 -n 256 -ngl 99`, chế độ nạp mặc định (mmap).
+Run `python -X utf8 ref/limits.py` before sending a change; it must report zero violations. Performance changes must keep logits byte-identical and should include paired A/B runs (medians and ranges, not best runs).
 
-| Cấu hình | Prefill tok/s | Decode tok/s |
-| --- | ---: | ---: |
-| `-ot exps=CPU -t 6` | 146,00 | 26,86 |
-| `-ncmoe 36 -t 6` | 248,77 | 29,82 |
-| `-ncmoe 32 -t 6` | 303,19 | 33,41 |
-| **`-ncmoe 28 -t 10`** | 106,32 | **35,91** |
-| `-ncmoe 28 -t 10 -lm none` / `-lm dio` | 124,62 / 126,12 | 34,61 / 35,78 |
-| **`-ncmoe 28 -t 10 -p 0 -n 256 -d 400`** (decode sau prompt 400 token, tương đương `llmk`) | — | **29,14** |
-| `-ncmoe 27` / `26` / `25` / `22` / `20`, `-t 6` | 42–58 | 16,62 / 19,56 / 17,35 / 13,70 / 11,52 |
+LLM Kernel is an independent implementation. llama.cpp serves only as an external reference for correctness and speed.
 
-- Với `-ncmoe <= 27`, VRAM 8 GB tràn sang RAM hệ thống và tốc độ sụt mạnh. Ở `-ncmoe 28`, prefill dao động 106–305 tok/s vì nằm sát trần VRAM; decode ở 28–30 ổn định.
-- So decode sau prompt: `llmk` 45,87 tok/s ở 24 GiB (**+57%**), 41,43 ở 16 GiB (**+42%**) và 34,83 ở 8 GiB (**+20%**), so với llama.cpp 29,14 tok/s. So với llama.cpp decode từ context rỗng (35,91 tok/s), `llmk` ở 24 GiB nhanh hơn khoảng 28%.
-- **llama.cpp vẫn thắng rõ ở prefill** (106–305 tok/s theo batch, so với 18,9–39,6 tok/s của `llmk`). Prefill của `llmk` đã theo lô nhưng vẫn tính từng token bằng kernel GEMV (kernel nhiều vector `LLMK_PREFILL_GEMM` mặc định tắt), và ở LRU còn bị giới hạn bởi đọc SSD + chép expert lên card qua PCIe.
-- Lưu ý khi so: `llama-bench` đặt context bằng độ dài bài test chứ không phải 4096; llama.cpp không có trần RAM, dùng mmap dựa vào page cache; định dạng lượng tử activation khác nhau.
+## License
 
-### Giới hạn hiện tại của nhánh thiếu RAM
-
-- **Prefill LRU vẫn chậm hơn Preload nhiều** (18,9–24,8 so với 39,6 tok/s): lô đầu phải đọc ~11,35 GB expert từ SSD (khoảng 7,1–7,5 s đọc ở 16/8 GiB), cộng phần chép lên card chưa chồng hết với đọc.
-- **Decode LRU chậm hơn Preload**: 41,3–41,4 tok/s ở 16/20 GiB (1,22 expert trượt RAM/token) và 34,83 ở 8 GiB (3,21 expert/token), so với 45,87 ở Preload.
-- Không có Direct I/O, page cache Windows làm RAM dùng thật lớn hơn `--ram` (xem dòng 20 GiB `LLMK_DIRECT_IO=0`); vì vậy Direct I/O mặc định bật ở chế độ LRU. Linux chưa hỗ trợ Direct I/O.
-
-
-### Prefill dài (Bước 3A, attention có indexer)
-
-Ngữ cảnh quá 2048 vị trí (`indexer.top_k`), lớp attention có nén chạy lõi CPU với indexer chọn khối. Khoá indexer của từng khối nén đã đủ (trung bình, RMS, RoPE) giờ được tính một lần và giữ trong `ExpState::idx_blk`, điểm các khối chấm song song trên pool; phép tính giữ nguyên nên token sinh ra trùng từng byte. Đo 24 GiB, `--ctx 4352 --max-new 16`, prompt lặp từ prompt 399 token: 4.000 token prefill 140,4 s → 99,8 s (`attn_ms` 69,2 s → 31,6 s), 2.000 và 400 token không đổi (≤ 2048 vị trí đi lõi card). `LLMK_PROFILE=1` in thêm `attn_idx_ms` / `attn_cpu_ms` trên dòng `prefill_batch`.
-
-## Tài liệu
-
-- Hiện hành: [`docs/CONG_THUC_TOKEN_GPU.md`](docs/CONG_THUC_TOKEN_GPU.md) (đường GPU, nhật ký tối ưu L1–L17), [`docs/KE_HOACH_KERNEL_RUST.md`](docs/KE_HOACH_KERNEL_RUST.md), [`docs/KE_HOACH_FORWARD.md`](docs/KE_HOACH_FORWARD.md), các định lý `docs/DINH_LY_*.md`.
-- Lưu trữ (thiết kế ban đầu C17/Linux/Qwen3, không còn khớp mã): `docs/THIET_KE_KERNEL_LINUX.md`, `docs/KE_HOACH_KERNEL_MOE_80B.md`, `docs/llm_kernel_ides.md`.
-- Fixture và baseline llama.cpp nằm trong `ref/`.
-
-## Giấy phép
-
-MIT, xem [`LICENSE`](LICENSE).
+[MIT](LICENSE) © 2026 Thọ Lã Văn (pudo58)
