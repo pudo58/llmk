@@ -273,6 +273,9 @@ impl ExpModel {
                 let tick = profile.then(std::time::Instant::now);
                 let mut body = std::time::Duration::ZERO;
                 let first = stream.as_ref().map_or(n, |s| s.first());
+                // Nạp sẵn expert các lớp sau vào ô trống của card trong lúc đợi gom hàng PLE.
+                let ffns: Vec<_> = weights.layers[1..].iter().map(|w| &w.ffn).collect();
+                let mut warm = None;
                 let mut got = super::super::ple::gather_while(
                     session,
                     table,
@@ -283,7 +286,11 @@ impl ExpModel {
                         let start = std::time::Instant::now();
                         let result = run(s);
                         body = start.elapsed();
-                        result
+                        result?;
+                        if super::super::ffn::prewarm_on(n) {
+                            warm = Some(super::super::ffn::Prewarm::start(s, cfg, 1, &ffns)?);
+                        }
+                        Ok(())
                     }),
                 )?;
                 if let Some(stream) = stream {
@@ -300,6 +307,9 @@ impl ExpModel {
                         // Như `chunk_ple`: residual đang dùng là của token cuối.
                         crate::gpu::res_swap(slots[n - 1], bytes)?;
                     }
+                }
+                if let Some(warm) = warm.take() {
+                    warm.finish(session)?;
                 }
                 ples = got.into_iter().map(Some).collect();
                 if let Some(t) = tick {

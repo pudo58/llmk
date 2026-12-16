@@ -32,6 +32,25 @@ pub(super) fn insert_expert(
     job: &ExpertJob<'_>,
     upload: ExpertUpload<'_>,
 ) -> Result<Option<ExpertHold>, GpuError> {
+    let tag = super::prefetch::prefetch_tag(job.key);
+    insert_with(job, upload, &mut |rt, ptr, raw| {
+        if rt.dev.prefetch_take(tag, ptr, raw.len())? {
+            return Ok(());
+        }
+        rt.dev.upload_queued(ptr, raw)
+    })
+}
+
+/// Lệnh xếp byte expert vào ô `ptr` vừa cấp.
+pub(super) type SendBytes<'s, 'a> =
+    &'s mut dyn FnMut(&mut Runtime, u64, &'a [u8]) -> Result<(), GpuError>;
+
+/// Chèn như `insert_expert`, byte của expert đi qua `send`.
+pub(super) fn insert_with<'a>(
+    job: &ExpertJob<'a>,
+    upload: ExpertUpload<'a>,
+    send: SendBytes<'_, 'a>,
+) -> Result<Option<ExpertHold>, GpuError> {
     let hosts = host_keys(job)?;
     // Giữ cỡ slot của catalog cho cả arena và Own. DMA chỉ cần gate, up, down.
     let bytes = job.blob.len();
@@ -64,14 +83,7 @@ pub(super) fn insert_expert(
     };
     INS_ROOM_US.fetch_add(room_tick.elapsed().as_micros() as u64, Relaxed);
     let up_tick = std::time::Instant::now();
-    let staged = rt
-        .dev
-        .prefetch_take(super::prefetch::prefetch_tag(job.key), ptr, raw.len());
-    let sent = match staged {
-        Ok(true) => Ok(()),
-        Ok(false) => rt.dev.upload_queued(ptr, raw),
-        Err(err) => Err(err),
-    };
+    let sent = send(rt, ptr, raw);
     if let Err(err) = sent {
         // DMA có thể đã xếp trước khi lỗi. Chỉ trả ô khi đợi được cả hai stream; không thì cách
         // ly ô và đánh dấu runtime hỏng, để không expert nào khác nhận vùng còn DMA dở.

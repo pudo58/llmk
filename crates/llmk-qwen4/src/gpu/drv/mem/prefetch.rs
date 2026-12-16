@@ -13,6 +13,7 @@ use std::sync::{Arc, Condvar, Mutex, mpsc};
 
 /// Một lệnh chép của luồng phụ: `len` byte từ host `src` lên `dst` trong vùng chép trước.
 /// `pinned`: nguồn đã ghim bằng `pin_hosts`, DMA đọc thẳng. `mark`: event ghi sau DMA của lệnh.
+/// `track`: ghi tiến độ cho `prefetch_take`; lô nạp sẵn không ghi, giữ tiến độ của lô trước.
 #[derive(Clone, Copy)]
 struct Job {
     dst: u64,
@@ -20,7 +21,11 @@ struct Job {
     len: usize,
     pinned: bool,
     mark: usize,
+    track: bool,
 }
+
+mod direct;
+pub(crate) use direct::PrewarmOps;
 
 /// Tiến độ lô đang chạy: số lệnh đầu lô đã xếp lên stream (event của chúng đã ghi), và cờ lỗi.
 #[derive(Default)]
@@ -209,7 +214,9 @@ fn run_batch(
         ring.used[i] = true;
         // SAFETY: event do `Device` tạo trong cùng context, chỉ ghi lại sau khi lô này xong.
         ok(unsafe { (api.event_record)(job.mark as *mut c_void, stream as *mut c_void) })?;
-        publish(progress, |p| p.queued = k + 1);
+        if job.track {
+            publish(progress, |p| p.queued = k + 1);
+        }
     }
     // SAFETY: event và stream thuộc context hiện tại.
     ok(unsafe { (api.event_record)(finish as *mut c_void, stream as *mut c_void) })
@@ -366,6 +373,7 @@ impl PrefetchOps for Device {
                     len: src.len(),
                     pinned: self.host_pins.get(&at).is_some_and(|&len| len >= src.len()),
                     mark,
+                    track: true,
                 }
             })
             .collect();

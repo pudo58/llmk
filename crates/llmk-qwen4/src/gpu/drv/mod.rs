@@ -42,7 +42,7 @@ pub(crate) mod ops {
     pub(crate) use super::gdn::{GdnKernelOps, GdnOps};
     pub(crate) use super::gemv::{GemvOps, GemvRowsOps};
     pub(crate) use super::hc::{HcBatchOps, HcOps};
-    pub(crate) use super::mem::{CopyOps, MemOps, PrefetchOps};
+    pub(crate) use super::mem::{CopyOps, MemOps, PrefetchOps, PrewarmOps};
     pub(crate) use super::moe::{MoeBatchOps, MoeFastOps, MoeManyOps, MoeOps};
     pub(crate) use super::moe_group::MoeGroupOps;
 }

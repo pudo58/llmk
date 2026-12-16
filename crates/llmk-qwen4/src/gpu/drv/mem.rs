@@ -5,7 +5,7 @@ use super::*;
 mod copy;
 pub(crate) use copy::CopyOps;
 mod prefetch;
-pub(crate) use prefetch::{PrefetchOps, Prefetcher};
+pub(crate) use prefetch::{PrefetchOps, Prefetcher, PrewarmOps};
 
 /// Buffer ghim chia cho các luồng pool; mỗi luồng ghi một khúc riêng.
 pub(super) struct StagePtr(*mut u8);

@@ -1,6 +1,6 @@
 # Prefill trên 1.200 tok/s: nhật ký đêm 16/12/2026
 
-Prefill trên `prompts/docs_4000.txt` tăng từ khoảng 595 lên **khoảng 988 tok/s** (+66%, ghim RAM 16 GiB), logits trùng từng byte với bản cũ. **Chưa đạt mốc 1.200 tok/s** (dưới 3,34 s). Điểm xuất phát là `main` `aa1ff7f` (`REF34.exe`). Phần dưới ghi từng phương pháp, số đo và quyết định; phần cuối nói vì sao chưa tới 1.200 và việc tiếp theo.
+Prefill trên `prompts/docs_4000.txt` tăng từ khoảng 595 lên **khoảng 1.019 tok/s** (+71%, ghim RAM 16 GiB), logits trùng từng byte với bản cũ. **Chưa đạt mốc 1.200 tok/s** (dưới 3,34 s). Điểm xuất phát là `main` `aa1ff7f` (`REF34.exe`). Phần dưới ghi từng phương pháp, số đo và quyết định; phần cuối nói vì sao chưa tới 1.200 và việc tiếp theo.
 
 ## Tóm tắt
 
@@ -19,6 +19,7 @@ Prefill trên `prompts/docs_4000.txt` tăng từ khoảng 595 lên **khoảng 98
 | PF48 | Claude: chép trước 128 expert lớp kế vào vùng VRAM riêng trong lúc tính attention | 863 | +9,8% so với tắt cờ, cùng binary |
 | PJ51 | Claude: card chạy attention của 2048 hàng đầu trong lúc CPU tính indexer; mỗi expert chép trước có event riêng | 977 (ghim RAM) | +5,3% so với PIN49 cùng lượt (928) |
 | GW56 | Claude: DeltaNet tính gate/beta theo từng cửa sổ 512 token, chồng với card | 988 (ghim RAM) | +1,9% so với CL53 cùng lượt (970) |
+| PW59 | Claude: nạp sẵn expert lớp 1–7 vào ô trống của card trong lúc đợi gom PLE | 1.019 (ghim RAM) | +2,9% so với GW56 cùng lượt (990) |
 
 Mỗi bản ghép vào `main` đều qua: fmt, Clippy `-D warnings`, toàn bộ test, `cargo check` ARM, `ref/limits.py` 0 vi phạm, `accept.sh` HC0 0/14 lệch, dump m5 trùng SHA 12/12, và A/B xen kẽ có lợi. Mọi cờ mới bật mặc định, đặt `0` để quay về đường cũ (bảng biến môi trường trong README).
 
@@ -398,6 +399,27 @@ Neon viết họ kernel `mma_proj*_f16` (sinh bởi `gen_proj_f16.py`) sau cờ 
 Phép chiếu HC tách số kiểu Dekker (`hi·hi` cộng phần hiệu chỉnh nhân 2⁻¹¹), nên hạng `hi·hi` phải cộng dồn FP32; bật FP16 cho hạng này làm số bước vượt trần tăng thêm khoảng 20.
 
 F16a đạt cổng ở cả m5 lẫn m0. Khi tắt cờ, accept trùng 0/14 và m5 trùng SHA 12/12. Nhưng kprof chỉ giảm tổng kernel 41 ms (2,817 → 2,776 s), còn A/B 5 cặp với GW56 cho trung vị 1,02 (khoảng 0,94–1,14). Lợi nằm trong vùng nhiễu, và lỗi top-1 mới chạm đúng trần, nên chưa ghép. Patch lưu ở `v3_1213/f16/F16a.patch`. Bản MoE (`F16b`) dừng giữa chừng vì Neon hết quota.
+
+### Nạp sẵn expert trong lúc đợi PLE (Claude, PW59)
+
+Bản dò dòng thời gian TR59 ghi event có đo giờ quanh mọi lệnh chép expert (stream chép, luồng chép trước) cùng mốc với kernel. Trong 4,25 s span:
+
+| Trạng thái | ms |
+|---|---:|
+| Card tính, bộ chép rảnh | 1.687 |
+| Card rảnh, bộ chép bận (đợi chép) | 579 |
+| Card và bộ chép cùng rảnh | 810 |
+
+Khoảng cùng rảnh lớn nhất nằm ở đầu prefill: sau lớp 0, host đợi gom hàng PLE (181 ms), chạy GEMM PLE lớp 1, đợi tiếp (110 ms) rồi conv PLE trên CPU (119 ms). Suốt khoảng 410 ms đó PCIe không chép gì.
+
+PW59 (`exp/ffn/prewarm.rs`) dùng khoảng này. Sau lớp 0, trong lúc gom PLE, host ghi sổ cache cho expert lớp 1, 2, … theo thứ tự ID vào các ô còn trống. Expert đã nằm trong vùng chép trước PF48 thì lấy từ đó, còn lại gom thành một lô giao luồng chép phụ chép thẳng vào ô (`PrewarmOps`, `drv/mem/prefetch/direct.rs`). Cuối pha PLE, stream chép đợi event cuối lô; host đợi DMA xong rồi thả slot RAM nguồn. Hai bản đầu cho thấy hai bẫy:
+
+- Xếp DMA ngay trên luồng chính thì host bị chặn theo tốc độ DMA (khoảng 140 µs mỗi expert, 278 ms cho 1.949 expert), kéo dài pha PLE thêm khoảng 150 ms.
+- `cap` tính lúc khởi tạo (khoảng 2.740) lớn hơn số expert VRAM thật chứa được (khoảng 2.170), nên nạp tới `cap` làm cache tự đẩy chính expert vừa nạp (`evict` tăng 2.360). Số ô trống giờ tính theo luật của `arena_slot` (sàn VRAM, chừa thêm 512 MiB).
+
+Bản PW59C nạp 1.855 expert (lớp 1 tới khoảng lớp 7), host mất 58 ms, cuối pha PLE không phải đợi DMA. Không đẩy expert nào, nên sổ cache sau đó và kết quả như cũ: accept 0/14 lệch, m5 trùng SHA 12/12. A/B 7 cặp xen kẽ với GW56 (docs_4000, ghim 16 GiB), prefill: 977,8 / 1.003,8 / 987,2 / 846,9 / 999,3 / 990,1 / 992,3 → 1.019,1 / 1.009,1 / 1.008,2 / 1.020,4 / 1.018,6 / 1.020,0 / 1.005,7 tok/s. Thắng 7/7, trung vị 990,1 → **1.018,6 tok/s** (+2,9%; tỷ lệ cặp trung vị 1,021). Gen 41,0 so với 41,2.
+
+Giới hạn: chỉ dùng ô trống, nên khi cache card đã đầy từ lượt trước (dùng nhiều lượt trong một tiến trình) thì không nạp gì.
 
 ## Vì sao chưa tới 1.200 tok/s
 

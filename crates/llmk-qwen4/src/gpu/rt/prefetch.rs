@@ -38,3 +38,95 @@ pub(crate) fn prefetch_release() -> Result<(), GpuError> {
     };
     rt.dev.prefetch_release().inspect_err(|_| rt.broken = true)
 }
+
+/// Số expert cỡ `bytes` cache card còn nhận được mà không đẩy expert nào: ô arena chưa gắn
+/// expert, cộng số ô cấp mới được theo luật của `arena_slot` (tới `cap`, trên sàn VRAM), chừa
+/// thêm 512 MiB cho vùng tạm các lớp sau còn cấp.
+pub(crate) fn expert_free_slots(bytes: usize) -> usize {
+    const MARGIN: u64 = 512 << 20;
+    let slot = access();
+    let Some(rt) = slot.as_ref() else {
+        return 0;
+    };
+    let Some(arena) = rt.arena.as_ref().filter(|a| bytes <= a.stride) else {
+        return 0;
+    };
+    let spare = arena.free();
+    if rt.full {
+        return spare;
+    }
+    let own = rt
+        .experts
+        .values()
+        .filter(|s| s.backing == Backing::Own)
+        .count();
+    let by_cap = rt.cap.saturating_sub(arena.capacity() + own);
+    let floor = if rt.ssm == 0 && !rt.gdn_cpu {
+        RESERVE + SSM_BUDGET
+    } else {
+        RESERVE
+    };
+    let Ok((free, _)) = rt.dev.mem_info() else {
+        return spare;
+    };
+    let by_vram = free.saturating_sub(floor + MARGIN) / arena.stride as u64;
+    spare + by_cap.min(usize::try_from(by_vram).unwrap_or(0))
+}
+
+/// Đợi mọi lệnh chép expert đã xếp trên stream chép xong. Lỗi thì runtime hỏng.
+pub(crate) fn copy_wait() -> Result<(), GpuError> {
+    let mut slot = access();
+    let Some(rt) = slot.as_mut() else {
+        return Ok(());
+    };
+    rt.dev.copy_sync().inspect_err(|_| rt.broken = true)
+}
+
+/// Nạp sẵn một expert vào ô trống: ghi sổ như `insert_expert`. Byte lấy từ vùng chép trước nếu
+/// expert đang nằm ở đó, không thì thêm (ô, nguồn) vào `direct` để `prewarm_kick` giao luồng
+/// phụ. `false` khi card không nhận.
+pub(crate) fn prewarm_expert<'a>(
+    job: &ExpertJob<'a>,
+    direct: &mut Vec<(u64, &'a [u8])>,
+) -> Result<bool, GpuError> {
+    if !gpu_on() {
+        return Ok(false);
+    }
+    let Some(upload) = parts_of(job)? else {
+        return Ok(false);
+    };
+    let tag = prefetch_tag(job.key);
+    let hold = insert_with(job, upload, &mut |rt, ptr, raw| {
+        if !rt.dev.prefetch_take(tag, ptr, raw.len())? {
+            direct.push((ptr, raw));
+        }
+        Ok(())
+    })?;
+    Ok(hold.is_some())
+}
+
+/// Giao lô nạp sẵn cho luồng phụ; chưa có luồng phụ thì chép trên stream chép như đường thường.
+pub(crate) fn prewarm_kick(direct: &[(u64, &[u8])]) -> Result<(), GpuError> {
+    let mut slot = access();
+    let Some(rt) = slot.as_mut() else {
+        return Ok(());
+    };
+    let sent = rt.dev.prewarm_kick(direct);
+    let res = match sent {
+        Ok(true) => Ok(()),
+        Ok(false) => direct
+            .iter()
+            .try_for_each(|&(ptr, raw)| rt.dev.upload_queued(ptr, raw)),
+        Err(err) => Err(err),
+    };
+    res.inspect_err(|_| rt.broken = true)
+}
+
+/// Cho stream chép đợi DMA của lô nạp sẵn. Lỗi thì runtime hỏng.
+pub(crate) fn prewarm_fence() -> Result<(), GpuError> {
+    let mut slot = access();
+    let Some(rt) = slot.as_mut() else {
+        return Ok(());
+    };
+    rt.dev.prewarm_fence().inspect_err(|_| rt.broken = true)
+}

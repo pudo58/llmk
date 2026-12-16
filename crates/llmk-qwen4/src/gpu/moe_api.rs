@@ -252,6 +252,72 @@ pub(crate) fn prefetch_release() -> Result<(), GemvError> {
     }
 }
 
+/// Số expert cỡ `bytes` cache card còn nhận mà không đẩy expert nào.
+pub(crate) fn expert_free_slots(bytes: usize) -> usize {
+    #[cfg(windows)]
+    {
+        rt::expert_free_slots(bytes)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = bytes;
+        0
+    }
+}
+
+/// Nạp sẵn một expert vào ô trống; byte đi qua `direct` nếu chưa nằm trong vùng chép trước.
+pub(crate) fn prewarm_expert<'a>(
+    job: &ExpertJob<'a>,
+    direct: &mut Vec<(u64, &'a [u8])>,
+) -> Result<bool, GemvError> {
+    #[cfg(windows)]
+    {
+        rt::prewarm_expert(job, direct).map_err(|err| GemvError::Device(err.msg))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (job, direct);
+        Ok(false)
+    }
+}
+
+/// Giao lô nạp sẵn cho luồng chép phụ.
+pub(crate) fn prewarm_kick(direct: &[(u64, &[u8])]) -> Result<(), GemvError> {
+    #[cfg(windows)]
+    {
+        rt::prewarm_kick(direct).map_err(|err| GemvError::Device(err.msg))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = direct;
+        Ok(())
+    }
+}
+
+/// Cho stream chép đợi DMA của lô nạp sẵn.
+pub(crate) fn prewarm_fence() -> Result<(), GemvError> {
+    #[cfg(windows)]
+    {
+        rt::prewarm_fence().map_err(|err| GemvError::Device(err.msg))
+    }
+    #[cfg(not(windows))]
+    {
+        Ok(())
+    }
+}
+
+/// Đợi mọi lệnh chép expert đã xếp xong.
+pub(crate) fn copy_wait() -> Result<(), GemvError> {
+    #[cfg(windows)]
+    {
+        rt::copy_wait().map_err(|err| GemvError::Device(err.msg))
+    }
+    #[cfg(not(windows))]
+    {
+        Ok(())
+    }
+}
+
 pub(crate) fn restamp_experts(keys: &[ExpertKey]) {
     #[cfg(windows)]
     rt::restamp_experts(keys);

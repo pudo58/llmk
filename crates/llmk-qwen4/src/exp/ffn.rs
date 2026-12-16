@@ -27,6 +27,8 @@ mod miss_card;
 use miss_card::*;
 mod prefetch;
 pub(crate) use prefetch::*;
+mod prewarm;
+pub(crate) use prewarm::*;
 
 /// L16: `LLMK_GPU_ROUTE=0` tắt chọn expert trên card (về đường host của L12).
 fn gpu_route_on() -> bool {
