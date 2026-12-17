@@ -2,8 +2,10 @@ pub mod attn {
     pub const DOT_LANES: usize = 8;
 }
 
-pub mod decode_cache {
-    pub const HISTORY: usize = 16;
+pub mod copy_plan {
+    pub mod g1 {
+        pub const HISTORY: usize = 16;
+    }
 }
 
 pub mod ffn {

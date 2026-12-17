@@ -247,21 +247,16 @@ fn miss_layer(
     let xbase = toks.first().map_or(0, |tok| tok.xd);
     let mut hot_jobs: Vec<(ExpertKey, Vec<u32>, Vec<f32>)> = Vec::new();
     let min = mma_min();
-    let contiguous = xbase != 0
-        && toks
-            .iter()
-            .enumerate()
-            .all(|(t, tok)| tok.xd == xbase + (t * hidden * 4) as u64);
+    let contiguous = x_contiguous(toks.iter().map(|tok| tok.xd), hidden * 4);
     // PREFILL_1000 mục 5: xem `upload_overlap`.
-    let overlap = gpu_miss
-        && min > 0
-        && contiguous
-        && fenced
-        && crate::gpu::expert_room(unique.len(), part_lens.iter().sum());
+    let path = miss_path(gpu_miss, min, contiguous, fenced, || {
+        crate::gpu::expert_room(unique.len(), part_lens.iter().sum())
+    });
+    let overlap = path == MissPath::Overlap;
     let pcie_tick = Instant::now();
     if overlap {
         upload_overlap(job, stream, &mut card, min, xbase)?;
-    } else if gpu_miss {
+    } else if path == MissPath::Plain {
         upload_plain(job, stream, &mut card)?;
     }
     PCIE_US.fetch_add(pcie_tick.elapsed().as_micros() as u64, Ordering::Relaxed);
@@ -272,10 +267,10 @@ fn miss_layer(
         crate::gpu::copy_fence(false).map_err(layout_err)?;
         guard.0 = false;
     }
-    if !overlap && gpu_miss && min > 0 && contiguous {
+    if path == MissPath::Plain && min > 0 && contiguous {
         let lists = expert_lists(plans, unique.len());
         for (index, (list, wts)) in lists.into_iter().enumerate() {
-            if card.on_card[index] && list.len() >= min {
+            if card.on_card[index] && is_hot(list.len(), min) {
                 card.hot[index] = true;
                 hot_jobs.push((unique[index], list, wts));
             }
@@ -285,7 +280,7 @@ fn miss_layer(
         }
     }
     let mut on_dev = vec![false; toks.len()];
-    if !overlap && gpu_miss {
+    if path == MissPath::Plain {
         let none = vec![false; toks.len()];
         card.grouped = cold_batch(job, &card.hot, &card.on_card, &none)?;
     }

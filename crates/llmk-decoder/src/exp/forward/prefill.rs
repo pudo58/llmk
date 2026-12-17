@@ -196,7 +196,7 @@ impl ExpModel {
         seq: &mut ExpSequence,
         session: &mut Session,
     ) -> Result<(), ExpError> {
-        seq.decode_cache = super::super::decode_cache::DecodeCache::configured(
+        seq.decode_cache = super::super::copy_plan::DecodeCache::configured(
             self.cfg.n_layers,
             !seq.warm_keys.is_empty(),
         );

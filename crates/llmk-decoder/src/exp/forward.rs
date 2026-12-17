@@ -31,7 +31,7 @@ pub(crate) struct ExpSequence {
     warm_keys: Vec<llmk_core::ExpertKey>,
     /// Mọi expert trong cửa sổ, nguội tới nóng: làm nóng cache RAM trước (`LLMK_PREFILL_WARM_RAM`).
     warm_all: Vec<llmk_core::ExpertKey>,
-    decode_cache: Option<super::decode_cache::DecodeCache>,
+    decode_cache: Option<super::copy_plan::DecodeCache>,
 }
 
 /// D5: điểm phục hồi trước lượt kiểm và đầu ra HC cuối của từng vị trí trong lượt.

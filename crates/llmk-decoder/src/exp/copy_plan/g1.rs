@@ -1,7 +1,7 @@
 //! G1: admission và dự báo route cho decode top-8. Chỉ thay vị trí lưu expert.
 //! Router thật vẫn quyết định đủ 8 ID và trọng số của mỗi lớp.
 
-use llmk_consts::decoder::exp::decode_cache::HISTORY;
+use llmk_consts::decoder::exp::copy_plan::g1::HISTORY;
 
 #[derive(Clone, Copy, Default)]
 struct Route {
@@ -86,7 +86,7 @@ impl Layer {
     }
 }
 
-pub(super) struct DecodeCache {
+pub(in crate::exp) struct DecodeCache {
     layers: Vec<Layer>,
     token: u64,
     lookahead: bool,
@@ -159,7 +159,7 @@ impl DecodeCache {
         self.hits = 0;
     }
 
-    pub fn observe(&mut self, layer: usize, route: super::ffn::Routed<'_>) -> Option<u8> {
+    pub fn observe(&mut self, layer: usize, route: crate::exp::ffn::Routed<'_>) -> Option<u8> {
         if !self.lookahead {
             return None;
         }
@@ -210,8 +210,8 @@ impl DecodeCache {
 
 #[cfg(test)]
 mod tests {
-    use super::super::ffn::Routed;
     use super::*;
+    use crate::exp::ffn::Routed;
 
     fn route(first: u32) -> [u32; 25] {
         let mut rb = [0; 25];

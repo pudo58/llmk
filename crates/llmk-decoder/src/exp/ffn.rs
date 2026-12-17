@@ -5,8 +5,10 @@ use llmk_cpu::{GemvDType, GemvError, WorkerPool, gemv};
 
 use super::ExpError;
 use super::config::ExpConfig;
-use super::copy_plan::{Admission, Decision, admit, admit_window, insert_budget};
-use super::decode_cache::DecodeCache;
+use super::copy_plan::{
+    Admission, Decision, DecodeCache, MissPath, admit, admit_window, insert_budget, is_hot,
+    miss_path, x_contiguous,
+};
 use super::math::sigmoid;
 use super::weights::FfnWeights;
 use crate::moe::{add_routed, expert_weights_from_packed, swiglu_parts, top_k_indices};

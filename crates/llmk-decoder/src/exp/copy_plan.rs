@@ -4,5 +4,11 @@
 
 mod admit;
 pub(super) use admit::*;
+mod ahead;
+pub(super) use ahead::*;
+mod g1;
+pub(super) use g1::*;
 mod heat;
 pub(super) use heat::*;
+mod miss;
+pub(super) use miss::*;

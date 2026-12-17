@@ -38,7 +38,10 @@ pub(super) fn upload_overlap(
     xbase: u64,
 ) -> Result<(), SessionError> {
     let lists = expert_lists(job.plans, job.unique.len());
-    let cand: Vec<bool> = lists.iter().map(|(list, _)| list.len() >= min).collect();
+    let cand: Vec<bool> = lists
+        .iter()
+        .map(|(list, _)| is_hot(list.len(), min))
+        .collect();
     if cand.iter().any(|&c| c) {
         crate::gpu::dev_zero(job.gbuf, job.toks.len() * job.hidden * 4).map_err(layout_err)?;
     }

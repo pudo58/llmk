@@ -8,9 +8,7 @@ use super::*;
 
 /// Lô prefill đủ lớn, đi đường DMA có mốc cố định, và cache card đủ chỗ cho vài lớp.
 pub(crate) fn prefetch_on(cfg: &ExpConfig, n: usize, w: &FfnWeights) -> bool {
-    n >= 1024
-        && chunk_gpu_on()
-        && crate::gpu::dense_stage() >= 7
+    super::super::copy_plan::fixed_copy(n, chunk_gpu_on, crate::gpu::dense_stage)
         && crate::gpu::expert_room(4 * cfg.experts, w.part_lens.iter().sum())
 }
 
@@ -30,14 +28,13 @@ impl Prefetch {
     ) -> Result<Option<Self>, ExpError> {
         // Chép trước cả lớp thì DMA (chậm hơn khi chung đường với attention) chưa xong lúc
         // MoE cần; giới hạn số expert để phần còn lại đi đường cũ, chồng lên lúc card tính.
-        let keys: Vec<ExpertKey> = (0..cfg.experts as u32)
-            .map(|expert| ExpertKey {
-                layer: layer as u32,
-                expert,
-            })
-            .filter(|&k| !crate::gpu::expert_cached(k) && session.expert_cache().contains(k))
-            .take(llmk_env::GPU_PREFETCH_MAX.parse::<usize>().unwrap_or(128))
-            .collect();
+        let keys = super::super::copy_plan::prefetch_keys(
+            layer,
+            cfg.experts,
+            llmk_env::GPU_PREFETCH_MAX.parse::<usize>().unwrap_or(128),
+            crate::gpu::expert_cached,
+            |k| session.expert_cache().contains(k),
+        );
         if keys.is_empty() {
             return Ok(None);
         }

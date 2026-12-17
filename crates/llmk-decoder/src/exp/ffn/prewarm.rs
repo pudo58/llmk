@@ -10,7 +10,7 @@ use super::*;
 
 /// Cùng điều kiện với chép trước PF48: lô prefill lớn, đường DMA có mốc cố định.
 pub(crate) fn prewarm_on(n: usize) -> bool {
-    n >= 1024 && chunk_gpu_on() && crate::gpu::dense_stage() >= 7
+    super::super::copy_plan::fixed_copy(n, chunk_gpu_on, crate::gpu::dense_stage)
 }
 
 /// Lượt nạp sẵn đang chạy: slot RAM giữ làm nguồn tới khi DMA xong.
@@ -48,33 +48,30 @@ impl Prewarm {
         first: usize,
         layers: &[&FfnWeights],
     ) -> Result<(), ExpError> {
+        use super::super::copy_plan::{PickStep, layer_keys, pick_step};
         let mut room = None;
-        for i in 0..layers.len() {
-            for expert in 0..cfg.experts as u32 {
-                let key = ExpertKey {
-                    layer: (first + i) as u32,
-                    expert,
-                };
-                if crate::gpu::expert_cached(key) || !session.expert_cache().contains(key) {
-                    continue;
-                }
-                // Chỉ lấy slot đã có: `fill` không chạy với khóa trúng.
-                let slot = session
-                    .expert_cache_mut()
-                    .acquire_fill(key, 0, |_, _| {
-                        Err(llmk_core::CacheError::Io("expert rời RAM".into()))
-                    })
-                    .map_err(SessionError::from)?;
-                self.ram.push((key, slot));
-                let room = *room.get_or_insert_with(|| {
-                    let bytes = session.expert_cache().bytes(slot).map_or(0, <[u8]>::len);
-                    crate::gpu::expert_free_slots(bytes)
-                });
-                if self.ram.len() >= room {
-                    if self.ram.len() > room {
-                        let (_, slot) = self.ram.pop().expect("vừa thêm");
-                        let _ = session.expert_cache_mut().release(slot);
-                    }
+        for key in layer_keys(first, layers.len(), cfg.experts) {
+            if crate::gpu::expert_cached(key) || !session.expert_cache().contains(key) {
+                continue;
+            }
+            // Chỉ lấy slot đã có: `fill` không chạy với khóa trúng.
+            let slot = session
+                .expert_cache_mut()
+                .acquire_fill(key, 0, |_, _| {
+                    Err(llmk_core::CacheError::Io("expert rời RAM".into()))
+                })
+                .map_err(SessionError::from)?;
+            self.ram.push((key, slot));
+            let room = *room.get_or_insert_with(|| {
+                let bytes = session.expert_cache().bytes(slot).map_or(0, <[u8]>::len);
+                crate::gpu::expert_free_slots(bytes)
+            });
+            match pick_step(self.ram.len(), room) {
+                PickStep::More => {}
+                PickStep::Stop => return Ok(()),
+                PickStep::UndoLastAndStop => {
+                    let (_, slot) = self.ram.pop().expect("vừa thêm");
+                    let _ = session.expert_cache_mut().release(slot);
                     return Ok(());
                 }
             }
