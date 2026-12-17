@@ -10,6 +10,7 @@ pub(in crate::exp) struct Heat {
 
 /// Danh sách cuối lô: `keys` xếp nguội tới nóng, tối đa `cap` khoá cho cache card; `all` mọi
 /// khoá theo lần dùng gần nhất cho cache RAM.
+#[derive(Default)]
 pub(in crate::exp) struct WarmLists {
     pub(in crate::exp) keys: Vec<ExpertKey>,
     pub(in crate::exp) all: Vec<ExpertKey>,

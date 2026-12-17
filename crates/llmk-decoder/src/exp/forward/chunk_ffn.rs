@@ -14,8 +14,34 @@ impl ExpModel {
         layer: usize,
         (lw, next): (&LayerWeights, Option<&LayerWeights>),
     ) -> Result<(), ExpError> {
+        use super::super::plan::Prefill;
         let cfg = &self.cfg;
         let mut routed = Vec::with_capacity(cx.n);
+        // Router CPU cho cả lô (model khác 256/8); card không nhận thì lớp này đi từng token.
+        let mut route_h = false;
+        match self.plan.prefill {
+            Prefill::HostToken => return self.chunk_ffn_token(cx, seq, session, layer),
+            Prefill::HostRows => {
+                // Đường trượt theo lô giữ mọi expert riêng biệt của lớp cùng lúc trong cache RAM;
+                // không chắc đủ ô thì đi từng token (mỗi lần chỉ giữ k ô).
+                let unique = cfg.experts.min(cx.n.saturating_mul(cfg.top_k));
+                let rows = if unique <= session.expert_cache().available() {
+                    self.chunk_rows_host(cx, session, layer, lw)?
+                } else {
+                    None
+                };
+                match rows {
+                    Some(toks) => routed = toks,
+                    None => {
+                        // Lớp này không ghi heat: bỏ danh sách làm nóng cuối lô thay vì để thiếu lớp.
+                        cx.heat_partial = true;
+                        return self.chunk_ffn_token(cx, seq, session, layer);
+                    }
+                }
+                route_h = true;
+            }
+            Prefill::Off | Prefill::Fixed => {}
+        }
         // Bước 8: HC trước FFN của cả lô trong vài launch. Token `t` ghi [inject | mixed]
         // liền nhau ở `ffbuf`, chép vào chỗ của HC thường để router đọc như cũ.
         // Bước A2: router + shared expert của cả lô trên card, một lần đợi mỗi lớp.
@@ -24,7 +50,7 @@ impl ExpModel {
         // D5: router theo lô báo mọi expert là trượt (đúng với prefill cache nguội). Lượt
         // kiểm chạy trên cache đã nóng nên đi đường từng token: expert trúng tính trên card
         // cùng shared như decode, chỉ expert trượt về CPU.
-        if self.plan.route_batch && !super::super::ffn::MissOnCpu::active() {
+        if !route_h && self.plan.route_batch && !super::super::ffn::MissOnCpu::active() {
             if cx.xbuf == 0 {
                 cx.xbuf = cx.tmp.alloc(cx.n * self.plan.bytes.hidden)?;
                 cx.injbuf = cx.tmp.alloc((cx.n * cx.hc).next_multiple_of(4) * 4)?;
@@ -71,7 +97,7 @@ impl ExpModel {
         // D5: lượt kiểm chạy router và expert trúng của cả lô trong một lượt xếp lệnh:
         // HC theo lô ghi thẳng `x` cho router, đầu ra vào thẳng `ys`.
         let mut route_m = false;
-        if !route_b && cx.verify && self.plan.hc_batch {
+        if !route_h && !route_b && cx.verify && self.plan.hc_batch {
             if cx.xbuf == 0 {
                 cx.xbuf = cx.tmp.alloc(cx.n * self.plan.bytes.hidden)?;
                 cx.injbuf = cx.tmp.alloc((cx.n * cx.hc).next_multiple_of(4) * 4)?;
@@ -116,7 +142,7 @@ impl ExpModel {
                 cx.moe_t += tick.elapsed();
             }
         }
-        if !route_b && !route_m {
+        if !route_h && !route_b && !route_m {
             let ffw = cx.hc + cx.hidden;
             let ffn_hc = if self.plan.hc_batch {
                 if cx.ffbuf == 0 {
@@ -305,6 +331,108 @@ impl ExpModel {
         }
         if let Some(tick) = tick {
             cx.moe_t += tick.elapsed();
+        }
+        Ok(())
+    }
+
+    /// Lịch `HostRows`: HC trước FFN theo lô vào `xbuf`/`injbuf`, rồi `chunk_route_host`.
+    /// `None` khi HC theo lô hay router trên card từ chối (residual chưa đổi); khi nhận, residual
+    /// đang dùng là của token cuối như các đường theo lô khác.
+    fn chunk_rows_host(
+        &self,
+        cx: &mut ChunkRun<'_>,
+        session: &mut Session,
+        layer: usize,
+        lw: &LayerWeights,
+    ) -> Result<Option<Vec<super::super::ffn::ChunkTok>>, ExpError> {
+        let cfg = &self.cfg;
+        if cx.xbuf == 0 {
+            cx.xbuf = cx.tmp.alloc(cx.n * self.plan.bytes.hidden)?;
+            cx.injbuf = cx.tmp.alloc((cx.n * cx.hc).next_multiple_of(4) * 4)?;
+        }
+        let tick = cx.profile.then(std::time::Instant::now);
+        let ok = crate::gpu::hc_batch(
+            &hc_job(session, cfg, &lw.hc_ffn, true),
+            cx.slots,
+            (cx.xbuf, cx.hidden, cx.injbuf, cx.hc),
+            cx.hc_mma,
+        )?;
+        if let Some(tick) = tick {
+            cx.hc_t += tick.elapsed();
+        }
+        if !ok {
+            return Ok(None);
+        }
+        let tick = cx.profile.then(std::time::Instant::now);
+        let toks = super::super::ffn::chunk_route_host(
+            session,
+            cfg,
+            layer,
+            &lw.ffn,
+            (cx.xbuf, cx.injbuf, cx.ys),
+            cx.n,
+            &mut cx.tok_inj,
+        )?;
+        if toks.is_some() {
+            for t in 0..cx.n {
+                gains_of(
+                    &cx.tok_inj[t * cx.hc..(t + 1) * cx.hc],
+                    &mut cx.tok_gains[t * cx.hc..(t + 1) * cx.hc],
+                );
+            }
+            crate::gpu::res_swap(cx.slots[cx.n - 1], cx.bytes)?;
+        }
+        if let Some(tick) = tick {
+            cx.moe_t += tick.elapsed();
+        }
+        Ok(toks)
+    }
+
+    /// Lịch `HostToken`: FFN từng token như decode (`step_dev`: router chiếu trên card, chọn
+    /// trên CPU, shared và expert đã có trên card, expert trượt trên CPU), combine ngay trước
+    /// token kế vì scratch HC và đầu ra bị ghi đè. Kết thúc ở slot của token cuối.
+    fn chunk_ffn_token(
+        &self,
+        cx: &mut ChunkRun<'_>,
+        seq: &mut ExpSequence,
+        session: &mut Session,
+        layer: usize,
+    ) -> Result<(), ExpError> {
+        let cfg = &self.cfg;
+        let lw = &self.weights.layers[layer];
+        let mut gains = vec![0f32; cx.hc];
+        for t in 0..cx.n {
+            crate::gpu::res_swap(cx.slots[t], cx.bytes)?;
+            let tick = cx.profile.then(std::time::Instant::now);
+            let x_dev = hc_dev(session, cfg, &lw.hc_ffn, true)?
+                .ok_or_else(|| ExpError::Layout(format!("HC ffn lớp {layer} rời card")))?;
+            if let Some(tick) = tick {
+                cx.hc_t += tick.elapsed();
+            }
+            let tick = cx.profile.then(std::time::Instant::now);
+            match super::super::ffn::step_dev(
+                session,
+                cfg,
+                layer,
+                &self.weights.layers,
+                x_dev,
+                &mut cx.inject,
+                None,
+                &mut seq.admission,
+            )? {
+                super::super::ffn::DevFfn::Queued { y, cpu } => {
+                    gains_of(&cx.inject, &mut gains);
+                    crate::gpu::combine(y, None, cpu.as_deref(), &gains, cx.hidden)?;
+                }
+                super::super::ffn::DevFfn::Host { x } => {
+                    let moe = super::super::ffn::step(session, cfg, layer, &lw.ffn, &x)?;
+                    gains_of(&cx.inject, &mut gains);
+                    crate::gpu::combine(0, Some(&moe), None, &gains, cx.hidden)?;
+                }
+            }
+            if let Some(tick) = tick {
+                cx.moe_t += tick.elapsed();
+            }
         }
         Ok(())
     }

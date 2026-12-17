@@ -1,5 +1,6 @@
 //! Prefill và lượt kiểm theo lô của `ExpModel`, cùng bước decode trên card.
 
+use super::super::plan::Prefill;
 use super::*;
 
 impl ExpModel {
@@ -128,7 +129,16 @@ impl ExpModel {
         purpose: ChunkPurpose,
     ) -> Result<bool, ExpError> {
         let n = tokens.len();
-        let off = self.plan.prefill == super::super::plan::Prefill::Off;
+        // Lượt kiểm (Decode) chỉ có trên đường router 256/8 cố định. Lịch router CPU còn chặn lô
+        // vượt cỡ lưới kernel HC/combine theo lô, trước khi đổi residual.
+        let host = matches!(self.plan.prefill, Prefill::HostToken | Prefill::HostRows);
+        let grid = n <= 65_535
+            && n.checked_mul(self.cfg.hc * self.cfg.hidden)
+                .is_some_and(|v| v <= u32::MAX as usize);
+        let off = match purpose {
+            ChunkPurpose::Decode => !self.plan.verify_chunk,
+            _ => self.plan.prefill == Prefill::Off || (host && !grid),
+        };
         if n < 2 || embeds.len() != n || !crate::gpu::gpu_on() || off {
             return Ok(false);
         }
@@ -197,10 +207,15 @@ impl ExpModel {
         seq: &mut ExpSequence,
         session: &mut Session,
     ) -> Result<(), ExpError> {
-        seq.decode_cache = super::super::copy_plan::DecodeCache::configured(
-            self.cfg.n_layers,
-            !seq.warm_keys.is_empty(),
-        );
+        // G1 chỉ hiểu router 256/8 (ID 8 bit, ngưỡng theo 8 ô): lịch router CPU không dùng.
+        seq.decode_cache = if matches!(self.plan.prefill, Prefill::HostToken | Prefill::HostRows) {
+            None
+        } else {
+            super::super::copy_plan::DecodeCache::configured(
+                self.cfg.n_layers,
+                !seq.warm_keys.is_empty(),
+            )
+        };
         let keys = std::mem::take(&mut seq.warm_keys);
         let all = std::mem::take(&mut seq.warm_all);
         if keys.is_empty() || !crate::gpu::gpu_on() {

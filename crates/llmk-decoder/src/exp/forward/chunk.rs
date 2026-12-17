@@ -58,6 +58,8 @@ pub(super) struct ChunkRun<'a> {
     pub(super) warm_from: usize,
     pub(super) heat: super::super::copy_plan::Heat,
     pub(super) verify: bool,
+    /// `HostRows`: có lớp đã lùi về từng token nên heat thiếu lớp đó.
+    pub(super) heat_partial: bool,
     pub(super) hc_mma: u8,
     pub(super) cap: usize,
     pub(super) keep_warm: bool,
@@ -92,6 +94,8 @@ impl ExpModel {
     ) -> Result<bool, ExpError> {
         let cfg = &self.cfg;
         let n = tokens.len();
+        // Nạp sẵn chỉ có ở lịch router cố định (HostToken không trả danh sách ID cho heat).
+        let fixed = self.plan.prefill == super::super::plan::Prefill::Fixed;
         let hidden = cfg.hidden;
         let hc = cfg.hc;
         let base = seq.state.tokens.len();
@@ -237,6 +241,7 @@ impl ExpModel {
             warm_from,
             heat,
             verify,
+            heat_partial: false,
             hc_mma,
             cap,
             keep_warm,
@@ -301,7 +306,7 @@ impl ExpModel {
                         let result = run(s);
                         body = start.elapsed();
                         result?;
-                        if super::super::ffn::prewarm_on(n) {
+                        if fixed && super::super::ffn::prewarm_on(n) {
                             warm = Some(super::super::ffn::Prewarm::start(s, cfg, 1, &ffns)?);
                         }
                         Ok(())
@@ -355,7 +360,11 @@ impl ExpModel {
         }
         seq.state.tokens.truncate(cx.base);
         seq.state.tokens.extend_from_slice(cx.tokens);
-        let lists = cx.heat.finish(cx.cap);
+        let lists = if cx.heat_partial {
+            Default::default()
+        } else {
+            cx.heat.finish(cx.cap)
+        };
         seq.warm_keys = lists.keys;
         seq.warm_all = lists.all;
         let attn_core = super::super::attn::take_core_ms();

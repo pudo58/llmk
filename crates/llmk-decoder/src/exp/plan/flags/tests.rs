@@ -50,7 +50,10 @@ fn matches_the_old_formula_for_every_toggle() {
             route_batch: b(6),
             comb_batch: b(7),
         };
-        let f = batch_flags(b(8), b(9), t);
+        if !b(9) {
+            continue;
+        }
+        let f = batch_flags(b(8), true, t);
         let got = (
             f.gpu_route,
             f.hc_batch,
@@ -61,17 +64,42 @@ fn matches_the_old_formula_for_every_toggle() {
             f.route_batch,
             f.combine_batch,
         );
-        assert_eq!(got, old(b(8), b(9), t), "bits={bits:#b}");
+        assert_eq!(got, old(b(8), true, t), "bits={bits:#b}");
         assert_eq!(f.verify_chunk, f.gpu_route);
         assert_eq!(f.prefill == Prefill::Fixed, f.gpu_route);
     }
 }
 
 #[test]
-fn other_router_shapes_get_no_batch_path_yet() {
+fn other_router_shapes_batch_everything_but_the_router() {
     let f = batch_flags(true, false, all_on());
-    assert_eq!(f.prefill, Prefill::Off);
-    assert!(!f.verify_chunk && !f.hc_batch && !f.delta_batch && !f.combine_batch);
+    assert_eq!(f.prefill, Prefill::HostRows);
+    assert!(!f.gpu_route && !f.verify_chunk && !f.route_batch);
+    let token = |t: Toggles| batch_flags(true, false, t).prefill;
+    assert_eq!(
+        token(Toggles {
+            route_batch: false,
+            ..all_on()
+        }),
+        Prefill::HostToken
+    );
+    assert_eq!(
+        token(Toggles {
+            hc_batch: false,
+            ..all_on()
+        }),
+        Prefill::HostToken
+    );
+    assert!(f.hc_batch && f.idx_batch && f.ple_batch && f.delta_batch && f.combine_batch);
+    // Tắt chọn trên card không tắt lô với model khác hình dạng.
+    let off = Toggles {
+        gpu_route: false,
+        ..all_on()
+    };
+    assert_eq!(batch_flags(true, false, off).prefill, Prefill::HostRows);
+    assert_eq!(batch_flags(true, true, off).prefill, Prefill::Off);
+    assert_eq!(batch_flags(false, false, all_on()).prefill, Prefill::Off);
+    assert!(!batch_flags(false, false, all_on()).hc_batch);
     let f = batch_flags(true, true, all_on());
     assert_eq!(f.prefill, Prefill::Fixed);
     assert_eq!(f.hc_mma, super::super::HC_MMA_DEFAULT);

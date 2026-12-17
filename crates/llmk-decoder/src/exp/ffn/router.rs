@@ -57,8 +57,7 @@ pub(crate) fn select_row(
 }
 
 /// Khối kết quả router từ lựa chọn trên CPU: `k` ID và trọng số theo hạng, cờ trúng và số đếm
-/// bằng 0 (mọi expert coi như trượt). Đường prefill router CPU (patch 7b) sẽ dùng.
-#[allow(dead_code)]
+/// bằng 0 (mọi expert coi như trượt).
 pub(crate) fn pack_route(picked: &[u32], scores: &[f32]) -> [u32; ROUTE_WORDS] {
     assert!((1..=ROUTE_SLOTS).contains(&picked.len()));
     let mut rb = [0u32; ROUTE_WORDS];

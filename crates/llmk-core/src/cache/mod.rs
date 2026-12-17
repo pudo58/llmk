@@ -161,6 +161,11 @@ impl<R: RandomRead> ExpertCache<R> {
         self.slots.len()
     }
 
+    /// Số ô có thể mượn ngay: ô trống cộng ô đang nằm trong LRU, không tính ô đang bị giữ.
+    pub fn available(&self) -> usize {
+        self.idle.len() + self.free.len()
+    }
+
     /// Byte của mọi expert đang nằm trong cache, theo khóa tăng dần.
     pub(crate) fn resident(&self) -> Vec<&[u8]> {
         let mut all: Vec<(ExpertKey, &[u8])> = self

@@ -34,6 +34,8 @@ mod prefetch;
 pub(crate) use prefetch::*;
 mod prewarm;
 pub(crate) use prewarm::*;
+mod host_rows;
+pub(crate) use host_rows::*;
 mod router;
 pub(crate) use router::*;
 

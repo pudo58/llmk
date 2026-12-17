@@ -29,11 +29,16 @@ impl Toggles {
     }
 }
 
-/// Lịch prefill theo lô. `Fixed`: router 256/8 trên card (A2, many, M3).
+/// Lịch prefill theo lô. `Fixed`: router 256/8 trên card (A2, many, M3). `HostToken`: router
+/// khác 256/8, attention/DeltaNet/HC vẫn theo lô, FFN mỗi token qua đường decode (`step_dev`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Prefill {
     Off,
     Fixed,
+    HostToken,
+    /// Như `HostToken` nhưng chiếu router cả lô một lần trên card, chọn trên CPU, rồi đi đường
+    /// expert trượt theo lô. Lớp nào card không nhận thì lớp đó về `HostToken`.
+    HostRows,
 }
 
 /// Kết quả: mỗi phép theo lô một cờ riêng.
@@ -51,15 +56,21 @@ pub(in crate::exp) struct BatchFlags {
     pub combine_batch: bool,
 }
 
-/// `shape8`: router đúng 256 expert chọn 8, hình dạng duy nhất kernel router trên card nhận.
-/// Model khác hình dạng chưa có lịch prefill theo lô nên mọi cờ lô tắt.
+/// `shape8`: router đúng 256 expert chọn 8 theo luật `softmax_norm`, thứ duy nhất kernel router
+/// trên card nhận. Với 256/8, `LLMK_GPU_ROUTE=0` tắt cả lô như trước; model khác hình dạng
+/// chạy lịch `HostToken`, các phép không phụ thuộc router giữ cờ riêng.
 pub(in crate::exp) fn batch_flags(gpu: bool, shape8: bool, t: Toggles) -> BatchFlags {
     let gpu_route = gpu && shape8 && t.gpu_route;
-    let hc_batch = gpu_route && t.hc_batch;
+    let open = gpu && (!shape8 || t.gpu_route);
+    let hc_batch = open && t.hc_batch;
     BatchFlags {
         gpu_route,
         prefill: if gpu_route {
             Prefill::Fixed
+        } else if open && hc_batch && t.route_batch {
+            Prefill::HostRows
+        } else if open {
+            Prefill::HostToken
         } else {
             Prefill::Off
         },
@@ -72,10 +83,10 @@ pub(in crate::exp) fn batch_flags(gpu: bool, shape8: bool, t: Toggles) -> BatchF
             0
         },
         idx_batch: hc_batch && t.idx_batch,
-        ple_batch: gpu_route && t.dense_gemm,
-        delta_batch: gpu_route && t.deltanet,
-        route_batch: hc_batch && t.route_batch,
-        combine_batch: gpu_route && t.comb_batch,
+        ple_batch: open && t.dense_gemm,
+        delta_batch: open && t.deltanet,
+        route_batch: gpu_route && hc_batch && t.route_batch,
+        combine_batch: open && t.comb_batch,
     }
 }
 

@@ -178,7 +178,7 @@ impl ExecutionPlan {
         eprintln!(
             "LLMK_PLAN gpu={} prefill_batch={} stage={} window={} wide={} hc_batch={} hc_mma={} idx_batch={} route_batch={} combine_batch={} g2={} verify=unsupported",
             self.gpu,
-            self.gpu_route,
+            self.prefill != Prefill::Off,
             self.dense.stage,
             self.dense.window,
             self.dense.wide,
@@ -189,6 +189,13 @@ impl ExecutionPlan {
             self.combine_batch,
             self.g2
         );
+        match self.prefill {
+            Prefill::HostToken => eprintln!("LLMK_PLAN prefill_schedule=host_token ffn=step_dev"),
+            Prefill::HostRows => eprintln!(
+                "LLMK_PLAN prefill_schedule=host_rows ffn=router_rows+host_pick+miss>step_dev"
+            ),
+            Prefill::Off | Prefill::Fixed => {}
+        }
         eprintln!(
             "LLMK_PLAN bytes_per_token residual={} hidden={} prefill_delta={} prefill_hc_mix={}",
             b.residual, b.hidden, b.delta, b.hc_mix
