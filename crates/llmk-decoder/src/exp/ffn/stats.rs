@@ -1,4 +1,4 @@
-//! Bộ đếm profile MoE, chính sách nhận expert (ghost) và cỡ nhóm expert.
+//! Bộ đếm profile MoE và cỡ nhóm expert.
 
 use super::*;
 
@@ -38,43 +38,6 @@ pub(crate) fn moe_layers_take(layers: usize) -> Vec<[u64; 5]> {
         .take(layers)
         .map(|row| std::array::from_fn(|i| row[i].swap(0, std::sync::atomic::Ordering::Relaxed)))
         .collect()
-}
-
-/// Lịch sử trượt chỉ thuộc chuỗi đang chạy, độc lập với các slot expert đã nạp.
-#[derive(Default)]
-pub(crate) struct Admission {
-    pub(super) clock: u64,
-    pub(super) ghosts: std::collections::HashMap<ExpertKey, u64>,
-}
-
-/// Cửa sổ (token) của bộ lọc nhận: expert trượt chỉ được chép lên card nếu đã trượt một
-/// lần trong `LLMK_GPU_ADMIT` token gần nhất. 0 = nhận mọi expert trượt (như trước).
-pub(super) fn admit_window() -> u64 {
-    static WINDOW: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    *WINDOW.get_or_init(|| llmk_env::GPU_ADMIT.parse().unwrap_or(ADMIT_DEFAULT))
-}
-
-/// `try_admit`: có nhận `key` không (xoá khỏi danh sách ma khi nhận). Không thử thì chỉ ghi.
-pub(super) fn ghost(
-    admission: &mut Admission,
-    key: ExpertKey,
-    window: u64,
-    try_admit: bool,
-) -> bool {
-    let now = admission.clock;
-    let map = &mut admission.ghosts;
-    let recent = map
-        .get(&key)
-        .is_some_and(|&seen| now.saturating_sub(seen) <= window);
-    if try_admit && recent {
-        map.remove(&key);
-        return true;
-    }
-    map.insert(key, now);
-    if map.len() > 1 << 16 {
-        map.retain(|_, seen| now.saturating_sub(*seen) <= window);
-    }
-    false
 }
 
 pub(super) fn moe_tick(phase: usize, since: &mut std::time::Instant) {

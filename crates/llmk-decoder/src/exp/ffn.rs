@@ -5,12 +5,13 @@ use llmk_cpu::{GemvDType, GemvError, WorkerPool, gemv};
 
 use super::ExpError;
 use super::config::ExpConfig;
+use super::copy_plan::{Admission, Decision, admit, admit_window, insert_budget};
 use super::decode_cache::DecodeCache;
 use super::math::sigmoid;
 use super::weights::FfnWeights;
 use crate::moe::{add_routed, expert_weights_from_packed, swiglu_parts, top_k_indices};
 use llmk_consts::decoder::exp::ffn::{
-    ADMIT_DEFAULT, GROUP_LEGACY, GROUP_SKIP, MOE_LAYER_MAX, ROUTE_SLOTS, ROUTE_WORDS, TASK_BYTES,
+    GROUP_LEGACY, GROUP_SKIP, MOE_LAYER_MAX, ROUTE_SLOTS, ROUTE_WORDS, TASK_BYTES,
 };
 
 mod step;
@@ -108,13 +109,6 @@ impl Drop for MissOnCpu {
     fn drop(&mut self) {
         MISS_ON_CPU.set(self.0);
     }
-}
-
-/// Số expert miss mỗi lớp được chép lên card: `LLMK_GPU_INSERT`, mặc định 2.
-/// Đo 512 token trên RTX 4060: 1 → 14,5, 2 → 20,3, 4 → 17,9 token/s.
-fn insert_budget() -> usize {
-    static BUDGET: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *BUDGET.get_or_init(|| llmk_env::GPU_INSERT.parse().unwrap_or(2))
 }
 
 /// Một ma trận trong một pha: `rows` hàng nhân `input`, ghi vào `out[out_at..out_at + rows]`.

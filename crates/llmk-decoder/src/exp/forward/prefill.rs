@@ -212,7 +212,7 @@ impl ExpModel {
         // Card chỉ giữ expert nóng nhất của cửa sổ cuối, vừa sức chứa decode: decode không phụ
         // thuộc thời điểm chép của prefill.
         let fit = crate::gpu::settle_decode(&keys)?;
-        let hot = &keys[keys.len() - fit..];
+        let hot = super::super::copy_plan::hot_tail(&keys, fit);
         let ram_read = if super::super::ffn::warm_ram_on() {
             super::super::ffn::warm_ram(session, &all)?
         } else {
@@ -232,8 +232,8 @@ impl ExpModel {
                 .copied()
                 .filter(|k| !on_card.contains(k) && session.expert_cache().contains(*k))
                 .collect();
-            let cap = session.expert_cache().capacity().saturating_sub(64);
-            for chunk in rest[rest.len().saturating_sub(cap)..].chunks(256) {
+            let tail = super::super::copy_plan::ram_tail(&rest, session.expert_cache().capacity());
+            for chunk in tail.chunks(256) {
                 session.with_experts(chunk, |_| Ok(()))?;
             }
         }

@@ -21,8 +21,7 @@ pub(crate) struct ChunkTok {
 /// (cũ tới mới), tối đa sức chứa trừ 64 slot. Expert chưa có trong RAM được đọc (song song, như đuôi cũ từng đọc), để
 /// decode ở mức RAM nhỏ (8 GiB) không trượt RAM nhiều. Trả số expert đã đọc từ SSD.
 pub(crate) fn warm_ram(session: &mut Session, keys: &[ExpertKey]) -> Result<usize, ExpError> {
-    let cap = session.expert_cache().capacity().saturating_sub(64);
-    let keys = &keys[keys.len().saturating_sub(cap)..];
+    let keys = super::super::copy_plan::ram_tail(keys, session.expert_cache().capacity());
     let mut read = 0usize;
     for chunk in keys.chunks(256) {
         read += chunk

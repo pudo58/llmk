@@ -206,15 +206,8 @@ impl ExpModel {
         let tick = cx.profile.then(std::time::Instant::now);
         if cx.warm > 0 {
             for (t, tok) in routed.iter().enumerate().skip(cx.warm_from) {
-                for &id in tok.route(cfg.top_k).ids() {
-                    let key = llmk_core::ExpertKey {
-                        layer: layer as u32,
-                        expert: id,
-                    };
-                    let e = cx.heat.entry(key).or_insert((0, 0));
-                    e.0 += 1;
-                    e.1 = t * cfg.n_layers + layer;
-                }
+                cx.heat
+                    .record(layer, t, cfg.n_layers, tok.route(cfg.top_k).ids());
             }
         }
         if cx.gbuf == 0 && self.plan.combine_batch && super::super::ffn::chunk_gpu_on() {
@@ -299,7 +292,7 @@ impl ExpModel {
         // Router batch xem mọi expert là trượt. warm() vẫn duyệt đủ khoá
         // theo thứ tự cũ, kể cả khi đã có trên card.
         if cx.keep_warm && route_b {
-            let keys = warm_candidates(&cx.heat, cx.cap, cfg.experts);
+            let keys = cx.heat.candidates(cx.cap, cfg.experts);
             if !keys.is_empty() {
                 crate::gpu::restamp_experts(&keys);
             }

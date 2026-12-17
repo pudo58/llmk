@@ -149,13 +149,10 @@ pub(crate) fn step_dev(
         let window = admit_window();
         let mut inserted = 0usize;
         for &index in &cpu_index {
-            if window > 0 {
-                let room = inserted < budget;
-                if !ghost(admission, keys[index], window, room) {
-                    continue;
-                }
-            } else if inserted == budget {
-                break;
+            match admit(admission, keys[index], window, inserted, budget) {
+                Decision::Take => {}
+                Decision::Skip => continue,
+                Decision::Stop => break,
             }
             inserted += 1;
             let hold = crate::gpu::hold_expert(crate::gpu::ExpertJob {

@@ -25,7 +25,7 @@ pub struct ExpModel {
 
 pub(crate) struct ExpSequence {
     state: ExpState,
-    admission: super::ffn::Admission,
+    admission: super::copy_plan::Admission,
     /// Bước 1: expert (lớp, ID) router chọn trong `LLMK_PREFILL_WARM` token cuối của lô prefill
     /// gần nhất, xếp từ nguội tới nóng, cắt còn số slot card. `prefill_warm` dùng rồi xoá.
     warm_keys: Vec<llmk_core::ExpertKey>,
@@ -244,28 +244,6 @@ impl ExpModel {
         }
         Ok(head.mixed)
     }
-}
-
-fn warm_order(
-    &(k, (count, last)): &(llmk_core::ExpertKey, (u32, usize)),
-) -> (u32, usize, u32, u32) {
-    (count, last, k.layer, k.expert)
-}
-
-/// Chỉ điều chỉnh LRU khi warm cuối lô sẽ ghi lại đủ `cap` khoá. Giữ
-/// `per_layer` ô cho lớp tiếp theo. Cùng quy tắc phá hoà với warm cuối lô.
-fn warm_candidates(
-    heat: &std::collections::HashMap<llmk_core::ExpertKey, (u32, usize)>,
-    cap: usize,
-    per_layer: usize,
-) -> Vec<llmk_core::ExpertKey> {
-    if heat.len() < cap || cap <= per_layer {
-        return Vec::new();
-    }
-    let mut ranked: Vec<_> = heat.iter().map(|(&k, &score)| (k, score)).collect();
-    let skip = ranked.len() - (cap - per_layer);
-    ranked.select_nth_unstable_by_key(skip, warm_order);
-    ranked[skip..].iter().map(|&(k, _)| k).collect()
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

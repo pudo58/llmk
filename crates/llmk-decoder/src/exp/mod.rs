@@ -3,6 +3,7 @@
 
 mod attn;
 mod config;
+mod copy_plan;
 mod decode_cache;
 mod deltanet;
 mod ffn;

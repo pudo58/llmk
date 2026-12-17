@@ -288,13 +288,12 @@ pub(super) fn gpu_route_rest(
                     if !policy.miss(layer, k.expert, inserted < budget) {
                         continue;
                     }
-                } else if window > 0 {
-                    let room = inserted < budget;
-                    if !ghost(admission, k, window, room) {
-                        continue;
+                } else {
+                    match admit(admission, k, window, inserted, budget) {
+                        Decision::Take => {}
+                        Decision::Skip => continue,
+                        Decision::Stop => break,
                     }
-                } else if inserted == budget {
-                    break;
                 }
                 inserted += 1;
                 let hold = crate::gpu::hold_expert(crate::gpu::ExpertJob {

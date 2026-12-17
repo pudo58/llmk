@@ -369,13 +369,12 @@ fn admit_misses(
                 if !policy.miss_ahead(layer, k.expert, t, inserted < budget) {
                     continue;
                 }
-            } else if window > 0 {
-                let room = inserted < budget;
-                if !ghost(admission, k, window, room) {
-                    continue;
+            } else {
+                match admit(admission, k, window, inserted, budget) {
+                    Decision::Take => {}
+                    Decision::Skip => continue,
+                    Decision::Stop => break,
                 }
-            } else if inserted == budget {
-                break;
             }
             inserted += 1;
             held[index] = true;

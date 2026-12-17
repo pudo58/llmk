@@ -56,7 +56,7 @@ pub(super) struct ChunkRun<'a> {
     /// Bước 1: tần suất (lớp, ID) trong `warm` token cuối: (số lần, vị trí gần nhất).
     pub(super) warm: usize,
     pub(super) warm_from: usize,
-    pub(super) heat: std::collections::HashMap<llmk_core::ExpertKey, (u32, usize)>,
+    pub(super) heat: super::super::copy_plan::Heat,
     pub(super) verify: bool,
     pub(super) hc_mma: u8,
     pub(super) cap: usize,
@@ -180,20 +180,22 @@ impl ExpModel {
         // Bước 1: tần suất (lớp, ID) trong `warm` token cuối: (số lần, vị trí gần nhất).
         let warm = prefill_warm_window();
         let warm_from = n.saturating_sub(warm);
-        let heat: std::collections::HashMap<llmk_core::ExpertKey, (u32, usize)> =
-            std::collections::HashMap::new();
+        let heat = super::super::copy_plan::Heat::default();
         let _ = super::super::ffn::take_pcie_ms();
         let _ = super::super::attn::take_core_ms();
         let verify = super::super::ffn::MissOnCpu::active();
         // `LLMK_GPU_HC_MMA` chỉ áp cho prefill theo lô; lượt kiểm/nạp lại decode giữ nguyên FP32.
         let hc_mma = if verify { 0 } else { self.plan.hc_mma };
         let cap = crate::gpu::expert_slots();
-        let keep_warm = purpose == ChunkPurpose::BeforeWarm
-            && warm > 0
-            && cap > cfg.experts
-            && self.plan.route_batch
-            && super::super::ffn::chunk_gpu_on()
-            && session.plan().file.decision.mode == llmk_core::ExpertMode::Preload;
+        let keep_warm = super::super::copy_plan::keep_warm(
+            purpose == ChunkPurpose::BeforeWarm,
+            warm,
+            cap,
+            cfg.experts,
+            self.plan.route_batch,
+            super::super::ffn::chunk_gpu_on,
+            session.plan().file.decision.mode == llmk_core::ExpertMode::Preload,
+        );
         let mut cx = ChunkRun {
             dense,
             rope: None,
@@ -353,15 +355,9 @@ impl ExpModel {
         }
         seq.state.tokens.truncate(cx.base);
         seq.state.tokens.extend_from_slice(cx.tokens);
-        let mut hot: Vec<(llmk_core::ExpertKey, (u32, usize))> =
-            std::mem::take(&mut cx.heat).into_iter().collect();
-        // Nguội trước, nóng sau; hoà thì token gần cuối sau (giống thứ tự LRU).
-        hot.sort_unstable_by_key(warm_order);
-        let skip = hot.len().saturating_sub(cx.cap);
-        seq.warm_keys = hot[skip..].iter().map(|&(k, _)| k).collect();
-        // Cache RAM: theo lần dùng gần nhất (đúng thứ tự LRU mà đuôi từng token để lại).
-        hot.sort_unstable_by_key(|&(_, (_, last))| last);
-        seq.warm_all = hot.into_iter().map(|(k, _)| k).collect();
+        let lists = cx.heat.finish(cx.cap);
+        seq.warm_keys = lists.keys;
+        seq.warm_all = lists.all;
         let attn_core = super::super::attn::take_core_ms();
         if cx.profile {
             let ms = |d: std::time::Duration| d.as_secs_f64() * 1000.0;

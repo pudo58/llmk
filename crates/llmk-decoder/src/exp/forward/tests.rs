@@ -1,21 +1,4 @@
-use super::{packed_base, warm_candidates};
-
-#[test]
-fn warm_candidates_leave_one_layer_and_break_ties_like_warm() {
-    let key = |layer, expert| llmk_core::ExpertKey { layer, expert };
-    let heat = std::collections::HashMap::from([
-        (key(0, 0), (4, 1)),
-        (key(0, 1), (1, 9)),
-        (key(1, 0), (2, 7)),
-        (key(1, 1), (2, 7)),
-        (key(2, 0), (2, 6)),
-    ]);
-    assert!(warm_candidates(&heat, 6, 2).is_empty());
-    assert!(warm_candidates(&heat, 2, 2).is_empty());
-    let mut kept = warm_candidates(&heat, 4, 2);
-    kept.sort_unstable();
-    assert_eq!(kept, [key(0, 0), key(1, 1)]);
-}
+use super::packed_base;
 
 #[test]
 fn packed_base_needs_back_to_back_slots() {
