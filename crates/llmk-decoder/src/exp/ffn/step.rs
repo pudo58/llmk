@@ -180,21 +180,10 @@ pub fn step(
     Ok(out)
 }
 
-/// Softmax, top-k, chuẩn hoá lại khối lượng của các expert được chọn.
+/// Chọn `top_k` expert theo luật router của model (`select_row`).
 pub(super) fn route(cfg: &ExpConfig, logits: &mut [f32]) -> Result<Vec<u32>, ExpError> {
-    softmax(logits);
     let mut picked = vec![0u32; cfg.top_k];
-    top_k_indices(logits, cfg.top_k, &mut picked)
-        .map_err(|err| ExpError::Layout(err.to_string()))?;
-    let mut mass = 0.0f32;
-    for &id in &picked {
-        mass += logits[id as usize];
-    }
-    if mass > 0.0 {
-        for &id in &picked {
-            logits[id as usize] /= mass;
-        }
-    }
+    select_row(cfg.router, logits, &mut picked)?;
     Ok(picked)
 }
 

@@ -6,6 +6,10 @@ use crate::gpu::{ATTN_MAX_POS, DenseOptions};
 pub use llmk_consts::decoder::exp::plan::HC_MMA_DEFAULT;
 use llmk_consts::decoder::gpu::drv::attn::ATTN_SPLIT_MAX;
 
+mod flags;
+pub use flags::Prefill;
+use flags::{Toggles, batch_flags};
+
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
 pub enum AttentionKernel {
     HostDense,
@@ -80,6 +84,8 @@ pub struct ExecutionPlan {
     sparse: bool,
     g2: u8,
     pub gpu_route: bool,
+    pub prefill: Prefill,
+    pub verify_chunk: bool,
     pub hc_batch: bool,
     pub hc_mma: u8,
     pub idx_batch: bool,
@@ -93,27 +99,22 @@ pub struct ExecutionPlan {
 
 impl ExecutionPlan {
     pub fn load(cfg: &ExpConfig, gpu: bool) -> Self {
-        let gpu_route = gpu && ffn::chunk_ready(cfg);
-        let hc_batch = gpu_route && llmk_env::GPU_HC_BATCH.on();
-        let hc_mma = if hc_batch {
-            hc_mma_mode_from(llmk_env::GPU_HC_MMA.parse::<u8>())
-        } else {
-            // Không có HC theo lô thì không có đường MMA nào để chọn.
-            0
-        };
+        let f = batch_flags(gpu, ffn::router_shape8(cfg), Toggles::read());
         Self {
             gpu,
-            gpu_route,
-            hc_batch,
-            hc_mma,
+            gpu_route: f.gpu_route,
+            prefill: f.prefill,
+            verify_chunk: f.verify_chunk,
+            hc_batch: f.hc_batch,
+            hc_mma: f.hc_mma,
             attention: gpu && llmk_env::GPU_ATTN.on(),
             sparse: llmk_env::GPU_ATTN_SPARSE.on(),
             g2: llmk_env::GPU_G2.parse().unwrap_or(2),
-            idx_batch: hc_batch && llmk_env::GPU_IDX_BATCH.on(),
-            ple_batch: gpu_route && llmk_env::GPU_DENSE_GEMM.on(),
-            delta_batch: gpu_route && deltanet::chunk_on(),
-            route_batch: hc_batch && ffn::route_batch_on(),
-            combine_batch: gpu_route && ffn::comb_batch_on(),
+            idx_batch: f.idx_batch,
+            ple_batch: f.ple_batch,
+            delta_batch: f.delta_batch,
+            route_batch: f.route_batch,
+            combine_batch: f.combine_batch,
             dense: DenseOptions::load(),
             bytes: Workspace {
                 residual: cfg.hc * cfg.hidden * 4,

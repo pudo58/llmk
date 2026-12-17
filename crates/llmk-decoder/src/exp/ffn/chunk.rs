@@ -2,9 +2,9 @@
 
 use super::*;
 
-/// Prefill theo lô chỉ chạy khi router nằm trên card (L16).
-pub(crate) fn chunk_ready(cfg: &ExpConfig) -> bool {
-    gpu_route_on() && cfg.experts == 256 && cfg.top_k == 8
+/// Hình dạng router duy nhất kernel router trên card (L16, A2, many) nhận: 256 expert chọn 8.
+pub(crate) fn router_shape8(cfg: &ExpConfig) -> bool {
+    cfg.experts == 256 && cfg.top_k == 8 && cfg.router == RouterSpec::softmax_norm()
 }
 
 /// Một token của lô sau pha router: đầu ra trên card (chưa có expert trượt), khối kết quả router

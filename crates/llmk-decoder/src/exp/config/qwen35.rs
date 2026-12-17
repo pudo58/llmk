@@ -43,6 +43,7 @@ pub(super) fn load(index: &GgufIndex) -> Result<ExpConfig, String> {
     let cfg = ExpConfig {
         residual: Residual::Single,
         delta_gate: Gate::Silu,
+        router: crate::exp::ffn::RouterSpec::softmax_norm(),
         hidden,
         vocab: vocab_of(index)?,
         n_layers,

@@ -39,7 +39,7 @@ impl ExpModel {
         embeds: &[Vec<f32>],
         tokens: &[u32],
     ) -> Result<Option<Verified>, ExpError> {
-        if tokens.len() < 2 || !crate::gpu::gpu_on() || !self.plan.gpu_route {
+        if tokens.len() < 2 || !crate::gpu::gpu_on() || !self.plan.verify_chunk {
             return Ok(None);
         }
         let Some(dev_kv) = crate::gpu::seq_save()? else {
@@ -65,7 +65,7 @@ impl ExpModel {
         embeds: &[Vec<f32>],
         tokens: &[u32],
     ) -> Result<bool, ExpError> {
-        if tokens.len() < 2 || !crate::gpu::gpu_on() || !self.plan.gpu_route {
+        if tokens.len() < 2 || !crate::gpu::gpu_on() || !self.plan.verify_chunk {
             return Ok(false);
         }
         self.chunk_decode(seq, session, embeds, tokens, None)
@@ -128,7 +128,8 @@ impl ExpModel {
         purpose: ChunkPurpose,
     ) -> Result<bool, ExpError> {
         let n = tokens.len();
-        if n < 2 || embeds.len() != n || !crate::gpu::gpu_on() || !self.plan.gpu_route {
+        let off = self.plan.prefill == super::super::plan::Prefill::Off;
+        if n < 2 || embeds.len() != n || !crate::gpu::gpu_on() || off {
             return Ok(false);
         }
         if embeds.iter().any(|e| e.len() != self.cfg.hidden) {

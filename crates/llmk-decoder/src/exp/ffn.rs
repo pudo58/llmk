@@ -34,9 +34,11 @@ mod prefetch;
 pub(crate) use prefetch::*;
 mod prewarm;
 pub(crate) use prewarm::*;
+mod router;
+pub(crate) use router::*;
 
 /// L16: `LLMK_GPU_ROUTE=0` tắt chọn expert trên card (về đường host của L12).
-fn gpu_route_on() -> bool {
+pub(crate) fn gpu_route_on() -> bool {
     use std::sync::OnceLock;
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| llmk_env::GPU_ROUTE.on())

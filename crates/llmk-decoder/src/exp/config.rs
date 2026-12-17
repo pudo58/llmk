@@ -37,6 +37,7 @@ pub enum Gate {
 pub struct ExpConfig {
     pub residual: Residual,
     pub delta_gate: Gate,
+    pub router: super::ffn::RouterSpec,
     pub hidden: usize,
     pub vocab: usize,
     pub n_layers: usize,
@@ -196,6 +197,7 @@ impl ExpConfig {
         let cfg = Self {
             residual: Residual::Hc,
             delta_gate: Gate::Sigmoid,
+            router: super::ffn::RouterSpec::softmax_norm(),
             hidden,
             vocab,
             n_layers,
