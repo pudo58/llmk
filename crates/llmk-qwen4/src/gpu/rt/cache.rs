@@ -80,10 +80,22 @@ impl ExpertCache for Runtime {
         let mut max_rows = 0usize;
         let mut max_cols = 0usize;
         for mat in mats {
-            let raw = session
+            let first = session
                 .resident_tensor(&mat.name)
                 .map_err(|err| GpuError::msg(err.to_string()))?;
-            let host = HostKey::of(raw);
+            let host = HostKey::of(first);
+            // Ma trận gộp: hàng của `then` nối sau, cùng khoá host của tensor đầu.
+            let joined;
+            let raw: &[u8] = match &mat.then {
+                Some(next) => {
+                    let next = session
+                        .resident_tensor(next)
+                        .map_err(|err| GpuError::msg(err.to_string()))?;
+                    joined = [first, next].concat();
+                    &joined
+                }
+                None => first,
+            };
             max_rows = max_rows.max(mat.rows);
             max_cols = max_cols.max(mat.cols);
             let bytes = mat_device_bytes(mat.rows, mat.cols, mat.ty).map_err(GpuError::msg)?;

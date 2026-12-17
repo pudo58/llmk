@@ -22,20 +22,26 @@ pub(crate) fn dense_batch(
     let base = state.k_cache[slot].len() / 512;
     let compress = w.plan.compress;
     if !w.plan.batch_allowed(base + n)
-        || state.idx_k[slot].len() != base * 128
+        || state.idx_k[slot].len() != base * cfg.indexer_dim
         || state.v_cache[slot].len() != base * 512
     {
         return Ok(false);
     }
-    let t0 = cfg.indexer_topk.saturating_sub(base).min(n);
+    // Không có indexer (`qwen35moe`): mọi hàng nhìn cả prefix, không cần khoá indexer.
+    let t0 = match w.idx_k {
+        Some(_) => cfg.indexer_topk.saturating_sub(base).min(n),
+        None => n,
+    };
     let since = std::time::Instant::now();
-    let mut keys = vec![0.; n * 128];
-    if !crate::gpu::try_gemv_rows_dev(
-        &[(w.proj4()?[3].bytes(session), 128)],
-        2048,
-        (x, 2048, n),
-        &mut [&mut keys],
-    )? {
+    let mut keys = vec![0.; n * cfg.indexer_dim];
+    if let Some(idx_k) = w.idx_k
+        && !crate::gpu::try_gemv_rows_dev(
+            &[(idx_k.bytes(session), 128)],
+            2048,
+            (x, 2048, n),
+            &mut [&mut keys],
+        )?
+    {
         return Ok(false);
     }
     let mut q = vec![0.; (n - t0) * 512];

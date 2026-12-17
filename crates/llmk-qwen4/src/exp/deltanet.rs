@@ -56,6 +56,7 @@ pub fn step(
             x_dev: 0,
             inject: None,
             stable: false,
+            silu: cfg.plain(),
         })? {
             return Ok(out);
         }
@@ -190,6 +191,7 @@ pub fn step_dev(
         x_dev,
         inject: Some(inject),
         stable: true,
+        silu: cfg.plain(),
     })
     .map_err(ExpError::from)
 }
@@ -238,6 +240,7 @@ pub(super) fn chunk_job<'a>(
         x_dev,
         inject: None,
         stable: true,
+        silu: cfg.plain(),
     })
 }
 

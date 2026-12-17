@@ -227,6 +227,7 @@ impl Api {
             batch_tmp: 0,
             batch_tmp_cap: 0,
             hc_fp32_only: false,
+            silu_gate: false,
             comb_pending: Cell::new(None),
             attn_kv: Vec::new(),
             mma: 0,
@@ -284,7 +285,9 @@ pub(super) fn load_module(api: &Api) -> Result<*mut c_void, GpuError> {
         "\n",
         include_str!("../moe_fast.ptx"),
         "\n",
-        include_str!("../ple.ptx")
+        include_str!("../ple.ptx"),
+        "\n",
+        include_str!("../plain.ptx")
     )
     .as_bytes()
     .to_vec();

@@ -10,15 +10,15 @@ def bfly(reg):
     return out
 
 
-def gdn2():
+def gdn2(name="gdn2", silu=False):
     """Gated DeltaNet một token, d = 128, một khối 512 luồng mỗi head.
 
     State `s[j * d + i] = S[i][j]`: hàng `j` liền nhau. Warp `w` xử lý các hàng
     j = w + 16 r (r < 8); lane giữ i = 4 lane .. 4 lane + 3. Rồi RMS norm và cổng sigmoid(z)
-    trên 4 warp đầu, như `gdn` cũ.
+    trên 4 warp đầu, như `gdn` cũ. `silu`: cổng `z * sigmoid(z)` (`qwen35moe`).
     """
     out = """
-.visible .entry gdn2(
+.visible .entry """ + name + """(
     .param .u64 ps,
     .param .u64 pq,
     .param .u64 pk,
@@ -163,7 +163,11 @@ gdn2_rows_done:
     ex2.approx.ftz.f32 %part, %part;
     add.f32 %part, %part, %one;
     div.rn.f32 %part, %one, %part;
-    mul.f32 %ov, %ov, %inv;
+"""
+    if silu:
+        out += """    mul.f32 %part, %part, %zv;
+"""
+    out += """    mul.f32 %ov, %ov, %inv;
     mul.f32 %ov, %ov, %nw;
     mul.f32 %ov, %ov, %part;
     add.u64 %t64, %ob, %addr;

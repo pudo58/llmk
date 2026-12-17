@@ -25,7 +25,8 @@ pub(crate) fn moe_route_batch(
     let Some(mat) = rt.resident_mat(router, 256, hidden) else {
         return Ok(false);
     };
-    let quant = |m: &DevMat| matches!(m.kind, DevKind::Q4 | DevKind::Q6);
+    // F16: shared Q8_0 (`qwen35moe`) đã giải khi ghim.
+    let quant = |m: &DevMat| matches!(m.kind, DevKind::Q4 | DevKind::Q6 | DevKind::F16);
     if !matches!(mat.kind, DevKind::F16 | DevKind::F32)
         || !quant(&shared.0)
         || !quant(&shared.1)

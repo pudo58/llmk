@@ -240,7 +240,7 @@ impl AttnOps for Device {
         self.launch_kind(mq, xp, self.at(off_qg))?;
         self.launch_kind(mk, xp, self.at(off_k))?;
         self.launch_kind(mv, xp, self.at(off_v))?;
-        if !pipeline {
+        if !pipeline && mi.rows > 0 {
             self.launch_kind(mi, xp, self.at(off_i))?;
         }
         let row = kv_dim.saturating_mul(4) as u64;

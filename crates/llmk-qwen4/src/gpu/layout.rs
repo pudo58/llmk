@@ -36,6 +36,9 @@ pub(super) fn probe_device() -> Result<(String, u64, u64), String> {
 
 pub(crate) struct MatSpec {
     pub name: String,
+    /// Tensor cùng kiểu và số cột có hàng nối sau `name` trên card (`attn_qkv` + `attn_gate`,
+    /// `ssm_beta` + `ssm_alpha` của `qwen35moe`): đường card đọc một ma trận như bản gộp sẵn.
+    pub then: Option<String>,
     pub ty: GgmlType,
     pub rows: usize,
     pub cols: usize,
@@ -65,23 +68,45 @@ pub(crate) fn vram_layout(index: &GgufIndex) -> Result<VramLayout, String> {
 
 pub(crate) fn resident_mats(index: &GgufIndex) -> Result<Vec<MatSpec>, String> {
     let mut out = Vec::new();
-    for tensor in &index.tensors {
+    let shape = |tensor: &TensorInfo| -> Result<Option<(usize, usize)>, String> {
         if tensor.class != TensorClass::Resident || tensor.dims.len() != 2 || !gemv_ty(tensor.ty) {
-            continue;
+            return Ok(None);
         }
         let cols = usize::try_from(tensor.dims[0]).map_err(|_| format!("{} cột", tensor.name))?;
         let rows = usize::try_from(tensor.dims[1]).map_err(|_| format!("{} hàng", tensor.name))?;
-        if rows == 0 || cols == 0 {
+        Ok((rows > 0 && cols > 0).then_some((rows, cols)))
+    };
+    let find = |name: &str| index.tensors.iter().find(|t| t.name == name);
+    // Tensor nối sau tensor khác thì không ghim riêng.
+    let mut joined = std::collections::HashSet::new();
+    for tensor in &index.tensors {
+        let Some((rows, cols)) = shape(tensor)? else {
             continue;
-        }
+        };
+        let next = JOIN_SUFFIXES.iter().find_map(|(head, tail)| {
+            let stem = tensor.name.strip_suffix(head)?;
+            let next = find(&format!("{stem}{tail}"))?;
+            let same = shape(next).ok().flatten().is_some_and(|(_, c)| c == cols);
+            (same && next.ty == tensor.ty).then_some(next)
+        });
+        let (name_then, rows) = match next {
+            Some(next) => {
+                joined.insert(next.name.clone());
+                let extra = shape(next)?.map_or(0, |(r, _)| r);
+                (Some(next.name.clone()), rows + extra)
+            }
+            None => (None, rows),
+        };
         out.push(MatSpec {
             name: tensor.name.clone(),
+            then: name_then,
             ty: tensor.ty,
             rows,
             cols,
             f32_weights: tensor.ty == GgmlType::F32,
         });
     }
+    out.retain(|mat| !joined.contains(&mat.name));
     Ok(out)
 }
 
@@ -128,6 +153,7 @@ pub(super) fn expert_slot(index: &GgufIndex) -> Result<(u64, u64), String> {
         "llama.expert_count",
         "qwen4.expert_count",
         "qwen4exp.expert_count",
+        "qwen35moe.expert_count",
     ]) else {
         return Ok((0, 0));
     };
@@ -135,13 +161,19 @@ pub(super) fn expert_slot(index: &GgufIndex) -> Result<(u64, u64), String> {
         "llama.block_count",
         "qwen4.block_count",
         "qwen4exp.block_count",
+        "qwen35moe.block_count",
     ]) else {
         return Ok((0, 0));
     };
     if experts == 0 || blocks == 0 {
         return Ok((0, 0));
     }
-    let nextn = index.meta_u64("qwen4exp.nextn_predict_layers").unwrap_or(0);
+    let nextn = index
+        .meta_u64_any(&[
+            "qwen4exp.nextn_predict_layers",
+            "qwen35moe.nextn_predict_layers",
+        ])
+        .unwrap_or(0);
     let layers = blocks.saturating_sub(nextn);
     if layers == 0 {
         return Ok((0, 0));

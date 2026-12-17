@@ -10,6 +10,7 @@ macro_rules! args {
 
 /// Workspace và GEMM của đường dense (prefill theo lô).
 pub(crate) trait DenseOps {
+    /// Giải lượng tử Q4_K/Q6_K (F16 chỉ chép) ra FP16 `[rows, cols]` ở `dst`. Không đợi.
     fn expand_dense(&self, mat: DevMat, dst: u64) -> Result<(), GpuError>;
 
     /// Giải lượng tử Q4_K/Q6_K và tách thành hai ma trận FP16 `(W_hi, W_lo_scaled)` với
@@ -89,7 +90,16 @@ impl DenseOps for Device {
         let kind = match mat.kind {
             DevKind::Q4 => 0,
             DevKind::Q6 => 1,
-            _ => return Err(GpuError::msg("dense cần Q4_K/Q6_K")),
+            DevKind::F16 => {
+                // Đã là FP16 `[rows, cols]` như đầu ra giải lượng tử: chỉ chép.
+                let bytes = mat.rows.saturating_mul(mat.cols).saturating_mul(2);
+                // SAFETY: `mat.ptr` và `dst` là bộ nhớ device của context này, mỗi vùng dài ít
+                // nhất `bytes`; lệnh xếp trên stream tính như kernel giải lượng tử.
+                return self.check(unsafe {
+                    (self.api.dtod_async)(dst, mat.ptr, bytes, self.stream as *mut c_void)
+                });
+            }
+            _ => return Err(GpuError::msg("dense cần Q4_K/Q6_K/F16")),
         };
         self.launch_dequant(mat.ptr, dst, (mat.rows * mat.cols / 256) as u32, kind)
     }

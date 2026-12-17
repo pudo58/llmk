@@ -197,7 +197,8 @@ impl GdnKernelOps for Device {
         if d != 128 {
             return Err(GpuError::msg("gdn2 cần d = 128"));
         }
-        self.enqueue(self.kernels[K_GDN2], grid, 512, &mut args)
+        let gdn = if self.silu_gate { K_GDN2_SILU } else { K_GDN2 };
+        self.enqueue(self.kernels[gdn], grid, 512, &mut args)
     }
 
     #[allow(clippy::too_many_arguments)]

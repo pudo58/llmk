@@ -234,13 +234,7 @@ pub fn step_dev_pre(
         let k_norm = session.resident(w.k_norm);
         let mut kv_new = vec![0f32; 2 * kv_dim + cfg.indexer_dim];
         let mut since = std::time::Instant::now();
-        let mats = w.proj4()?;
-        let proj: [(&[u8], usize); 4] = std::array::from_fn(|i| {
-            (
-                mats[i].bytes(session),
-                [q_dim, kv_dim, kv_dim, cfg.indexer_dim][i],
-            )
-        });
+        let proj = proj_rows(session, cfg, w);
         let pos_count = n_pos / compress.max(1);
         let raw = &mut state.idx_k[slot];
         let blocks = &mut state.idx_blk[slot];
@@ -319,9 +313,9 @@ pub fn step_dev_pre(
             return Ok(Some(y));
         }
     }
-    let rows = [q_dim, kv_dim, kv_dim, cfg.indexer_dim];
-    let mats = w.proj4()?;
-    let weights: [(&[u8], usize); 4] = std::array::from_fn(|i| (mats[i].bytes(session), rows[i]));
+    let weights = proj_rows(session, cfg, w);
+    // Không có khoá indexer thì bỏ GEMV thứ tư.
+    let count = if w.idx_k.is_some() { 4 } else { 3 };
     let out_w = w.out.bytes(session);
     let mut qg = vec![0f32; q_dim];
     let mut k = vec![0f32; kv_dim];
@@ -329,10 +323,10 @@ pub fn step_dev_pre(
     let mut idx_raw = vec![0f32; cfg.indexer_dim];
     let mut since = std::time::Instant::now();
     if !crate::gpu::try_gemv_many_dev(
-        &weights,
+        &weights[..count],
         x_dev,
         cfg.hidden,
-        &mut [&mut qg, &mut k, &mut v, &mut idx_raw],
+        &mut [&mut qg[..], &mut k[..], &mut v[..], &mut idx_raw[..]][..count],
     )? {
         return Ok(None);
     }
@@ -346,6 +340,22 @@ pub fn step_dev_pre(
         .ok_or_else(|| ExpError::Layout(format!("attn_output lớp {layer} rời card")))?;
     attn_tick(3, &mut since);
     Ok(Some(y))
+}
+
+/// q, k, v và khoá indexer cùng số hàng; thiếu khoá indexer thì phần tử cuối là `(&[], 0)`.
+fn proj_rows<'a>(session: &'a Session, cfg: &ExpConfig, w: &AttnWeights) -> [(&'a [u8], usize); 4] {
+    let head = cfg.head_dim;
+    let rows = [cfg.n_q * head * 2, cfg.n_kv * head, cfg.n_kv * head];
+    let [q, k, v] = w.proj;
+    let idx = w
+        .idx_k
+        .map_or((&[][..], 0), |m| (m.bytes(session), cfg.indexer_dim));
+    [
+        (q.bytes(session), rows[0]),
+        (k.bytes(session), rows[1]),
+        (v.bytes(session), rows[2]),
+        idx,
+    ]
 }
 
 /// RMS/RoPE q k, ghi KV cache, chọn vị trí, softmax từng head. Trả `attn` trước GEMV output.

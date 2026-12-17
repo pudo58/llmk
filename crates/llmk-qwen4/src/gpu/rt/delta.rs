@@ -60,6 +60,7 @@ pub(super) fn delta_impl(job: &mut DeltaJob<'_>) -> Result<Option<u64>, GemvErro
     let Some(rt) = slot.as_mut() else {
         return Ok(None);
     };
+    rt.dev.silu_gate = job.silu;
     if job.d != 128
         || job.n_qk == 0
         || job.conv_k == 0
@@ -197,10 +198,12 @@ pub(crate) fn delta_dense(
     let Some(rt) = slot.as_mut() else {
         return Ok(false);
     };
+    rt.dev.silu_gate = job.silu;
     let Some((qkv, beta, proj)) = delta_mats(rt, job) else {
         return Ok(false);
     };
-    let quant = |m: DevMat| matches!(m.kind, DevKind::Q4 | DevKind::Q6);
+    // F16: tensor Q8_0 (`qwen35moe`) đã giải sẵn khi ghim, `expand_dense` chỉ chép.
+    let quant = |m: DevMat| matches!(m.kind, DevKind::Q4 | DevKind::Q6 | DevKind::F16);
     if (
         job.n_qk,
         job.n_v,
@@ -296,6 +299,7 @@ pub(crate) fn delta_ba(job: &DeltaJob<'_>, out: u64) -> Result<bool, GemvError> 
     let Some(rt) = slot.as_mut() else {
         return Ok(false);
     };
+    rt.dev.silu_gate = job.silu;
     let Some((_, beta, _)) = delta_mats(rt, job) else {
         return Ok(false);
     };
@@ -318,6 +322,7 @@ pub(crate) fn delta_pre(
     let Some(rt) = slot.as_mut() else {
         return Ok(false);
     };
+    rt.dev.silu_gate = job.silu;
     let Some((qkv, beta, _)) = delta_mats(rt, job) else {
         return Ok(false);
     };
@@ -346,6 +351,7 @@ pub(crate) fn delta_tail(
     let Some(rt) = slot.as_mut() else {
         return Ok(None);
     };
+    rt.dev.silu_gate = job.silu;
     let Some((qkv, _, proj)) = delta_mats(rt, job) else {
         return Ok(None);
     };
@@ -418,6 +424,7 @@ pub(crate) fn delta_tails(
     let Some(rt) = slot.as_mut() else {
         return Ok(false);
     };
+    rt.dev.silu_gate = job.silu;
     if delta_mats(rt, job).is_none() {
         return Ok(false);
     }
@@ -488,6 +495,7 @@ pub(crate) fn delta_proj(job: &DeltaJob<'_>, n: usize, o: u64, ys: u64) -> Resul
     let Some(rt) = slot.as_mut() else {
         return Ok(false);
     };
+    rt.dev.silu_gate = job.silu;
     let Some((_, _, proj)) = delta_mats(rt, job) else {
         return Ok(false);
     };

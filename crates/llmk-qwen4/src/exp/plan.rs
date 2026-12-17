@@ -4,6 +4,7 @@ use super::weights::{BlockWeights, Weights};
 use super::{deltanet, ffn};
 use crate::gpu::{ATTN_MAX_POS, DenseOptions};
 pub use llmk_consts::qwen4::exp::plan::HC_MMA_DEFAULT;
+use llmk_consts::qwen4::gpu::drv::attn::ATTN_SPLIT_MAX;
 
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
 pub enum AttentionKernel {
@@ -32,6 +33,9 @@ pub struct AttentionPlan {
     dense: bool,
     batch: bool,
     sparse: AttentionKernel,
+    /// Không có indexer (`qwen35moe`): mọi hàng nhìn cả prefix, lô theo cửa sổ dài tới giới
+    /// hạn split-K của `attention_dense`.
+    full: bool,
 }
 
 impl AttentionPlan {
@@ -53,7 +57,8 @@ impl AttentionPlan {
     pub fn batch_allowed(&self, end: usize) -> bool {
         self.batch
             && (end <= self.topk
-                || (self.compress > 1 && self.sparse != AttentionKernel::HostSparse))
+                || (self.compress > 1 && self.sparse != AttentionKernel::HostSparse)
+                || (self.full && end <= ATTN_SPLIT_MAX * ATTN_MAX_POS))
     }
 }
 
@@ -120,7 +125,7 @@ impl ExecutionPlan {
     }
 
     pub fn dense_delta(&self, cfg: &ExpConfig, types: [llmk_cpu::GemvDType; 3]) -> bool {
-        use llmk_cpu::GemvDType::{Q4K, Q6K};
+        use llmk_cpu::GemvDType::{Q4K, Q6K, Q8_0};
         let shape = (
             cfg.n_qk,
             cfg.n_v,
@@ -133,7 +138,8 @@ impl ExecutionPlan {
             && self.hc_batch
             && self.dense.stage > 0
             && shape == crate::gpu::DENSE_DELTA_SHAPE
-            && types.iter().all(|ty| matches!(ty, Q4K | Q6K))
+            // Q8_0 (`qwen35moe`) nằm trên card dạng FP16, `expand_dense` chỉ chép.
+            && types.iter().all(|ty| matches!(ty, Q4K | Q6K | Q8_0))
     }
 
     pub fn attention(&self, cfg: &ExpConfig, layer: usize) -> AttentionPlan {
@@ -149,6 +155,9 @@ impl ExecutionPlan {
         ) == (16, 2, 256, 128, 4, 2048)
             && compress <= 256;
         let sparse = AttentionKernel::sparse(dense && self.sparse, special, self.g2);
+        let full = cfg.indexer_dim == 0
+            && compress <= 1
+            && (cfg.n_q, cfg.n_kv, cfg.head_dim) == (16, 2, 256);
         AttentionPlan {
             compress,
             topk: cfg.indexer_topk,
@@ -156,9 +165,10 @@ impl ExecutionPlan {
             batch: self.idx_batch
                 && self.dense.stage >= 5
                 && dense
-                && special
+                && (special || full)
                 && cfg.hidden == 2048,
             sparse,
+            full,
         }
     }
 
@@ -265,6 +275,7 @@ mod tests {
             dense: true,
             batch: true,
             sparse: Pipeline,
+            full: false,
         };
         assert_eq!(plan.select(2048, false), Dense);
         assert_eq!(plan.select(2049, false), Pipeline);
