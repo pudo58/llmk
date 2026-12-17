@@ -56,14 +56,14 @@ pub fn step(
             x_dev: 0,
             inject: None,
             stable: false,
+            silu: cfg.plain(),
         })? {
             return Ok(out);
         }
     }
     let mut qkvz = vec![0f32; qkv_dim + z_dim];
-    w.qkv.gemv(session, x, &mut qkvz)?;
     let mut ba = vec![0f32; cfg.n_v * 2];
-    w.beta.gemv(session, x, &mut ba)?;
+    w.project(session, x, &mut qkvz, &mut ba, qkv_dim)?;
     let DeltaWeights {
         norm: norm_w,
         ssm_a,
@@ -93,21 +93,24 @@ pub fn step(
     }
     let eps = cfg.eps;
     let mut core = vec![0f32; z_dim];
-    let gpu_gdn = gpu_gdn(
-        state.ssm_s.len(),
-        slot,
-        n_qk,
-        n_v,
-        d,
-        eps,
-        &qkv,
-        z,
-        &ba,
-        dt,
-        ssm_a,
-        norm_w,
-        &mut core,
-    )?;
+    // `qwen35moe` cổng norm bằng silu; kernel card chỉ có cổng sigmoid của `qwen4exp`.
+    let silu_gate = cfg.plain();
+    let gpu_gdn = !silu_gate
+        && gpu_gdn(
+            state.ssm_s.len(),
+            slot,
+            n_qk,
+            n_v,
+            d,
+            eps,
+            &qkv,
+            z,
+            &ba,
+            dt,
+            ssm_a,
+            norm_w,
+            &mut core,
+        )?;
     let s_ptr = WriteF32(state.ssm_s[slot].as_mut_ptr());
     let core_ptr = WriteF32(core.as_mut_ptr());
     let qkv_ptr = ReadF32(qkv.as_ptr());
@@ -134,7 +137,7 @@ pub fn step(
                     let v = std::slice::from_raw_parts(qkv_ptr.get().add(k_end + h * d), d);
                     let zh = std::slice::from_raw_parts(z_ptr.get().add(h * d), d);
                     let w = std::slice::from_raw_parts(norm_ptr.get(), d);
-                    apply_head(q, k, v, zh, g, beta, s, o, w, eps);
+                    apply_head(q, k, v, zh, g, beta, s, o, w, eps, silu_gate);
                 }
             }
         });
@@ -188,6 +191,7 @@ pub fn step_dev(
         x_dev,
         inject: Some(inject),
         stable: true,
+        silu: cfg.plain(),
     })
     .map_err(ExpError::from)
 }
@@ -236,6 +240,7 @@ pub(super) fn chunk_job<'a>(
         x_dev,
         inject: None,
         stable: true,
+        silu: cfg.plain(),
     })
 }
 
@@ -491,12 +496,17 @@ fn apply_head(
     o: &mut [f32],
     norm_w: &[f32],
     eps: f32,
+    silu_gate: bool,
 ) {
     gdn(q, k, v, g, beta, s, o);
     let mut normed = vec![0f32; o.len()];
     if rms_norm(o, norm_w, eps, &mut normed).is_ok() {
         let mut gate = z.to_vec();
-        llmk_cpu::sigmoid_inplace(&mut gate);
+        if silu_gate {
+            llmk_cpu::silu_inplace(&mut gate);
+        } else {
+            llmk_cpu::sigmoid_inplace(&mut gate);
+        }
         for (slot, (norm, gate)) in o.iter_mut().zip(normed.iter().zip(&gate)) {
             *slot = norm * gate;
         }

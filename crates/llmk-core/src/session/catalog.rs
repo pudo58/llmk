@@ -31,6 +31,7 @@ impl ExpertCatalog {
                 "llama.expert_count",
                 "qwen4.expert_count",
                 "qwen4exp.expert_count",
+                "qwen35moe.expert_count",
             ])
             .and_then(|n| u32::try_from(n).ok())
             .filter(|n| *n > 0)

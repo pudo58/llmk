@@ -46,6 +46,12 @@ pub mod drv {
         pub const COLD_CHUNK: usize = 512;
     }
 
+    pub mod plain {
+        /// Chỗ `mixed` trong `hcb` (số f32) của HC một luồng: `inject` ở `hcb[0]`, `mixed`
+        /// căn 16 byte.
+        pub const MIXED_AT: usize = 4;
+    }
+
     pub mod moe_group {
         /// Vùng metadata đầu `batch_tmp`: token và trọng số router của mọi expert nóng trong lớp.
         pub const META_BYTES: usize = 1 << 20;
@@ -266,7 +272,12 @@ pub mod kernel {
 
     pub const K_PLE_FIX: usize = 85;
 
-    pub const KERNEL_NAMES: [&CStr; 86] = [
+    /// DeltaNet cổng silu của model một luồng (`plain.ptx`): epilogue prefill, decode một token.
+    pub const K_RMS_GATE_SILU: usize = 86;
+
+    pub const K_GDN2_SILU: usize = 87;
+
+    pub const KERNEL_NAMES: [&CStr; 88] = [
         c"gemv",
         c"dequant",
         c"q4gemv",
@@ -353,6 +364,8 @@ pub mod kernel {
         c"ple_norm",
         c"ple_conv",
         c"ple_fix",
+        c"rms_gate_silu",
+        c"gdn2_silu",
     ];
 }
 
@@ -408,3 +421,10 @@ pub const GROUP_MAX: usize = 3;
 /// n_qk, n_v, channels, conv_k, qkv_rows, proj_rows cho kernel DeltaNet theo cửa sổ.
 pub const DENSE_DELTA_SHAPE: (usize, usize, usize, usize, usize, usize) =
     (16, 32, 8192, 4, 12288, 2048);
+
+/// Cặp tensor tách rời (`qwen35moe`) ghim thành một ma trận trên card: hàng của tensor sau
+/// nối sau tensor đầu, như `attn_qkv_gate` và `ssm_beta_alpha` của `qwen4exp`.
+pub const JOIN_SUFFIXES: [(&str, &str); 2] = [
+    ("attn_qkv.weight", "attn_gate.weight"),
+    ("ssm_beta.weight", "ssm_alpha.weight"),
+];

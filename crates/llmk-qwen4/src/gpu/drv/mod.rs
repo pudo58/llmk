@@ -13,6 +13,7 @@ mod launch;
 mod mem;
 mod moe;
 mod moe_group;
+mod plain;
 mod ple;
 #[cfg(test)]
 mod tests;
@@ -47,6 +48,7 @@ pub(crate) mod ops {
     pub(crate) use super::mem::{CopyOps, MemOps, PrefetchOps, PrewarmOps};
     pub(crate) use super::moe::{MoeBatchOps, MoeFastOps, MoeManyOps, MoeOps};
     pub(crate) use super::moe_group::MoeGroupOps;
+    pub(crate) use super::plain::PlainOps;
     pub(crate) use super::ple::PleOps;
 }
 use ops::*;
@@ -63,14 +65,14 @@ use llmk_consts::qwen4::gpu::kernel::{
     K_ATTN_DEC, K_ATTN_GATHER, K_ATTN_MERGE, K_ATTN_PART, K_ATTN_PREP, K_CAST_ROWS,
     K_CAST_ROWS_SPLIT, K_COMB_RMS, K_COMBINE, K_CONV_COMMIT, K_CONV_ROWS, K_DELTA_FUSED, K_DEQUANT,
     K_DEQUANT_FAST, K_DEQUANT_GRP, K_DEQUANT_GRP_FAST, K_DEQUANT_SPLIT, K_DWCONV, K_GDN, K_GDN2,
-    K_GEMV, K_GEMV_ROWS, K_GREEDY, K_HCB_COMB, K_HCB_MIX, K_HCB_RMS, K_HCB_SS, K_L2, K_MERGE_ROWS,
-    K_MIX, K_MMA_DN, K_MMA_DN_T32, K_MMA_DN_T64, K_MMA_GATH, K_MMA_GATH_GRP, K_MMA_GU,
-    K_MMA_GU_GRP_T32, K_MMA_GU_GRP_T64, K_MMA_GU_T32, K_MMA_GU_T64, K_MMA_PROJ_ACC_T64,
+    K_GDN2_SILU, K_GEMV, K_GEMV_ROWS, K_GREEDY, K_HCB_COMB, K_HCB_MIX, K_HCB_RMS, K_HCB_SS, K_L2,
+    K_MERGE_ROWS, K_MIX, K_MMA_DN, K_MMA_DN_T32, K_MMA_DN_T64, K_MMA_GATH, K_MMA_GATH_GRP,
+    K_MMA_GU, K_MMA_GU_GRP_T32, K_MMA_GU_GRP_T64, K_MMA_GU_T32, K_MMA_GU_T64, K_MMA_PROJ_ACC_T64,
     K_MMA_PROJ_SPLITK, K_MMA_PROJ_SPLITK_T64, K_MMA_PROJ_T64, K_MMA_PROJ_T128, K_MMA_SPLITK_REDUCE,
     K_MOE, K_MOE_GAIN_B, K_MOE_MIX_SEG, K_MOE_ROUTE, K_MOE_ROUTE_B, K_MOE_ROUTE_N, K_PART_ROWS,
     K_PART_ROWS8, K_PART_ROWS8_FAST, K_PREP_ROWS, K_Q4, K_Q4_SK, K_Q4R, K_Q4V2, K_Q4V2B, K_Q4V2SS,
-    K_Q6, K_Q6_SK, K_Q6M, K_Q6V2, K_Q6V2B, K_Q6V2SS, K_RECUR_FAST, K_RMS, K_RMS_GATE, K_SCALE,
-    K_SILU, K_SWIGLU, K_TILE_F16, K_TILE_F32, KERNEL_NAMES,
+    K_Q6, K_Q6_SK, K_Q6M, K_Q6V2, K_Q6V2B, K_Q6V2SS, K_RECUR_FAST, K_RMS, K_RMS_GATE,
+    K_RMS_GATE_SILU, K_SCALE, K_SILU, K_SWIGLU, K_TILE_F16, K_TILE_F32, KERNEL_NAMES,
 };
 /// Kernel cũ chỉ còn làm chuẩn so bit trong test.
 #[cfg(test)]
@@ -175,6 +177,9 @@ pub(crate) struct Device {
     batch_tmp_cap: usize,
     /// Chỉ bật sau khi không còn expert rảnh để nhường chỗ cho HC MMA trong lô này.
     pub(super) hc_fp32_only: bool,
+    /// Cổng gated RMSNorm của DeltaNet đang xếp: `z * sigmoid(z)` (`qwen35moe`) thay vì
+    /// `sigmoid(z)`. Runtime đặt theo `DeltaJob::silu` trước mỗi lần xếp DeltaNet.
+    pub(crate) silu_gate: bool,
     /// L8: `hc_combine` đã chép gain/extra nhưng chưa launch: `(src, extra, gain, hidden, total)`.
     /// `hc_res` kế tiếp gộp vào `comb_rms`; mọi lệnh khác (qua `bind`) launch nó trước.
     comb_pending: Cell<Option<PendingComb>>,

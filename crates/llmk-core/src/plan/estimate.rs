@@ -70,6 +70,7 @@ pub fn plan_token_estimate(
         "llama.expert_used_count",
         "qwen4.expert_used_count",
         "qwen4exp.expert_used_count",
+        "qwen35moe.expert_used_count",
     ])?;
     let routed_accesses = layers.checked_mul(top_k)?;
     if routed_accesses == 0 {

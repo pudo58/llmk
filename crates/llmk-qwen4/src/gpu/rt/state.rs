@@ -237,7 +237,8 @@ impl Runtime {
             let Some(mat) = self.resident_mat(w, r, c) else {
                 return Ok(None);
             };
-            if !matches!(mat.kind, DevKind::Q4 | DevKind::Q6) {
+            // F16: tensor Q8_0 (`qwen35moe`) đã giải khi ghim, `expand_dense` chỉ chép.
+            if !matches!(mat.kind, DevKind::Q4 | DevKind::Q6 | DevKind::F16) {
                 return Ok(None);
             }
             mats.push(mat);
@@ -345,6 +346,16 @@ impl Runtime {
     pub(super) fn attn_dev(&mut self, job: AttnJob<'_>) -> Result<Option<u64>, GpuError> {
         let mut mats = Vec::with_capacity(4);
         for &(weight, rows) in &job.proj {
+            // Model không có indexer: khoá indexer trống, `attn_step` bỏ GEMV của nó.
+            if weight.is_empty() && rows == 0 {
+                mats.push(DevMat {
+                    ptr: 0,
+                    rows: 0,
+                    cols: job.hidden,
+                    kind: DevKind::F32,
+                });
+                continue;
+            }
             let Some(mat) = self.resident_mat(weight, rows, job.hidden) else {
                 return Ok(None);
             };

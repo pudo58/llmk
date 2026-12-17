@@ -359,8 +359,8 @@ fn hc_job<'a>(
 ) -> crate::gpu::HcResJob<'a> {
     crate::gpu::HcResJob {
         norm_raw: session.resident(w.norm),
-        down: w.down.bytes(session),
-        up: w.up.bytes(session),
+        down: w.down(session),
+        up: w.up(session),
         hc: cfg.hc,
         hidden: cfg.hidden,
         rank: cfg.rank,
@@ -378,8 +378,8 @@ fn hc_dev(
 ) -> Result<Option<u64>, ExpError> {
     Ok(crate::gpu::hc_res(&crate::gpu::HcResJob {
         norm_raw: session.resident(w.norm),
-        down: w.down.bytes(session),
-        up: w.up.bytes(session),
+        down: w.down(session),
+        up: w.up(session),
         hc: cfg.hc,
         hidden: cfg.hidden,
         rank: cfg.rank,

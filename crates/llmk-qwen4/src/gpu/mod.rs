@@ -28,10 +28,11 @@ mod owner;
 pub(crate) use owner::Owner;
 
 pub(crate) use llmk_consts::qwen4::gpu::{
-    ATTN_MAX_POS, DENSE_DELTA_SHAPE, GROUP_MAX, GROUP_ROWS, RESERVE,
+    ATTN_MAX_POS, DENSE_DELTA_SHAPE, GROUP_MAX, GROUP_ROWS, JOIN_SUFFIXES, RESERVE,
 };
 use llmk_core::{
-    ExpertKey, ExpertMode, GgmlType, GgufIndex, MemoryNeed, TensorClass, block_layer, decide,
+    ExpertKey, ExpertMode, GgmlType, GgufIndex, MemoryNeed, TensorClass, TensorInfo, block_layer,
+    decide,
 };
 use llmk_cpu::{GemvDType, GemvError, gemv};
 
@@ -206,6 +207,8 @@ pub(crate) struct DeltaJob<'a> {
     /// `conv` sống suốt model (địa chỉ không đổi): runtime ghim nó lên card một lần
     /// thay vì chép 128 KB mỗi lớp mỗi token. Slice tạm phải đặt `false`.
     pub stable: bool,
+    /// Cổng gated RMSNorm `z * sigmoid(z)` (`qwen35moe`) thay vì `sigmoid(z)`.
+    pub silu: bool,
 }
 
 pub(crate) struct GdnJob<'a> {

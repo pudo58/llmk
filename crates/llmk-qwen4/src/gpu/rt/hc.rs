@@ -81,6 +81,16 @@ pub(crate) fn hc_res(job: &super::super::HcResJob<'_>) -> Result<Option<u64>, Ge
     let Some(rt) = slot.as_mut() else {
         return Ok(None);
     };
+    if plain(job) {
+        let norm_dev = rt
+            .pinned_vec(job.norm_raw)
+            .map_err(|err| GemvError::Device(err.msg))?;
+        return rt
+            .dev
+            .plain_res(norm_dev, job.hidden, job.with_inject, job.eps)
+            .map(Some)
+            .map_err(|err| GemvError::Device(err.msg));
+    }
     let width = job.hc.saturating_mul(job.hidden);
     let down_rows = if job.with_inject {
         job.rank + job.hc
@@ -127,6 +137,19 @@ pub(crate) fn hc_batch(
     let Some(rt) = slot.as_mut() else {
         return Ok(false);
     };
+    if plain(job) {
+        // `x` lệch 16 byte (vùng [inject | x] xen kẽ của một luồng): caller đi từng token.
+        if !job.with_inject || !out.0.is_multiple_of(16) || !out.1.is_multiple_of(4) {
+            return Ok(false);
+        }
+        let norm_dev = rt
+            .pinned_vec(job.norm_raw)
+            .map_err(|err| GemvError::Device(err.msg))?;
+        rt.dev
+            .plain_batch(res, norm_dev, job.hidden, job.eps, out)
+            .map_err(|err| GemvError::Device(err.msg))?;
+        return Ok(true);
+    }
     let width = job.hc.saturating_mul(job.hidden);
     if !job.with_inject
         || !(job.rank + job.hc).is_multiple_of(4)
@@ -169,6 +192,15 @@ pub(crate) fn hc_batch(
             Err(err) => return Err(GemvError::Device(err.msg)),
         }
     }
+}
+
+/// HC không trộn (model một luồng): không có `down`/`up`, chỉ RMSNorm với `norm`.
+fn plain(job: &super::super::HcResJob<'_>) -> bool {
+    job.down.is_empty()
+        && job.up.is_empty()
+        && job.hc == 1
+        && job.rank == 0
+        && job.norm_raw.len() == job.hidden.saturating_mul(4)
 }
 
 /// Đợi card, đọc `inject` và (nếu cần) `mixed` của lần `hc_res` gần nhất.

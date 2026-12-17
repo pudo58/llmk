@@ -101,7 +101,7 @@ impl MoeBatchOps for Device {
         let n = rbs.len();
         let (sg, su, sd) = shared;
         let inter = sg.rows;
-        let quant = |m: &DevMat| matches!(m.kind, DevKind::Q4 | DevKind::Q6);
+        let quant = |m: &DevMat| matches!(m.kind, DevKind::Q4 | DevKind::Q6 | DevKind::F16);
         if n == 0
             || router.rows != 256
             || router.cols != hidden
@@ -249,6 +249,12 @@ impl MoeBatchOps for Device {
             }
             if expanded != 0 {
                 self.dense_shared(xt, yt, expanded, m)?;
+            } else if matches!(sg.kind, DevKind::F16) {
+                // Shared FP16 (`qwen35moe`) không có GEMV lượng tử: GEMV nhiều hàng FP16.
+                self.launch_rows(sg, xt, g, hidden, m)?;
+                self.launch_rows(su, xt, u, hidden, m)?;
+                self.launch_swiglu(g, u, h, m * inter)?;
+                self.launch_rows(sd, h, yt, inter, m)?;
             } else {
                 self.launch_q2_multi(sg, xt, g, m)?;
                 self.launch_q2_multi(su, xt, u, m)?;

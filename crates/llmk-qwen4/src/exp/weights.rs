@@ -7,21 +7,47 @@ use super::ExpError;
 use super::config::ExpConfig;
 use super::plan::{AttentionPlan, ExecutionPlan};
 use super::ple::PleWeights;
-use super::tensor::{Matrix, dtype_named, f32_named};
+use super::tensor::{Matrix, dtype_named, f32_named, gemv_many};
 
-/// Ba ma trận của một lần `HC_MIX`.
+/// Ba ma trận của một lần `HC_MIX`. `mix` trống (model một luồng như `qwen35moe`): chỉ còn
+/// RMSNorm với `norm`, inject bằng 0 nên gain `2·sigmoid(0) = 1` và combine là phép cộng.
 pub struct HcWeights {
     pub norm: ResidentId,
     pub norm_f32: Vec<f32>,
-    pub down: Matrix,
-    pub up: Matrix,
+    /// `down` (kèm hàng inject) rồi `up`.
+    pub mix: Option<[Matrix; 2]>,
+}
+
+impl HcWeights {
+    /// RMSNorm một luồng bằng tensor `name`, không trộn.
+    fn plain(session: &Session, name: &str) -> Result<Self, ExpError> {
+        Ok(Self {
+            norm: session.resident_id(name)?,
+            norm_f32: f32_named(session, name)?,
+            mix: None,
+        })
+    }
+
+    /// Byte của `down`; rỗng khi không trộn.
+    pub fn down<'a>(&self, session: &'a Session) -> &'a [u8] {
+        self.mix.map_or(&[], |[down, _]| down.bytes(session))
+    }
+
+    /// Byte của `up`; rỗng khi không trộn.
+    pub fn up<'a>(&self, session: &'a Session) -> &'a [u8] {
+        self.mix.map_or(&[], |[_, up]| up.bytes(session))
+    }
 }
 
 pub struct DeltaWeights {
     pub device: bool,
     pub dense: bool,
+    /// `qkv` rồi `z` khi `gate` trống (gộp); không thì chỉ `qkv`, `z` nằm ở `gate`.
     pub qkv: Matrix,
+    pub gate: Option<Matrix>,
+    /// `beta` rồi `alpha` khi `alpha` trống (gộp); không thì chỉ `beta`.
     pub beta: Matrix,
+    pub alpha: Option<Matrix>,
     pub proj: Matrix,
     pub conv: Vec<f32>,
     pub norm: Vec<f32>,
@@ -29,9 +55,40 @@ pub struct DeltaWeights {
     pub dt: Vec<f32>,
 }
 
+impl DeltaWeights {
+    /// Chiếu vào của DeltaNet: `qkvz = [q k v | z]`, `ba = [beta | alpha]`, từ tensor gộp hoặc
+    /// tách rời (`gate`, `alpha`).
+    pub fn project(
+        &self,
+        session: &Session,
+        x: &[f32],
+        qkvz: &mut [f32],
+        ba: &mut [f32],
+        qkv_dim: usize,
+    ) -> Result<(), ExpError> {
+        match self.gate {
+            Some(gate) => {
+                let (qkv, z) = qkvz.split_at_mut(qkv_dim);
+                gemv_many(session, &[self.qkv, gate], x, &mut [qkv, z])?;
+            }
+            None => self.qkv.gemv(session, x, qkvz)?,
+        }
+        match self.alpha {
+            Some(alpha) => {
+                let (beta, a) = ba.split_at_mut(ba.len() / 2);
+                gemv_many(session, &[self.beta, alpha], x, &mut [beta, a])?;
+            }
+            None => self.beta.gemv(session, x, ba)?,
+        }
+        Ok(())
+    }
+}
+
 pub struct AttnWeights {
-    /// q, k, v, khoá indexer: cùng đọc `x`, gộp một lần đợi card.
-    pub proj: [Matrix; 4],
+    /// q (kèm cổng), k, v: cùng đọc `x`, gộp một lần đợi card.
+    pub proj: [Matrix; 3],
+    /// Khoá indexer, cũng đọc `x`. Trống ở model không có indexer.
+    pub idx_k: Option<Matrix>,
     pub out: Matrix,
     pub q_norm: ResidentId,
     pub k_norm: ResidentId,
@@ -48,6 +105,15 @@ pub struct Indexer {
 }
 
 impl AttnWeights {
+    /// q, k, v và khoá indexer theo thứ tự các đường card dùng.
+    pub fn proj4(&self) -> Result<[Matrix; 4], ExpError> {
+        let [q, k, v] = self.proj;
+        let idx = self
+            .idx_k
+            .ok_or_else(|| ExpError::Layout("thiếu khoá indexer".into()))?;
+        Ok([q, k, v, idx])
+    }
+
     pub fn indexer(&self) -> Result<&Indexer, ExpError> {
         self.indexer
             .as_ref()
@@ -89,85 +155,22 @@ impl Weights {
         cfg: &ExpConfig,
         plan: &ExecutionPlan,
     ) -> Result<Self, ExpError> {
+        if cfg.plain() {
+            return Self::load_plain(session, cfg, plan);
+        }
         let id = |name: String| Matrix::load(session, &name);
         let hc = |layer: usize, kind: &str| -> Result<HcWeights, ExpError> {
             Ok(HcWeights {
                 norm: session.resident_id(&format!("blk.{layer}.hc_{kind}_norm.weight"))?,
                 norm_f32: f32_named(session, &format!("blk.{layer}.hc_{kind}_norm.weight"))?,
-                down: id(format!("blk.{layer}.hc_{kind}_down_inject.weight"))?,
-                up: id(format!("blk.{layer}.hc_{kind}_up.weight"))?,
+                mix: Some([
+                    id(format!("blk.{layer}.hc_{kind}_down_inject.weight"))?,
+                    id(format!("blk.{layer}.hc_{kind}_up.weight"))?,
+                ]),
             })
         };
         let mut layers = Vec::with_capacity(cfg.n_layers);
         for layer in 0..cfg.n_layers {
-            let block = if cfg.recurrent[layer] {
-                let norm = f32_named(session, &format!("blk.{layer}.ssm_norm.weight"))?;
-                let ssm_a = f32_named(session, &format!("blk.{layer}.ssm_a"))?;
-                let dt = f32_named(session, &format!("blk.{layer}.ssm_dt.bias"))?;
-                let qkv = id(format!("blk.{layer}.attn_qkv_gate.weight"))?;
-                let beta = id(format!("blk.{layer}.ssm_beta_alpha.weight"))?;
-                let proj = id(format!("blk.{layer}.ssm_out.weight"))?;
-                BlockWeights::Delta(DeltaWeights {
-                    dense: plan.dense_delta(cfg, [qkv.ty, beta.ty, proj.ty]),
-                    device: plan.gpu
-                        && cfg.ssm_d == 128
-                        && cfg.ssm_k > 0
-                        && cfg.n_qk > 0
-                        && norm.len() == cfg.ssm_d
-                        && ssm_a.len() == cfg.n_v
-                        && dt.len() == cfg.n_v,
-                    qkv,
-                    beta,
-                    proj,
-                    conv: f32_named(session, &format!("blk.{layer}.ssm_conv1d.weight"))?,
-                    norm,
-                    ssm_a,
-                    dt,
-                })
-            } else {
-                let attention = plan.attention(cfg, layer);
-                let indexer = if attention.compress > 1 {
-                    Some(Indexer {
-                        q: id(format!("blk.{layer}.indexer.q_proj.weight"))?,
-                        q_norm: f32_named(session, &format!("blk.{layer}.indexer.q_norm.weight"))?,
-                        k_norm: f32_named(session, &format!("blk.{layer}.indexer.k_norm.weight"))?,
-                    })
-                } else {
-                    None
-                };
-                BlockWeights::Attn(AttnWeights {
-                    plan: attention,
-                    indexer,
-                    q_norm: session.resident_id(&format!("blk.{layer}.attn_q_norm.weight"))?,
-                    k_norm: session.resident_id(&format!("blk.{layer}.attn_k_norm.weight"))?,
-                    q_norm_f32: f32_named(session, &format!("blk.{layer}.attn_q_norm.weight"))?,
-                    k_norm_f32: f32_named(session, &format!("blk.{layer}.attn_k_norm.weight"))?,
-                    proj: [
-                        id(format!("blk.{layer}.attn_q.weight"))?,
-                        id(format!("blk.{layer}.attn_k.weight"))?,
-                        id(format!("blk.{layer}.attn_v.weight"))?,
-                        id(format!("blk.{layer}.indexer.k_proj.weight"))?,
-                    ],
-                    out: id(format!("blk.{layer}.attn_output.weight"))?,
-                })
-            };
-            let types = [
-                dtype_named(session, &format!("blk.{layer}.ffn_gate_exps.weight"))?,
-                dtype_named(session, &format!("blk.{layer}.ffn_up_exps.weight"))?,
-                dtype_named(session, &format!("blk.{layer}.ffn_down_exps.weight"))?,
-            ];
-            let ffn = FfnWeights {
-                gpu_route: plan.gpu_route && super::plan::batched_experts(types),
-                router: id(format!("blk.{layer}.ffn_gate_inp.weight"))?,
-                shared: [
-                    id(format!("blk.{layer}.ffn_gate_shexp.weight"))?,
-                    id(format!("blk.{layer}.ffn_up_shexp.weight"))?,
-                    id(format!("blk.{layer}.ffn_down_shexp.weight"))?,
-                ],
-                shared_gate: f32_named(session, &format!("blk.{layer}.ffn_gate_inp_shexp.weight"))?,
-                types,
-                part_lens: session.catalog()?.part_byte_lens(layer as u32)?,
-            };
             layers.push(LayerWeights {
                 ple: cfg
                     .ple_layers
@@ -176,17 +179,150 @@ impl Weights {
                     .map(|slot| PleWeights::load(session, layer, slot))
                     .transpose()?,
                 hc_attn: hc(layer, "attn")?,
-                block,
+                block: load_block(session, cfg, plan, layer)?,
                 hc_ffn: hc(layer, "ffn")?,
-                ffn,
+                ffn: load_ffn(session, plan, layer)?,
             });
         }
         let head = HcWeights {
             norm: session.resident_id("output_hc_norm.weight")?,
             norm_f32: f32_named(session, "output_hc_norm.weight")?,
-            down: id("output_hc_down.weight".into())?,
-            up: id("output_hc_up.weight".into())?,
+            mix: Some([
+                id("output_hc_down.weight".into())?,
+                id("output_hc_up.weight".into())?,
+            ]),
         };
         Ok(Self { layers, head })
     }
+
+    /// Model một luồng (`qwen35moe`): HC chỉ còn RMSNorm `attn_norm` trước khối,
+    /// `post_attention_norm` trước MoE và `output_norm` ở đầu ra; không PLE.
+    fn load_plain(
+        session: &Session,
+        cfg: &ExpConfig,
+        plan: &ExecutionPlan,
+    ) -> Result<Self, ExpError> {
+        let mut layers = Vec::with_capacity(cfg.n_layers);
+        for layer in 0..cfg.n_layers {
+            let name = |rest: &str| format!("blk.{layer}.{rest}");
+            layers.push(LayerWeights {
+                ple: None,
+                hc_attn: HcWeights::plain(session, &name("attn_norm.weight"))?,
+                block: load_block(session, cfg, plan, layer)?,
+                hc_ffn: HcWeights::plain(session, &name("post_attention_norm.weight"))?,
+                ffn: load_ffn(session, plan, layer)?,
+            });
+        }
+        Ok(Self {
+            layers,
+            head: HcWeights::plain(session, "output_norm.weight")?,
+        })
+    }
+}
+
+fn has(session: &Session, name: &str) -> bool {
+    session.index().tensors.iter().any(|t| t.name == name)
+}
+
+/// DeltaNet hoặc attention của lớp `layer`. Nhận cả tensor gộp (`attn_qkv_gate`,
+/// `ssm_beta_alpha`) lẫn tách rời (`attn_qkv` + `attn_gate`, `ssm_beta` + `ssm_alpha`);
+/// card đọc bản tách rời như bản gộp vì runtime ghim hai tensor liền nhau.
+fn load_block(
+    session: &Session,
+    cfg: &ExpConfig,
+    plan: &ExecutionPlan,
+    layer: usize,
+) -> Result<BlockWeights, ExpError> {
+    let id = |name: String| Matrix::load(session, &name);
+    let name = |rest: &str| format!("blk.{layer}.{rest}");
+    if cfg.recurrent[layer] {
+        let norm = f32_named(session, &name("ssm_norm.weight"))?;
+        let ssm_a = f32_named(session, &name("ssm_a"))?;
+        let dt = f32_named(session, &name("ssm_dt.bias"))?;
+        let (qkv, gate, beta, alpha) = if has(session, &name("attn_qkv_gate.weight")) {
+            (
+                id(name("attn_qkv_gate.weight"))?,
+                None,
+                id(name("ssm_beta_alpha.weight"))?,
+                None,
+            )
+        } else {
+            (
+                id(name("attn_qkv.weight"))?,
+                Some(id(name("attn_gate.weight"))?),
+                id(name("ssm_beta.weight"))?,
+                Some(id(name("ssm_alpha.weight"))?),
+            )
+        };
+        let proj = id(name("ssm_out.weight"))?;
+        return Ok(BlockWeights::Delta(DeltaWeights {
+            // Bản tách rời được ghim trên card thành một ma trận gộp (`JOIN_SUFFIXES`).
+            dense: plan.dense_delta(cfg, [qkv.ty, beta.ty, proj.ty]),
+            device: plan.gpu
+                && cfg.ssm_d == 128
+                && cfg.ssm_k > 0
+                && cfg.n_qk > 0
+                && norm.len() == cfg.ssm_d
+                && ssm_a.len() == cfg.n_v
+                && dt.len() == cfg.n_v,
+            qkv,
+            gate,
+            beta,
+            alpha,
+            proj,
+            conv: f32_named(session, &name("ssm_conv1d.weight"))?,
+            norm,
+            ssm_a,
+            dt,
+        }));
+    }
+    let attention = plan.attention(cfg, layer);
+    let indexer = if attention.compress > 1 {
+        Some(Indexer {
+            q: id(name("indexer.q_proj.weight"))?,
+            q_norm: f32_named(session, &name("indexer.q_norm.weight"))?,
+            k_norm: f32_named(session, &name("indexer.k_norm.weight"))?,
+        })
+    } else {
+        None
+    };
+    let idx_k = name("indexer.k_proj.weight");
+    Ok(BlockWeights::Attn(AttnWeights {
+        plan: attention,
+        indexer,
+        q_norm: session.resident_id(&name("attn_q_norm.weight"))?,
+        k_norm: session.resident_id(&name("attn_k_norm.weight"))?,
+        q_norm_f32: f32_named(session, &name("attn_q_norm.weight"))?,
+        k_norm_f32: f32_named(session, &name("attn_k_norm.weight"))?,
+        proj: [
+            id(name("attn_q.weight"))?,
+            id(name("attn_k.weight"))?,
+            id(name("attn_v.weight"))?,
+        ],
+        idx_k: has(session, &idx_k).then(|| id(idx_k)).transpose()?,
+        out: id(name("attn_output.weight"))?,
+    }))
+}
+
+/// Router, shared expert và dtype expert trượt của lớp `layer`.
+fn load_ffn(session: &Session, plan: &ExecutionPlan, layer: usize) -> Result<FfnWeights, ExpError> {
+    let id = |name: String| Matrix::load(session, &name);
+    let name = |rest: &str| format!("blk.{layer}.{rest}");
+    let types = [
+        dtype_named(session, &name("ffn_gate_exps.weight"))?,
+        dtype_named(session, &name("ffn_up_exps.weight"))?,
+        dtype_named(session, &name("ffn_down_exps.weight"))?,
+    ];
+    Ok(FfnWeights {
+        gpu_route: plan.gpu_route && super::plan::batched_experts(types),
+        router: id(name("ffn_gate_inp.weight"))?,
+        shared: [
+            id(name("ffn_gate_shexp.weight"))?,
+            id(name("ffn_up_shexp.weight"))?,
+            id(name("ffn_down_shexp.weight"))?,
+        ],
+        shared_gate: f32_named(session, &name("ffn_gate_inp_shexp.weight"))?,
+        types,
+        part_lens: session.catalog()?.part_byte_lens(layer as u32)?,
+    })
 }

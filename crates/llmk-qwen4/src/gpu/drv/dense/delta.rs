@@ -67,7 +67,10 @@ impl DenseDeltaOps for Device {
     ) -> Result<(), GpuError> {
         let stage = plan.stage;
         self.bind()?;
-        if stage >= 3 {
+        if matches!(beta.kind, DevKind::F16) {
+            // `qwen35moe`: beta/alpha Q8_0 đã giải FP16 khi ghim, GEMV nhiều hàng FP16.
+            self.launch_rows(beta, x, ba, 2048, n)?;
+        } else if stage >= 3 {
             self.launch_q2_multi(beta, x, ba, n)?;
         } else {
             for t in 0..n as u64 {
@@ -226,7 +229,11 @@ impl DenseDeltaOps for Device {
             )?;
             let mut z = raw + 32768;
             self.enqueue_2d(
-                self.kernels[K_RMS_GATE],
+                self.kernels[if self.silu_gate {
+                    K_RMS_GATE_SILU
+                } else {
+                    K_RMS_GATE
+                }],
                 32,
                 count,
                 128,
