@@ -9,7 +9,6 @@ mod ffn;
 mod forward;
 mod hc;
 mod math;
-mod plain;
 mod plan;
 mod ple;
 mod rope;

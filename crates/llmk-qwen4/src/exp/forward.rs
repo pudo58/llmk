@@ -17,8 +17,6 @@ mod ple_stream;
 pub struct ExpModel {
     cfg: ExpConfig,
     weights: Weights,
-    /// Lớp và đầu ra của model không HC (`qwen35moe`); khi có thì `weights` trống.
-    plain: Option<super::plain::PlainWeights>,
     ple_table: Option<llmk_core::GatherPlan>,
     plan: super::plan::ExecutionPlan,
 }
@@ -80,12 +78,7 @@ impl ExpModel {
         let cfg = ExpConfig::load(session.index()).map_err(ExpError::Layout)?;
         // Đường card chỉ có cho HC; model không HC chạy lớp trên host.
         let plan = super::plan::ExecutionPlan::load(&cfg, gpu && !cfg.plain());
-        let (weights, plain) = if cfg.plain() {
-            let plain = super::plain::PlainWeights::load(session, &cfg, &plan)?;
-            (Weights::empty(), Some(plain))
-        } else {
-            (Weights::load(session, &cfg, &plan)?, None)
-        };
+        let weights = Weights::load(session, &cfg, &plan)?;
         if llmk_env::PLAN.on() {
             plan.report(&weights);
         }
@@ -98,7 +91,6 @@ impl ExpModel {
         Ok(Self {
             cfg,
             weights,
-            plain,
             plan,
             ple_table,
         })
@@ -147,11 +139,6 @@ impl ExpModel {
         let hc = cfg.hc;
         for s in 0..hc {
             seq.state.residual[s * hidden..(s + 1) * hidden].copy_from_slice(embed);
-        }
-        if let Some(plain) = &self.plain {
-            let out = plain.step(session, cfg, &mut seq.state)?;
-            seq.state.tokens.push(token);
-            return Ok(out);
         }
         if crate::gpu::gpu_on()
             && let Some(out) = self.step_dev(seq, session, token, ple.as_deref())?
@@ -228,7 +215,7 @@ impl ExpModel {
         let head = super::hc::mix(
             session,
             &seq.state.residual,
-            self.weights.head()?,
+            &self.weights.head,
             hc,
             hidden,
             cfg.rank,
@@ -373,8 +360,8 @@ fn hc_job<'a>(
 ) -> crate::gpu::HcResJob<'a> {
     crate::gpu::HcResJob {
         norm_raw: session.resident(w.norm),
-        down: w.down.bytes(session),
-        up: w.up.bytes(session),
+        down: w.down(session),
+        up: w.up(session),
         hc: cfg.hc,
         hidden: cfg.hidden,
         rank: cfg.rank,
@@ -392,8 +379,8 @@ fn hc_dev(
 ) -> Result<Option<u64>, ExpError> {
     Ok(crate::gpu::hc_res(&crate::gpu::HcResJob {
         norm_raw: session.resident(w.norm),
-        down: w.down.bytes(session),
-        up: w.up.bytes(session),
+        down: w.down(session),
+        up: w.up(session),
         hc: cfg.hc,
         hidden: cfg.hidden,
         rank: cfg.rank,

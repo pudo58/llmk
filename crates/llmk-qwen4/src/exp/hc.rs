@@ -26,10 +26,13 @@ pub fn mix(
     if residual.len() != width {
         return Err(ExpError::Layout("residual HC không khớp".into()));
     }
+    let Some([down_w, up_w]) = weights.mix else {
+        return plain(residual, weights, hc, hidden, with_inject, eps);
+    };
     if crate::gpu::gpu_on() {
         let norm_raw = session.resident(weights.norm);
-        let down = weights.down.bytes(session);
-        let up = weights.up.bytes(session);
+        let down = down_w.bytes(session);
+        let up = up_w.bytes(session);
         let mut mixed = vec![0f32; hidden];
         let mut inject = vec![0f32; if with_inject { hc } else { 0 }];
         if crate::gpu::try_hc(&mut crate::gpu::HcJob {
@@ -60,7 +63,7 @@ pub fn mix(
     }
     let down_rows = if with_inject { rank + hc } else { rank };
     let mut y = vec![0f32; down_rows];
-    weights.down.gemv(session, &xn, &mut y)?;
+    down_w.gemv(session, &xn, &mut y)?;
     let scale = 1.0 / hc as f32;
     for v in &mut y {
         *v *= scale;
@@ -72,7 +75,7 @@ pub fn mix(
     };
     llmk_cpu::silu_inplace(&mut y[..rank]);
     let mut gate = vec![0f32; width];
-    weights.up.gemv(session, &y[..rank], &mut gate)?;
+    up_w.gemv(session, &y[..rank], &mut gate)?;
     llmk_cpu::sigmoid_inplace(&mut gate);
     let mut mixed = vec![0f32; hidden];
     for s in 0..hc {
@@ -86,6 +89,26 @@ pub fn mix(
         *v *= scale;
     }
     Ok(Mix { mixed, inject })
+}
+
+/// HC không trộn (một luồng): `mixed = RMSNorm(residual) · norm`, inject 0 (gain 1).
+fn plain(
+    residual: &[f32],
+    weights: &HcWeights,
+    hc: usize,
+    hidden: usize,
+    with_inject: bool,
+    eps: f32,
+) -> Result<Mix, ExpError> {
+    if hc != 1 || weights.norm_f32.len() != hidden {
+        return Err(ExpError::Layout("HC không trộn cần một luồng".into()));
+    }
+    let mut mixed = vec![0f32; hidden];
+    rms_norm(residual, &weights.norm_f32, eps, &mut mixed)?;
+    Ok(Mix {
+        mixed,
+        inject: vec![0.0; if with_inject { hc } else { 0 }],
+    })
 }
 
 /// `R[s] += b * 2·sigmoid(inj[s])`.
@@ -102,6 +125,11 @@ pub fn combine(residual: &mut [f32], block: &[f32], inject: &[f32], hc: usize, h
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn zero_inject_gain_is_exactly_one() {
+        assert_eq!(2.0 * sigmoid(0.0), 1.0);
+    }
 
     #[test]
     fn zero_inject_adds_the_block() {

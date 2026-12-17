@@ -9,12 +9,34 @@ use super::plan::{AttentionPlan, ExecutionPlan};
 use super::ple::PleWeights;
 use super::tensor::{Matrix, dtype_named, f32_named, gemv_many};
 
-/// Ba ma trận của một lần `HC_MIX`.
+/// Ba ma trận của một lần `HC_MIX`. `mix` trống (model một luồng như `qwen35moe`): chỉ còn
+/// RMSNorm với `norm`, inject bằng 0 nên gain `2·sigmoid(0) = 1` và combine là phép cộng.
 pub struct HcWeights {
     pub norm: ResidentId,
     pub norm_f32: Vec<f32>,
-    pub down: Matrix,
-    pub up: Matrix,
+    /// `down` (kèm hàng inject) rồi `up`.
+    pub mix: Option<[Matrix; 2]>,
+}
+
+impl HcWeights {
+    /// RMSNorm một luồng bằng tensor `name`, không trộn.
+    fn plain(session: &Session, name: &str) -> Result<Self, ExpError> {
+        Ok(Self {
+            norm: session.resident_id(name)?,
+            norm_f32: f32_named(session, name)?,
+            mix: None,
+        })
+    }
+
+    /// Byte của `down`; rỗng khi không trộn.
+    pub fn down<'a>(&self, session: &'a Session) -> &'a [u8] {
+        self.mix.map_or(&[], |[down, _]| down.bytes(session))
+    }
+
+    /// Byte của `up`; rỗng khi không trộn.
+    pub fn up<'a>(&self, session: &'a Session) -> &'a [u8] {
+        self.mix.map_or(&[], |[_, up]| up.bytes(session))
+    }
 }
 
 pub struct DeltaWeights {
@@ -124,37 +146,27 @@ pub struct LayerWeights {
 
 pub struct Weights {
     pub layers: Vec<LayerWeights>,
-    /// Trống ở model không HC: lớp và đầu ra nằm ở `plain::PlainWeights`.
-    pub head: Option<HcWeights>,
+    pub head: HcWeights,
 }
 
 impl Weights {
-    /// Model không HC: không lớp HC nào.
-    pub fn empty() -> Self {
-        Self {
-            layers: Vec::new(),
-            head: None,
-        }
-    }
-
-    pub fn head(&self) -> Result<&HcWeights, ExpError> {
-        self.head
-            .as_ref()
-            .ok_or_else(|| ExpError::Layout("model không có đầu ra HC".into()))
-    }
-
     pub fn load(
         session: &Session,
         cfg: &ExpConfig,
         plan: &ExecutionPlan,
     ) -> Result<Self, ExpError> {
+        if cfg.plain() {
+            return Self::load_plain(session, cfg, plan);
+        }
         let id = |name: String| Matrix::load(session, &name);
         let hc = |layer: usize, kind: &str| -> Result<HcWeights, ExpError> {
             Ok(HcWeights {
                 norm: session.resident_id(&format!("blk.{layer}.hc_{kind}_norm.weight"))?,
                 norm_f32: f32_named(session, &format!("blk.{layer}.hc_{kind}_norm.weight"))?,
-                down: id(format!("blk.{layer}.hc_{kind}_down_inject.weight"))?,
-                up: id(format!("blk.{layer}.hc_{kind}_up.weight"))?,
+                mix: Some([
+                    id(format!("blk.{layer}.hc_{kind}_down_inject.weight"))?,
+                    id(format!("blk.{layer}.hc_{kind}_up.weight"))?,
+                ]),
             })
         };
         let mut layers = Vec::with_capacity(cfg.n_layers);
@@ -172,13 +184,39 @@ impl Weights {
                 ffn: load_ffn(session, plan, layer)?,
             });
         }
-        let head = Some(HcWeights {
+        let head = HcWeights {
             norm: session.resident_id("output_hc_norm.weight")?,
             norm_f32: f32_named(session, "output_hc_norm.weight")?,
-            down: id("output_hc_down.weight".into())?,
-            up: id("output_hc_up.weight".into())?,
-        });
+            mix: Some([
+                id("output_hc_down.weight".into())?,
+                id("output_hc_up.weight".into())?,
+            ]),
+        };
         Ok(Self { layers, head })
+    }
+
+    /// Model một luồng (`qwen35moe`): HC chỉ còn RMSNorm `attn_norm` trước khối,
+    /// `post_attention_norm` trước MoE và `output_norm` ở đầu ra; không PLE.
+    fn load_plain(
+        session: &Session,
+        cfg: &ExpConfig,
+        plan: &ExecutionPlan,
+    ) -> Result<Self, ExpError> {
+        let mut layers = Vec::with_capacity(cfg.n_layers);
+        for layer in 0..cfg.n_layers {
+            let name = |rest: &str| format!("blk.{layer}.{rest}");
+            layers.push(LayerWeights {
+                ple: None,
+                hc_attn: HcWeights::plain(session, &name("attn_norm.weight"))?,
+                block: load_block(session, cfg, plan, layer)?,
+                hc_ffn: HcWeights::plain(session, &name("post_attention_norm.weight"))?,
+                ffn: load_ffn(session, plan, layer)?,
+            });
+        }
+        Ok(Self {
+            layers,
+            head: HcWeights::plain(session, "output_norm.weight")?,
+        })
     }
 }
 
@@ -189,7 +227,7 @@ fn has(session: &Session, name: &str) -> bool {
 /// DeltaNet hoặc attention của lớp `layer`. Nhận cả tensor gộp (`attn_qkv_gate`,
 /// `ssm_beta_alpha`) lẫn tách rời (`attn_qkv` + `attn_gate`, `ssm_beta` + `ssm_alpha`);
 /// bản tách rời chỉ chạy trên host.
-pub fn load_block(
+fn load_block(
     session: &Session,
     cfg: &ExpConfig,
     plan: &ExecutionPlan,
@@ -268,11 +306,7 @@ pub fn load_block(
 }
 
 /// Router, shared expert và dtype expert trượt của lớp `layer`.
-pub fn load_ffn(
-    session: &Session,
-    plan: &ExecutionPlan,
-    layer: usize,
-) -> Result<FfnWeights, ExpError> {
+fn load_ffn(session: &Session, plan: &ExecutionPlan, layer: usize) -> Result<FfnWeights, ExpError> {
     let id = |name: String| Matrix::load(session, &name);
     let name = |rest: &str| format!("blk.{layer}.{rest}");
     let types = [
