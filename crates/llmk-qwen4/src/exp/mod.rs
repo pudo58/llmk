@@ -9,6 +9,7 @@ mod ffn;
 mod forward;
 mod hc;
 mod math;
+mod path_stats;
 mod plan;
 mod ple;
 mod rope;

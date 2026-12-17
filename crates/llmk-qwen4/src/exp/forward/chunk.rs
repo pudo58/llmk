@@ -1,6 +1,7 @@
 //! Một lô prefill trên card (`chunk_dev`).
 
 use super::*;
+use crate::exp::path_stats::BlockPath;
 
 /// Trạng thái một lô prefill trên card: đầu vào, vùng tạm cấp lười và bộ đếm thời gian.
 ///
@@ -262,10 +263,21 @@ impl ExpModel {
                 };
                 let mut pass =
                     self.chunk_pass1(&mut cx, seq, session, layer, lw, &ples, ple_done)?;
+                let mut path = if pass.block_done {
+                    BlockPath::DeltaBatch
+                } else if pass.d2.is_some() {
+                    BlockPath::DeltaTwoPass
+                } else {
+                    BlockPath::Token
+                };
                 if self.chunk_attn_batch(&mut cx, seq, session, layer, lw, ple_done)? {
                     pass.block_done = true;
+                    path = BlockPath::AttnBatch;
                 }
                 self.chunk_block(&mut cx, seq, session, layer, lw, &ples, ple_done, pass)?;
+                if purpose != ChunkPurpose::Decode {
+                    self.paths.block(layer, path, cx.n);
+                }
                 let next = weights.layers.get(layer + 1);
                 self.chunk_ffn(&mut cx, seq, session, layer, (lw, next))
             };

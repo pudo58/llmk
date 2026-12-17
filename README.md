@@ -267,7 +267,7 @@ The defaults are the fastest measured configuration. The `LLMK_*` variables belo
 | `LLMK_GPU_MOE_GROUP` | `3` | Prefill theo lô: số expert nóng tối đa (2 hoặc 3) chạy chung một lần giải lượng tử, gom hàng và gate/up; down vẫn từng expert theo thứ tự cũ nên cùng byte. Dùng vùng tạm HC của lô, không cấp thêm VRAM. `0` hoặc `1`: từng expert như trước. Xem `docs/PREFILL_1000.md` |
 | `LLMK_GPU_ATTN_SPLIT` | bật | `0` xếp attention prefill của lớp một lần sau indexer. Khi bật, các hàng chưa cần indexer chọn block (dưới `top-k` vị trí) lên card trước, card chạy trong lúc CPU chấm điểm các hàng còn lại. Thứ tự kernel không đổi nên logits trùng bit. |
 | `LLMK_TIMING` | tắt | `1`: in thêm thời gian nạp model, TTFT và phân vị p50/p95 mỗi token từ token thứ hai |
-| `LLMK_PLAN` | tắt | `1`: in [kế hoạch thực thi](docs/D2.md) từng lớp ra stderr khi mở model |
+| `LLMK_PLAN` | tắt | `1`: in [kế hoạch thực thi](docs/D2.md) từng lớp ra stderr khi mở model, và khi đóng model in số token × lớp của prefill đi từng đường khối: lô hay từng token (`LLMK_PLAN path`) |
 | `LLMK_GGUF` | — | Đường dẫn GGUF cho các test `#[ignore]` (`gpu_matches_cpu`, `llamacpp_greedy_128`) |
 | `LLMK_QWEN4_GGUF` | — | Như `LLMK_GGUF`, được ưu tiên trong `llamacpp_greedy_128` và test cấu hình `exp` |
 | `LLMK_RAM` | 24 GiB | Ngân sách RAM (byte) cho các test model thật |

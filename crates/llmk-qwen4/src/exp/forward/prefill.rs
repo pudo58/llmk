@@ -22,7 +22,11 @@ impl ExpModel {
         } else {
             ChunkPurpose::Prefill
         };
-        self.chunk_run(seq, session, embeds, tokens, None, purpose)
+        let ran = self.chunk_run(seq, session, embeds, tokens, None, purpose)?;
+        if !ran {
+            self.paths.fallback(tokens.len());
+        }
+        Ok(ran)
     }
 
     /// D5: chạy `tokens` (token hiện tại rồi các token đoán) trong một lượt theo lô và trả đầu

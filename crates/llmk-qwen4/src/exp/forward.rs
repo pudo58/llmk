@@ -19,6 +19,8 @@ pub struct ExpModel {
     weights: Weights,
     ple_table: Option<llmk_core::GatherPlan>,
     plan: super::plan::ExecutionPlan,
+    /// Bộ đếm đường khối thực của prefill theo lô (`LLMK_PLAN`).
+    paths: super::path_stats::PathStats,
 }
 
 pub(crate) struct ExpSequence {
@@ -78,7 +80,8 @@ impl ExpModel {
         let cfg = ExpConfig::load(session.index()).map_err(ExpError::Layout)?;
         let plan = super::plan::ExecutionPlan::load(&cfg, gpu);
         let weights = Weights::load(session, &cfg, &plan)?;
-        if llmk_env::PLAN.on() {
+        let plan_on = llmk_env::PLAN.on();
+        if plan_on {
             plan.report(&weights);
         }
         let ple_table = weights
@@ -88,6 +91,7 @@ impl ExpModel {
             .then(|| session.gather_plan(&cfg.ple.table))
             .transpose()?;
         Ok(Self {
+            paths: super::path_stats::PathStats::new(cfg.n_layers, plan_on),
             cfg,
             weights,
             plan,
