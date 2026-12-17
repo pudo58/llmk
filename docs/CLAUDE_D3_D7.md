@@ -15,7 +15,7 @@ Bản D2 đã đo nằm ở `$HOME/llmk-opt/v2_1213/D2/final/D2.exe`, SHA-256 `4
 
 ## D3 · Bộ nhớ và vòng đời CUDA
 
-Bắt đầu bằng việc lần theo `exp/plan.rs`, `exp/forward.rs`, `exp/state.rs`, `gpu/owner.rs`, `gpu/rt.rs`, `gpu/drv/mem.rs`, `gpu/drv/graph.rs` và các đường cấp phát KV, SSM, scratch, expert. Đường dẫn tính từ `crates/llmk-qwen4/src`.
+Bắt đầu bằng việc lần theo `exp/plan.rs`, `exp/forward.rs`, `exp/state.rs`, `gpu/owner.rs`, `gpu/rt.rs`, `gpu/drv/mem.rs`, `gpu/drv/graph.rs` và các đường cấp phát KV, SSM, scratch, expert. Đường dẫn tính từ `crates/llmk-decoder/src`.
 
 - Đầu tiên đo đỉnh RAM và VRAM theo pha. Tách trọng số, trạng thái chuỗi, staging/pinned, scratch, vùng prefill, expert và phần dự phòng. Đối chiếu với dung lượng trống thực tế, tránh trừ hai lần. Báo số lần cấp phát và số slot trước, trong và sau prefill. Tắt đo chi tiết khi benchmark tốc độ.
 - Thử gom các residual cấp phát theo token trong `prefill_chunk` thành một khối có các lát đúng căn chỉnh. Kiểm tra tràn kích thước, lỗi cấp phát giữa chừng và đường giải phóng khi trả lỗi. Chỉ dùng lại bộ nhớ sau event cuối. Khi prefill trả vùng tạm, khôi phục sức chứa expert nếu có thể.
@@ -52,7 +52,7 @@ cargo build --release
 Get-FileHash -Algorithm SHA256 target/release/llmk.exe
 ```
 
-Chạy riêng test model thật `reset` theo `docs/D0_D1.md`. Với `gpu_matches_cpu`, đặt `LLMK_GGUF` trỏ tới model, `LLMK_ACT_F32=1`, `LLMK_RAM=8589934592` rồi chạy `cargo test --release -p llmk-qwen4 --test gpu_matches_cpu -- --ignored --nocapture`. Giữ cấu hình test tách khỏi benchmark. Với refactor giữ nguyên phép tính, so từng ID và từng byte logits giữa hai binary trên cùng backend, cho cả dense và sparse cùng chính sách cache. Dùng `--cpu --logits` cho CPU, `--cap 2048 --logits` cho GPU. Dùng thư mục mới cho từng lần.
+Chạy riêng test model thật `reset` theo `docs/D0_D1.md`. Với `gpu_matches_cpu`, đặt `LLMK_GGUF` trỏ tới model, `LLMK_ACT_F32=1`, `LLMK_RAM=8589934592` rồi chạy `cargo test --release -p llmk-decoder --test gpu_matches_cpu -- --ignored --nocapture`. Giữ cấu hình test tách khỏi benchmark. Với refactor giữ nguyên phép tính, so từng ID và từng byte logits giữa hai binary trên cùng backend, cho cả dense và sparse cùng chính sách cache. Dùng `--cpu --logits` cho CPU, `--cap 2048 --logits` cho GPU. Dùng thư mục mới cho từng lần.
 
 Ví dụ A/B trên 4.000 ID. Gán `$a`, `$b` cho hai binary đã lưu và `$out` cho thư mục kết quả chưa tồn tại.
 

@@ -24,14 +24,14 @@ llama.cpp là thước đo bên ngoài. Runtime không liên kết llama.cpp, ca
 Cargo.toml                  workspace
 crates/llmk-core/           GGUF, planner, I/O, cache expert, cache hàng n-gram
 crates/llmk-cpu/            giải lượng tử và GEMV, scalar rồi AVX2
-crates/llmk-qwen4/          một bước decode và trạng thái phiên
+crates/llmk-decoder/          một bước decode và trạng thái phiên
 crates/llmk-cli/            binary `llmk`
 ref/                        Python sinh fixture, không nằm trong runtime
 ```
 
-`llmk-qwen4` gọi CPU qua trait `Gemv`. Graph lớp không chứa `unsafe`. Lỗi mang tên tensor hoặc `(layer, expert, offset)`.
+`llmk-decoder` gọi CPU qua trait `Gemv`. Graph lớp không chứa `unsafe`. Lỗi mang tên tensor hoặc `(layer, expert, offset)`.
 
-Module trong `llmk-qwen4` theo đúng thứ tự một token:
+Module trong `llmk-decoder` theo đúng thứ tự một token:
 
 1. Tra embedding của token hiện tại.
 2. Residual bốn nhánh, hidden 2.048. Trước mỗi khối, cổng trộn bốn nhánh thành một vector. Sau khối, mỗi nhánh cộng một bản đã nhân cổng của cùng đầu ra.

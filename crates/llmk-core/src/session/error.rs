@@ -36,7 +36,7 @@ impl fmt::Display for SessionError {
             Self::ExpertLayout(msg) => write!(f, "bố cục expert: {msg}"),
             Self::ForwardPending => {
                 f.write_str(
-                    "forward graph nằm trong llmk_qwen4 (QwenForwardSession / GreedyDecoder::step_token), không phải Session::step_token",
+                    "forward graph nằm trong llmk_decoder (QwenForwardSession / GreedyDecoder::step_token), không phải Session::step_token",
                 )
             }
         }

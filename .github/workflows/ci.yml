@@ -19,7 +19,7 @@ jobs:
           components: clippy
       - name: Kiểm tra PTX sinh cho GEMV và HC
         if: runner.os == 'Linux'
-        working-directory: crates/llmk-qwen4/src/gpu
+        working-directory: crates/llmk-decoder/src/gpu
         run: |
           python3 gen_gemv2.py
           python3 gen_hc_split.py

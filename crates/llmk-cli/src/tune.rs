@@ -372,7 +372,7 @@ fn key(job: &Job) -> Result<Key, String> {
         .read_to_end(&mut head)
         .map_err(|err| err.to_string())?;
     let (device, driver) = if job.gpu {
-        let gpu = llmk_qwen4::gpu_identity()?;
+        let gpu = llmk_decoder::gpu_identity()?;
         (
             format!("{} ({} MiB)", gpu.name, gpu.total_bytes >> 20),
             gpu.driver,

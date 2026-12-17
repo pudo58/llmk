@@ -2,7 +2,7 @@
 //!
 //! Mỗi kiến trúc khai báo tiền tố metadata và có lớp MTP cuối hay không. Core, `gpu::layout`,
 //! decoder và `ExpConfig` đọc số lớp, số lớp MoE, số expert, top-k và tên kiến trúc từ đây.
-//! Stack cũ (`model.rs`, `stack_map.rs` của llmk-qwen4) vẫn dò riêng khoá `llama`/`qwen4`.
+//! Stack cũ (`model.rs`, `stack_map.rs` của llmk-decoder) vẫn dò riêng khoá `llama`/`qwen4`.
 
 use crate::gguf::GgufIndex;
 
@@ -40,7 +40,7 @@ impl Arch {
         matches!(self, Arch::Qwen4Exp | Arch::Qwen35Moe)
     }
 
-    /// Chạy bằng forward `exp` của llmk-qwen4.
+    /// Chạy bằng forward `exp` của llmk-decoder.
     pub fn runs_exp(self) -> bool {
         matches!(self, Arch::Qwen4Exp | Arch::Qwen35Moe)
     }

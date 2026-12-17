@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 
-use llmk_qwen4::DecodeSession;
+use llmk_decoder::DecodeSession;
 
 use crate::{args::Job, error::Stop, ids::read_ids, print, tune};
 
@@ -64,9 +64,10 @@ pub(crate) fn run(job: Job, list: &Path, warm: bool) -> Result<(), Stop> {
         tune::apply(&job);
     }
     let index = llmk_core::open(&job.model).map_err(|e| Stop::Data(e.to_string()))?;
-    let state = job
-        .state
-        .max(llmk_qwen4::runtime_state_bytes(&index, u64::from(job.ctx)));
+    let state = job.state.max(llmk_decoder::runtime_state_bytes(
+        &index,
+        u64::from(job.ctx),
+    ));
     drop(index);
     let mut session = DecodeSession::open(&job.model, job.ram, state, job.gpu)
         .map_err(|e| Stop::Data(e.to_string()))?;

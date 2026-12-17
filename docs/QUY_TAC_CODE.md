@@ -13,7 +13,7 @@
 2. **Mỗi kiểu tối đa 25 method.** Đếm gộp mọi khối `impl X` của kiểu đó; mỗi `impl Trait for X` tính riêng. Kiểu sắp vượt thì chia method theo nhóm chức năng thành trait.
    - `gpu::drv::Device` đã chia sẵn: mỗi file trong `drv/` có một trait (`HcOps`, `MoeBatchOps`, ...), gom ở `drv::ops`. Method mới thêm vào trait của file chứa nó. Doc đặt ở khai báo trait, còn `#[allow(...)]` và `#[cfg(...)]` có ở cả khai báo lẫn impl.
    - Không thêm method vào `impl Device` lõi (`drv/mod.rs`, `launch.rs`, `graph.rs`).
-3. **Hằng số cấp module chỉ nằm trong crate `llmk-consts`.** Đặt ở `crates/llmk-consts/src/<crate>/<file>.rs` theo đường dẫn file dùng nó (`cli`, `cpu`, `engine` = llmk-core, `qwen4`). Chỉ số kernel GPU nằm trong `llmk_consts::qwen4::gpu::kernel`; kernel mới lấy chỉ số kế tiếp và thêm tên vào `KERNEL_NAMES`. Hằng số cục bộ trong thân hàm hoặc trong test được phép.
+3. **Hằng số cấp module chỉ nằm trong crate `llmk-consts`.** Đặt ở `crates/llmk-consts/src/<crate>/<file>.rs` theo đường dẫn file dùng nó (`cli`, `cpu`, `engine` = llmk-core, `decoder` = llmk-decoder). Chỉ số kernel GPU nằm trong `llmk_consts::decoder::gpu::kernel`; kernel mới lấy chỉ số kế tiếp và thêm tên vào `KERNEL_NAMES`. Hằng số cục bộ trong thân hàm hoặc trong test được phép.
 4. **Biến `LLMK_*` chỉ đọc qua `llmk-env`, kể cả trong test và example.** Biến mới:
    - khai báo trong registry `crates/llmk-env/src/lib.rs`;
    - thêm một dòng vào bảng biến môi trường trong `README.md`;

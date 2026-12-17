@@ -1,0 +1,13 @@
+[package]
+name = "llmk-decoder"
+version = "0.1.0"
+edition = "2024"
+license.workspace = true
+publish = false
+description = "Decoder graph (prefill, decode, CUDA backend) for MoE models in llmk"
+
+[dependencies]
+llmk-env = { path = "../llmk-env" }
+llmk-consts = { path = "../llmk-consts" }
+llmk-core = { path = "../llmk-core" }
+llmk-cpu = { path = "../llmk-cpu" }

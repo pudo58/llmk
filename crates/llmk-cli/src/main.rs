@@ -2,7 +2,7 @@ use std::env;
 use std::process::ExitCode;
 
 use llmk_core::{ProbeConfig, open, plan_file, probe_with};
-use llmk_qwen4::{DecodeRequest, decode_timed_with_force, vram_report};
+use llmk_decoder::{DecodeRequest, decode_timed_with_force, vram_report};
 
 mod args;
 mod error;
@@ -63,7 +63,7 @@ fn run() -> Result<(), Stop> {
             gpu,
         } => {
             let index = open(&model).map_err(|err| Stop::Data(err.to_string()))?;
-            let state = state.max(llmk_qwen4::runtime_state_bytes(&index, 4096));
+            let state = state.max(llmk_decoder::runtime_state_bytes(&index, 4096));
             let plan = plan_file(&index, ram, state).map_err(|err| Stop::Data(err.to_string()))?;
             let probe = probe_with(probe_config(ssd_file_mib))
                 .map_err(|err| Stop::Data(err.to_string()))?;
@@ -113,9 +113,10 @@ fn run_or_bench(job: args::Job, bench: bool) -> Result<(), Stop> {
         tune::apply(&job);
     }
     let index = open(&job.model).map_err(|err| Stop::Data(err.to_string()))?;
-    let state = job
-        .state
-        .max(llmk_qwen4::runtime_state_bytes(&index, u64::from(job.ctx)));
+    let state = job.state.max(llmk_decoder::runtime_state_bytes(
+        &index,
+        u64::from(job.ctx),
+    ));
     let plan = plan_file(&index, job.ram, state).map_err(|err| Stop::Data(err.to_string()))?;
     if !plan.decision.can_run() {
         print_plan(&index, job.ram, state, &plan, None);

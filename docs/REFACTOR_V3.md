@@ -11,7 +11,7 @@
 
 ## Quy ước khi thêm mã
 
-- **Hằng số:** khai báo trong `crates/llmk-consts/src/<crate>/<file>.rs`, theo đúng đường dẫn file dùng nó. Tên module theo crate: `cli` (llmk-cli), `cpu` (llmk-cpu), `engine` (llmk-core), `qwen4` (llmk-qwen4). Chỉ số kernel GPU nằm ở `qwen4::gpu::kernel`. File nguồn nhập lại bằng `use llmk_consts::...`, giữ visibility cũ (ví dụ `pub(crate) use`). Hằng số cục bộ trong hàm hoặc trong test vẫn khai báo tại chỗ.
+- **Hằng số:** khai báo trong `crates/llmk-consts/src/<crate>/<file>.rs`, theo đúng đường dẫn file dùng nó. Tên module theo crate: `cli` (llmk-cli), `cpu` (llmk-cpu), `engine` (llmk-core), `decoder` (llmk-decoder). Chỉ số kernel GPU nằm ở `decoder::gpu::kernel`. File nguồn nhập lại bằng `use llmk_consts::...`, giữ visibility cũ (ví dụ `pub(crate) use`). Hằng số cục bộ trong hàm hoặc trong test vẫn khai báo tại chỗ.
 - **Biến môi trường:** khai báo trong registry của `llmk-env`, đọc qua `llmk_env::TEN.on()`, `.parse()` hoặc `.os()`. Test chạy binary gọi `llmk_env::scrub(&mut cmd)` để xoá mọi `LLMK_*` của người chạy test khỏi tiến trình con. Test `only_llmk_env_reads_the_environment` giờ quét mọi file ngoài `llmk-env`, không chỉ `src`.
 - **File dài:** tách thành module con cùng tên thư mục (`foo.rs` + `foo/bar.rs`). Module con dùng `use super::*;`, file cha khai báo `mod bar;` và `use bar::*;` với visibility đủ cho nơi gọi.
 

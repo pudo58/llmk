@@ -3,7 +3,7 @@
 use std::io::Write;
 use std::process::{Command, Stdio};
 
-use llmk_qwen4::{ToyGgufSpec, write_toy_decode_gguf};
+use llmk_decoder::{ToyGgufSpec, write_toy_decode_gguf};
 
 fn llmk() -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_llmk"));

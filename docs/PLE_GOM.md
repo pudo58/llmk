@@ -101,7 +101,7 @@ Ghi chú về các lượt đo:
 ```powershell
 cargo test --release -p llmk-core row_cache
 cargo test --release -p llmk-core session_gather
-cargo test --release -p llmk-qwen4 --lib batch_rows_match_per_token_hash
+cargo test --release -p llmk-decoder --lib batch_rows_match_per_token_hash
 $env:LLMK_PROFILE = '1'
 ./target/release/llmk.exe bench --model "$HOME/models/Qwen4-35B-A3B-Q4_K_M.gguf" --ids-file "$HOME/llmk-opt/v3_1213/prompts/docs_4000.txt" --ram 24GiB --ctx 4352 --max-new 64 --gpu
 Remove-Item Env:LLMK_PROFILE

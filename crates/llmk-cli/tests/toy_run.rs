@@ -2,7 +2,7 @@
 
 use std::process::Command;
 
-use llmk_qwen4::{ToyGgufSpec, write_toy_decode_gguf};
+use llmk_decoder::{ToyGgufSpec, write_toy_decode_gguf};
 
 #[test]
 fn llmk_run_succeeds_on_toy_model() {

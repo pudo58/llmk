@@ -103,10 +103,10 @@ PTX khai báo `.target sm_80`, nên `--gpu` cần GPU NVIDIA từ Ampere trở l
 | `llmk-consts` | Mọi hằng số cấp module, gồm chỉ số kernel GPU |
 | `llmk-core` | GGUF, planner, cache expert, đo băng thông |
 | `llmk-cpu` | GEMV CPU, tích vô hướng kiểu llama.cpp, pool luồng |
-| `llmk-qwen4` | Đồ thị Qwen4, greedy và backend GPU (`src/gpu/`: `drv/` driver CUDA, `rt.rs` runtime, kernel PTX) |
+| `llmk-decoder` | Đồ thị Qwen4, greedy và backend GPU (`src/gpu/`: `drv/` driver CUDA, `rt.rs` runtime, kernel PTX) |
 | `llmk-cli` | Lệnh `llmk` |
 
-Forward thật nằm ở `llmk-qwen4`: `exp/` là đường Qwen4-35B-A3B, `block_group` là cấu hình thu nhỏ của mốc 6. `Session::step_token` trong `llmk-core` cố ý trả `ForwardPending`.
+Forward thật nằm ở `llmk-decoder`: `exp/` là đường Qwen4-35B-A3B, `block_group` là cấu hình thu nhỏ của mốc 6. `Session::step_token` trong `llmk-core` cố ý trả `ForwardPending`.
 
 ## Build và test
 

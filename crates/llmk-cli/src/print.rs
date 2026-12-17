@@ -188,7 +188,7 @@ fn fmt_bytes(bytes: u64) -> String {
     format!("{bytes} ({:.2} GiB)", bytes as f64 / GIB)
 }
 
-pub(crate) fn print_vram(report: &llmk_qwen4::VramReport) {
+pub(crate) fn print_vram(report: &llmk_decoder::VramReport) {
     println!("vram_name: {}", report.name);
     println!("vram_total: {}", fmt_bytes(report.total_bytes));
     println!("vram_free: {}", fmt_bytes(report.free_bytes));
@@ -250,7 +250,7 @@ pub(crate) fn print_token_ids(ids: &[u32], json: bool) {
 }
 
 /// `llmk bench`: tốc độ prefill và sinh token, không gồm mở model và nạp expert.
-pub(crate) fn eprint_timing(timing: &llmk_qwen4::DecodeTiming) {
+pub(crate) fn eprint_timing(timing: &llmk_decoder::DecodeTiming) {
     let rate = |n: u32, secs: f64| if secs > 0.0 { f64::from(n) / secs } else { 0.0 };
     eprintln!(
         "prefill: {} token trong {:.2}s ({:.2} token/s)",

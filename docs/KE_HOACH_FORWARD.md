@@ -9,8 +9,8 @@ Tài liệu này mô tả đường đi **từ trạng thái hiện tại** tớ
 | Mốc 0–3 | Xong: probe, GGUF, planner, expert cache, `RowCache`, `Session::open`, `with_expert`, `gather_tensor_rows`. |
 | Mốc 4–6 | Xong trên fixture nhỏ: GEMV Q4_K, MoE một lớp, một nhóm lớp + golden. |
 | `HotPool` | `Session::open` nạp tensor `Resident` vào RAM (`resident_tensor`). |
-| `llmk run` / `bench` | Greedy decode qua `llmk_qwen4::decode`; exit 1 nếu plan/ decode lỗi, exit 0 khi in xong token ids. |
-| Forward API | `QwenForwardSession` / `GreedyDecoder::step_token` trong `llmk-qwen4`. `llmk_core::Session::step_token` cố ý trả `ForwardPending` (chỉ I/O + cache). |
+| `llmk run` / `bench` | Greedy decode qua `llmk_decoder::decode`; exit 1 nếu plan/ decode lỗi, exit 0 khi in xong token ids. |
+| Forward API | `QwenForwardSession` / `GreedyDecoder::step_token` trong `llmk-decoder`. `llmk_core::Session::step_token` cố ý trả `ForwardPending` (chỉ I/O + cache). |
 | Mốc 7 (nghiệm thu) | **Chưa xong**: 128 token greedy khớp llama.cpp trên GGUF 35B thật; map tensor DeltaNet/QSA đầy đủ. |
 | `llmk-cpu` | Scalar F32/BF16/Q8_0/Q4_K/Q5_0. Chưa AVX2 (mốc 8). |
 | `ref/` | Fixture block group + hướng dẫn baseline `LLAMACPP_BASELINE.md`. |
@@ -79,7 +79,7 @@ Một khối MoE (router → top-8 → SwiGLU từng expert + shared expert) cho
 
 ### Việc phải làm
 
-1. **`llmk-qwen4/src/moe.rs`** (tên gợi ý)
+1. **`llmk-decoder/src/moe.rs`** (tên gợi ý)
    - Router: GEMV lên logits expert, softmax FP32, chọn top-8 (thứ tự tie-break cố định, ghi trong test).
    - Shared expert: resident, một lần GEMV/SwiGLU.
    - Routed: vòng `for id in top_k_sorted { session.with_expert(layer, id, |w| swiglu(...)) }`, cộng dồn bằng `sum_in_id_order`.
@@ -108,7 +108,7 @@ Một **nhóm** đúng kiến trúc Qwen4 thu nhỏ: ví dụ 1×(3×DeltaNet+Mo
 
 ### Việc phải làm
 
-1. **Tách module** trong `llmk-qwen4` (theo [KE_HOACH_KERNEL_RUST.md](KE_HOACH_KERNEL_RUST.md) §2):
+1. **Tách module** trong `llmk-decoder` (theo [KE_HOACH_KERNEL_RUST.md](KE_HOACH_KERNEL_RUST.md) §2):
    - `embedding.rs` — gather một hàng qua `Session`.
    - `residual4.rs` — trộn/cộng bốn stream.
    - `deltanet.rs` — gated DeltaNet + trạng thái recurrent (cấp theo `ctx`).
@@ -129,7 +129,7 @@ Một **nhóm** đúng kiến trúc Qwen4 thu nhỏ: ví dụ 1×(3×DeltaNet+Mo
 
 ### Xong khi
 
-- `cargo test -p llmk-qwen4` khớp fixture trên config nhỏ (không cần 40 lớp).
+- `cargo test -p llmk-decoder` khớp fixture trên config nhỏ (không cần 40 lớp).
 - Trạng thái DeltaNet và chỉ số block QSA sau bước cuối khớp file golden.
 
 ### Rủi ro cần khóa sớm
@@ -195,7 +195,7 @@ Thứ tự implement: **trước mốc 7 bắt buộc**; mốc 5 có thể dùng
 
 ```text
 llmk-cpu:   trait Gemv { fn gemv(ty, w, rows, cols, x, y) }
-llmk-qwen4: chỉ gọi trait, không unsafe
+llmk-decoder: chỉ gọi trait, không unsafe
 llmk-core:  Session, cache, không biết Q4 math
 ```
 

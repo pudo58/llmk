@@ -4,7 +4,7 @@
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
-use llmk_qwen4::{ToyGgufSpec, write_toy_decode_gguf};
+use llmk_decoder::{ToyGgufSpec, write_toy_decode_gguf};
 
 struct Toy {
     dir: PathBuf,

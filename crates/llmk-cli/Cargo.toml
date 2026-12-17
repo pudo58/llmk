@@ -14,4 +14,4 @@ path = "src/main.rs"
 llmk-env = { path = "../llmk-env" }
 llmk-consts = { path = "../llmk-consts" }
 llmk-core = { path = "../llmk-core" }
-llmk-qwen4 = { path = "../llmk-qwen4" }
+llmk-decoder = { path = "../llmk-decoder" }

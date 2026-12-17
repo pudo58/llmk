@@ -7,12 +7,12 @@ Thư mục này giữ config thu nhỏ, trace router và vector kỳ vọng đ�
 | Fixture | Mốc | Test |
 |---|---|---|
 | `fixtures/q4k_block_256.json` | 4 | `llmk-cpu` Q4_K |
-| `fixtures/block_group_small.json` | 6 | `llmk-qwen4/tests/block_group_golden.rs` |
+| `fixtures/block_group_small.json` | 6 | `llmk-decoder/tests/block_group_golden.rs` |
 
-Checksum hidden / DeltaNet / chỉ số QSA trong JSON trùng `crates/llmk-qwen4/tests/golden_fixture.rs`. Cập nhật bằng:
+Checksum hidden / DeltaNet / chỉ số QSA trong JSON trùng `crates/llmk-decoder/tests/golden_fixture.rs`. Cập nhật bằng:
 
 ```bash
-cargo test -p llmk-qwen4 record_golden_checksums -- --ignored --nocapture
+cargo test -p llmk-decoder record_golden_checksums -- --ignored --nocapture
 ```
 
 Ghi `REVISION` khi đã ghim commit modeling Transformers/Qwen4 thật.
@@ -26,4 +26,4 @@ Ghi `REVISION` khi đã ghim commit modeling Transformers/Qwen4 thật.
 
 ### Tensor `llmk.bg0.*` (toy / CI)
 
-Bật `llmk.block_group.enable = 1` và resident F32: `mix_gates`, `scatter_gates`, `dn_w_z/s/u/o`, tùy chọn `norm`, `ngram_kernel`, `ngram_branch_gates`. Metadata: `llmk.block_group.hidden`, v.v. `GreedyDecoder::open` tự gắn `BlockGroupRunner`. Sinh file mẫu: `write_toy_decode_gguf` trong `llmk-qwen4`.
+Bật `llmk.block_group.enable = 1` và resident F32: `mix_gates`, `scatter_gates`, `dn_w_z/s/u/o`, tùy chọn `norm`, `ngram_kernel`, `ngram_branch_gates`. Metadata: `llmk.block_group.hidden`, v.v. `GreedyDecoder::open` tự gắn `BlockGroupRunner`. Sinh file mẫu: `write_toy_decode_gguf` trong `llmk-decoder`.

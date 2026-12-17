@@ -8,8 +8,8 @@ version = "0.1.0"
 dependencies = [
  "llmk-consts",
  "llmk-core",
+ "llmk-decoder",
  "llmk-env",
- "llmk-qwen4",
 ]
 
 [[package]]
@@ -36,11 +36,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "llmk-env"
-version = "0.1.0"
-
-[[package]]
-name = "llmk-qwen4"
+name = "llmk-decoder"
 version = "0.1.0"
 dependencies = [
  "llmk-consts",
@@ -48,3 +44,7 @@ dependencies = [
  "llmk-cpu",
  "llmk-env",
 ]
+
+[[package]]
+name = "llmk-env"
+version = "0.1.0"

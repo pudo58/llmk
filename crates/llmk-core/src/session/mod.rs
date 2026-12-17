@@ -400,7 +400,7 @@ impl Session {
 
     /// Forward một token qua graph model **không** chạy ở lớp này.
     ///
-    /// Dùng `llmk_qwen4::QwenForwardSession::step_token` hoặc `GreedyDecoder::step_token`
+    /// Dùng `llmk_decoder::QwenForwardSession::step_token` hoặc `GreedyDecoder::step_token`
     /// sau `Session::open` trong crate qwen4.
     pub fn step_token(&mut self, _token_id: u32) -> Result<(), SessionError> {
         Err(SessionError::ForwardPending)

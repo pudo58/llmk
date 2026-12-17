@@ -93,7 +93,7 @@ PTX 目标为 `sm_80`，因此 `--gpu` 需要 Ampere 或更新的 NVIDIA 显卡�
 | `llmk-consts` | 所有模块级常量，包括 GPU 内核编号 |
 | `llmk-core` | GGUF、规划器、专家缓存、带宽探测 |
 | `llmk-cpu` | CPU GEMV、llama.cpp 风格点积、线程池 |
-| `llmk-qwen4` | Qwen4 计算图、贪心采样与 GPU 后端（`src/gpu/`：`drv/` CUDA 驱动、`rt.rs` 运行时、PTX 内核） |
+| `llmk-decoder` | Qwen4 计算图、贪心采样与 GPU 后端（`src/gpu/`：`drv/` CUDA 驱动、`rt.rs` 运行时、PTX 内核） |
 | `llmk-cli` | `llmk` 命令行 |
 
 ## 构建与测试

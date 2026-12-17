@@ -1,0 +1,426 @@
+//! Cache VRAM: resident ghim một lần, expert theo khóa, một buffer cho gate/up/down.
+
+use std::collections::HashMap;
+use std::io::Write;
+
+use llmk_core::{ExpertKey, Session};
+use llmk_cpu::{GemvDType, GemvError};
+
+use super::drv::ops::*;
+use super::drv::{
+    CUDA_OOM, ColdPair, DevKind, DevMat, Device, GdnLaunch, GroupJob, HcLaunch, MmaJob, MoeLaunch,
+};
+use super::pack::pack_f16;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+use super::{
+    AttnJob, DeltaJob, DevForm, ExpertHold, ExpertJob, GdnJob, GpuError, HcJob, MatSpec, RESERVE,
+    SharedMats, owner::access, resident_mats, vram_layout,
+};
+
+mod arena;
+mod idle_lru;
+
+use arena::{Arena, Backing};
+use idle_lru::{IdleLru, Pick, SlotView};
+use llmk_consts::decoder::gpu::rt::{
+    DECODE_CAP_STEP, DECODE_WORK, ETAB_EXPERTS, ETAB_LAYERS, LRU_INDEX_DEFAULT, PIN_AUTO_MIN_FREE,
+    PIN_AUTO_SHARE, REGROW_BYTES, SSM_BUDGET,
+};
+
+mod gemv;
+pub(crate) use gemv::*;
+mod moe;
+pub(crate) use moe::*;
+mod moe_batch;
+pub(crate) use moe_batch::*;
+mod delta;
+pub(crate) use delta::*;
+mod hc;
+pub(crate) use hc::*;
+mod mem;
+pub(crate) use mem::*;
+mod insert;
+use insert::*;
+mod prefetch;
+pub(crate) use prefetch::*;
+mod ple;
+pub(crate) use ple::*;
+mod cache;
+use cache::ExpertCache;
+mod settle;
+pub(crate) use settle::settle_decode;
+mod state;
+#[cfg(test)]
+mod tests;
+
+static HITS: AtomicU64 = AtomicU64::new(0);
+static MISSES: AtomicU64 = AtomicU64::new(0);
+static PACK_US: AtomicU64 = AtomicU64::new(0);
+static GEMV_US: AtomicU64 = AtomicU64::new(0);
+static GEMV_N: AtomicU64 = AtomicU64::new(0);
+static FALLBACK: AtomicU64 = AtomicU64::new(0);
+static EVICT: AtomicU64 = AtomicU64::new(0);
+static WAIT_US: AtomicU64 = AtomicU64::new(0);
+
+/// `LLMK_PROFILE`: thời gian (µs) `insert_expert` tìm chỗ trên card (dùng lại slot, cấp phát,
+/// đẩy expert) và thời gian gọi `upload_queued`.
+static INS_ROOM_US: AtomicU64 = AtomicU64::new(0);
+static INS_UP_US: AtomicU64 = AtomicU64::new(0);
+static PAD_SKIP_BYTES: AtomicU64 = AtomicU64::new(0);
+/// Trong `ins_room_ms`: phần `cuMemGetInfo` và phần `cuMemAlloc`.
+static INS_INFO_US: AtomicU64 = AtomicU64::new(0);
+static INS_ALLOC_US: AtomicU64 = AtomicU64::new(0);
+/// R8i: trong `ins_room_ms`, phần `lru_victim` quét tìm nạn nhân và phần gỡ nạn nhân khỏi sổ
+/// (`reuse_slot`). Đo để quyết định R8e.
+static INS_SCAN_NS: AtomicU64 = AtomicU64::new(0);
+static INS_DETACH_NS: AtomicU64 = AtomicU64::new(0);
+/// R8e: tổng thời gian chọn nạn nhân trong `reuse_slot` (chỉ mục, hoặc quét khi chỉ mục không
+/// trả lời); số lần chỉ mục trả lời, số lần phải quét, số lần bản kiểm (`=2`) thấy chỉ mục khác
+/// quét.
+static INS_PICK_NS: AtomicU64 = AtomicU64::new(0);
+static IDLE_PICK_N: AtomicU64 = AtomicU64::new(0);
+static IDLE_SCAN_N: AtomicU64 = AtomicU64::new(0);
+static IDLE_SHADOW_BAD_N: AtomicU64 = AtomicU64::new(0);
+/// R8: khối arena cấp được, lần cấp khối bị OOM, khối trả driver, expert mất theo khối trả,
+/// expert không vừa ô arena.
+static ARENA_ALLOC_N: AtomicU64 = AtomicU64::new(0);
+static ARENA_OOM_N: AtomicU64 = AtomicU64::new(0);
+static ARENA_RECLAIM_N: AtomicU64 = AtomicU64::new(0);
+static ARENA_RECLAIM_KEYS: AtomicU64 = AtomicU64::new(0);
+static ARENA_BYPASS: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn profile_note() -> String {
+    let hits = HITS.swap(0, Relaxed);
+    let misses = MISSES.swap(0, Relaxed);
+    let pack_us = PACK_US.swap(0, Relaxed);
+    let gemv_us = GEMV_US.swap(0, Relaxed);
+    let gemv_n = GEMV_N.swap(0, Relaxed);
+    let fallback = FALLBACK.swap(0, Relaxed);
+    let evict = EVICT.swap(0, Relaxed);
+    let wait_us = WAIT_US.swap(0, Relaxed);
+    // LLMK_GPU_KERNEL_PROFILE=1: thời gian GPU từng kernel của token vừa xong (đợi card).
+    let mut slot = access();
+    let resident = slot.as_ref().map_or(0, |rt| rt.experts.len());
+    let idle = slot.as_mut().map_or(String::new(), |rt| {
+        let (probes, adds, dels) = (rt.idle.probes, rt.idle.adds, rt.idle.dels);
+        (rt.idle.probes, rt.idle.adds, rt.idle.dels) = (0, 0, 0);
+        format!(
+            " ins_pick_ms={:.1} idle_pick_n={} idle_scan_n={} idle_probe_n={probes} idle_add_n={adds} idle_del_n={dels} idle_lru_fallback_n={} idle_shadow_bad_n={}",
+            INS_PICK_NS.swap(0, Relaxed) as f64 / 1e6,
+            IDLE_PICK_N.swap(0, Relaxed),
+            IDLE_SCAN_N.swap(0, Relaxed),
+            u8::from(rt.idle.is_fallback()),
+            IDLE_SHADOW_BAD_N.swap(0, Relaxed),
+        )
+    });
+    let (blocks, slots, free) = slot
+        .as_ref()
+        .and_then(|rt| rt.arena.as_ref())
+        .map_or((0, 0, 0), |a| (a.block_count(), a.capacity(), a.free()));
+    let arena = format!(
+        " arena_blocks={blocks} arena_slots={slots} arena_free={free} arena_alloc_n={} arena_oom_n={} arena_reclaim_n={} arena_reclaim_keys={} arena_bypass={}",
+        ARENA_ALLOC_N.swap(0, Relaxed),
+        ARENA_OOM_N.swap(0, Relaxed),
+        ARENA_RECLAIM_N.swap(0, Relaxed),
+        ARENA_RECLAIM_KEYS.swap(0, Relaxed),
+        ARENA_BYPASS.swap(0, Relaxed),
+    );
+    let (graphs, replays) = slot.as_ref().map_or((0, 0), |rt| rt.dev.graph_stats());
+    let kprof = slot
+        .as_mut()
+        .and_then(|rt| rt.dev.kprof_flush().ok())
+        .filter(|s| !s.is_empty())
+        .map(|s| format!(" {s}"))
+        .unwrap_or_default();
+    let (sync_n, sync_us) = super::drv::sync_take();
+    let [launch, htod, dtod] = super::drv::call_take();
+    let (up_mb, up_full, up_ms) = super::drv::upload_take();
+    let pin_up = super::drv::pin_take();
+    let (hc_mma_n, hc_mma_fb) = super::drv::hc_mma_take();
+    let pad_skip_mb = PAD_SKIP_BYTES.swap(0, Relaxed) as f64 / 1e6;
+    let tmp_grow = super::drv::batch_tmp_take();
+    format!(
+        "gpu_hit={hits} gpu_miss={misses} pack_ms={:.1} gemv_n={gemv_n} gemv_ms={:.1} fallback={fallback} evict={evict} wait_ms={:.1} gpu_resident={resident} hc_graphs={graphs} hc_graph_launches={replays} sync_n={sync_n} sync_ms={:.1} launch_n={} launch_ms={:.1} htod_n={} htod_ms={:.1} htod_mb={up_mb:.2} htod_copy_ms={up_ms:.2} htod_full={up_full} pin_up={pin_up} pad_skip_mb={pad_skip_mb:.3} hc_tmp_grow_n={tmp_grow} hc_mma_n={hc_mma_n} hc_mma_fallback_n={hc_mma_fb} ins_room_ms={:.1} ins_info_ms={:.1} ins_alloc_ms={:.1} ins_scan_ms={:.1} ins_detach_ms={:.1} ins_up_ms={:.1} shared_mma_fallback_n={} dtod_n={} dtod_ms={:.1}{idle}{arena}{kprof}",
+        pack_us as f64 / 1000.0,
+        gemv_us as f64 / 1000.0,
+        wait_us as f64 / 1000.0,
+        sync_us as f64 / 1000.0,
+        launch.0,
+        launch.1,
+        htod.0,
+        htod.1,
+        INS_ROOM_US.swap(0, Relaxed) as f64 / 1000.0,
+        INS_INFO_US.swap(0, Relaxed) as f64 / 1000.0,
+        INS_ALLOC_US.swap(0, Relaxed) as f64 / 1000.0,
+        INS_SCAN_NS.swap(0, Relaxed) as f64 / 1e6,
+        INS_DETACH_NS.swap(0, Relaxed) as f64 / 1e6,
+        INS_UP_US.swap(0, Relaxed) as f64 / 1000.0,
+        super::drv::shared_mma_fallback_take(),
+        dtod.0,
+        dtod.1,
+    )
+}
+
+/// `HostKey::default()` (`ptr` và `len` bằng 0) là ô trống.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Hash)]
+struct HostKey {
+    ptr: usize,
+    len: usize,
+}
+
+impl HostKey {
+    fn of(bytes: &[u8]) -> Self {
+        Self {
+            ptr: bytes.as_ptr() as usize,
+            len: bytes.len(),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Loc {
+    key: ExpertKey,
+    part: usize,
+}
+
+struct Mat {
+    ptr: u64,
+    rows: usize,
+    cols: usize,
+    kind: DevKind,
+}
+
+#[derive(Clone, Copy)]
+struct Part {
+    offset: usize,
+    rows: usize,
+    cols: usize,
+    kind: u32,
+}
+
+struct Slot {
+    ptr: u64,
+    /// Byte đã cấp cho `ptr`; slot bị đẩy ra được dùng lại khi đủ chỗ.
+    bytes: usize,
+    host: [HostKey; 3],
+    parts: [Part; 3],
+    last: u64,
+    users: u32,
+    /// R8: cấp riêng hay ô trong khối arena. Quyết định cách trả bộ nhớ, không đổi LRU.
+    backing: Backing,
+}
+
+pub(crate) struct Runtime {
+    dev: Device,
+    name: String,
+    resident: HashMap<HostKey, Mat>,
+    experts: HashMap<ExpertKey, Slot>,
+    by_host: HashMap<HostKey, Loc>,
+    cap: usize,
+    /// Sức chứa cache card khi decode (`settle_decode`), tính lúc nạp từ VRAM trống.
+    decode_cap: usize,
+    /// `cap` của prefill khi `settle_decode` đã hạ nó; 0 khi chưa hạ. `reset` trả lại.
+    prefill_cap: usize,
+    /// VRAM đã hết chỗ một lần: từ đó expert mới luôn dùng lại slot cũ.
+    full: bool,
+    clock: u64,
+    ssm: u64,
+    ssm_bytes: usize,
+    gdn_cpu: bool,
+    conv: u64,
+    conv_bytes: usize,
+    /// Vector f32 nhỏ (trọng số RMS của HC) ghim theo con trỏ host, chép lên một lần.
+    vecs: HashMap<HostKey, u64>,
+    /// L16: bảng expert trên card, `ETAB_LAYERS` × `ETAB_EXPERTS` ô 32 byte (gate, up, down, 0).
+    /// 0 khi chưa cấp; cấp và dựng lại toàn bộ ở lần `moe_gpu_dev` đầu.
+    etab: u64,
+    /// Ô bảng đổi từ lần ghi trước (chỉ số ô, nội dung). Ghi trước `moe_route` kế, sau khi
+    /// stream tính đợi copy expert.
+    etab_pending: Vec<(usize, [u64; 4])>,
+    /// Bước 2: `dev_alloc` đã gỡ expert để lấy chỗ cho activation prefill; `dev_free` kế
+    /// mở lại sức chứa (`full = false`) để cache card lớn lại khi decode.
+    shrunk: bool,
+    /// D5: bản lưu trạng thái DeltaNet và convolution trước lượt kiểm nhiều token.
+    ckpt: [u64; 2],
+    /// R8: khối VRAM chứa expert. `None` khi cỡ catalog khác slot: cấp từng expert như R7.
+    arena: Option<Arena>,
+    /// R8: chép expert lỗi và đợi card cũng lỗi. Ô đích có thể còn DMA dở nên không cấp lại;
+    /// runtime từ chối chèn expert và reset từ đây.
+    broken: bool,
+    /// R8: slot cấp riêng bị cách ly như trên, trả ở `Drop`.
+    lost: Vec<u64>,
+    /// R8e: chỉ mục expert rảnh theo lần dùng gần nhất (`LLMK_GPU_EXPERT_LRU_INDEX`). Mọi chỗ
+    /// đổi `users` hay `last` của expert đi qua `acquire_cached`/`release_cached`/`stamp_cached`
+    /// hoặc `detach_expert` để cây khớp sổ.
+    idle: IdleLru<ExpertKey>,
+    /// R8e: `LLMK_GPU_EXPERT_LRU_INDEX=2`, mỗi lần chọn còn quét để so (kiểm, không đo tốc độ).
+    idle_shadow: bool,
+}
+
+pub(super) fn open(session: &Session) -> Result<Runtime, GpuError> {
+    let layout = vram_layout(session.index()).map_err(GpuError::msg)?;
+    let dev = Device::open()?;
+    let (free, _) = dev.mem_info()?;
+    let budget = free.saturating_sub(RESERVE);
+    if layout.pinned > budget {
+        return Err(GpuError::msg(format!(
+            "VRAM còn {free} byte, phần resident cần {} cộng {} byte đệm",
+            layout.pinned, RESERVE
+        )));
+    }
+    let name = dev.name()?;
+    let mats = resident_mats(session.index()).map_err(GpuError::msg)?;
+    let mut rt = Runtime {
+        dev,
+        name,
+        resident: HashMap::with_capacity(mats.len()),
+        experts: HashMap::new(),
+        by_host: HashMap::new(),
+        cap: 0,
+        decode_cap: 0,
+        prefill_cap: 0,
+        full: false,
+        clock: 0,
+        ssm: 0,
+        ssm_bytes: 0,
+        gdn_cpu: false,
+        conv: 0,
+        conv_bytes: 0,
+        vecs: HashMap::new(),
+        etab: 0,
+        etab_pending: Vec::new(),
+        shrunk: false,
+        ckpt: [0; 2],
+        arena: None,
+        broken: false,
+        lost: Vec::new(),
+        idle: IdleLru::new(lru_index_mode() >= 1),
+        idle_shadow: lru_index_mode() == 2,
+    };
+    rt.pin(session, &mats)?;
+    let (free, _) = rt.dev.mem_info()?;
+    rt.cap = usize::try_from(
+        free.saturating_sub(RESERVE)
+            .saturating_sub(SSM_BUDGET)
+            .checked_div(layout.slot)
+            .unwrap_or(0),
+    )
+    .unwrap_or(0);
+    // Chỉ giới hạn từ trên. Dùng khi cần lặp A/B với cùng sức chứa cache
+    // trên máy có ứng dụng khác cũng đang cấp phát VRAM.
+    if let Some(cap) = llmk_env::GPU_EXPERT_CAP.parse::<usize>().filter(|&v| v > 0) {
+        rt.cap = rt.cap.min(cap);
+    }
+    let work = free
+        .saturating_sub(RESERVE)
+        .saturating_sub(SSM_BUDGET)
+        .saturating_sub(DECODE_WORK);
+    let slots = usize::try_from(work.checked_div(layout.slot).unwrap_or(0)).unwrap_or(0);
+    rt.decode_cap = rt.cap.min(slots / DECODE_CAP_STEP * DECODE_CAP_STEP);
+    // R8: ô arena cỡ `layout.slot` làm tròn 256. Catalog (nguồn blob chép lên card) tính cỡ
+    // theo cách khác (gồm cả lớp nextn); khác `layout.slot` thì tắt arena, cấp từng expert như R7.
+    let catalog = session.catalog().ok().map(|c| c.per_expert_bytes as u64);
+    if catalog.is_some_and(|c| c != layout.slot) {
+        eprintln!(
+            "llmk: tắt arena expert: blob catalog {:?} byte khác slot GPU {} byte",
+            catalog, layout.slot
+        );
+    }
+    rt.arena = usize::try_from(layout.slot)
+        .ok()
+        .filter(|&slot| slot > 0)
+        .filter(|_| catalog.is_none_or(|c| c == layout.slot))
+        .and_then(|slot| slot.checked_next_multiple_of(256))
+        .map(Arena::new);
+    eprintln!(
+        "llmk: GPU {}, ghim {:.2} GiB, {} slot expert (Q4/Q6 giữ byte lượng tử)",
+        rt.name,
+        layout.pinned as f64 / (1u64 << 30) as f64,
+        rt.cap
+    );
+    let _ = std::io::stderr().flush();
+    rt.pin_ram(session)?;
+    Ok(rt)
+}
+
+// The callback may read host rows only. It runs under the GPU lock.
+
+/// R8e: `LLMK_GPU_EXPERT_LRU_INDEX`: 0 quét như R8i, 1 dùng chỉ mục, 2 dùng chỉ mục và quét để
+/// so mỗi lần chọn. Mặc định đặt ở đây (giá trị trong registry `llmk-env` chỉ để hiển thị).
+fn lru_index_mode() -> u32 {
+    llmk_env::GPU_EXPERT_LRU_INDEX
+        .parse::<u32>()
+        .unwrap_or(LRU_INDEX_DEFAULT)
+}
+
+pub(crate) fn gpu_is_on() -> bool {
+    access().as_ref().is_some()
+}
+
+fn gpu_on() -> bool {
+    gpu_is_on()
+}
+
+pub(crate) fn lookup_shared(
+    gate: &[u8],
+    up: &[u8],
+    down: &[u8],
+    intermediate: usize,
+    hidden: usize,
+) -> Option<SharedMats> {
+    let slot = access();
+    let rt = slot.as_ref()?;
+    let gate = rt.resident_mat(gate, intermediate, hidden)?;
+    let up = rt.resident_mat(up, intermediate, hidden)?;
+    let down = rt.resident_mat(down, hidden, intermediate)?;
+    Some((gate, up, down))
+}
+
+/// Mục 4 PLAN_V3: đọc bảng expert trên card và so với bảng `experts` của host.
+pub(crate) fn etab_check() -> Result<usize, String> {
+    let mut slot = access();
+    let rt = slot.as_mut().ok_or("card chưa mở")?;
+    rt.etab_check()
+}
+
+/// R8i: `Err` khi runtime đang gắn đã hỏng (xem `Runtime::ensure_healthy`). Không có runtime
+/// (đường CPU) thì `Ok`.
+pub(crate) fn healthy() -> Result<(), String> {
+    access()
+        .as_ref()
+        .map_or(Ok(()), |rt| rt.ensure_healthy().map_err(|e| e.msg))
+}
+
+/// Expert `key` đang nằm trên card.
+pub(crate) fn expert_cached(key: ExpertKey) -> bool {
+    access()
+        .as_ref()
+        .is_some_and(|rt| rt.experts.contains_key(&key))
+}
+
+impl Drop for Runtime {
+    fn drop(&mut self) {
+        let _ = self.dev.drain();
+        let ptrs: Vec<u64> = self
+            .resident
+            .values()
+            .map(|mat| mat.ptr)
+            .chain(
+                self.experts
+                    .values()
+                    .filter(|slot| slot.backing == Backing::Own)
+                    .map(|slot| slot.ptr),
+            )
+            .chain(self.arena.iter().flat_map(Arena::bases))
+            .chain(self.lost.iter().copied())
+            .chain(self.vecs.values().copied())
+            .chain(std::iter::once(self.ssm))
+            .chain([self.conv, self.etab])
+            .chain(self.ckpt)
+            .collect();
+        for ptr in ptrs {
+            self.dev.free_ptr(ptr);
+        }
+    }
+}

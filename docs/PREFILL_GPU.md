@@ -19,7 +19,7 @@ Mục tiêu là giảm thời gian xử lý prompt trên RTX 4060 8 GiB. Lệnh 
 
 `LLMK_GPU_DENSE_WINDOW=512` chia riêng phần tính DeltaNet, vẫn giải lượng tử mỗi ma trận một lần mỗi lớp. Dùng chung vùng nhớ tạm 64 MiB cho trọng số FP16 và 104 KiB mỗi hàng cho activation, tổng 116 MiB với 512 hàng. Khi cấp phát thất bại do thiếu VRAM, giảm cửa sổ đến 64 rồi quay về đường cũ. Attention dùng tối đa 256 hàng trong vùng nhớ này. Bộ đệm được giải phóng trước khi làm nóng cache expert cho decode.
 
-`LLMK_GPU_DENSE_TILE=16x64` thử cấu hình warp rộng hơn thay cho 32×32. Cả hai biến thể đều có đầu vào FP16, tích lũy FP32 và chỉ ghi các hàng hợp lệ. Chạy `python crates/llmk-qwen4/src/gpu/gen_dense.py` để sinh lại `prefill.ptx`. Hai tệp `delta.ptx` và `attention_rows.ptx` được viết riêng, cùng nạp vào module PTX của driver.
+`LLMK_GPU_DENSE_TILE=16x64` thử cấu hình warp rộng hơn thay cho 32×32. Cả hai biến thể đều có đầu vào FP16, tích lũy FP32 và chỉ ghi các hàng hợp lệ. Chạy `python crates/llmk-decoder/src/gpu/gen_dense.py` để sinh lại `prefill.ptx`. Hai tệp `delta.ptx` và `attention_rows.ptx` được viết riêng, cùng nạp vào module PTX của driver.
 
 ## Phạm vi đã triển khai
 

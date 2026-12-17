@@ -1,0 +1,117 @@
+//! HC không trộn của model một luồng (`qwen35moe`): chỉ RMSNorm residual, inject bằng 0.
+//! Gain của combine là `2·sigmoid(0) = 1`, nên combine trên card thành phép cộng residual.
+
+use std::ffi::c_void;
+
+use super::ops::*;
+use super::{Device, GpuError, K_HCB_RMS};
+use llmk_consts::decoder::gpu::drv::plain::MIXED_AT;
+
+pub(crate) trait PlainOps {
+    /// Như `hc_res` với `hc = 1` và không trộn: `mixed = RMSNorm(residual) · norm` vào `hcb`,
+    /// inject 0. Trả con trỏ `mixed`; `mix_read` và `hc_inject` đọc như sau `hc_res`. Không đợi.
+    fn plain_res(
+        &mut self,
+        norm_dev: u64,
+        hidden: usize,
+        with_inject: bool,
+        eps: f32,
+    ) -> Result<u64, GpuError>;
+
+    /// Như `hc_batch` với `hc = 1` và không trộn: token `t` (residual ở `res[t]`) ghi
+    /// `RMSNorm · norm` vào `x_out + t * x_stride` và 0 vào `inj_out + t * inj_stride` (f32).
+    /// Vùng inject được xoá trước, `x` ghi sau nên hai vùng xen kẽ vẫn đúng. Không đợi.
+    fn plain_batch(
+        &mut self,
+        res: &[u64],
+        norm_dev: u64,
+        hidden: usize,
+        eps: f32,
+        out: (u64, usize, u64, usize),
+    ) -> Result<(), GpuError>;
+}
+
+impl PlainOps for Device {
+    fn plain_res(
+        &mut self,
+        norm_dev: u64,
+        hidden: usize,
+        with_inject: bool,
+        eps: f32,
+    ) -> Result<u64, GpuError> {
+        if hidden == 0 || norm_dev == 0 || hidden.saturating_mul(4) > self.res_cap {
+            return Err(GpuError::msg("HC một luồng lệch kích thước"));
+        }
+        // `bind` chạy combine đang treo trước khi đọc residual.
+        self.bind()?;
+        plain_hcb(self, hidden)?;
+        let mixed = self.hcb + (MIXED_AT * 4) as u64;
+        self.memset_zero(self.hcb, MIXED_AT * 4)?;
+        self.launch_rms(self.res, norm_dev, mixed, hidden, 1, eps)?;
+        self.hc_shape = (MIXED_AT, 0, usize::from(with_inject), hidden);
+        Ok(mixed)
+    }
+
+    fn plain_batch(
+        &mut self,
+        res: &[u64],
+        norm_dev: u64,
+        hidden: usize,
+        eps: f32,
+        (x_out, x_stride, inj_out, inj_stride): (u64, usize, u64, usize),
+    ) -> Result<(), GpuError> {
+        let n = res.len();
+        if n == 0
+            || hidden == 0
+            || norm_dev == 0
+            || x_stride < hidden
+            || inj_stride == 0
+            || u32::try_from(n.saturating_mul(x_stride.max(inj_stride))).is_err()
+            || u32::try_from(n).map_or(true, |n| n > 65535)
+        {
+            return Err(GpuError::msg("HC một luồng theo lô lệch kích thước"));
+        }
+        self.bind()?;
+        // Như `hc_batch`: chỗ HC thường sẵn cho đường từng token đọc sau lô.
+        plain_hcb(self, hidden)?;
+        self.hc_shape = (MIXED_AT, 0, 1, hidden);
+        let tab: Vec<u8> = res.iter().flat_map(|p| p.to_le_bytes()).collect();
+        let buf = self.reserve_batch_tmp(tab.len())?;
+        self.htod_bytes(buf, &tab)?;
+        self.memset_zero(inj_out, n * inj_stride * 4)?;
+        // `hcb_rms` với một luồng: hàng `t` ra `out + t * width`, ở đây `width = x_stride`.
+        let mut ptab = buf;
+        let mut pw = norm_dev;
+        let mut pout = x_out;
+        let mut plen = hidden as u32;
+        let mut peps = eps;
+        let mut pwidth = x_stride as u32;
+        let mut args = [
+            std::ptr::addr_of_mut!(ptab).cast::<c_void>(),
+            std::ptr::addr_of_mut!(pw).cast::<c_void>(),
+            std::ptr::addr_of_mut!(pout).cast::<c_void>(),
+            std::ptr::addr_of_mut!(plen).cast::<c_void>(),
+            std::ptr::addr_of_mut!(peps).cast::<c_void>(),
+            std::ptr::addr_of_mut!(pwidth).cast::<c_void>(),
+        ];
+        self.enqueue_2d(self.kernels[K_HCB_RMS], 1, n as u32, 256, &mut args)
+    }
+}
+
+/// Cấp `hcb` đủ `[inject | đệm | mixed]` của một luồng.
+fn plain_hcb(dev: &mut Device, hidden: usize) -> Result<(), GpuError> {
+    let need = (MIXED_AT + hidden).saturating_mul(4);
+    if need > dev.hcb_cap {
+        let old = dev.hcb;
+        if old != 0 {
+            // G3: graph đã capture có thể giữ địa chỉ `hcb` cũ.
+            dev.release_graphs();
+        }
+        dev.hcb = 0;
+        dev.hcb_cap = 0;
+        dev.free_ptr(old);
+        dev.hcb = dev.alloc(need)?;
+        dev.hcb_cap = need;
+    }
+    Ok(())
+}

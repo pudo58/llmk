@@ -72,11 +72,11 @@ Test teacher-forced đọc fixture, đưa từng id vào llmk và kiểm tiêu c
 
 ```text
 set LLMK_GGUF=C:\...\Qwen4-35B-A3B-Q4_K_M.gguf
-cargo test --release -p llmk-qwen4 --test llamacpp_greedy_128 -- --ignored --nocapture
+cargo test --release -p llmk-decoder --test llamacpp_greedy_128 -- --ignored --nocapture
 ```
 
 `LLMK_RAM` (byte) đổi trần RAM, mặc định 24 GiB. `llmk run ... --max-new 128` vẫn dùng để xem chuỗi greedy tự do, nhưng chuỗi đó được phép tách khỏi fixture sau bước lệch đầu tiên.
 
 ## Test Rust (bỏ qua trong CI)
 
-`llmk-qwen4/tests/llamacpp_greedy_128.rs`: `#[ignore]`; đặt `LLMK_QWEN4_GGUF` hoặc `LLMK_GGUF` trỏ file thật.
+`llmk-decoder/tests/llamacpp_greedy_128.rs`: `#[ignore]`; đặt `LLMK_QWEN4_GGUF` hoặc `LLMK_GGUF` trỏ file thật.

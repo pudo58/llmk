@@ -22,7 +22,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
 
 use llmk_core::{open, plan_file};
-use llmk_qwen4::DecodeSession;
+use llmk_decoder::DecodeSession;
 
 use crate::args::Job;
 use crate::error::Stop;
@@ -76,9 +76,10 @@ pub(crate) fn serve(job: Job) -> Result<(), Stop> {
         crate::tune::apply(&job);
     }
     let index = open(&job.model).map_err(|err| Stop::Data(err.to_string()))?;
-    let state = job
-        .state
-        .max(llmk_qwen4::runtime_state_bytes(&index, u64::from(job.ctx)));
+    let state = job.state.max(llmk_decoder::runtime_state_bytes(
+        &index,
+        u64::from(job.ctx),
+    ));
     let plan = plan_file(&index, job.ram, state).map_err(|err| Stop::Data(err.to_string()))?;
     if !plan.decision.can_run() {
         return Err(Stop::Data("trần RAM không chứa phần resident".into()));
