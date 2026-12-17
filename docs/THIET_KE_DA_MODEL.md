@@ -1,0 +1,117 @@
+# Thiết kế: model MoE mới dùng được đường chạy nhanh ngay từ đầu
+
+**Đề xuất:** tách đường chạy nhanh của llmk thành bốn khối dùng chung. Đó là bộ đọc model, kế hoạch trọng số, kế hoạch chạy và lịch chép expert, nối với nhau qua một bảng mô tả model theo từng lớp. Khi đó thêm một model MoE mới gồm một bộ đọc và một bảng mô tả. Chỉ phép tính thật sự mới mới cần kernel mới. Việc tách chia thành 8 patch nhỏ, mỗi patch giữ Qwen4 trùng byte.
+
+Bản thiết kế này dựa trên nhánh Qwen3.6 (`claude/determined-golick-d24bee`, đến `d9e4a44`). Đường dẫn file dưới đây tính từ `crates/llmk-qwen4/src/` của nhánh đó; `core/` là `crates/llmk-core/src/`. Ý kiến độc lập của astra (GPT 6.3, mức high) nằm ở `v3_1213/gpt/arch-40.md`. Các chỗ trích từ đó được ghi rõ.
+
+## Qwen3.6 cho thấy gì
+
+Đường CPU từng token chạy Qwen3.6 ở 14,4 tok/s. Đưa sang đường theo lô của Qwen4 thì đạt 1.278 tok/s (`docs_4000`, trung vị 3 lượt), nhanh hơn Qwen4 (khoảng 1.050) vì không có PLE, HC hay indexer. Để có kết quả này phải làm bốn việc. Bốn việc đó chính là những chỗ đường nhanh đang gắn chặt với Qwen4:
+
+| Việc đã làm cho Qwen3.6 | Loại khác biệt | Trong thiết kế chung |
+|---|---|---|
+| Luồng residual đơn biểu diễn thành HC=1, inject 0, gain 1 (`gpu/drv/plain.rs`) | Cấu trúc residual | Tham số của bảng mô tả |
+| Cổng DeltaNet và gated RMSNorm dùng SiLU thay sigmoid (kernel 86, 87) | Hàm cổng | Tham số của phép DeltaNet |
+| Nối `attn_qkv` với `attn_gate`, `ssm_beta` với `ssm_alpha` lúc nạp lên card | Bố cục tensor | Kế hoạch trọng số |
+| Dense Q8_0 giải sang F16 khi ghim | Kiểu lượng tử | Kế hoạch trọng số; kernel Q8_0 để sau |
+
+Cả bốn việc hiện được bật bằng cách hỏi tên kiến trúc. Ví dụ `ExpConfig::plain()` trả `arch == Arch::Qwen35Moe` (`exp/config.rs:61-64`), và hàm này quyết định luôn cả residual lẫn hàm cổng. Với model thứ ba, mỗi chỗ như vậy lại phải sửa tay.
+
+## Ba hướng ban đầu, sau ý kiến của astra
+
+Claude đề xuất ba hướng. Astra đồng ý cả ba nhưng sửa hai chỗ, và tôi nhận cả hai.
+
+1. **Tách lịch chép expert khỏi model.** Hai bên đồng ý. Astra chỉ rõ thêm ranh giới: đọc SSD và cache RAM ở lại `core/session`, ghim RAM ở lại `gpu/rt`; phần tách ra là quyết định chép expert nào và chép lúc nào. Có một điểm phụ: prewarm hiện chỉ chạy trong lúc chờ PLE sau lớp 0 (`exp/forward/chunk.rs:272-312`), nên model không có PLE không được hưởng. Mặc định tắt prewarm cho model đó cho tới khi đo được một khoảng chờ khác để chèn vào.
+2. **Chuẩn hoá bố cục, không chuẩn hoá kiểu lượng tử.** Đây là chỗ sửa của astra. Ép mọi dense về F16 tốn 2 byte mỗi trọng số thay vì 1,06 của Q8_0, và lấy mất ô expert trên card. Lượng tử lại thì làm đổi số. Vì vậy chỉ thống nhất thứ tự và cách nối tensor; mỗi kiểu (Q4_K, Q6_K, Q8_0, F16, F32) giữ nguyên và chọn kernel theo kiểu. Qwen3.6 chứng minh điều này: dense F16 chiếm 3,65 GiB nên chỉ còn 1.916 ô expert, và gen chỉ đạt 20,8 tok/s so với 42 của Qwen4.
+3. **Bảng mô tả theo lớp, mỗi khác biệt là một trường riêng.** Hai bên đồng ý. Astra nhấn mạnh phải tách từng khác biệt thành trường riêng: residual, hàm cổng và indexer không được dồn vào một cờ "model này là gì" như `plain()` hiện nay.
+
+## Chỗ vướng lớn nhất: router cố định 256/8
+
+Đây là phát hiện quan trọng nhất của astra, và tôi đã kiểm lại trong code. `chunk_ready` chỉ trả `true` khi `experts == 256 && top_k == 8` (`exp/ffn/chunk.rs:5-8`). Nếu sai, `ExecPlan::load` tắt `gpu_route`, kéo theo HC theo lô, DeltaNet theo lô, PLE theo lô và combine (`exp/plan.rs:95-116`). Tức là một MoE 128 expert dùng 4 sẽ rơi về đường từng token, dù attention và DeltaNet của nó chạy được trên card.
+
+Con số 256/8 còn nằm ở nhiều chỗ khác:
+- kết quả router cố định 8 ID, 8 trọng số, 8 cờ trúng;
+- cache decode dùng ID 8 bit;
+- bảng trên card có cỡ 64 × 256;
+- shared expert bắt buộc có cổng và cùng độ rộng.
+
+Astra liệt kê đủ chỗ ở mục "Chỗ tốn công nhất". Cả Qwen4 và Qwen3.6 đều 256/8, nên chưa model nào vấp phải. Nhưng đây là rào cản đầu tiên với họ MoE khác.
+
+Các chỗ vướng khác, xếp theo công giảm dần:
+1. **Kernel và trạng thái:** DeltaNet dense và attention theo lô đòi đúng một bộ kích thước (16/2 head, chiều 256, hidden 2048).
+2. **Bố cục và ngân sách:** core coi mọi lớp ngoài MTP là MoE. Model có vài lớp FFN dense ở đầu sẽ làm `expert_layout` trả `None` (`core/plan/file.rs:124-139`).
+3. **Nhận diện file:** tên kiến trúc liệt kê rải ở core và decoder. Model dùng chung embedding với lớp output sẽ vướng yêu cầu có `output.weight` riêng.
+
+## Bốn khối và bảng mô tả
+
+```
+GGUF ─► Bộ đọc model ─► ModelSpec ─┬─► Kế hoạch trọng số ─► ghim / nạp card
+                                   ├─► Kế hoạch chạy (từng phép, prefill và decode)
+                                   └─► Lịch chép expert ─► gpu/rt (địa chỉ, DMA)
+```
+
+**Bộ đọc model** (mỗi kiến trúc một bộ): đọc metadata GGUF, ánh xạ tên tensor, trả `ModelSpec` *trước khi* core tính RAM và VRAM. Hiện `Session::open` lập catalog trước khi biết model là gì (`core/session/mod.rs:265-282`). Đổi thứ tự này thì RAM, VRAM và preload dùng đúng danh sách lớp MoE thật.
+
+**ModelSpec**, gồm các trường:
+- **Toàn model:** hidden, vocab, embedding và lớp output (riêng hay dùng chung), epsilon, residual (`Single` hoặc `Hc { count, rank }`), PLE và ngram (có hay không).
+- **Mỗi lớp:** thứ tự norm và cộng, rồi một trong hai loại:
+  - Attention: số head Q/KV, chiều head, có cổng hay không, kiểu RoPE, có indexer hay không.
+  - DeltaNet: số head QK/V, cỡ state, conv, hàm cổng (`Sigmoid` hoặc `Silu`).
+- **FFN của mỗi lớp:**
+  - Dense: độ rộng, activation.
+  - MoE: E, k, hàm tính điểm, cách phá hoà, chuẩn hoá trọng số, activation, độ rộng, shared expert và cổng của nó.
+
+Phần tính toán riêng của từng phép (hash PLE, chọn khối sparse, cập nhật state) vẫn nằm trong module của phép đó, không đưa vào bảng.
+
+**Kế hoạch trọng số:** mỗi tensor ghi vai trò, lát nguồn, kiểu nguồn và kiểu đích, stride, căn lề, số byte. Chỉ nối khi cùng kiểu, cùng số cột và đúng biên khối. Dùng một kế hoạch chung cho cả dự toán VRAM lẫn lúc ghim. Astra thấy kế hoạch dense hiện chỉ xét ba kiểu chính nên có thể sót tensor khác kiểu (`exp/weights.rs:242-261`, `gpu/layout.rs:80-109`).
+
+**Kế hoạch chạy:** chọn cách chạy prefill và decode cho từng phép sau khi đã biết bố cục thật. Phép nào khớp kernel chuyên biệt thì dùng kernel đó. Không khớp thì dùng đường dự phòng cho riêng phép đó, không tắt cả lô. Ví dụ: router không phải 256/8 thì chiếu cả lô trên card, kéo logits router về CPU chọn top-k, rồi đưa (token, expert, trọng số) vào `miss_plans` như một lô toàn trượt. Kiểm khả năng chạy trước khi ghi KV hay state. Nếu lỗi xảy ra sau khi đã ghi thì dừng chuỗi, không chạy tiếp.
+
+**Lịch chép expert:** nhận danh sách expert có thứ tự, ngân sách ô và các mốc có thể chép. Lịch quyết định giữ expert nào và chép lúc nào; `gpu/rt` lo địa chỉ và đợi DMA. Giữ nguyên `MissJob`, `ExpertHold`, `CopyGuard`, thứ tự cộng (phần nguội trước phần nóng) và dấu LRU, để Qwen4 vẫn trùng byte.
+
+## Lộ trình
+
+Theo đề xuất của astra, tôi đổi thứ tự một chỗ: router 128/4 để cuối và chỉ làm khi có model thật cần. Patch dời code và patch đổi phép tính luôn tách riêng (`docs/QUY_TAC_CODE.md`).
+
+| # | Patch | Công (ngày) | Rủi ro chính |
+|---|---|---:|---|
+| 0 | Đếm số lần mỗi phép chạy trên card hay rơi về CPU, cạnh `LLMK_PLAN` | 1–2 | Thấp; không thêm đồng bộ |
+| 1 | Tách hàm cổng, residual, indexer khỏi tên kiến trúc; PTX giữ nguyên | 1–2 | Thấp; chọn nhầm cổng ở decode |
+| 2 | Bộ đọc cho Qwen4 và Qwen3.6 trả `ModelSpec` trước `Session::open` | 2–3 | Vừa; đếm nhầm lớp MTP hoặc số ô |
+| 3 | Kế hoạch trọng số chung cho nối và ghim | 1–2 | Vừa; sai thứ tự hàng |
+| 4 | Router đọc đúng k mục qua lát mượn, giữ định dạng 256/8 bên trong | 1–2 | Vừa; lệch ID, cờ trúng hoặc LRU |
+| 5 | Tách lịch chép khỏi FFN, giữ nguyên điểm gọi | 2–3 | Cao; nhả ô sớm hoặc đổi thứ tự cộng |
+| 6 | Bật lô theo khả năng từng phép thay vì một cờ chung | 1–2 | Cao; đồng bộ thừa hoặc ghi state hai lần |
+| 7 | Router dự phòng cho E/k khác, thử với 128/4 | 2–3 | Vừa; sai chuẩn hoá hoặc phá hoà. Chỉ làm khi có model cần |
+
+Tổng khoảng 11–19 ngày công cho một người, chưa tính thời gian chờ máy. Có thể giao xen kẽ giữa Claude, astra và Neon như các vòng tối ưu trước, mỗi bên làm một patch trong bản sao riêng.
+
+## Điều kiện ghép mỗi patch
+
+- **Qwen4:** nghiệm thu `run_acc.sh` 0/14 lệch, m5 trùng 12/12.
+- **Qwen3.6:** với patch chỉ dời code, dump logits CPU và GPU phải trùng byte với mốc `d9e4a44`. Số phép rơi về CPU (đếm ở patch 0) không được tăng.
+- **Tốc độ:** A/B xen kẽ có cổng RAM (≥ 22 GB trống), ít nhất 5 cặp sạch. Astra đề nghị chặn khi trung vị tỷ lệ mới/cũ dưới 98%. Máy này hiện nhiễu khoảng ±5% khi các ứng dụng chiếm RAM, nên phải đủ cặp sạch thì ngưỡng 98% mới có nghĩa.
+- **Quy tắc code:** fmt, clippy `-D warnings`, test, kiểm ARM, `ref/limits.py` 0/0/0/0.
+
+## Kiểm một model mới tự động
+
+Đề xuất của astra, tôi giữ gần nguyên:
+1. Mỗi model có một bản ghi gồm SHA của GGUF, tokenizer, phiên bản tham chiếu độc lập và đường chạy mong đợi (phép nào phải chạy trên card).
+2. Bộ chạy chung tự sinh các ca:
+   - prompt ngắn, lô lẻ, hai phía ngưỡng context;
+   - cache nóng và lạnh, reset, chia prompt.
+   Mỗi ca so CPU với tham chiếu, rồi GPU với CPU, và ghi bước đầu tiên lệch.
+3. Nếu bộ đếm ở patch 0 báo một phép rơi khỏi đường lô dự kiến thì đánh trượt, dù logits đúng.
+
+Ngưỡng astra đề xuất cho decode là trùng top-1 và |Δlogit| lớn nhất dưới 0,05. Cho prefill là trùng top-1, trùng ID greedy và KL lớn nhất tối đa 0,0005 (theo `ref/prefill_check.ps1`). Đây mới là đề xuất. Ngưỡng chính thức phải được người dùng duyệt trước khi dùng, và không nới theo kết quả. Qwen3.6 cho thấy cần quy định trước cách xử lý những chỗ hai token gần ngang nhau: nhánh hiện trượt 95/96 ở prompt ngắn vì đúng một chỗ như vậy.
+
+## Tình trạng
+
+Nhánh Qwen3.6 đã vào `main` (`37883bf`). Patch 0 và 1 đã làm:
+
+- **Patch 1:** bỏ `ExpConfig::plain()` và `enum Arch`. Thay bằng hai trường `residual` (`Hc`, `Single`) và `delta_gate` (`Sigmoid`, `Silu`), do bộ đọc từng model đặt. Indexer vốn đã theo dữ liệu (`indexer_dim`, `compress`, `Option<Indexer>`), nên không đổi. Còn một chỗ ghép ngầm do astra chỉ ra: `Residual::Single` chọn `load_plain`, mà `load_plain` đặt `ple: None`. Model một luồng có PLE sẽ cần tách chỗ này.
+- **Patch 0:** `exp/path_stats.rs` đếm token × lớp của prefill theo bốn đường khối (`delta_batch`, `delta_2pass`, `attn_batch`, `token`) cộng số token bị trả về chạy từng token. In bằng `LLMK_PLAN=1` lúc đóng model. Trên Qwen3.6 với `docs_4000`, 30 lớp DeltaNet đi `delta_batch`, 10 lớp attention đi `attn_batch`, không token nào rơi về từng token. Chưa đếm riêng `tails_done`, GEMM QKV hay lõi attention chạy trên host. Tách thêm khi cần.
+
+## Việc còn mở
+
+- **Qwen3.6 trên card chưa cho cùng kết quả giữa các lần chạy.** Với `docs_2000`, bản `Q35PF` (mốc `d9e4a44`) cho 4 dump logits khác nhau qua 6 lần chạy, kể cả khi cố định cache (`LLMK_GPU_PIN_RAM=0`, `LLMK_GPU_EXPERT_CAP=2048`, `LLMK_GPU_HC_MMA=0`). `docs_400` cũng đổi giữa hai buổi chạy (`06f0…` rồi `60d2…`), nhưng hai bản chạy liền nhau thì trùng. Chỉ `docs_4000` lần nào cũng trùng. Qwen4 trùng byte ở mọi cấu hình nghiệm thu. Cần tìm nguồn lệch trước khi dùng dump Qwen3.6 làm mốc trùng byte cho các patch sau.
