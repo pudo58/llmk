@@ -41,7 +41,8 @@ pub(super) fn load(index: &GgufIndex) -> Result<ExpConfig, String> {
         return Err("shared expert khác độ rộng expert trượt".into());
     }
     let cfg = ExpConfig {
-        arch: Arch::Qwen35Moe,
+        residual: Residual::Single,
+        delta_gate: Gate::Silu,
         hidden,
         vocab: vocab_of(index)?,
         n_layers,

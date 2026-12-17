@@ -155,7 +155,7 @@ impl Weights {
         cfg: &ExpConfig,
         plan: &ExecutionPlan,
     ) -> Result<Self, ExpError> {
-        if cfg.plain() {
+        if cfg.residual == super::config::Residual::Single {
             return Self::load_plain(session, cfg, plan);
         }
         let id = |name: String| Matrix::load(session, &name);

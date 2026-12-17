@@ -56,7 +56,7 @@ pub fn step(
             x_dev: 0,
             inject: None,
             stable: false,
-            silu: cfg.plain(),
+            silu: cfg.silu_gate(),
         })? {
             return Ok(out);
         }
@@ -93,8 +93,8 @@ pub fn step(
     }
     let eps = cfg.eps;
     let mut core = vec![0f32; z_dim];
-    // `qwen35moe` cổng norm bằng silu; kernel card chỉ có cổng sigmoid của `qwen4exp`.
-    let silu_gate = cfg.plain();
+    // Cổng SiLU (`Gate::Silu`): kernel `gdn` trên card chỉ có cổng sigmoid.
+    let silu_gate = cfg.silu_gate();
     let gpu_gdn = !silu_gate
         && gpu_gdn(
             state.ssm_s.len(),
@@ -191,7 +191,7 @@ pub fn step_dev(
         x_dev,
         inject: Some(inject),
         stable: true,
-        silu: cfg.plain(),
+        silu: cfg.silu_gate(),
     })
     .map_err(ExpError::from)
 }
@@ -240,7 +240,7 @@ pub(super) fn chunk_job<'a>(
         x_dev,
         inject: None,
         stable: true,
-        silu: cfg.plain(),
+        silu: cfg.silu_gate(),
     })
 }
 

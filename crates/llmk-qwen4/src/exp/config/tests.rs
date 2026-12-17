@@ -162,7 +162,10 @@ fn toy_qwen35(drop: Option<&str>) -> llmk_core::GgufIndex {
 #[test]
 fn qwen35moe_header_maps_without_hc() {
     let cfg = ExpConfig::load(&toy_qwen35(None)).unwrap();
-    assert!(cfg.plain());
+    assert_eq!(
+        (cfg.residual, cfg.delta_gate),
+        (Residual::Single, Gate::Silu)
+    );
     assert_eq!((cfg.hidden, cfg.vocab, cfg.n_layers), (8, 16, 2));
     assert_eq!(cfg.recurrent, vec![true, false]);
     assert_eq!((cfg.hc, cfg.rank, cfg.indexer_dim), (1, 0, 0));

@@ -18,17 +18,25 @@ pub struct PleMeta {
     pub table: String,
 }
 
-/// Kiến trúc của file. `Qwen35Moe` không có HC, PLE, indexer: residual một luồng, norm trước
-/// mỗi khối và `output_norm` ở cuối.
+/// Cách nối các khối: HC nhiều luồng có trộn, hoặc một luồng residual (chạy trên đường HC
+/// với `hc = 1`, không trộn).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Arch {
-    Qwen4Exp,
-    Qwen35Moe,
+pub enum Residual {
+    Hc,
+    Single,
+}
+
+/// Hàm cổng của DeltaNet (cổng `z` của gated RMSNorm).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Gate {
+    Sigmoid,
+    Silu,
 }
 
 #[derive(Clone, Debug)]
 pub struct ExpConfig {
-    pub arch: Arch,
+    pub residual: Residual,
+    pub delta_gate: Gate,
     pub hidden: usize,
     pub vocab: usize,
     pub n_layers: usize,
@@ -58,9 +66,9 @@ pub struct ExpConfig {
 }
 
 impl ExpConfig {
-    /// Residual một luồng, không HC (`qwen35moe`).
-    pub fn plain(&self) -> bool {
-        self.arch == Arch::Qwen35Moe
+    /// Cổng DeltaNet là SiLU.
+    pub fn silu_gate(&self) -> bool {
+        self.delta_gate == Gate::Silu
     }
 
     pub fn qkv_dim(&self) -> usize {
@@ -185,7 +193,8 @@ impl ExpConfig {
             }
         }
         let cfg = Self {
-            arch: Arch::Qwen4Exp,
+            residual: Residual::Hc,
+            delta_gate: Gate::Sigmoid,
             hidden,
             vocab,
             n_layers,
