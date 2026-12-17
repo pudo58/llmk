@@ -65,13 +65,8 @@ pub fn plan_token_estimate(
     let support = plan.support_bytes_per_token?;
     let row = plan.row_bytes_per_token;
     let hot = support.checked_sub(row)?.checked_sub(selected)?;
-    let layers = super::file::moe_layer_count(index)?;
-    let top_k = index.meta_u64_any(&[
-        "llama.expert_used_count",
-        "qwen4.expert_used_count",
-        "qwen4exp.expert_used_count",
-        "qwen35moe.expert_used_count",
-    ])?;
+    let layers = index.spec().moe_layers()?;
+    let top_k = index.spec().top_k?;
     let routed_accesses = layers.checked_mul(top_k)?;
     if routed_accesses == 0 {
         return None;

@@ -27,12 +27,8 @@ impl ExpertCatalog {
             ));
         }
         let experts_per_layer = index
-            .meta_u64_any(&[
-                "llama.expert_count",
-                "qwen4.expert_count",
-                "qwen4exp.expert_count",
-                "qwen35moe.expert_count",
-            ])
+            .spec()
+            .experts
             .and_then(|n| u32::try_from(n).ok())
             .filter(|n| *n > 0)
             .ok_or_else(|| SessionError::ExpertLayout("thiếu expert_count".into()))?;

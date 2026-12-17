@@ -47,9 +47,17 @@ pub struct GgufIndex {
     pub data_start: u64,
     pub metadata: Vec<(String, MetaValue)>,
     pub tensors: Vec<TensorInfo>,
+    /// Đọc một lần lúc mở, trước khi phân loại lớp MTP.
+    pub(crate) spec: crate::ModelSpec,
 }
 
 impl GgufIndex {
+    /// Hình dạng model theo bộ đọc của kiến trúc, đọc một lần lúc mở: sửa `metadata` sau đó
+    /// không đổi giá trị này.
+    pub fn spec(&self) -> &crate::ModelSpec {
+        &self.spec
+    }
+
     pub fn meta_u64(&self, key: &str) -> Option<u64> {
         self.metadata
             .iter()

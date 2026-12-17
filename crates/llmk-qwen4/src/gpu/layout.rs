@@ -149,33 +149,11 @@ pub(super) fn device_bytes(rows: usize, cols: usize, f32_weights: bool) -> Resul
 }
 
 pub(super) fn expert_slot(index: &GgufIndex) -> Result<(u64, u64), String> {
-    let Some(experts) = index.meta_u64_any(&[
-        "llama.expert_count",
-        "qwen4.expert_count",
-        "qwen4exp.expert_count",
-        "qwen35moe.expert_count",
-    ]) else {
+    let spec = index.spec();
+    let (Some(experts), Some(layers)) = (spec.experts, spec.moe_layers()) else {
         return Ok((0, 0));
     };
-    let Some(blocks) = index.meta_u64_any(&[
-        "llama.block_count",
-        "qwen4.block_count",
-        "qwen4exp.block_count",
-        "qwen35moe.block_count",
-    ]) else {
-        return Ok((0, 0));
-    };
-    if experts == 0 || blocks == 0 {
-        return Ok((0, 0));
-    }
-    let nextn = index
-        .meta_u64_any(&[
-            "qwen4exp.nextn_predict_layers",
-            "qwen35moe.nextn_predict_layers",
-        ])
-        .unwrap_or(0);
-    let layers = blocks.saturating_sub(nextn);
-    if layers == 0 {
+    if experts == 0 {
         return Ok((0, 0));
     }
     let mut sums: Vec<(u32, u64)> = Vec::new();

@@ -239,29 +239,18 @@ pub fn open(path: &Path) -> Result<GgufIndex, GgufError> {
         data_start,
         metadata,
         tensors,
+        spec: crate::ModelSpec::default(),
     };
+    index.spec = crate::ModelSpec::read(&index);
     mark_mtp_blocks(&mut index);
     Ok(index)
 }
 
-/// `nextn_predict_layers` lớp cuối (`qwen4exp`, `qwen35moe`), gồm expert của `blk.40`, là MTP.
+/// `nextn_predict_layers` lớp cuối (kiến trúc có MTP), gồm expert của `blk.40`, là MTP.
 fn mark_mtp_blocks(index: &mut GgufIndex) {
-    let arch = ["qwen4exp", "qwen35moe"]
-        .into_iter()
-        .find(|arch| index.meta_u64(&format!("{arch}.block_count")).is_some());
-    let Some(arch) = arch else {
+    let Some(first) = index.spec.first_mtp() else {
         return;
     };
-    let Some(blocks) = index.meta_u64(&format!("{arch}.block_count")) else {
-        return;
-    };
-    let Some(nextn) = index.meta_u64(&format!("{arch}.nextn_predict_layers")) else {
-        return;
-    };
-    if nextn == 0 || nextn >= blocks {
-        return;
-    }
-    let first = u32::try_from(blocks - nextn).unwrap_or(u32::MAX);
     for tensor in &mut index.tensors {
         if super::block_layer(&tensor.name).is_some_and(|layer| layer >= first) {
             tensor.class = super::TensorClass::Mtp;

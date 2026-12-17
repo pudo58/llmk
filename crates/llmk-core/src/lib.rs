@@ -9,6 +9,7 @@ mod io;
 mod plan;
 mod probe;
 mod session;
+mod spec;
 mod transfer;
 
 pub use cache::{
@@ -38,4 +39,5 @@ pub use probe::{
     memory_status, probe_report, probe_with, ram_read_bytes_per_sec, ram_read_mt,
 };
 pub use session::{ExpertCatalog, ExpertStream, GatherPlan, Session, SessionError, SessionPlan};
+pub use spec::{Arch, ModelSpec};
 pub use transfer::gather_rows;

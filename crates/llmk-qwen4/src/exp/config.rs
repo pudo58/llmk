@@ -98,14 +98,15 @@ impl ExpConfig {
     }
 
     pub fn load(index: &GgufIndex) -> Result<Self, String> {
-        let arch = index
-            .meta_str("general.architecture")
+        let spec = index.spec();
+        let name = spec
+            .name
+            .as_deref()
             .ok_or_else(|| "thiếu general.architecture".to_string())?;
-        if arch == "qwen35moe" {
-            return qwen35::load(index);
-        }
-        if arch != "qwen4exp" {
-            return Err(format!("architecture {arch}, cần qwen4exp hoặc qwen35moe"));
+        match llmk_core::Arch::from_name(name) {
+            Some(llmk_core::Arch::Qwen35Moe) => return qwen35::load(index),
+            Some(llmk_core::Arch::Qwen4Exp) => {}
+            _ => return Err(format!("architecture {name}, cần qwen4exp hoặc qwen35moe")),
         }
         let blocks = need_usize(index, "qwen4exp.block_count")?;
         let nextn = need_usize(index, "qwen4exp.nextn_predict_layers")?;

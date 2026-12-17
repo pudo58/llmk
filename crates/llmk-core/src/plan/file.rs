@@ -67,19 +67,10 @@ pub fn plan_file(index: &GgufIndex, ram: u64, state_bytes: u64) -> Result<FilePl
             TensorClass::Mtp | TensorClass::Vision => {}
         }
     }
-    let layers = moe_layer_count(index);
-    let experts = index.meta_u64_any(&[
-        "llama.expert_count",
-        "qwen4.expert_count",
-        "qwen4exp.expert_count",
-        "qwen35moe.expert_count",
-    ]);
-    let top_k = index.meta_u64_any(&[
-        "llama.expert_used_count",
-        "qwen4.expert_used_count",
-        "qwen4exp.expert_used_count",
-        "qwen35moe.expert_used_count",
-    ]);
+    let spec = index.spec();
+    let layers = spec.moe_layers();
+    let experts = spec.experts;
+    let top_k = spec.top_k;
     let mut expert_count = expert_tensors;
     let mut unit = ExpertUnit::PerTensor;
     let mut max_expert_bytes = 0u64;
@@ -119,23 +110,6 @@ pub fn plan_file(index: &GgufIndex, ram: u64, state_bytes: u64) -> Result<FilePl
         pinned_bytes: pinned,
         expert_pool_bytes: expert_bytes,
     })
-}
-
-/// Số lớp MoE. Với `qwen4exp` và `qwen35moe` thì trừ các lớp MTP cuối.
-pub(crate) fn moe_layer_count(index: &GgufIndex) -> Option<u64> {
-    let layers = index.meta_u64_any(&[
-        "llama.block_count",
-        "qwen4.block_count",
-        "qwen4exp.block_count",
-        "qwen35moe.block_count",
-    ])?;
-    let nextn = index
-        .meta_u64_any(&[
-            "qwen4exp.nextn_predict_layers",
-            "qwen35moe.nextn_predict_layers",
-        ])
-        .unwrap_or(0);
-    layers.checked_sub(nextn).filter(|n| *n > 0)
 }
 
 struct ExpertLayout {

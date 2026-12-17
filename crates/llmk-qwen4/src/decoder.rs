@@ -217,8 +217,12 @@ impl GreedyDecoder {
             .transpose()?
             .filter(|w| w.len() == cfg.hidden);
 
-        let arch = session.index().meta_str("general.architecture");
-        let exp = if matches!(arch, Some("qwen4exp" | "qwen35moe")) {
+        // Theo đúng tên ghi trong file, không theo tiền tố dò được.
+        let arch = session.index().spec().name.as_deref();
+        let exp = if arch
+            .and_then(llmk_core::Arch::from_name)
+            .is_some_and(llmk_core::Arch::runs_exp)
+        {
             let model = ExpModel::load(&session, use_gpu)
                 .map_err(|err| DecoderError::Layout(err.to_string()))?;
             if model.vocab() != cfg.vocab {

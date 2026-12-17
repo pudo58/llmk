@@ -107,8 +107,9 @@ Ngưỡng astra đề xuất cho decode là trùng top-1 và |Δlogit| lớn nh�
 
 ## Tình trạng
 
-Nhánh Qwen3.6 đã vào `main` (`37883bf`). Patch 0 và 1 đã làm:
+Nhánh Qwen3.6 đã vào `main` (`37883bf`). Patch 0, 1 và 2 đã làm:
 
+- **Patch 2:** `llmk-core/src/spec.rs` thêm `Arch` và `ModelSpec`. `gguf::open` đọc `ModelSpec` một lần ngay sau metadata, trước khi phân loại tensor MTP, và lưu trong `GgufIndex::spec()`. Kế hoạch RAM (`plan_file`, `plan_token_estimate`), catalog expert, cỡ ô expert trên card (`gpu::layout::expert_slot`), lựa chọn đường `exp` trong decoder và `ExpConfig::load` đều đọc từ đây, không còn tự liệt kê tên kiến trúc. Patch chỉ dời code: mỗi trường vẫn dò độc lập qua bốn tiền tố như cũ, MTP vẫn theo quy tắc riêng (astra chặn bản đầu vì chốt một tiền tố cho mọi trường, làm đổi kết quả với file trộn tiền tố; review `v3_1213/gpt/review-42.md`, `review-43.md`). Dò theo đúng tên kiến trúc sẽ là patch đổi hành vi riêng. Stack cũ (`model.rs`, `stack_map.rs`) chưa chuyển. Dump Qwen3.6 (GPU ba prompt và CPU), dump Qwen4 và các dòng kế hoạch bộ nhớ trùng bản trước.
 - **Patch 1:** bỏ `ExpConfig::plain()` và `enum Arch`. Thay bằng hai trường `residual` (`Hc`, `Single`) và `delta_gate` (`Sigmoid`, `Silu`), do bộ đọc từng model đặt. Indexer vốn đã theo dữ liệu (`indexer_dim`, `compress`, `Option<Indexer>`), nên không đổi. Còn một chỗ ghép ngầm do astra chỉ ra: `Residual::Single` chọn `load_plain`, mà `load_plain` đặt `ple: None`. Model một luồng có PLE sẽ cần tách chỗ này.
 - **Patch 0:** `exp/path_stats.rs` đếm token × lớp của prefill theo bốn đường khối (`delta_batch`, `delta_2pass`, `attn_batch`, `token`) cộng số token bị trả về chạy từng token. In bằng `LLMK_PLAN=1` lúc đóng model. Trên Qwen3.6 với `docs_4000`, 30 lớp DeltaNet đi `delta_batch`, 10 lớp attention đi `attn_batch`, không token nào rơi về từng token. Chưa đếm riêng `tails_done`, GEMM QKV hay lõi attention chạy trên host. Tách thêm khi cần.
 
