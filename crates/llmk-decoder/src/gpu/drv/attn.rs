@@ -159,7 +159,7 @@ impl AttnOps for Device {
             || !j.n_q.is_multiple_of(j.n_kv)
             || kv_ptr == 0
             || n_pos > cap
-            || (!pipeline && j.sel.is_empty() && n_pos > crate::gpu::ATTN_MAX_POS)
+            || (!pipeline && j.sel.is_empty() && n_pos > ATTN_SPLIT_MAX * crate::gpu::ATTN_MAX_POS)
             || (j.direct && (j.n_q != 16 || j.n_kv != 2 || (!pipeline && j.sel.is_empty())))
             || (pipeline && (!j.direct || mi.rows != 128 || !j.sel.is_empty()))
             || j.sel.len() > ATTN_SPLIT_MAX * crate::gpu::ATTN_MAX_POS

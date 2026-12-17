@@ -51,7 +51,14 @@ impl AttentionPlan {
                 kernel => kernel,
             };
         }
-        if self.dense && n <= ATTN_MAX_POS {
+        // Attention đầy đủ (không indexer) chia split-K tới `ATTN_SPLIT_MAX` phần, mỗi phần tối
+        // đa `ATTN_MAX_POS` vị trí; attention có indexer chỉ tới `ATTN_MAX_POS` (vượt thì sparse).
+        let cap = if self.full {
+            ATTN_SPLIT_MAX * ATTN_MAX_POS
+        } else {
+            ATTN_MAX_POS
+        };
+        if self.dense && n <= cap {
             Dense
         } else {
             HostDense
@@ -298,6 +305,16 @@ mod tests {
         assert!(plan.batch_allowed(2048));
         plan.compress = 1;
         plan.dense = false;
+        assert_eq!(plan.select(2049, false), HostDense);
+        // Attention đầy đủ: decode trên card tới 8 × 2048 vị trí bằng split-K.
+        plan.dense = true;
+        plan.full = true;
+        plan.topk = 0;
+        assert_eq!(plan.select(2049, false), Dense);
+        assert_eq!(plan.select(16384, false), Dense);
+        assert_eq!(plan.select(16385, false), HostDense);
+        plan.full = false;
+        assert_eq!(plan.select(2048, false), Dense);
         assert_eq!(plan.select(2049, false), HostDense);
     }
 

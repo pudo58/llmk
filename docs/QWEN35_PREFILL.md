@@ -76,3 +76,11 @@ Bộ ngắn thiếu một top-1: bước gần hoà, llama.cpp cách biệt 0,15
 Gen còn thấp hơn Qwen4 (20,8 so với 42,1 tok/s): dense F16 chiếm 3,65 GiB VRAM nên còn 1916 slot
 expert, và GEMV decode đọc F16 (2 byte mỗi trọng số). Hướng tiếp: GEMV Q8_0 trên card để giữ byte
 lượng tử, giảm VRAM dense và tăng băng thông hiệu dụng.
+
+## Decode sau prompt dài: attention trên card quá 2.048 vị trí
+
+Trước đây decode của Qwen3.6 tụt từ 27,5 tok/s (prompt 2.000 token) xuống 19,6 tok/s (4.000 token). Profile cho thấy lõi attention mất 14,5 ms mỗi token khi vượt 2.048 vị trí, so với 0,03 ms dưới ngưỡng: `AttentionPlan::select` chỉ chọn `Dense` tới `ATTN_MAX_POS`, quá đó về `HostDense` (softmax trên CPU). Driver decode vốn đã chia split-K tới `ATTN_SPLIT_MAX` = 8 phần, mỗi phần tối đa 2.048 vị trí, như prefill.
+
+Sửa: attention đầy đủ (không indexer, `full`) chọn `Dense` tới 8 × 2.048 = 16.384 vị trí, driver bỏ chặn tương ứng. Attention có indexer (Qwen4) giữ ngưỡng cũ vì quá `topk` đã đi đường sparse. KV host vẫn được ghi mỗi bước, nên quá 16.384 quay về CPU như trước.
+
+Kiểm (`v3_1213/kl36`): mốc là CPU f32, 5 prompt 2.873–4.113 token, 32 bước với ID ép sẵn. KL trung vị so với mốc 1,47e-4 (cũ) và 1,53e-4 (mới), lỗi top-1 6 và 6. Dump Qwen3.6 dưới 2.048 vị trí, dump CPU và mọi dump Qwen4 trùng byte; nghiệm thu Qwen4 0/14, m5 12/12. A/B 5 cặp, `docs_4000`, 64 token: decode Qwen3.6 20,4 → 27,8 tok/s (trung vị ×1,358, dải 1,354–1,368), prefill ×0,992; Qwen4 không đổi (×0,989 decode, ×0,996 prefill).
