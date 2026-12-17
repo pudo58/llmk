@@ -7,6 +7,8 @@ use llmk_consts::qwen4::exp::decode_cache::HISTORY;
 struct Route {
     token: u64,
     ids: [u8; 8],
+    /// Số ô có nghĩa trong `ids` (`top_k`); đuôi không được tính là phiếu cho expert 0.
+    len: u8,
     mask: [u64; 4],
 }
 
@@ -19,8 +21,13 @@ impl Route {
         for (dst, &id) in row.ids.iter_mut().zip(ids) {
             *dst = id as u8;
             row.mask[id as usize / 64] |= 1 << (id % 64);
+            row.len += 1;
         }
         row
+    }
+
+    fn ids(&self) -> &[u8] {
+        &self.ids[..usize::from(self.len)]
     }
 
     fn overlap(&self, old: &Self) -> u32 {
@@ -152,7 +159,7 @@ impl DecodeCache {
         self.hits = 0;
     }
 
-    pub fn observe(&mut self, layer: usize, rb: &[u32; 25]) -> Option<u8> {
+    pub fn observe(&mut self, layer: usize, route: super::ffn::Routed<'_>) -> Option<u8> {
         if !self.lookahead {
             return None;
         }
@@ -161,9 +168,11 @@ impl DecodeCache {
         if let Some((when, id)) = here.predicted.take()
             && when == self.token
         {
-            self.hits += usize::from((0..8).any(|i| rb[i] == id as u32 && rb[i + 16] != 0));
+            self.hits += usize::from(
+                (route.ids().iter().enumerate()).any(|(i, &r)| r == id as u32 && route.hit(i)),
+            );
         }
-        let current = Route::new(self.token, &rb[..8]);
+        let current = Route::new(self.token, route.ids());
         let at = self.token as usize % HISTORY;
         let mut guess = None;
         if let Some(next) = future.first() {
@@ -180,7 +189,7 @@ impl DecodeCache {
                 {
                     continue;
                 }
-                for id in next.routes[i].ids {
+                for &id in next.routes[i].ids() {
                     let k = id as usize;
                     if !next.eligible(k, self.token) {
                         continue;
@@ -201,6 +210,7 @@ impl DecodeCache {
 
 #[cfg(test)]
 mod tests {
+    use super::super::ffn::Routed;
     use super::*;
 
     fn route(first: u32) -> [u32; 25] {
@@ -261,27 +271,35 @@ mod tests {
     }
 
     #[test]
+    fn short_route_does_not_vote_for_expert_zero() {
+        let row = Route::new(7, &[5, 9, 200, 255]);
+        assert_eq!(row.ids(), &[5, 9, 200, 255]);
+        assert_eq!(row.overlap(&Route::new(8, &[0, 9, 255])), 2);
+        assert_eq!(Route::new(9, &[3; 8]).ids().len(), 8);
+    }
+
+    #[test]
     fn next_layer_prediction_needs_two_matches_and_an_actual_gpu_hit() {
         for hit in [false, true] {
             let mut c = DecodeCache::new(2, true);
             for _ in 0..2 {
                 c.begin_token();
-                assert_eq!(c.observe(0, &route(0)), None);
-                assert_eq!(c.observe(1, &route(255)), None);
+                assert_eq!(c.observe(0, Routed::new(&route(0), 8)), None);
+                assert_eq!(c.observe(1, Routed::new(&route(255), 8)), None);
                 assert!(!c.miss(1, 255, true));
             }
             c.begin_token();
-            assert_eq!(c.observe(0, &route(2)), Some(255));
+            assert_eq!(c.observe(0, Routed::new(&route(2), 8)), Some(255));
             c.uploaded(1, 255);
             assert!(c.prefetched(1));
             assert!(!c.prefetched(0));
             let mut rb = route(255);
             rb[16] = u32::from(hit);
-            assert_eq!(c.observe(1, &rb), None);
+            assert_eq!(c.observe(1, Routed::new(&rb, 8)), None);
             assert_eq!((c.uploads, c.hits), (1, usize::from(hit)));
             c.begin_token();
             assert_eq!((c.uploads, c.hits), (0, 0));
-            assert_eq!(c.observe(0, &route(0)), None);
+            assert_eq!(c.observe(0, Routed::new(&route(0), 8)), None);
         }
     }
 
@@ -290,19 +308,19 @@ mod tests {
         let mut c = DecodeCache::new(2, true);
         for _ in 0..2 {
             c.begin_token();
-            c.observe(0, &route(20));
-            c.observe(1, &route(100));
+            c.observe(0, Routed::new(&route(20), 8));
+            c.observe(1, Routed::new(&route(100), 8));
             assert!(!c.miss(1, 100, true));
         }
         c.begin_token();
-        assert_eq!(c.observe(0, &route(23)), None);
+        assert_eq!(c.observe(0, Routed::new(&route(23), 8)), None);
         for _ in 0..HISTORY {
             c.begin_token();
-            c.observe(0, &route(200));
-            c.observe(1, &route(180));
+            c.observe(0, Routed::new(&route(200), 8));
+            c.observe(1, Routed::new(&route(180), 8));
         }
         c.begin_token();
-        assert_eq!(c.observe(0, &route(20)), None);
+        assert_eq!(c.observe(0, Routed::new(&route(20), 8)), None);
         assert!(!c.miss(1, 100, true));
     }
 }

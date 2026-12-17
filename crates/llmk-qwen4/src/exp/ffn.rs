@@ -10,7 +10,7 @@ use super::math::sigmoid;
 use super::weights::FfnWeights;
 use crate::moe::{add_routed, expert_weights_from_packed, swiglu_parts, top_k_indices};
 use llmk_consts::qwen4::exp::ffn::{
-    ADMIT_DEFAULT, GROUP_LEGACY, GROUP_SKIP, MOE_LAYER_MAX, TASK_BYTES,
+    ADMIT_DEFAULT, GROUP_LEGACY, GROUP_SKIP, MOE_LAYER_MAX, ROUTE_SLOTS, ROUTE_WORDS, TASK_BYTES,
 };
 
 mod step;
@@ -21,6 +21,8 @@ mod stats;
 pub use stats::*;
 mod chunk;
 pub(crate) use chunk::*;
+mod routed;
+pub(crate) use routed::*;
 mod miss;
 pub(crate) use miss::*;
 mod miss_card;

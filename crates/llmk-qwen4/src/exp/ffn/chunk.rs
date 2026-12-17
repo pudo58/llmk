@@ -7,11 +7,11 @@ pub(crate) fn chunk_ready(cfg: &ExpConfig) -> bool {
     gpu_route_on() && cfg.experts == 256 && cfg.top_k == 8
 }
 
-/// Một token của lô sau pha router: đầu ra trên card (chưa có expert trượt), kết quả router
-/// (`[id; 8] [trọng số; 8] [trúng; 8]`) và `x` cho expert trượt.
+/// Một token của lô sau pha router: đầu ra trên card (chưa có expert trượt), khối kết quả router
+/// (đọc qua `route`) và `x` cho expert trượt.
 pub(crate) struct ChunkTok {
     pub y: u64,
-    pub(super) rb: [u32; 25],
+    pub(super) rb: [u32; ROUTE_WORDS],
     pub(super) x: Vec<f32>,
     /// Bước A2: `x` đã nằm trên card (căn 16 byte) cho expert trượt; 0 là chép từ `x`.
     pub(super) xd: u64,
@@ -134,13 +134,7 @@ pub(crate) fn chunk_route(
             xd: 0,
         });
     }
-    let hits: Vec<ExpertKey> = (0..8)
-        .filter(|&i| rb[16 + i] != 0)
-        .map(|i| ExpertKey {
-            layer: layer as u32,
-            expert: rb[i],
-        })
-        .collect();
+    let hits: Vec<ExpertKey> = Routed::new(&rb, cfg.top_k).hit_keys(layer).collect();
     crate::gpu::touch_experts(&hits);
     moe_tick(1, &mut since);
     moe_tick(2, &mut since);
@@ -193,17 +187,11 @@ pub(crate) fn chunk_route_many(
     inject.copy_from_slice(inj_host);
     let mut toks = Vec::with_capacity(n);
     for t in 0..n {
-        let mut rb = [0u32; 25];
+        let mut rb = [0u32; ROUTE_WORDS];
         for (i, word) in rb.iter_mut().enumerate() {
             *word = words[t * 32 + i].to_bits();
         }
-        let hits: Vec<ExpertKey> = (0..8)
-            .filter(|&i| rb[16 + i] != 0)
-            .map(|i| ExpertKey {
-                layer: layer as u32,
-                expert: rb[i],
-            })
-            .collect();
+        let hits: Vec<ExpertKey> = Routed::new(&rb, cfg.top_k).hit_keys(layer).collect();
         crate::gpu::touch_experts(&hits);
         toks.push(ChunkTok {
             y: ys + (t * hidden * 4) as u64,
@@ -239,7 +227,7 @@ pub(crate) fn chunk_route_batch(
     }
     .ok_or_else(|| ExpError::Layout(format!("shared expert lớp {layer} không ở card")))?;
     let router = w.router.bytes(session);
-    let mut rbs = vec![[0u32; 25]; n];
+    let mut rbs = vec![[0u32; ROUTE_WORDS]; n];
     // Lấy inject trước, tránh dev_read xả stream sau khi đã xếp shared.
     let early = n >= 1024;
     if early {
@@ -288,19 +276,13 @@ pub(crate) fn chunk_collect(
 ) -> Result<(), ExpError> {
     let hidden = cfg.hidden;
     let mut since = std::time::Instant::now();
-    let mut rbs = vec![[0u32; 25]; toks.len()];
+    let mut rbs = vec![[0u32; ROUTE_WORDS]; toks.len()];
     let mut mixed = vec![0f32; toks.len() * hidden];
     crate::gpu::route_slots_read(base, &mut rbs, inject, &mut mixed)?;
     for (t, tok) in toks.iter_mut().enumerate() {
         tok.rb = rbs[t];
         tok.x = mixed[t * hidden..(t + 1) * hidden].to_vec();
-        let hits: Vec<ExpertKey> = (0..8)
-            .filter(|&i| tok.rb[16 + i] != 0)
-            .map(|i| ExpertKey {
-                layer: layer as u32,
-                expert: tok.rb[i],
-            })
-            .collect();
+        let hits: Vec<ExpertKey> = tok.route(cfg.top_k).hit_keys(layer).collect();
         crate::gpu::touch_experts(&hits);
     }
     moe_tick(0, &mut since);
@@ -308,8 +290,8 @@ pub(crate) fn chunk_collect(
 }
 
 impl ChunkTok {
-    /// 8 ID expert router chọn cho token (có sau `chunk_route`/`chunk_collect`).
-    pub(crate) fn ids(&self) -> &[u32] {
-        &self.rb[..8]
+    /// Kết quả router của token, `k` ô đầu (có sau `chunk_route`/`chunk_collect`).
+    pub(crate) fn route(&self, k: usize) -> Routed<'_> {
+        Routed::new(&self.rb, k)
     }
 }

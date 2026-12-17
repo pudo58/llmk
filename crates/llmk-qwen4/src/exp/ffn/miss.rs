@@ -21,6 +21,8 @@ pub(super) struct MissJob<'a> {
     pub(super) types: [GemvDType; 3],
     pub(super) hidden: usize,
     pub(super) intermediate: usize,
+    /// Số expert mỗi token (`cfg.top_k`), số ô đọc trong khối router.
+    pub(super) top_k: usize,
     /// Hàng đầu ra trên card của từng token (0 khi tính trên host).
     pub(super) gbuf: u64,
 }
@@ -108,6 +110,7 @@ pub(crate) fn chunk_cpu(
         types: w.types,
         hidden,
         intermediate: cfg.ffn,
+        top_k: cfg.top_k,
         gbuf,
     };
     // M6: expert trượt RAM đọc song song trong lúc expert đã có được chép lên card.
@@ -130,7 +133,7 @@ pub(crate) fn chunk_cpu(
     }
 }
 
-/// Expert trượt của từng token (cờ trúng ở `rb[16..24]`) và danh sách expert trượt riêng biệt
+/// Expert trượt của từng token (`Routed::miss_slots`) và danh sách expert trượt riêng biệt
 /// của lớp theo thứ tự gặp.
 fn miss_plans(
     cfg: &ExpConfig,
@@ -142,7 +145,8 @@ fn miss_plans(
     // Mỗi token: (chỉ số trong `unique`, ID theo thứ tự trượt, trọng số theo ID).
     let mut plans: Vec<Option<MissPlan>> = Vec::with_capacity(toks.len());
     for tok in toks {
-        let miss: Vec<usize> = (0..8).filter(|&i| tok.rb[16 + i] == 0).collect();
+        let route = tok.route(cfg.top_k);
+        let miss: Vec<usize> = route.miss_slots().collect();
         if miss.is_empty() {
             plans.push(None);
             continue;
@@ -151,11 +155,11 @@ fn miss_plans(
         let mut at = Vec::with_capacity(miss.len());
         let mut ids = Vec::with_capacity(miss.len());
         for &i in &miss {
-            let id = tok.rb[i];
+            let id = route.ids()[i];
             if id as usize >= cfg.experts {
                 return Err(ExpError::Layout("moe_route trả ID expert lệch".into()));
             }
-            weights[id as usize] = f32::from_bits(tok.rb[8 + i]);
+            weights[id as usize] = route.weight(i);
             let k = ExpertKey {
                 layer: layer as u32,
                 expert: id,
@@ -216,6 +220,7 @@ fn miss_layer(
         part_lens,
         hidden,
         intermediate,
+        top_k,
         gbuf,
         ..
     } = *job;
@@ -315,10 +320,7 @@ fn miss_layer(
     }
     drop(card);
     if layer_stats() {
-        let hits: usize = toks
-            .iter()
-            .map(|tok| (0..8).filter(|&i| tok.rb[16 + i] != 0).count())
-            .sum();
+        let hits: usize = toks.iter().map(|tok| tok.route(top_k).hit_count()).sum();
         layer_add(layer, 0, hits as u64);
         layer_add(layer, 1, computed);
         layer_add(layer, 3, since.elapsed().as_micros() as u64);

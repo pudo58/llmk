@@ -206,7 +206,7 @@ impl ExpModel {
         let tick = cx.profile.then(std::time::Instant::now);
         if cx.warm > 0 {
             for (t, tok) in routed.iter().enumerate().skip(cx.warm_from) {
-                for &id in tok.ids() {
+                for &id in tok.route(cfg.top_k).ids() {
                     let key = llmk_core::ExpertKey {
                         layer: layer as u32,
                         expert: id,

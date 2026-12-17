@@ -9,6 +9,13 @@ pub mod decode_cache {
 pub mod ffn {
     pub const MOE_LAYER_MAX: usize = 128;
 
+    /// Số ô expert trong khối kết quả router trên card: `[id; 8] [trọng số; 8] [trúng; 8]`.
+    /// Model dùng `k` < 8 expert chỉ đọc `k` ô đầu (`exp::ffn::Routed`).
+    pub const ROUTE_SLOTS: usize = 8;
+
+    /// Số từ u32 của một khối kết quả router (ba nhóm `ROUTE_SLOTS` và một từ cuối).
+    pub const ROUTE_WORDS: usize = 25;
+
     /// Đo trên RTX 4060 (mục 10): 0 → 18,4 lần chép và 20,9 expert trượt/token;
     /// 16 → 3,8 lần chép và 19,4 expert trượt/token.
     pub const ADMIT_DEFAULT: u64 = 16;

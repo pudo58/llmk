@@ -215,7 +215,7 @@ pub(super) fn gpu_route_rest(
     layer: usize,
     layers: &[super::super::weights::LayerWeights],
     x: &[f32],
-    rb: &[u32; 25],
+    rb: &[u32; ROUTE_WORDS],
     since: &mut std::time::Instant,
     mut cache: Option<&mut DecodeCache>,
     admission: &mut Admission,
@@ -227,16 +227,15 @@ pub(super) fn gpu_route_rest(
         layer: layer as u32,
         expert: id,
     };
-    let mut hits = [key(0); 8];
+    let route = Routed::new(rb, cfg.top_k);
+    if route.ids().iter().any(|&id| id as usize >= cfg.experts) {
+        return Err(ExpError::Layout("moe_route trả ID expert lệch".into()));
+    }
+    let mut hits = [key(0); ROUTE_SLOTS];
     let mut count = 0;
-    for i in 0..8 {
-        if rb[i] >= 256 {
-            return Err(ExpError::Layout("moe_route trả ID expert lệch".into()));
-        }
-        if rb[16 + i] != 0 {
-            hits[count] = key(rb[i]);
-            count += 1;
-        }
+    for hit in route.hit_keys(layer) {
+        hits[count] = hit;
+        count += 1;
     }
     crate::gpu::touch_experts(&hits[..count]);
     let stats = layer_stats();
@@ -246,7 +245,7 @@ pub(super) fn gpu_route_rest(
     let prefetched = cache.as_ref().is_some_and(|c| c.prefetched(layer));
     let budget = insert_budget().saturating_sub(usize::from(prefetched));
     if let Some(policy) = cache.as_deref_mut()
-        && let Some(id) = policy.observe(layer, rb)
+        && let Some(id) = policy.observe(layer, route)
         && insert_budget() > 0
         && let Some(next) = layers.get(layer + 1)
     {
@@ -261,7 +260,7 @@ pub(super) fn gpu_route_rest(
         }
         moe_tick(4, since);
     }
-    let miss: Vec<usize> = (0..8).filter(|&i| rb[16 + i] == 0).collect();
+    let miss: Vec<usize> = route.miss_slots().collect();
     moe_tick(1, since);
     moe_tick(2, since);
     if miss.is_empty() {
@@ -269,12 +268,12 @@ pub(super) fn gpu_route_rest(
         moe_tick(4, since);
         return Ok(None);
     }
-    let keys: Vec<ExpertKey> = miss.iter().map(|&i| key(rb[i])).collect();
-    let ids: Vec<u32> = miss.iter().map(|&i| rb[i]).collect();
+    let keys: Vec<ExpertKey> = miss.iter().map(|&i| key(route.ids()[i])).collect();
+    let ids: Vec<u32> = miss.iter().map(|&i| route.ids()[i]).collect();
     let mut weights = vec![0f32; cfg.experts];
     for &i in &miss {
-        let id = rb[i] as usize;
-        weights[id] = f32::from_bits(rb[8 + i]);
+        let id = route.ids()[i] as usize;
+        weights[id] = route.weight(i);
     }
     let part_lens = w.part_lens.as_slice();
     let types = w.types;
