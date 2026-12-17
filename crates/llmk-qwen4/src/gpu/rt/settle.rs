@@ -1,0 +1,43 @@
+//! Đầu decode: đưa cache expert trên card về trạng thái chỉ phụ thuộc đầu vào.
+
+use super::*;
+
+/// Đầu decode, trước `warm`: hạ sức chứa cache card về `decode_cap` và chỉ giữ `n` expert cuối
+/// của `keep` (xếp từ nguội tới nóng), `n` = min(độ dài, sức chứa). Trả `n`.
+///
+/// Trong prefill, số ô cache dừng ở lúc VRAM chạm sàn và expert còn trên card tuỳ thời điểm
+/// chép xong, nên khác nhau giữa các lần chạy. Expert trúng card và trượt về CPU cộng theo thứ
+/// tự khác nhau, nên decode lệch bit theo. Sau hàm này card chỉ còn expert của đuôi `keep`,
+/// và `decode_cap` chừa đủ VRAM để decode không chạm sàn. `warm` chạm hoặc nạp đuôi đó theo
+/// thứ tự, nên tập và thứ tự LRU trên card chỉ còn phụ thuộc `keep`. Làm nóng cả `keep` cũng ra
+/// đúng trạng thái này (LRU giữ `n` khoá cuối), nhưng chép thừa phần đầu rồi đẩy ra.
+pub(crate) fn settle_decode(keep: &[ExpertKey]) -> Result<usize, GemvError> {
+    let mut slot = access();
+    let Some(rt) = slot.as_mut() else {
+        return Ok(keep.len());
+    };
+    let err = |e: GpuError| GemvError::Device(e.msg);
+    rt.ensure_healthy().map_err(err)?;
+    // Gỡ expert phải đợi mọi kernel và DMA đang dùng ô của nó.
+    rt.dev.drain().map_err(err)?;
+    if rt.decode_cap < rt.cap {
+        rt.prefill_cap = rt.cap;
+        rt.cap = rt.decode_cap;
+    }
+    let n = keep.len().min(rt.cap);
+    let wanted: std::collections::HashSet<ExpertKey> =
+        keep[keep.len() - n..].iter().copied().collect();
+    let stray: Vec<ExpertKey> = rt
+        .experts
+        .iter()
+        .filter(|(key, slot)| slot.users == 0 && !wanted.contains(key))
+        .map(|(key, _)| *key)
+        .collect();
+    for key in stray {
+        rt.evict_key(key).map_err(err)?;
+    }
+    if rt.experts.len() < rt.cap {
+        rt.full = false;
+    }
+    Ok(n)
+}

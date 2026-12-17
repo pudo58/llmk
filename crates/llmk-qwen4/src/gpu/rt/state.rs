@@ -162,6 +162,13 @@ impl Runtime {
             return Err(err);
         }
         self.gdn_cpu = false;
+        // Lượt prefill mới dùng lại sức chứa của prefill.
+        if self.prefill_cap != 0 {
+            self.cap = std::mem::take(&mut self.prefill_cap);
+            if self.experts.len() < self.cap {
+                self.full = false;
+            }
+        }
         if !keep_experts && let Err(err) = self.clear_experts() {
             self.broken = true;
             return Err(err);

@@ -404,6 +404,14 @@ pub mod rt {
     pub const ETAB_LAYERS: usize = 64;
 
     pub const ETAB_EXPERTS: usize = 256;
+
+    /// Đầu decode: VRAM chừa thêm cho vùng làm việc của prefill (scratch, KV) và driver khi
+    /// chốt sức chứa cache card, để decode không chạm sàn VRAM.
+    pub const DECODE_WORK: u64 = 512 * 1024 * 1024;
+
+    /// Sức chứa cache card khi decode làm tròn xuống bội này: dao động nhỏ của VRAM trống lúc
+    /// nạp không đổi số ô.
+    pub const DECODE_CAP_STEP: usize = 32;
 }
 
 /// Chừa chỗ cho buffer kích hoạt và allocator của driver.

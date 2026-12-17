@@ -24,8 +24,8 @@ mod idle_lru;
 use arena::{Arena, Backing};
 use idle_lru::{IdleLru, Pick, SlotView};
 use llmk_consts::qwen4::gpu::rt::{
-    ETAB_EXPERTS, ETAB_LAYERS, LRU_INDEX_DEFAULT, PIN_AUTO_MIN_FREE, PIN_AUTO_SHARE, REGROW_BYTES,
-    SSM_BUDGET,
+    DECODE_CAP_STEP, DECODE_WORK, ETAB_EXPERTS, ETAB_LAYERS, LRU_INDEX_DEFAULT, PIN_AUTO_MIN_FREE,
+    PIN_AUTO_SHARE, REGROW_BYTES, SSM_BUDGET,
 };
 
 mod gemv;
@@ -48,6 +48,8 @@ mod ple;
 pub(crate) use ple::*;
 mod cache;
 use cache::ExpertCache;
+mod settle;
+pub(crate) use settle::settle_decode;
 mod state;
 #[cfg(test)]
 mod tests;
@@ -216,6 +218,10 @@ pub(crate) struct Runtime {
     experts: HashMap<ExpertKey, Slot>,
     by_host: HashMap<HostKey, Loc>,
     cap: usize,
+    /// Sức chứa cache card khi decode (`settle_decode`), tính lúc nạp từ VRAM trống.
+    decode_cap: usize,
+    /// `cap` của prefill khi `settle_decode` đã hạ nó; 0 khi chưa hạ. `reset` trả lại.
+    prefill_cap: usize,
     /// VRAM đã hết chỗ một lần: từ đó expert mới luôn dùng lại slot cũ.
     full: bool,
     clock: u64,
@@ -272,6 +278,8 @@ pub(super) fn open(session: &Session) -> Result<Runtime, GpuError> {
         experts: HashMap::new(),
         by_host: HashMap::new(),
         cap: 0,
+        decode_cap: 0,
+        prefill_cap: 0,
         full: false,
         clock: 0,
         ssm: 0,
@@ -304,6 +312,12 @@ pub(super) fn open(session: &Session) -> Result<Runtime, GpuError> {
     if let Some(cap) = llmk_env::GPU_EXPERT_CAP.parse::<usize>().filter(|&v| v > 0) {
         rt.cap = rt.cap.min(cap);
     }
+    let work = free
+        .saturating_sub(RESERVE)
+        .saturating_sub(SSM_BUDGET)
+        .saturating_sub(DECODE_WORK);
+    let slots = usize::try_from(work.checked_div(layout.slot).unwrap_or(0)).unwrap_or(0);
+    rt.decode_cap = rt.cap.min(slots / DECODE_CAP_STEP * DECODE_CAP_STEP);
     // R8: ô arena cỡ `layout.slot` làm tròn 256. Catalog (nguồn blob chép lên card) tính cỡ
     // theo cách khác (gồm cả lớp nextn); khác `layout.slot` thì tắt arena, cấp từng expert như R7.
     let catalog = session.catalog().ok().map(|c| c.per_expert_bytes as u64);

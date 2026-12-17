@@ -472,6 +472,13 @@ Cờ `LLMK_GPU_PIN_WINDOW`: giữ ghim lớp 0–7, rồi ưu tiên ghim expert 
 
 Không ghép. Khoảng chờ ở lớp 28–39 không đến từ thiếu cửa sổ chép trước, mà từ việc CPU nạp buffer staging không kịp trong thời gian ngắn của các lớp hồi quy. Muốn bớt phần này phải giảm số byte qua staging, chứ không phải đổi thứ tự ghim.
 
+### Chốt cache card đầu decode, chỉ làm nóng phần đuôi (ND3, đã ghép)
+
+Bản sửa lỗi Qwen3.6 lệch giữa các lần chạy, chi tiết ở [THIET_KE_DA_MODEL.md](THIET_KE_DA_MODEL.md). Đầu decode, card chỉ giữ phần đuôi nóng nhất của danh sách làm nóng, vừa sức chứa decode. Bước làm nóng không còn chép rồi đẩy ra, và vẫn đợi chép xong trong prefill.
+
+- Trùng bit: Qwen4 nghiệm thu HC0 lệch 0/14, m5 trùng 12/12. Dump Qwen3.6 giống nhau qua mọi lần chạy.
+- A/B với P01B, 3 cặp xen kẽ, `docs_4000`, trung vị: Qwen4 prefill 1.054 → 1.074 tok/s (+1,9%), sinh 41,9 → 40,2; Qwen3.6 prefill 1.273 → 1.317 (+3,5%), sinh 21,15 → 20,57.
+
 ## Vì sao chưa tới 1.200 tok/s
 
 - **Kernel.** Kprof MAIN39 có tổng kernel 3.464 ms; K12c bớt thêm khoảng 190 ms, còn khoảng 3,27 s. Riêng phần này đã gần bằng ngân sách 3,34 s của mốc 1.200, nên kể cả card không nghỉ chút nào cũng chỉ quanh 1.200. Nhóm MoE (`mma_deq_grp`, `mma_dn`, `mma_gu_grp`, `mma_gu`, khoảng 1,25 s) là phần lớn nhất còn lại.

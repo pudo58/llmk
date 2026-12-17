@@ -114,4 +114,42 @@ Nhánh Qwen3.6 đã vào `main` (`37883bf`). Patch 0 và 1 đã làm:
 
 ## Việc còn mở
 
-- **Qwen3.6 trên card chưa cho cùng kết quả giữa các lần chạy.** Với `docs_2000`, bản `Q35PF` (mốc `d9e4a44`) cho 4 dump logits khác nhau qua 6 lần chạy, kể cả khi cố định cache (`LLMK_GPU_PIN_RAM=0`, `LLMK_GPU_EXPERT_CAP=2048`, `LLMK_GPU_HC_MMA=0`). `docs_400` cũng đổi giữa hai buổi chạy (`06f0…` rồi `60d2…`), nhưng hai bản chạy liền nhau thì trùng. Chỉ `docs_4000` lần nào cũng trùng. Qwen4 trùng byte ở mọi cấu hình nghiệm thu. Cần tìm nguồn lệch trước khi dùng dump Qwen3.6 làm mốc trùng byte cho các patch sau.
+Chưa có việc mở. Lỗi lệch giữa các lần chạy của Qwen3.6 đã sửa, ghi ở mục dưới.
+
+## Đã sửa: Qwen3.6 lệch giữa các lần chạy
+
+**Triệu chứng.** Với cùng prompt, dòng logits của prefill luôn trùng, nhưng decode lệch từ một bước bất kỳ (|Δ| tới 0,46, argmax không đổi). `docs_2000` cho tới 4 dump khác nhau trong 6 lần chạy, kể cả khi cố định cache (`LLMK_GPU_PIN_RAM=0`, `LLMK_GPU_EXPERT_CAP=2048`, `LLMK_GPU_HC_MMA=0`).
+
+**Nguyên nhân.** Decode tính expert trúng cache trên card và expert trượt trên CPU, rồi cộng hai phần theo thứ tự khác nhau. Vì vậy kết quả phụ thuộc expert nào đang nằm trên card. Bản dò cho thấy hai lần chạy chọn cùng 8 expert ở cùng lớp, nhưng một expert lúc trúng lúc trượt. Tập expert trên card khác nhau vì hai lẽ:
+- Số ô cache dừng ở lúc VRAM thật chạm sàn. Mức trần 1916 tính ngay sau khi nạp trọng số dày, chưa trừ vùng làm việc của prefill và driver (khoảng 290 MB với Qwen3.6). Arena vì thế cạn VRAM ở 1.743–1.786 ô, tuỳ lần chạy.
+- Expert còn trên card sau prefill tuỳ thời điểm chép xong (1.548–1.595 expert, hash khác nhau mỗi lần). Bước làm nóng chỉ ghi đè hết khi danh sách làm nóng dài hơn số ô.
+
+Qwen4 không lệch ở nghiệm thu vì trần 2048 chạm trước sàn VRAM (còn khoảng 900 MB trống) và danh sách làm nóng dài bằng trần.
+
+**Sửa.** `gpu::settle_decode`, gọi đầu `prefill_warm`:
+- hạ sức chứa cache khi decode về `decode_cap`: VRAM trống lúc nạp trừ `RESERVE`, `SSM_BUDGET` và `DECODE_WORK` (512 MiB), làm tròn xuống bội 32 ô;
+- chỉ giữ phần đuôi nóng nhất của danh sách làm nóng, vừa sức chứa đó, và gỡ mọi expert khác.
+
+Bước làm nóng sau đó chỉ chạm hoặc nạp phần đuôi này theo thứ tự, rồi đợi chép xong. Tập và thứ tự LRU trên card vì thế chỉ còn phụ thuộc đầu vào. Làm nóng cả danh sách như trước cũng ra đúng trạng thái này, vì LRU chỉ giữ các khoá cuối, nhưng phải chép phần đầu rồi đẩy ra. Prefill giữ nguyên sức chứa cũ; lượt prefill sau (`reset`) lấy lại sức chứa đó.
+
+**Kiểm.** Bản `ND1` (làm nóng cả danh sách), Qwen3.6:
+
+| Prompt | Cấu hình | Lần chạy | Dump khác nhau |
+|---|---|---:|---:|
+| `docs_2000` | cố định cache | 6 | 1 |
+| `docs_400` | cố định cache | 6 | 1 |
+| `docs_2000` | mặc định (`LLMK_GPU_PIN_RAM=16`) | 4 | 1 |
+| `docs_4000` | mặc định | 3 | 1 |
+
+Cố định cache và mặc định cho cùng dump `docs_2000`. Bản `ND2` và `ND3` (chỉ làm nóng phần đuôi) cho đúng các dump đó (`9928fd15` với `docs_2000`, `14dcecaf` với `docs_400`). Qwen4: `lệch=0/14`, `m5 trùng 12/12` ở cả ba bản.
+
+**Tốc độ.** `docs_4000`, `LLMK_GPU_PIN_RAM=16`, 64 token sinh, 3 cặp xen kẽ với `P01B` (mốc `f69d492`), mỗi lượt đợi RAM trống ít nhất 22 GB. Trung vị:
+
+| Model | Prefill `P01B` → `ND3` | Sinh `P01B` → `ND3` |
+|---|---|---|
+| Qwen3.6 | 1.273 → 1.317 tok/s (+3,5%) | 21,15 → 20,57 tok/s (−2,7%) |
+| Qwen4 | 1.054 → 1.074 tok/s (+1,9%) | 41,9 → 40,2 tok/s (−4%, một cặp ngược lại) |
+
+Prefill nhanh hơn vì bước làm nóng bỏ được các lượt chép rồi đẩy ra. Sinh chậm hơn vì sức chứa khi decode nhỏ hơn: Qwen4 2.432 ô thay vì 2.719, số expert trúng card mỗi token giảm từ 248 xuống 240. Một lượt `ND3` Qwen3.6 sinh chỉ 14,8 tok/s, log không có lỗi; trung vị đã loại ảnh hưởng của lượt này.
+
+Bản `ND2` chưa đợi chép xong: đồng hồ prefill dừng khi còn khoảng 1,9 GB đang chép, nên prefill trông nhanh hơn 5–6% còn sinh chậm đi tương ứng. `ND3` đợi chép xong trong prefill để số đo so được với các số cũ.

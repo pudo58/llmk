@@ -209,18 +209,24 @@ impl ExpModel {
         let tick = std::time::Instant::now();
         let ffns: Vec<&super::super::weights::FfnWeights> =
             weights.layers.iter().map(|l| &l.ffn).collect();
+        // Card chỉ giữ expert nóng nhất của cửa sổ cuối, vừa sức chứa decode: decode không phụ
+        // thuộc thời điểm chép của prefill.
+        let fit = crate::gpu::settle_decode(&keys)?;
+        let hot = &keys[keys.len() - fit..];
         let ram_read = if super::super::ffn::warm_ram_on() {
             super::super::ffn::warm_ram(session, &all)?
         } else {
             0
         };
         let ram_ms = tick.elapsed().as_secs_f64() * 1000.0;
-        let (up, touched, skipped) = super::super::ffn::warm(session, &self.cfg, &ffns, &keys)?;
+        let (up, touched, skipped) = super::super::ffn::warm(session, &self.cfg, &ffns, hot)?;
+        // Đợi chép xong: thời gian prefill gồm cả lượt chép làm nóng, như khi còn đẩy ra rồi chép lại.
+        crate::gpu::copy_wait()?;
         if super::super::ffn::warm_ram_on() {
             // Decode chỉ đọc RAM khi trượt card: expert vừa lên card xuống cuối LRU RAM, phần
             // còn lại của cửa sổ (theo lần dùng gần nhất) về lại đầu MRU. Đều trúng, không đọc.
             let on_card: std::collections::HashSet<llmk_core::ExpertKey> =
-                keys.iter().copied().collect();
+                hot.iter().copied().collect();
             let rest: Vec<llmk_core::ExpertKey> = all
                 .iter()
                 .copied()

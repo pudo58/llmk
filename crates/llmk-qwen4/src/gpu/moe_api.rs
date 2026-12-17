@@ -56,6 +56,19 @@ pub(crate) fn healthy() -> Result<(), String> {
     }
 }
 
+/// Đầu decode: chốt sức chứa cache card và chỉ giữ `n` expert cuối của `keep`; trả `n`. Xem
+/// `rt::settle_decode`.
+pub(crate) fn settle_decode(keep: &[ExpertKey]) -> Result<usize, GemvError> {
+    #[cfg(windows)]
+    {
+        rt::settle_decode(keep)
+    }
+    #[cfg(not(windows))]
+    {
+        Ok(keep.len())
+    }
+}
+
 pub(crate) fn expert_cached(key: ExpertKey) -> bool {
     #[cfg(windows)]
     {
