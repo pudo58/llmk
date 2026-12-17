@@ -16,6 +16,8 @@ mod ple_api;
 pub(crate) use ple_api::*;
 mod layout;
 pub(crate) use layout::*;
+mod weight_plan;
+pub(crate) use weight_plan::*;
 
 #[cfg(windows)]
 mod drv;

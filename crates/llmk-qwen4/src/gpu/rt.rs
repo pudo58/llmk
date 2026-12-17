@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::io::Write;
 
-use llmk_core::{ExpertKey, GgmlType, Session};
+use llmk_core::{ExpertKey, Session};
 use llmk_cpu::{GemvDType, GemvError};
 
 use super::drv::ops::*;
@@ -14,8 +14,8 @@ use super::pack::pack_f16;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 use super::{
-    AttnJob, DeltaJob, ExpertHold, ExpertJob, GdnJob, GpuError, HcJob, MatSpec, RESERVE,
-    SharedMats, mat_device_bytes, owner::access, resident_mats, vram_layout,
+    AttnJob, DeltaJob, DevForm, ExpertHold, ExpertJob, GdnJob, GpuError, HcJob, MatSpec, RESERVE,
+    SharedMats, owner::access, resident_mats, vram_layout,
 };
 
 mod arena;

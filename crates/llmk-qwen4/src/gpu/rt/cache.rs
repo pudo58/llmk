@@ -2,6 +2,9 @@
 
 use super::*;
 
+mod pin;
+use pin::upload_mat;
+
 /// Cache expert trên card của `Runtime`: slot, chép, LRU và đẩy expert.
 pub(super) trait ExpertCache {
     fn pin(&mut self, session: &Session, mats: &[MatSpec]) -> Result<(), GpuError>;
@@ -98,56 +101,16 @@ impl ExpertCache for Runtime {
             };
             max_rows = max_rows.max(mat.rows);
             max_cols = max_cols.max(mat.cols);
-            let bytes = mat_device_bytes(mat.rows, mat.cols, mat.ty).map_err(GpuError::msg)?;
-            let quant =
-                matches!(mat.ty, GgmlType::Q4K | GgmlType::Q6K) && raw.len() == bytes as usize;
-            let (kind, ptr) = if mat.f32_weights {
-                if raw.len() != bytes as usize {
-                    return Err(GpuError::msg(format!(
-                        "{} không phải f32 đủ hàng",
-                        mat.name
-                    )));
-                }
-                let ptr = self.dev.alloc(bytes as usize)?;
-                if let Err(err) = self.dev.upload(ptr, raw) {
-                    self.dev.free_ptr(ptr);
-                    return Err(err);
-                }
-                (DevKind::F32, ptr)
-            } else if quant {
-                let ptr = self.dev.alloc(bytes as usize)?;
-                if let Err(err) = self.dev.upload(ptr, raw) {
-                    self.dev.free_ptr(ptr);
-                    return Err(err);
-                }
-                if bytes >= 64 * 1024 * 1024 {
-                    eprintln!(
-                        "llmk: GPU nạp {} ({:.2} GiB)",
-                        mat.name,
-                        bytes as f64 / (1u64 << 30) as f64
-                    );
-                    let _ = std::io::stderr().flush();
-                }
-                let kind = if mat.ty == GgmlType::Q4K {
-                    DevKind::Q4
-                } else {
-                    DevKind::Q6
-                };
-                (kind, ptr)
-            } else {
-                if bytes >= 64 * 1024 * 1024 {
-                    eprintln!("llmk: GPU giải {}", mat.name);
-                    let _ = std::io::stderr().flush();
-                }
-                let packed = pack_f16(mat.ty, raw, mat.rows, mat.cols).map_err(GpuError::msg)?;
-                let need = packed.len().saturating_mul(2);
-                let ptr = self.dev.alloc(need)?;
-                if let Err(err) = self.dev.upload(ptr, u16_bytes(&packed)) {
-                    self.dev.free_ptr(ptr);
-                    return Err(err);
-                }
-                (DevKind::F16, ptr)
-            };
+            // Kế hoạch chọn dạng theo số byte trong mục lục; byte thật phải khớp.
+            if raw.len() as u64 != mat.src_bytes {
+                return Err(GpuError::msg(format!(
+                    "{}: {} byte, kế hoạch ghim cần {}",
+                    mat.name,
+                    raw.len(),
+                    mat.src_bytes
+                )));
+            }
+            let (kind, ptr) = upload_mat(&mut self.dev, mat, raw)?;
             self.resident.insert(
                 host,
                 Mat {

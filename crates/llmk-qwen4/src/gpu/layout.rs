@@ -1,4 +1,4 @@
-//! Bố cục VRAM: ma trận resident, kích thước trên card, slot expert, báo cáo dung lượng.
+//! Bố cục VRAM: tổng byte ma trận resident (theo `weight_plan`), slot expert, báo cáo dung lượng.
 
 use super::*;
 
@@ -34,17 +34,6 @@ pub(super) fn probe_device() -> Result<(String, u64, u64), String> {
     }
 }
 
-pub(crate) struct MatSpec {
-    pub name: String,
-    /// Tensor cùng kiểu và số cột có hàng nối sau `name` trên card (`attn_qkv` + `attn_gate`,
-    /// `ssm_beta` + `ssm_alpha` của `qwen35moe`): đường card đọc một ma trận như bản gộp sẵn.
-    pub then: Option<String>,
-    pub ty: GgmlType,
-    pub rows: usize,
-    pub cols: usize,
-    pub f32_weights: bool,
-}
-
 pub(crate) struct VramLayout {
     pub pinned: u64,
     pub slot: u64,
@@ -55,7 +44,7 @@ pub(crate) fn vram_layout(index: &GgufIndex) -> Result<VramLayout, String> {
     let mut pinned = 0u64;
     for mat in resident_mats(index)? {
         pinned = pinned
-            .checked_add(mat_device_bytes(mat.rows, mat.cols, mat.ty)?)
+            .checked_add(mat.bytes)
             .ok_or_else(|| "tràn byte resident trên GPU".to_string())?;
     }
     let (slot, count) = expert_slot(index)?;
@@ -64,88 +53,6 @@ pub(crate) fn vram_layout(index: &GgufIndex) -> Result<VramLayout, String> {
         slot,
         count,
     })
-}
-
-pub(crate) fn resident_mats(index: &GgufIndex) -> Result<Vec<MatSpec>, String> {
-    let mut out = Vec::new();
-    let shape = |tensor: &TensorInfo| -> Result<Option<(usize, usize)>, String> {
-        if tensor.class != TensorClass::Resident || tensor.dims.len() != 2 || !gemv_ty(tensor.ty) {
-            return Ok(None);
-        }
-        let cols = usize::try_from(tensor.dims[0]).map_err(|_| format!("{} cột", tensor.name))?;
-        let rows = usize::try_from(tensor.dims[1]).map_err(|_| format!("{} hàng", tensor.name))?;
-        Ok((rows > 0 && cols > 0).then_some((rows, cols)))
-    };
-    let find = |name: &str| index.tensors.iter().find(|t| t.name == name);
-    // Tensor nối sau tensor khác thì không ghim riêng.
-    let mut joined = std::collections::HashSet::new();
-    for tensor in &index.tensors {
-        let Some((rows, cols)) = shape(tensor)? else {
-            continue;
-        };
-        let next = JOIN_SUFFIXES.iter().find_map(|(head, tail)| {
-            let stem = tensor.name.strip_suffix(head)?;
-            let next = find(&format!("{stem}{tail}"))?;
-            let same = shape(next).ok().flatten().is_some_and(|(_, c)| c == cols);
-            (same && next.ty == tensor.ty).then_some(next)
-        });
-        let (name_then, rows) = match next {
-            Some(next) => {
-                joined.insert(next.name.clone());
-                let extra = shape(next)?.map_or(0, |(r, _)| r);
-                (Some(next.name.clone()), rows + extra)
-            }
-            None => (None, rows),
-        };
-        out.push(MatSpec {
-            name: tensor.name.clone(),
-            then: name_then,
-            ty: tensor.ty,
-            rows,
-            cols,
-            f32_weights: tensor.ty == GgmlType::F32,
-        });
-    }
-    out.retain(|mat| !joined.contains(&mat.name));
-    Ok(out)
-}
-
-pub(crate) fn mat_device_bytes(rows: usize, cols: usize, ty: GgmlType) -> Result<u64, String> {
-    if ty == GgmlType::F32 {
-        return device_bytes(rows, cols, true);
-    }
-    if matches!(ty, GgmlType::Q4K | GgmlType::Q6K) {
-        let block: u64 = if ty == GgmlType::Q4K { 144 } else { 210 };
-        let elems = u64::try_from(rows)
-            .ok()
-            .and_then(|rows| {
-                u64::try_from(cols)
-                    .ok()
-                    .and_then(|cols| rows.checked_mul(cols))
-            })
-            .ok_or_else(|| "tràn số phần tử".to_string())?;
-        if elems.is_multiple_of(256) {
-            return (elems / 256)
-                .checked_mul(block)
-                .ok_or_else(|| "tràn byte GPU".to_string());
-        }
-    }
-    device_bytes(rows, cols, false)
-}
-
-pub(super) fn device_bytes(rows: usize, cols: usize, f32_weights: bool) -> Result<u64, String> {
-    let elems = u64::try_from(rows)
-        .ok()
-        .and_then(|rows| {
-            u64::try_from(cols)
-                .ok()
-                .and_then(|cols| rows.checked_mul(cols))
-        })
-        .ok_or_else(|| "tràn số phần tử".to_string())?;
-    let width = if f32_weights { 4 } else { 2 };
-    elems
-        .checked_mul(width)
-        .ok_or_else(|| "tràn byte GPU".to_string())
 }
 
 pub(super) fn expert_slot(index: &GgufIndex) -> Result<(u64, u64), String> {

@@ -1,0 +1,61 @@
+//! Ghim một ma trận dense lên card theo dạng kế hoạch đã chọn (`weight_plan::DevForm`).
+
+use super::*;
+
+/// Cấp phát và chép `raw` theo `mat.form`; trả dạng kernel và con trỏ. Lỗi giữa chừng thì
+/// giải phóng phần đã cấp.
+pub(super) fn upload_mat(
+    dev: &mut Device,
+    mat: &MatSpec,
+    raw: &[u8],
+) -> Result<(DevKind, u64), GpuError> {
+    let bytes = mat.bytes;
+    let (kind, ptr) = if mat.form == DevForm::F32 {
+        if raw.len() != bytes as usize {
+            return Err(GpuError::msg(format!(
+                "{} không phải f32 đủ hàng",
+                mat.name
+            )));
+        }
+        let ptr = dev.alloc(bytes as usize)?;
+        if let Err(err) = dev.upload(ptr, raw) {
+            dev.free_ptr(ptr);
+            return Err(err);
+        }
+        (DevKind::F32, ptr)
+    } else if matches!(mat.form, DevForm::Q4 | DevForm::Q6) {
+        let ptr = dev.alloc(bytes as usize)?;
+        if let Err(err) = dev.upload(ptr, raw) {
+            dev.free_ptr(ptr);
+            return Err(err);
+        }
+        if bytes >= 64 * 1024 * 1024 {
+            eprintln!(
+                "llmk: GPU nạp {} ({:.2} GiB)",
+                mat.name,
+                bytes as f64 / (1u64 << 30) as f64
+            );
+            let _ = std::io::stderr().flush();
+        }
+        let kind = if mat.form == DevForm::Q4 {
+            DevKind::Q4
+        } else {
+            DevKind::Q6
+        };
+        (kind, ptr)
+    } else {
+        if bytes >= 64 * 1024 * 1024 {
+            eprintln!("llmk: GPU giải {}", mat.name);
+            let _ = std::io::stderr().flush();
+        }
+        let packed = pack_f16(mat.ty, raw, mat.rows, mat.cols).map_err(GpuError::msg)?;
+        let need = packed.len().saturating_mul(2);
+        let ptr = dev.alloc(need)?;
+        if let Err(err) = dev.upload(ptr, u16_bytes(&packed)) {
+            dev.free_ptr(ptr);
+            return Err(err);
+        }
+        (DevKind::F16, ptr)
+    };
+    Ok((kind, ptr))
+}
