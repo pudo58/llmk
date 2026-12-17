@@ -76,8 +76,7 @@ impl ExpModel {
 
     pub fn load(session: &Session, gpu: bool) -> Result<Self, ExpError> {
         let cfg = ExpConfig::load(session.index()).map_err(ExpError::Layout)?;
-        // Đường card chỉ có cho HC; model không HC chạy lớp trên host.
-        let plan = super::plan::ExecutionPlan::load(&cfg, gpu && !cfg.plain());
+        let plan = super::plan::ExecutionPlan::load(&cfg, gpu);
         let weights = Weights::load(session, &cfg, &plan)?;
         if llmk_env::PLAN.on() {
             plan.report(&weights);

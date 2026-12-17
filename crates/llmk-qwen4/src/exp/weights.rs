@@ -226,7 +226,7 @@ fn has(session: &Session, name: &str) -> bool {
 
 /// DeltaNet hoặc attention của lớp `layer`. Nhận cả tensor gộp (`attn_qkv_gate`,
 /// `ssm_beta_alpha`) lẫn tách rời (`attn_qkv` + `attn_gate`, `ssm_beta` + `ssm_alpha`);
-/// bản tách rời chỉ chạy trên host.
+/// card đọc bản tách rời như bản gộp vì runtime ghim hai tensor liền nhau.
 fn load_block(
     session: &Session,
     cfg: &ExpConfig,
@@ -254,12 +254,11 @@ fn load_block(
                 Some(id(name("ssm_alpha.weight"))?),
             )
         };
-        let split = gate.is_some() || alpha.is_some();
         let proj = id(name("ssm_out.weight"))?;
         return Ok(BlockWeights::Delta(DeltaWeights {
-            dense: !split && plan.dense_delta(cfg, [qkv.ty, beta.ty, proj.ty]),
+            // Bản tách rời được ghim trên card thành một ma trận gộp (`JOIN_SUFFIXES`).
+            dense: plan.dense_delta(cfg, [qkv.ty, beta.ty, proj.ty]),
             device: plan.gpu
-                && !split
                 && cfg.ssm_d == 128
                 && cfg.ssm_k > 0
                 && cfg.n_qk > 0
