@@ -4,7 +4,7 @@
 
 **Chạy model MoE 35B lớn hơn cả RAM của máy, trên một card đồ hoạ phổ thông 8 GB.**
 
-Runtime suy luận lai CPU + CUDA cho Qwen4 MoE, viết bằng Rust, không dùng crate ngoài nào.
+Runtime suy luận lai CPU + CUDA cho Qwen4 MoE và Qwen3.5/3.6 MoE, viết bằng Rust, không dùng crate ngoài nào.
 
 [![CI](https://github.com/pudo58/llmk/actions/workflows/ci.yml/badge.svg)](https://github.com/pudo58/llmk/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
@@ -22,9 +22,20 @@ Runtime suy luận lai CPU + CUDA cho Qwen4 MoE, viết bằng Rust, không dùn
 
 - **Lập kế hoạch trước khi chạy.** Planner dựa trên băng thông RAM và SSD đo được để quyết định trọng số nào nằm trên VRAM, nằm trong RAM hay đọc từ SSD, trước khi chạy đồ thị decode. Model 33,6 GiB chạy được trên máy 32 GB.
 - **Không cần CUDA toolkit.** Backend GPU nạp CUDA Driver API từ `nvcuda.dll` lúc chạy. Mọi kernel là PTX viết tay, nhúng trong binary.
-- **Trùng bit.** Đường GPU ra đúng từng token như đường CPU. Mỗi bước tối ưu chỉ được nhận khi dump logits trùng từng byte.
+- **So với bản trước.** Trên Qwen4, mỗi bước tối ưu chỉ được nhận khi dump logits trùng từng byte với bản trước. Số ít bước cố ý đổi cách làm tròn (HC bằng FP16 Tensor Core khi prefill, `LLMK_GPU_HC_MMA`) phải qua cổng KL trước.
 - **Không phụ thuộc ngoài.** Workspace gồm sáu crate, không lấy gì từ crates.io. Đọc GGUF, GEMV lượng tử, pool luồng và lớp gọi CUDA đều nằm trong repo.
 - **Chạy được khi thiếu RAM.** Khi ngân sách RAM nhỏ hơn model, expert đi qua cache LRU, đọc SSD song song bằng Direct I/O. Với ngân sách 8 GiB, decode vẫn đạt 34,8 tok/s.
+
+## Model hỗ trợ
+
+Model chọn theo `general.architecture` trong tệp GGUF; architecture khác bị từ chối khi mở model.
+
+| Architecture | Model | Trạng thái |
+| --- | --- | --- |
+| `qwen4exp` | Qwen4-35B-A3B (HC, PLE, indexer attention thưa) | Mục tiêu chính: đường CPU và toàn bộ đường GPU, mọi số đo bên dưới |
+| `qwen35moe` | Qwen3.5/3.6-35B-A3B (một luồng residual, trọng số dense Q8_0) | Đường CPU, prefill theo lô và decode trên GPU ([`docs/QWEN35_PREFILL.md`](docs/QWEN35_PREFILL.md)) |
+
+`qwen35moe` chạy chung code với Qwen4: một luồng residual được coi là HC một luồng, không trộn. Trên GPU, trọng số dense Q8_0 nằm ở dạng FP16. Logits đường GPU không trùng bit với đường CPU của nó. Lúc thêm đường GPU, top-1 cưỡng bức so với llama.cpp b13171 là 93/96 trên ba prompt dài (đường CPU 92/96) và 95/96 trên ba prompt ngắn (đường CPU 96/96, bước lệch là một ca gần hoà).
 
 ## Hiệu năng
 
@@ -34,10 +45,11 @@ Máy đo: i5-13400F, RAM DDR4 32 GB, RTX 4060 8 GB (PCIe Gen4 x8), Windows 11 Pr
 | --- | ---: | ---: |
 | Decode sau prompt 400 token, ngân sách 24 GiB | **45,87 tok/s** | 29,14 tok/s |
 | Decode, ngân sách RAM 8 GiB | **34,83 tok/s** | — |
-| Prefill, prompt 3.999 token | **976,8 tok/s** | chưa đo ở độ dài này |
+| Prefill, prompt 3.999 token | **1.074 tok/s** | chưa đo ở độ dài này |
 
 - **Decode:** đo ở commit `6bf40dd` (12/12/2026). llama.cpp chạy `llama-bench -p 0 -n 256 -d 400 -ncmoe 28 -t 10`, cấu hình nhanh nhất của nó trên card này.
-- **Prefill:** trung vị 5 lượt chạy xen kẽ ngày 16/12/2026 (`prompts/docs_4000.txt`, `--ctx 4352`, cấu hình mặc định, ghim 16 GiB RAM expert như `LLMK_GPU_PIN_RAM=auto` làm khi còn ít nhất 2 GiB RAM trống; không ghim thì chậm hơn khoảng 5–8%). Nhật ký tối ưu ở [`docs/PREFILL_1200.md`](docs/PREFILL_1200.md).
+- **Prefill:** trung vị 3 cặp chạy xen kẽ ở commit `155baa6` (`prompts/docs_4000.txt`, `--ctx 4352`, cấu hình mặc định, ghim 16 GiB RAM expert như `LLMK_GPU_PIN_RAM=auto` làm khi còn ít nhất 2 GiB RAM trống; không ghim thì chậm hơn khoảng 5–8%). Các commit tách code sau đó lệch không quá khoảng 1% khi đo theo cặp. Nhật ký tối ưu ở [`docs/PREFILL_1200.md`](docs/PREFILL_1200.md).
+- **Qwen3.6-35B-A3B** (`Qwen3.6-35B-A3B-Q4_K_M.gguf`, cùng máy và prompt, chạy xen kẽ theo cặp): prefill **1.317 tok/s** (`155baa6`), decode 27,8 tok/s (`7032a81`, 5 cặp), so với 14,4 và 11,6 tok/s khi chỉ chạy CPU. Xem [`docs/QWEN35_PREFILL.md`](docs/QWEN35_PREFILL.md).
 - Bảng đầy đủ: [Benchmark chi tiết](README.md#detailed-benchmarks) (tiếng Anh).
 
 ## Bắt đầu nhanh
@@ -71,6 +83,7 @@ llmk tensors --model MODEL
 llmk plan   --model MODEL --ram 24GiB [--state 256MiB] [--ssd-file-mib 1024] [--gpu]
 llmk run    --model MODEL --ids-file IDS --ctx 4096 --max-new 128 --ram 24GiB [--state 256MiB] [--gpu]
 llmk bench  --model MODEL --ids-file IDS --ctx 4096 --max-new 128 --ram 24GiB [--state 256MiB] [--json] [--gpu]
+llmk bench  --model MODEL --gate-list FILE --ctx 4352 --max-new 32 --ram 24GiB [--gpu] [--gate-warm]
 llmk tune   --model MODEL --ids-file IDS --ctx 4096 --max-new 128 --ram 24GiB [--gpu] [--repeats 3] [--min-gain 3] [--try TÊN=GIÁ_TRỊ] [--tune-file FILE]
 llmk serve  --model MODEL --ctx 4096 --ram 24GiB [--state 256MiB] [--gpu]
 ```
@@ -103,10 +116,10 @@ PTX khai báo `.target sm_80`, nên `--gpu` cần GPU NVIDIA từ Ampere trở l
 | `llmk-consts` | Mọi hằng số cấp module, gồm chỉ số kernel GPU |
 | `llmk-core` | GGUF, planner, cache expert, đo băng thông |
 | `llmk-cpu` | GEMV CPU, tích vô hướng kiểu llama.cpp, pool luồng |
-| `llmk-decoder` | Đồ thị Qwen4, greedy và backend GPU (`src/gpu/`: `drv/` driver CUDA, `rt.rs` runtime, kernel PTX) |
+| `llmk-decoder` | Đồ thị Qwen4 và Qwen3.5/3.6 MoE, greedy và backend GPU (`src/gpu/`: `drv/` driver CUDA, `rt.rs` runtime, kernel PTX) |
 | `llmk-cli` | Lệnh `llmk` |
 
-Forward thật nằm ở `llmk-decoder`: `exp/` là đường Qwen4-35B-A3B, `block_group` là cấu hình thu nhỏ của mốc 6. `Session::step_token` trong `llmk-core` cố ý trả `ForwardPending`.
+Forward thật nằm ở `llmk-decoder`: `exp/` là đường Qwen4-35B-A3B, dùng chung cho `qwen35moe`, `block_group` là cấu hình thu nhỏ của mốc 6. `Session::step_token` trong `llmk-core` cố ý trả `ForwardPending`.
 
 ## Build và test
 
@@ -115,10 +128,13 @@ cargo build --release
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace --release
+cargo check --workspace --target aarch64-unknown-linux-gnu
 python -X utf8 ref/limits.py   # giới hạn code, CI kiểm
 ```
 
 Test cần model thật hoặc GPU đều `#[ignore]`; CI chỉ chạy cấu hình thu nhỏ. Lệnh chạy chúng xem [README tiếng Anh](README.md#build-and-test).
+
+PTX do các script Python cạnh nó trong `crates/llmk-decoder/src/gpu/` sinh ra (ví dụ một phần `gemv.ptx` từ `gen_gemv2.py`, `plain.ptx` từ `gen_plain.py`). Sửa kernel thì sửa script rồi chạy lại. CI sinh lại `gemv.ptx`, `hc_split.ptx`, `hc_reord.ptx` và báo lỗi nếu khác. Kernel mới lấy chỉ số kế tiếp trong `llmk_consts::decoder::gpu::kernel` và thêm tên vào `KERNEL_NAMES`.
 
 ## Cấu hình
 
@@ -131,6 +147,7 @@ Phần lớn tài liệu thiết kế viết bằng tiếng Việt:
 - **Hiện hành:**
   - [`docs/CONG_THUC_TOKEN_GPU.md`](docs/CONG_THUC_TOKEN_GPU.md): đường GPU, nhật ký tối ưu L1–L17
   - [`docs/PREFILL_1200.md`](docs/PREFILL_1200.md): nhật ký tối ưu prefill
+  - [`docs/QWEN35_PREFILL.md`](docs/QWEN35_PREFILL.md): Qwen3.5/3.6 MoE trên đường GPU
   - [`docs/REFACTOR_V3.md`](docs/REFACTOR_V3.md): cấu trúc code
   - [`docs/KE_HOACH_KERNEL_RUST.md`](docs/KE_HOACH_KERNEL_RUST.md) và [`docs/KE_HOACH_FORWARD.md`](docs/KE_HOACH_FORWARD.md)
   - các định lý `docs/DINH_LY_*.md`

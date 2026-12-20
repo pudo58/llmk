@@ -4,7 +4,7 @@
 
 **在一块 8 GB 消费级显卡上，运行比内存还大的 35B MoE 模型。**
 
-面向 Qwen4 MoE 的 CPU + CUDA 混合推理运行时，使用 Rust 编写，不依赖任何外部 crate。
+面向 Qwen4 MoE 与 Qwen3.5/3.6 MoE 的 CPU + CUDA 混合推理运行时，使用 Rust 编写，不依赖任何外部 crate。
 
 [![CI](https://github.com/pudo58/llmk/actions/workflows/ci.yml/badge.svg)](https://github.com/pudo58/llmk/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
@@ -22,9 +22,20 @@
 
 - **先规划，再运行。** 在执行解码图之前，规划器根据实测的内存与 SSD 带宽，决定哪些权重放在显存、哪些留在内存、哪些从 SSD 读取。33.6 GiB 的模型可以在 32 GB 内存的机器上运行。
 - **无需 CUDA Toolkit。** GPU 后端在运行时从 `nvcuda.dll` 加载 CUDA Driver API，所有内核均为手写 PTX，嵌入在可执行文件中。
-- **逐位一致。** GPU 路径与 CPU 路径逐 token 输出相同。每一项优化只有在 logits 转储逐字节一致时才会被接受。
+- **与上一版本对比。** 在 Qwen4 上，每一项优化只有在 logits 转储与上一版本逐字节一致时才会被接受。少数有意改变舍入方式的优化（预填充中用 FP16 Tensor Core 计算 HC，`LLMK_GPU_HC_MMA`）必须先通过 KL 检验。
 - **零外部依赖。** 工作区共六个 crate，不使用 crates.io 上的任何包；GGUF 解析、量化 GEMV、线程池和 CUDA 绑定都在仓库内实现。
 - **内存不足也能运行。** 当内存预算小于模型时，专家权重经由 LRU 缓存，并以 Direct I/O 并行读取 SSD。在 8 GiB 预算下，解码仍可达 34.8 tok/s。
+
+## 支持的模型
+
+模型由 GGUF 文件中的 `general.architecture` 决定；其他架构在打开模型时会被拒绝。
+
+| 架构 | 模型 | 状态 |
+| --- | --- | --- |
+| `qwen4exp` | Qwen4-35B-A3B（HC、PLE、稀疏注意力索引器） | 主要目标：CPU 路径与完整 GPU 路径，下方所有基准测试 |
+| `qwen35moe` | Qwen3.5/3.6-35B-A3B（单条残差流，Q8_0 稠密权重） | CPU 路径，GPU 上的批量预填充与解码（[`docs/QWEN35_PREFILL.md`](docs/QWEN35_PREFILL.md)） |
+
+`qwen35moe` 与 Qwen4 共用代码：单条残差流被视为只有一条流、不做混合的 HC。在 GPU 上，Q8_0 稠密权重以 FP16 存放。其 GPU logits 与其 CPU 路径并非逐位一致。加入 GPU 路径时，与 llama.cpp b13171 的强制解码 top-1 一致率：三个长提示词为 93/96（CPU 路径 92/96），三个短提示词为 95/96（CPU 路径 96/96，唯一的差异是一个接近平局的步骤）。
 
 ## 性能
 
@@ -34,10 +45,11 @@
 | --- | ---: | ---: |
 | 400 token 提示词之后的解码，24 GiB 预算 | **45.87 tok/s** | 29.14 tok/s |
 | 解码，8 GiB 内存预算 | **34.83 tok/s** | — |
-| 预填充（prefill），3,999 token 提示词 | **976.8 tok/s** | 未在此长度测试 |
+| 预填充（prefill），3,999 token 提示词 | **1,074 tok/s** | 未在此长度测试 |
 
 - **解码：** 在提交 `6bf40dd`（2026-12-12）上测得。llama.cpp 使用 `llama-bench -p 0 -n 256 -d 400 -ncmoe 28 -t 10`，这是它在这张显卡上最快的配置。
-- **预填充：** 2026-12-16 交替运行 5 次取中位数（`prompts/docs_4000.txt`，`--ctx 4352`，默认配置；按 `LLMK_GPU_PIN_RAM=auto` 在空闲内存不少于 2 GiB 时的做法锁定 16 GiB 专家内存，不锁定时约慢 5–8%）。优化记录见 [`docs/PREFILL_1200.md`](docs/PREFILL_1200.md)。
+- **预填充：** 在提交 `155baa6` 上交替运行 3 对取中位数（`prompts/docs_4000.txt`，`--ctx 4352`，默认配置；按 `LLMK_GPU_PIN_RAM=auto` 在空闲内存不少于 2 GiB 时的做法锁定 16 GiB 专家内存，不锁定时约慢 5–8%）。之后的重构在成对测试中变化不超过约 1%。优化记录见 [`docs/PREFILL_1200.md`](docs/PREFILL_1200.md)。
+- **Qwen3.6-35B-A3B**（`Qwen3.6-35B-A3B-Q4_K_M.gguf`，同一台机器与提示词，成对交替运行）：预填充 **1,317 tok/s**（`155baa6`），解码 27.8 tok/s（`7032a81`，5 对）；仅用 CPU 时分别为 14.4 和 11.6 tok/s。见 [`docs/QWEN35_PREFILL.md`](docs/QWEN35_PREFILL.md)。
 - 完整数据见[详细基准测试](README.md#detailed-benchmarks)（英文）。
 
 ## 快速开始
@@ -93,7 +105,7 @@ PTX 目标为 `sm_80`，因此 `--gpu` 需要 Ampere 或更新的 NVIDIA 显卡�
 | `llmk-consts` | 所有模块级常量，包括 GPU 内核编号 |
 | `llmk-core` | GGUF、规划器、专家缓存、带宽探测 |
 | `llmk-cpu` | CPU GEMV、llama.cpp 风格点积、线程池 |
-| `llmk-decoder` | Qwen4 计算图、贪心采样与 GPU 后端（`src/gpu/`：`drv/` CUDA 驱动、`rt.rs` 运行时、PTX 内核） |
+| `llmk-decoder` | Qwen4 与 Qwen3.5/3.6 MoE 计算图、贪心采样与 GPU 后端（`src/gpu/`：`drv/` CUDA 驱动、`rt.rs` 运行时、PTX 内核） |
 | `llmk-cli` | `llmk` 命令行 |
 
 ## 构建与测试
@@ -103,10 +115,13 @@ cargo build --release
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace --release
+cargo check --workspace --target aarch64-unknown-linux-gnu
 python -X utf8 ref/limits.py   # CI 检查的代码规模限制
 ```
 
 需要真实模型或 GPU 的测试均标记为 `#[ignore]`，CI 只运行缩小配置。运行方法见[英文 README](README.md#build-and-test)。
+
+PTX 由 `crates/llmk-decoder/src/gpu/` 中同目录的 Python 脚本生成（例如 `gemv.ptx` 的一部分由 `gen_gemv2.py` 生成，`plain.ptx` 由 `gen_plain.py` 生成）。修改内核时请修改脚本并重新运行。CI 会重新生成 `gemv.ptx`、`hc_split.ptx` 和 `hc_reord.ptx`，不一致即失败。新内核使用 `llmk_consts::decoder::gpu::kernel` 中的下一个编号，并加入 `KERNEL_NAMES`。
 
 ## 配置
 
@@ -118,6 +133,7 @@ python -X utf8 ref/limits.py   # CI 检查的代码规模限制
 
 - [`docs/CONG_THUC_TOKEN_GPU.md`](docs/CONG_THUC_TOKEN_GPU.md)：GPU 路径与 L1–L17 优化记录
 - [`docs/PREFILL_1200.md`](docs/PREFILL_1200.md)：预填充优化记录
+- [`docs/QWEN35_PREFILL.md`](docs/QWEN35_PREFILL.md)：Qwen3.5/3.6 MoE 的 GPU 路径
 - [`docs/REFACTOR_V3.md`](docs/REFACTOR_V3.md)：代码结构
 
 ## 参与贡献

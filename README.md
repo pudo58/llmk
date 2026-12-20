@@ -4,7 +4,7 @@
 
 **Run a 35B-parameter MoE model larger than your RAM on a single 8 GB consumer GPU.**
 
-A hybrid CPU + CUDA inference runtime for Qwen4 MoE, written in Rust with zero external crates.
+A hybrid CPU + CUDA inference runtime for Qwen4 MoE and Qwen3.5/3.6 MoE, written in Rust with zero external crates.
 
 [![CI](https://github.com/pudo58/llmk/actions/workflows/ci.yml/badge.svg)](https://github.com/pudo58/llmk/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
@@ -22,9 +22,20 @@ A hybrid CPU + CUDA inference runtime for Qwen4 MoE, written in Rust with zero e
 
 - **Planner first.** Before the decode graph runs, a planner uses measured RAM and SSD bandwidth to decide which weights live in VRAM, which stay in RAM and which are streamed from SSD. The 33.6 GiB model runs on a 32 GB machine.
 - **No CUDA toolkit.** The GPU backend loads the CUDA Driver API from `nvcuda.dll` at runtime. All kernels are hand-written PTX embedded in the binary.
-- **Bit-exact by design.** The GPU path reproduces the CPU path token for token. Every optimization is accepted only when the logits dumps stay byte-identical.
+- **Checked against the previous build.** On Qwen4 an optimization is accepted only when the logits dumps stay byte-identical to the previous build. The few that change rounding on purpose (FP16 Tensor Core HC in prefill, `LLMK_GPU_HC_MMA`) must first pass a KL gate.
 - **Zero dependencies.** The workspace has six crates and nothing from crates.io: GGUF parsing, quantized GEMV, thread pool and CUDA bindings are all in-tree.
 - **Low-RAM mode.** With a RAM budget below the model size, experts go through an LRU cache with Direct I/O and parallel SSD reads. It still decodes at 34.8 tok/s with an 8 GiB budget.
+
+## Supported models
+
+The model is chosen by `general.architecture` in the GGUF file; any other architecture is rejected when the model is opened.
+
+| Architecture | Model | Status |
+| --- | --- | --- |
+| `qwen4exp` | Qwen4-35B-A3B (HC, PLE, sparse-attention indexer) | Main target: CPU path and full GPU path, all benchmarks below |
+| `qwen35moe` | Qwen3.5/3.6-35B-A3B (single residual stream, Q8_0 dense weights) | CPU path, batched prefill and decode on the GPU ([`docs/QWEN35_PREFILL.md`](docs/QWEN35_PREFILL.md)) |
+
+`qwen35moe` runs through the same code as Qwen4: its single residual stream is treated as HC with one stream and no mixing. On the GPU its Q8_0 dense weights are kept as FP16. Its GPU logits are not bit-identical to its CPU path. When the GPU path was added, teacher-forced top-1 agreement with llama.cpp b13171 was 93/96 on three long prompts (CPU path 92/96) and 95/96 on three short ones (CPU path 96/96, the one miss a near-tie).
 
 ## Performance
 
@@ -34,10 +45,11 @@ Measured on an i5-13400F, 32 GB DDR4, RTX 4060 8 GB (PCIe Gen4 x8) and Windows 1
 | --- | ---: | ---: |
 | Decode after a 400-token prompt, 24 GiB budget | **45.87 tok/s** | 29.14 tok/s |
 | Decode, 8 GiB RAM budget | **34.83 tok/s** | — |
-| Prefill, 3,999-token prompt | **976.8 tok/s** | not measured at this length |
+| Prefill, 3,999-token prompt | **1,074 tok/s** | not measured at this length |
 
 - **Decode:** measured at commit `6bf40dd` (2026-12-12). llama.cpp ran `llama-bench -p 0 -n 256 -d 400 -ncmoe 28 -t 10`, its best setting on this card.
-- **Prefill:** median of 5 interleaved runs on 2026-12-16 (`prompts/docs_4000.txt`, `--ctx 4352`, default settings, with 16 GiB of expert RAM pinned as `LLMK_GPU_PIN_RAM=auto` does when at least 2 GiB of RAM is free; without pinning it is about 5–8% slower). The optimization log is in [`docs/PREFILL_1200.md`](docs/PREFILL_1200.md).
+- **Prefill:** median of 3 interleaved pairs at commit `155baa6` (`prompts/docs_4000.txt`, `--ctx 4352`, default settings, with 16 GiB of expert RAM pinned as `LLMK_GPU_PIN_RAM=auto` does when at least 2 GiB of RAM is free; without pinning it is about 5–8% slower). The refactors after it stayed within about 1% in paired runs. The optimization log is in [`docs/PREFILL_1200.md`](docs/PREFILL_1200.md).
+- **Qwen3.6-35B-A3B** (`Qwen3.6-35B-A3B-Q4_K_M.gguf`, same machine and prompt, interleaved paired runs): prefill **1,317 tok/s** (`155baa6`) and decode 27.8 tok/s (`7032a81`, 5 pairs), against 14.4 and 11.6 tok/s on the CPU-only path. See [`docs/QWEN35_PREFILL.md`](docs/QWEN35_PREFILL.md).
 - Full tables are in [Detailed benchmarks](#detailed-benchmarks).
 
 ## Quick start
@@ -71,6 +83,7 @@ llmk tensors --model MODEL
 llmk plan   --model MODEL --ram 24GiB [--state 256MiB] [--ssd-file-mib 1024] [--gpu]
 llmk run    --model MODEL --ids-file IDS --ctx 4096 --max-new 128 --ram 24GiB [--state 256MiB] [--gpu]
 llmk bench  --model MODEL --ids-file IDS --ctx 4096 --max-new 128 --ram 24GiB [--state 256MiB] [--json] [--gpu]
+llmk bench  --model MODEL --gate-list FILE --ctx 4352 --max-new 32 --ram 24GiB [--gpu] [--gate-warm]
 llmk tune   --model MODEL --ids-file IDS --ctx 4096 --max-new 128 --ram 24GiB [--gpu] [--repeats 3] [--min-gain 3] [--try NAME=VALUE] [--tune-file FILE]
 llmk serve  --model MODEL --ctx 4096 --ram 24GiB [--state 256MiB] [--gpu]
 ```
@@ -113,7 +126,7 @@ The PTX targets `sm_80`, so `--gpu` needs an Ampere or newer NVIDIA GPU. Older c
                  └─────┬──────┘
                        │ placement plan (VRAM / RAM / SSD)
                  ┌─────▼──────┐     ┌────────────┐
-                 │ llmk-decoder │ ──► │ CUDA (PTX) │  Qwen4 forward, prefill and decode
+                 │ llmk-decoder │ ──► │ CUDA (PTX) │  Qwen4 / Qwen3.5-3.6 forward, prefill, decode
                  └─────┬──────┘     └────────────┘
                        │ CPU path
                  ┌─────▼──────┐
@@ -127,10 +140,10 @@ The PTX targets `sm_80`, so `--gpu` needs an Ampere or newer NVIDIA GPU. Older c
 | `llmk-consts` | All module-level constants, including GPU kernel indices |
 | `llmk-core` | GGUF, planner, expert cache, bandwidth probe |
 | `llmk-cpu` | CPU GEMV, llama.cpp-style dot products, thread pool |
-| `llmk-decoder` | Qwen4 graph, greedy sampling and the GPU backend (`src/gpu/`: `drv/` CUDA driver, `rt.rs` runtime, PTX kernels) |
+| `llmk-decoder` | Qwen4 and Qwen3.5/3.6 MoE graph, greedy sampling and the GPU backend (`src/gpu/`: `drv/` CUDA driver, `rt.rs` runtime, PTX kernels) |
 | `llmk-cli` | The `llmk` command |
 
-The real forward pass lives in `llmk-decoder`: `exp/` is the Qwen4-35B-A3B path and `block_group` is the scaled-down configuration from milestone 6. `Session::step_token` in `llmk-core` deliberately returns `ForwardPending`.
+The real forward pass lives in `llmk-decoder`: `exp/` is the Qwen4-35B-A3B path, also used for `qwen35moe`, and `block_group` is the scaled-down configuration from milestone 6. `Session::step_token` in `llmk-core` deliberately returns `ForwardPending`.
 
 ## Build and test
 
@@ -139,6 +152,7 @@ cargo build --release
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace --release
+cargo check --workspace --target aarch64-unknown-linux-gnu
 python -X utf8 ref/limits.py   # code limits enforced by CI
 ```
 
@@ -158,7 +172,7 @@ LLMK_PROFILE=1 target/release/llmk bench --model /path/Qwen4-35B-A3B-Q4_K_M.gguf
   --ids-file ids.txt --ctx 4096 --max-new 256 --ram 24GiB --gpu
 ```
 
-Part of `crates/llmk-decoder/src/gpu/gemv.ptx` is generated by `gen_gemv2.py`. To change a v2 kernel, edit the script and run `python3 crates/llmk-decoder/src/gpu/gen_gemv2.py`. CI checks that the PTX matches its generator. PTX files and generators always use LF line endings (`.gitattributes`).
+PTX files are generated by the Python scripts next to them in `crates/llmk-decoder/src/gpu/`: for example part of `gemv.ptx` by `gen_gemv2.py`, `plain.ptx` (the silu-gated DeltaNet kernels of `qwen35moe`) by `gen_plain.py`. To change a kernel, edit its script and rerun it. CI regenerates `gemv.ptx`, `hc_split.ptx` and `hc_reord.ptx` and fails if they differ. A new kernel takes the next index in `llmk_consts::decoder::gpu::kernel` and is added to `KERNEL_NAMES`. PTX files and `gen_gemv2.py` always use LF line endings (`.gitattributes`).
 
 ## Detailed benchmarks
 
@@ -279,6 +293,7 @@ The defaults are the fastest measured configuration. The `LLMK_*` variables belo
 - **Current:**
   - [`docs/CONG_THUC_TOKEN_GPU.md`](docs/CONG_THUC_TOKEN_GPU.md): the GPU path and the L1–L17 optimization log
   - [`docs/PREFILL_1200.md`](docs/PREFILL_1200.md): prefill optimization log
+  - [`docs/QWEN35_PREFILL.md`](docs/QWEN35_PREFILL.md): Qwen3.5/3.6 MoE on the GPU path
   - [`docs/REFACTOR_V3.md`](docs/REFACTOR_V3.md): code layout
   - [`docs/KE_HOACH_KERNEL_RUST.md`](docs/KE_HOACH_KERNEL_RUST.md) and [`docs/KE_HOACH_FORWARD.md`](docs/KE_HOACH_FORWARD.md)
   - `docs/DINH_LY_*.md`: the cost theorems
