@@ -24,3 +24,18 @@ fn parses_whitespace_ids_without_skipping_invalid_tokens() {
         assert!(parse_ids(text).is_err());
     }
 }
+
+pub(crate) fn format_ids(ids: &[u32], separator: &str) -> String {
+    ids.iter()
+        .map(u32::to_string)
+        .collect::<Vec<_>>()
+        .join(separator)
+}
+
+#[test]
+fn tokenize_line_round_trips() {
+    for ids in [&[0, 17, u32::MAX][..], &[]] {
+        let line = format!("{}\n", format_ids(ids, " "));
+        assert_eq!(parse_ids(&line).unwrap(), ids);
+    }
+}

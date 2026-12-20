@@ -73,7 +73,7 @@ target/release/llmk run --model Qwen4-35B-A3B-Q4_K_M.gguf --ids-file prompt.ids 
 ```
 
 > [!NOTE]
-> 目前还没有分词器。`run`、`bench` 和 `serve` 接收 token id：一个以空白分隔的十进制数字文本文件。
+> `run` 和 `bench` 可通过 `--prompt` 或 `--prompt-file` 读取原始文本，也可通过 `--ids-file` 读取以空白分隔的十进制 ID。分词器支持 `pre` 为 `qwen4` 或 `qwen35` 的 GGUF `gpt2` 模型。暂不支持聊天模板。`tune`、`serve` 和 `--gate-list` 仍只接受 ID。
 
 ## 命令
 
@@ -81,7 +81,8 @@ target/release/llmk run --model Qwen4-35B-A3B-Q4_K_M.gguf --ids-file prompt.ids 
 | --- | --- |
 | `probe` | 测量单线程与多线程内存带宽，以及磁盘顺序读和随机读速度。规划器使用多线程内存带宽与随机读速度。SSD 测试文件默认 1 GiB。 |
 | `plan` | 打印放置方案，不运行模型。 |
-| `run` / `bench` | 从 token id 文件进行贪心生成。`bench --json` 输出一行带耗时的 JSON。加 `--tuned` 使用 `tune` 保存的配置。 |
+| `tokenize` / `detokenize` | 将文本转换为一行 ID，或将 ID 文件解码为 UTF-8 文本。 |
+| `run` / `bench` | 输入文本时，`run` 输出新生成的文本，遇到首个生成的 EOS 即停止显示。`--output ids` 输出完整 ID 序列，`--json` 同时输出两者。`bench` 将完整 ID 序列以 JSON 写入 stdout，耗时写入 stderr。加 `--tuned` 使用已保存的配置。 |
 | `tune` | 测试部分默认关闭的 `LLMK_*` 选项（[D6](docs/D6.md)），只保留生成 id 相同且每轮都快于默认值的配置，按显卡、驱动、模型和内存预算保存到 `MODEL.llmk-tune`。你手动设置的变量始终优先。 |
 | `serve` | 只加载一次模型，从 stdin 读取 `gen MAX_NEW ID ID ...`，在 stdout 返回 `ok ID ...`（[D7](docs/D7.md)）。每个请求从空序列开始；`stop` 停止当前请求，`quit` 退出。同一时间只运行一个序列。 |
 
@@ -106,6 +107,7 @@ PTX 目标为 `sm_80`，因此 `--gpu` 需要 Ampere 或更新的 NVIDIA 显卡�
 | `llmk-core` | GGUF、规划器、专家缓存、带宽探测 |
 | `llmk-cpu` | CPU GEMV、llama.cpp 风格点积、线程池 |
 | `llmk-decoder` | Qwen4 与 Qwen3.5/3.6 MoE 计算图、贪心采样与 GPU 后端（`src/gpu/`：`drv/` CUDA 驱动、`rt.rs` 运行时、PTX 内核） |
+| `llmk-tok` | 在 CPU 上使用 GGUF 分词器对 UTF-8 文本进行编码和解码 |
 | `llmk-cli` | `llmk` 命令行 |
 
 ## 构建与测试

@@ -221,12 +221,21 @@ Runtime suy luận Qwen4 MoE (GGUF). Planner, cache expert, greedy decode (mốc
   llmk probe [--ssd-file-mib 1024]
   llmk tensors --model MODEL
   llmk plan --model MODEL --ram 24GiB [--state 256MiB] [--ssd-file-mib 1024] [--gpu]
-  llmk run --model MODEL --ids-file IDS --ctx 4096 --max-new 128 --ram 24GiB [--state 256MiB] [--gpu]
-  llmk bench --model MODEL --ids-file IDS --ctx 4096 --max-new 128 --ram 24GiB [--state 256MiB] [--gpu] [--json]
+  llmk tokenize --model MODEL (--prompt TEXT | --prompt-file FILE) [--special literal|user|all] [--json]
+  llmk detokenize --model MODEL --ids-file IDS [--show-special] [--strict]
+  llmk run --model MODEL PROMPT --ctx 4096 --max-new 128 --ram 24GiB [--state 256MiB] [--gpu]
+  llmk bench --model MODEL PROMPT --ctx 4096 --max-new 128 --ram 24GiB [--state 256MiB] [--gpu] [--json]
   llmk bench --model MODEL --gate-list FILE --ctx 4352 --max-new 32 --ram 24GiB [--gpu] [--gate-warm]
   llmk tune --model MODEL --ids-file IDS --ctx 4096 --max-new 128 --ram 24GiB [--gpu] [--repeats 3] [--min-gain 3] [--try TÊN=GIÁ_TRỊ] [--tune-file FILE]
   llmk serve --model MODEL --ctx 4096 --ram 24GiB [--state 256MiB] [--gpu]
 
+PROMPT là đúng một trong --ids-file IDS, --prompt TEXT hoặc --prompt-file FILE.
+Văn bản bắt đầu bằng -- phải dùng --prompt-file. Tệp UTF-8 giữ nguyên BOM và xuống dòng.
+Với văn bản, --special literal|user|all mặc định literal. user nhận tên loại 4, all nhận cả loại 3.
+run in phần mới sinh trước EOS (--output text), --output ids in toàn dãy, --json in cả hai.
+--show-special hiện tên token đặc biệt. detokenize --strict báo lỗi nếu UTF-8 không hợp lệ.
+Với --ids-file, run in mỗi ID một dòng. bench luôn in JSON toàn dãy, thời gian trên stderr.
+tune, serve và --gate-list chỉ nhận ID.
 run và bench nhận [--force-ids FILE] gồm đúng max-new ID thay cho lựa chọn greedy.
 --gate-list đọc TSV gồm đường dẫn prompt, ID ép, dump mới. --gate-warm giữ cache expert giữa các mục.
 run, bench và serve nhận thêm [--tuned] [--tune-file FILE] để dùng cấu hình đã lưu bởi tune.
@@ -240,8 +249,8 @@ pub(crate) fn eprint_help() {
 
 pub(crate) fn print_token_ids(ids: &[u32], json: bool) {
     if json {
-        let body: Vec<String> = ids.iter().map(|id| id.to_string()).collect();
-        println!("{{\"token_ids\":[{}]}}", body.join(","));
+        let body = crate::ids::format_ids(ids, ",");
+        println!("{{\"token_ids\":[{body}]}}");
     } else {
         for id in ids {
             println!("{id}");

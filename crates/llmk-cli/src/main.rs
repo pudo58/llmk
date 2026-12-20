@@ -10,9 +10,10 @@ mod gate;
 mod ids;
 mod print;
 mod serve;
+mod text;
 mod tune;
 
-use args::{Cmd, parse};
+use args::{Cmd, Output, Prompt, parse};
 use error::Stop;
 use ids::read_ids;
 use print::{eprint_help, print_help, print_plan, print_probe, print_tensors, print_vram};
@@ -79,8 +80,25 @@ fn run() -> Result<(), Stop> {
                 return Err(Stop::Data("trần RAM không chứa phần resident".into()));
             }
         }
-        Cmd::Run(job) => run_or_bench(job, false)?,
-        Cmd::Bench(job) => run_or_bench(job, true)?,
+        Cmd::Tokenize { model, prompt } => {
+            let (ids, _) = text::load(&model, prompt.source, prompt.special)?;
+            if prompt.output == Output::Json {
+                print::print_token_ids(&ids, true);
+            } else {
+                println!("{}", ids::format_ids(&ids, " "));
+            }
+        }
+        Cmd::Detokenize {
+            model,
+            ids,
+            options,
+        } => {
+            let tok = llmk_tok::open(model)?;
+            let text = tok.decode(&read_ids(&ids)?, options)?;
+            print!("{text}");
+        }
+        Cmd::Run(job, prompt) => run_or_bench(job, prompt, false)?,
+        Cmd::Bench(job, prompt) => run_or_bench(job, prompt, true)?,
         Cmd::Gate { job, list, warm } => gate::run(job, &list, warm)?,
         Cmd::Tune(job) => tune::tune(job)?,
         Cmd::Serve(job) => serve::serve(job)?,
@@ -95,15 +113,23 @@ fn probe_config(ssd_file_mib: u64) -> ProbeConfig {
     }
 }
 
-fn run_or_bench(job: args::Job, bench: bool) -> Result<(), Stop> {
-    let json = bench;
+fn run_or_bench(job: args::Job, prompt: Prompt, bench: bool) -> Result<(), Stop> {
     if !job.model.is_file() {
         return Err(Stop::Data(format!(
             "không thấy model {}",
             job.model.display()
         )));
     }
-    let ids = read_ids(&job.ids)?;
+    let (ids, tok) = text::load(&job.model, prompt.source, prompt.special)?;
+    if tok.is_some() {
+        if ids.is_empty() {
+            return Err(Stop::Data("prompt rỗng sau khi mã hoá".into()));
+        }
+        if bench {
+            eprintln!("prompt: {} token", ids.len());
+        }
+    }
+    let tok = tok.filter(|_| !bench && prompt.output != Output::Ids);
     let forced = job.force_ids.as_deref().map(read_ids).transpose()?;
     if job.ctx == 0 || job.max_new == 0 {
         return Err(Stop::Usage("ctx và max-new phải lớn hơn 0".into()));
@@ -135,7 +161,11 @@ fn run_or_bench(job: args::Job, bench: bool) -> Result<(), Stop> {
         forced.as_deref(),
     )
     .map_err(|err| Stop::Data(err.to_string()))?;
-    print::print_token_ids(&generated, json);
+    if let Some(tok) = tok {
+        text::print_generated(&tok, &generated, ids.len(), prompt.display, prompt.output)?;
+    } else {
+        print::print_token_ids(&generated, bench);
+    }
     if bench {
         print::eprint_timing(&timing);
     }

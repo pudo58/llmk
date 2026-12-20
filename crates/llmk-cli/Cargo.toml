@@ -15,3 +15,4 @@ llmk-env = { path = "../llmk-env" }
 llmk-consts = { path = "../llmk-consts" }
 llmk-core = { path = "../llmk-core" }
 llmk-decoder = { path = "../llmk-decoder" }
+llmk-tok = { path = "../llmk-tok" }

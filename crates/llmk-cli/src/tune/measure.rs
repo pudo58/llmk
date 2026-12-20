@@ -27,7 +27,7 @@ pub(crate) fn tune(tune: TuneJob) -> Result<(), Stop> {
     if job.ctx == 0 || job.max_new == 0 {
         return Err(Stop::Usage("ctx và max-new phải lớn hơn 0".into()));
     }
-    let prompt = read_ids(&job.ids)?;
+    let prompt = read_ids(&tune.ids)?;
     if prompt.is_empty() {
         return Err(Stop::Data("file ID rỗng".into()));
     }
@@ -189,7 +189,7 @@ pub(super) fn measure(
             match (slot + round) % slots {
                 0 => {
                     let run = bench
-                        .run(&job.ids, job.max_new, &[], false)
+                        .run(&tune.ids, job.max_new, &[], false)
                         .map_err(|err| format!("đo mặc định: {err}"))?;
                     eprintln!(
                         "llmk tune: vòng {} mặc định {:.2} token/s",
@@ -200,7 +200,7 @@ pub(super) fn measure(
                 }
                 pick => {
                     let trial = &mut trials[live[pick - 1]];
-                    match bench.run(&job.ids, job.max_new, &trial.set, false) {
+                    match bench.run(&tune.ids, job.max_new, &trial.set, false) {
                         Ok(run) => {
                             eprintln!(
                                 "llmk tune: vòng {} {} {:.2} token/s",
@@ -281,7 +281,7 @@ pub(super) fn measure(
                 1 => (&single.0, &mut best2),
                 _ => (&combo, &mut combo2),
             };
-            match bench.run(&job.ids, job.max_new, set, false) {
+            match bench.run(&tune.ids, job.max_new, set, false) {
                 Ok(run) => {
                     eprintln!(
                         "llmk tune: vòng gộp {} {} {:.2} token/s",

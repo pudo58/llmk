@@ -70,10 +70,17 @@ target/release/llmk plan --model Qwen4-35B-A3B-Q4_K_M.gguf --ram 24GiB --gpu
 # Sinh 128 token từ prompt dạng token id
 target/release/llmk run --model Qwen4-35B-A3B-Q4_K_M.gguf --ids-file prompt.ids \
     --ctx 4096 --max-new 128 --ram 24GiB --gpu
+
+# Dùng prompt UTF-8 hoặc lưu ID để dùng lại
+model=Qwen4-35B-A3B-Q4_K_M.gguf
+target/release/llmk tokenize --model "$model" --prompt "Xin chào" > greeting.ids
+target/release/llmk detokenize --model "$model" --ids-file greeting.ids > greeting.txt
+target/release/llmk run --model "$model" --prompt "Xin chào" --ctx 4096 --max-new 32 --ram 24GiB
+target/release/llmk bench --model "$model" --prompt-file greeting.txt --ctx 4096 --max-new 32 --ram 24GiB
 ```
 
 > [!NOTE]
-> Chưa có tokenizer. `run`, `bench` và `serve` nhận token id: tệp văn bản chứa các số thập phân cách nhau bằng khoảng trắng.
+> `run` và `bench` nhận văn bản qua `--prompt` hoặc `--prompt-file`, hoặc nhận ID thập phân cách nhau bằng khoảng trắng qua `--ids-file`. Tokenizer hỗ trợ GGUF `gpt2` với `pre=qwen4` hoặc `pre=qwen35`. Chưa có chat template. `tune`, `serve` và `--gate-list` vẫn chỉ nhận ID.
 
 ## Lệnh
 
@@ -81,8 +88,10 @@ target/release/llmk run --model Qwen4-35B-A3B-Q4_K_M.gguf --ids-file prompt.ids 
 llmk probe  [--ssd-file-mib 1024]
 llmk tensors --model MODEL
 llmk plan   --model MODEL --ram 24GiB [--state 256MiB] [--ssd-file-mib 1024] [--gpu]
-llmk run    --model MODEL --ids-file IDS --ctx 4096 --max-new 128 --ram 24GiB [--state 256MiB] [--gpu]
-llmk bench  --model MODEL --ids-file IDS --ctx 4096 --max-new 128 --ram 24GiB [--state 256MiB] [--json] [--gpu]
+llmk tokenize --model MODEL (--prompt TEXT | --prompt-file FILE) [--special literal|user|all] [--json]
+llmk detokenize --model MODEL --ids-file IDS [--show-special] [--strict]
+llmk run    --model MODEL (--ids-file IDS | --prompt TEXT | --prompt-file FILE) --ctx 4096 --max-new 128 --ram 24GiB [--state 256MiB] [--gpu]
+llmk bench  --model MODEL (--ids-file IDS | --prompt TEXT | --prompt-file FILE) --ctx 4096 --max-new 128 --ram 24GiB [--state 256MiB] [--json] [--gpu]
 llmk bench  --model MODEL --gate-list FILE --ctx 4352 --max-new 32 --ram 24GiB [--gpu] [--gate-warm]
 llmk tune   --model MODEL --ids-file IDS --ctx 4096 --max-new 128 --ram 24GiB [--gpu] [--repeats 3] [--min-gain 3] [--try TÊN=GIÁ_TRỊ] [--tune-file FILE]
 llmk serve  --model MODEL --ctx 4096 --ram 24GiB [--state 256MiB] [--gpu]
@@ -92,7 +101,8 @@ llmk serve  --model MODEL --ctx 4096 --ram 24GiB [--state 256MiB] [--gpu]
 | --- | --- |
 | `probe` | Đo băng thông RAM một luồng và nhiều luồng, cùng tốc độ đọc đĩa tuần tự và ngẫu nhiên. Planner dùng băng thông RAM nhiều luồng và tốc độ đọc ngẫu nhiên. Tệp thử SSD mặc định 1 GiB. |
 | `plan` | In kế hoạch đặt tensor, không chạy model. |
-| `run` / `bench` | Sinh greedy từ tệp token id. `bench --json` in một dòng JSON kèm thời gian. Thêm `--tuned` để dùng cấu hình `tune` đã lưu. |
+| `tokenize` / `detokenize` | Chuyển văn bản thành một dòng ID, hoặc giải tệp ID ngược ra văn bản UTF-8. |
+| `run` / `bench` | Sinh greedy. Với đầu vào văn bản, `run` in phần mới sinh đến trước EOS đầu tiên; với `--ids-file` thì in mọi ID, mỗi dòng một ID. Dùng `--output ids` để xem toàn dãy ID hoặc `--json` để xem cả hai. `bench` in JSON toàn dãy trên stdout và thời gian trên stderr. Thêm `--tuned` để dùng cấu hình đã lưu. |
 | `tune` | Đo vài tuỳ chọn `LLMK_*` đang tắt mặc định ([D6](docs/D6.md)). Chỉ giữ tuỳ chọn sinh đúng ID và nhanh hơn mặc định ở mọi lượt, rồi lưu vào `MODEL.llmk-tune` theo card, driver, model và ngân sách RAM. Biến bạn tự đặt luôn thắng. |
 | `serve` | Mở model một lần, nhận từng dòng `gen MAX_NEW ID ID ...` trên stdin và trả `ok ID ...` trên stdout ([D7](docs/D7.md)). Mỗi yêu cầu bắt đầu từ chuỗi rỗng; `stop` dừng yêu cầu đang chạy, `quit` thoát. Mỗi lúc chỉ chạy một chuỗi. |
 
@@ -117,6 +127,7 @@ PTX khai báo `.target sm_80`, nên `--gpu` cần GPU NVIDIA từ Ampere trở l
 | `llmk-core` | GGUF, planner, cache expert, đo băng thông |
 | `llmk-cpu` | GEMV CPU, tích vô hướng kiểu llama.cpp, pool luồng |
 | `llmk-decoder` | Đồ thị Qwen4 và Qwen3.5/3.6 MoE, greedy và backend GPU (`src/gpu/`: `drv/` driver CUDA, `rt.rs` runtime, kernel PTX) |
+| `llmk-tok` | Tokenizer GGUF trên CPU, mã hoá và giải mã UTF-8 |
 | `llmk-cli` | Lệnh `llmk` |
 
 Forward thật nằm ở `llmk-decoder`: `exp/` là đường Qwen4-35B-A3B, dùng chung cho `qwen35moe`, `block_group` là cấu hình thu nhỏ của mốc 6. `Session::step_token` trong `llmk-core` cố ý trả `ForwardPending`.

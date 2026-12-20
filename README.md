@@ -70,10 +70,17 @@ target/release/llmk plan --model Qwen4-35B-A3B-Q4_K_M.gguf --ram 24GiB --gpu
 # Generate 128 tokens from a prompt given as token ids
 target/release/llmk run --model Qwen4-35B-A3B-Q4_K_M.gguf --ids-file prompt.ids \
     --ctx 4096 --max-new 128 --ram 24GiB --gpu
+
+# Use a UTF-8 prompt or save its IDs for reuse
+model=Qwen4-35B-A3B-Q4_K_M.gguf
+target/release/llmk tokenize --model "$model" --prompt "Xin chào" > greeting.ids
+target/release/llmk detokenize --model "$model" --ids-file greeting.ids > greeting.txt
+target/release/llmk run --model "$model" --prompt "Xin chào" --ctx 4096 --max-new 32 --ram 24GiB
+target/release/llmk bench --model "$model" --prompt-file greeting.txt --ctx 4096 --max-new 32 --ram 24GiB
 ```
 
 > [!NOTE]
-> There is no tokenizer yet. `run`, `bench` and `serve` take token ids: a text file of whitespace-separated decimal ids.
+> `run` and `bench` accept raw text via `--prompt` or `--prompt-file`, or whitespace-separated decimal IDs via `--ids-file`. The GGUF tokenizer supports `gpt2` with `pre=qwen4` or `pre=qwen35`. Chat templates are not yet supported. `tune`, `serve` and `--gate-list` still require IDs.
 
 ## Commands
 
@@ -81,8 +88,10 @@ target/release/llmk run --model Qwen4-35B-A3B-Q4_K_M.gguf --ids-file prompt.ids 
 llmk probe  [--ssd-file-mib 1024]
 llmk tensors --model MODEL
 llmk plan   --model MODEL --ram 24GiB [--state 256MiB] [--ssd-file-mib 1024] [--gpu]
-llmk run    --model MODEL --ids-file IDS --ctx 4096 --max-new 128 --ram 24GiB [--state 256MiB] [--gpu]
-llmk bench  --model MODEL --ids-file IDS --ctx 4096 --max-new 128 --ram 24GiB [--state 256MiB] [--json] [--gpu]
+llmk tokenize --model MODEL (--prompt TEXT | --prompt-file FILE) [--special literal|user|all] [--json]
+llmk detokenize --model MODEL --ids-file IDS [--show-special] [--strict]
+llmk run    --model MODEL (--ids-file IDS | --prompt TEXT | --prompt-file FILE) --ctx 4096 --max-new 128 --ram 24GiB [--state 256MiB] [--gpu]
+llmk bench  --model MODEL (--ids-file IDS | --prompt TEXT | --prompt-file FILE) --ctx 4096 --max-new 128 --ram 24GiB [--state 256MiB] [--json] [--gpu]
 llmk bench  --model MODEL --gate-list FILE --ctx 4352 --max-new 32 --ram 24GiB [--gpu] [--gate-warm]
 llmk tune   --model MODEL --ids-file IDS --ctx 4096 --max-new 128 --ram 24GiB [--gpu] [--repeats 3] [--min-gain 3] [--try NAME=VALUE] [--tune-file FILE]
 llmk serve  --model MODEL --ctx 4096 --ram 24GiB [--state 256MiB] [--gpu]
@@ -92,7 +101,8 @@ llmk serve  --model MODEL --ctx 4096 --ram 24GiB [--state 256MiB] [--gpu]
 | --- | --- |
 | `probe` | Measures single- and multi-thread RAM bandwidth plus sequential and random disk reads. The planner uses multi-thread RAM bandwidth and random-read speed. The SSD test file is 1 GiB by default. |
 | `plan` | Prints the placement plan without running the model. |
-| `run` / `bench` | Generate greedily from a token-id file. `bench --json` prints one JSON line with timings. Add `--tuned` to use the settings saved by `tune`. |
+| `tokenize` / `detokenize` | Turn text into one line of IDs, or an ID file back into UTF-8 text. |
+| `run` / `bench` | Generate greedily. With text input, `run` prints new text up to the first generated EOS; with `--ids-file` it prints every ID, one per line. Use `--output ids` for all IDs or `--json` for both. `bench` writes all IDs as JSON to stdout and timings to stderr. Add `--tuned` to use saved settings. |
 | `tune` | Benchmarks some `LLMK_*` options that are off by default ([D6](docs/D6.md)). It keeps a setting only if it produces the same ids and beats the default in every run, then saves it to `MODEL.llmk-tune` keyed by GPU, driver, model and RAM budget. Variables you set yourself always win. |
 | `serve` | Loads the model once, reads `gen MAX_NEW ID ID ...` lines on stdin and answers `ok ID ...` on stdout ([D7](docs/D7.md)). Each request starts from an empty sequence; `stop` cancels the running request and `quit` exits. One sequence runs at a time. |
 
@@ -124,6 +134,7 @@ The PTX targets `sm_80`, so `--gpu` needs an Ampere or newer NVIDIA GPU. Older c
                  ┌────────────┐
   GGUF file ───► │ llmk-core  │  GGUF reader, planner, expert cache, bandwidth probe
                  └─────┬──────┘
+                       ├─────► llmk-tok   text ↔ token IDs for the CLI
                        │ placement plan (VRAM / RAM / SSD)
                  ┌─────▼──────┐     ┌────────────┐
                  │ llmk-decoder │ ──► │ CUDA (PTX) │  Qwen4 / Qwen3.5-3.6 forward, prefill, decode
@@ -141,6 +152,7 @@ The PTX targets `sm_80`, so `--gpu` needs an Ampere or newer NVIDIA GPU. Older c
 | `llmk-core` | GGUF, planner, expert cache, bandwidth probe |
 | `llmk-cpu` | CPU GEMV, llama.cpp-style dot products, thread pool |
 | `llmk-decoder` | Qwen4 and Qwen3.5/3.6 MoE graph, greedy sampling and the GPU backend (`src/gpu/`: `drv/` CUDA driver, `rt.rs` runtime, PTX kernels) |
+| `llmk-tok` | CPU tokenizer for GGUF, UTF-8 encoding and decoding |
 | `llmk-cli` | The `llmk` command |
 
 The real forward pass lives in `llmk-decoder`: `exp/` is the Qwen4-35B-A3B path, also used for `qwen35moe`, and `block_group` is the scaled-down configuration from milestone 6. `Session::step_token` in `llmk-core` deliberately returns `ForwardPending`.

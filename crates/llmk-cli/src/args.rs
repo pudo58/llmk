@@ -3,7 +3,10 @@ use std::path::PathBuf;
 use llmk_core::parse_bytes;
 
 use crate::error::Stop;
-use llmk_consts::cli::args::FLAGS;
+use llmk_consts::cli::args::{FLAGS, TEXT_FLAGS};
+
+mod prompt;
+pub(crate) use prompt::*;
 
 pub(crate) enum Cmd {
     Help,
@@ -20,21 +23,31 @@ pub(crate) enum Cmd {
         ssd_file_mib: u64,
         gpu: bool,
     },
-    Run(Job),
-    Bench(Job),
+    Tokenize {
+        model: PathBuf,
+        prompt: Prompt,
+    },
+    Detokenize {
+        model: PathBuf,
+        ids: PathBuf,
+        options: llmk_tok::DecodeOptions,
+    },
+    Run(Job, Prompt),
+    Bench(Job, Prompt),
     Gate {
         job: Job,
         list: PathBuf,
         warm: bool,
     },
     Tune(TuneJob),
-    /// D7: giữ model trong bộ nhớ, nhận yêu cầu qua stdin. `ids` và `max_new` không dùng.
+    /// D7: giữ model trong bộ nhớ, nhận yêu cầu qua stdin. `max_new` không dùng.
     Serve(Job),
 }
 
 /// D6: `llmk tune`.
 pub(crate) struct TuneJob {
     pub job: Job,
+    pub ids: PathBuf,
     /// Số lượt đo mỗi cấu hình.
     pub repeats: u32,
     /// Mức tăng tối thiểu so với mặc định, dạng tỉ lệ (0,03 là 3%).
@@ -45,7 +58,6 @@ pub(crate) struct TuneJob {
 
 pub(crate) struct Job {
     pub model: PathBuf,
-    pub ids: PathBuf,
     pub force_ids: Option<PathBuf>,
     pub ctx: u32,
     pub max_new: u32,
@@ -90,21 +102,38 @@ pub(crate) fn parse(args: &[String]) -> Result<Cmd, Stop> {
                 gpu: flag_on(args, "--gpu"),
             })
         }
+        "tokenize" => {
+            reject_unknown(args)?;
+            Ok(Cmd::Tokenize {
+                model: required(args, "--model")?,
+                prompt: parse_prompt(args)?,
+            })
+        }
+        "detokenize" => {
+            reject_unknown(args)?;
+            Ok(Cmd::Detokenize {
+                model: required(args, "--model")?,
+                ids: required(args, "--ids-file")?,
+                options: decode_options(args)?,
+            })
+        }
         "run" => {
             reject_unknown(args)?;
-            Ok(Cmd::Run(parse_job(args, required(args, "--ids-file")?)?))
+            let prompt = parse_prompt(args)?;
+            Ok(Cmd::Run(parse_job(args)?, prompt))
         }
         "bench" => {
             reject_unknown(args)?;
             let warm = flag_on(args, "--gate-warm");
             if let Some(list) = optional_raw(args, "--gate-list")? {
+                reject_text(args, "--gate-list")?;
                 if flag_on(args, "--ids-file") || flag_on(args, "--force-ids") {
                     return Err(Stop::Usage(
                         "--gate-list thay cho --ids-file và --force-ids".into(),
                     ));
                 }
                 return Ok(Cmd::Gate {
-                    job: parse_job(args, PathBuf::new())?,
+                    job: parse_job(args)?,
                     list: list.into(),
                     warm,
                 });
@@ -112,13 +141,13 @@ pub(crate) fn parse(args: &[String]) -> Result<Cmd, Stop> {
             if warm {
                 return Err(Stop::Usage("--gate-warm cần --gate-list".into()));
             }
-            Ok(Cmd::Bench(parse_job(args, required(args, "--ids-file")?)?))
+            let prompt = parse_prompt(args)?;
+            Ok(Cmd::Bench(parse_job(args)?, prompt))
         }
         "serve" => {
             reject_unknown(args)?;
             Ok(Cmd::Serve(Job {
                 model: required(args, "--model")?,
-                ids: PathBuf::new(),
                 force_ids: None,
                 ctx: required_raw(args, "--ctx")?
                     .parse()
@@ -161,7 +190,8 @@ pub(crate) fn parse(args: &[String]) -> Result<Cmd, Stop> {
                 extra.push((name.to_string(), value.to_string()));
             }
             Ok(Cmd::Tune(TuneJob {
-                job: parse_job(args, required(args, "--ids-file")?)?,
+                ids: required(args, "--ids-file")?,
+                job: parse_job(args)?,
                 repeats,
                 min_gain: min_gain / 100.0,
                 extra,
@@ -171,10 +201,9 @@ pub(crate) fn parse(args: &[String]) -> Result<Cmd, Stop> {
     }
 }
 
-fn parse_job(args: &[String], ids: PathBuf) -> Result<Job, Stop> {
+fn parse_job(args: &[String]) -> Result<Job, Stop> {
     Ok(Job {
         model: required(args, "--model")?,
-        ids,
         force_ids: optional_raw(args, "--force-ids")?.map(PathBuf::from),
         ctx: required_raw(args, "--ctx")?
             .parse()
@@ -300,7 +329,23 @@ fn reject_unknown(args: &[String]) -> Result<(), Stop> {
         if !arg.starts_with("--") {
             return Err(Stop::Usage(format!("đối số không rõ: {arg}")));
         }
-        if !KNOWN.contains(&arg.as_str())
+        let cmd = args[0].as_str();
+        let known = match cmd {
+            "tokenize" => matches!(
+                arg.as_str(),
+                "--model" | "--prompt" | "--prompt-file" | "--special" | "--json"
+            ),
+            "detokenize" => matches!(
+                arg.as_str(),
+                "--model" | "--ids-file" | "--show-special" | "--strict"
+            ),
+            "run" | "bench" => KNOWN.contains(&arg.as_str()) || TEXT_FLAGS.contains(&arg.as_str()),
+            "tune" | "serve" if TEXT_FLAGS.contains(&arg.as_str()) => {
+                return Err(Stop::Usage(format!("{cmd} chỉ nhận ID, không dùng {arg}")));
+            }
+            _ => KNOWN.contains(&arg.as_str()),
+        };
+        if !known
             || (matches!(arg.as_str(), "--gate-list" | "--gate-warm") && args[0] != "bench")
             || (arg == "--force-ids" && !matches!(args[0].as_str(), "run" | "bench"))
         {
@@ -322,102 +367,4 @@ fn reject_unknown(args: &[String]) -> Result<(), Stop> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn args(text: &str) -> Vec<String> {
-        text.split_whitespace().map(str::to_string).collect()
-    }
-
-    #[test]
-    fn gate_replaces_both_id_files_only_in_bench() {
-        let opts = "--model m --ctx 32 --max-new 2 --ram 24GiB";
-        let parse_with = |s: &str| parse(&args(&format!("{s} {opts}")));
-        assert!(matches!(
-            parse_with("bench --gate-list a"),
-            Ok(Cmd::Gate { warm: false, .. })
-        ));
-        assert!(matches!(
-            parse_with("bench --gate-warm --gate-list a"),
-            Ok(Cmd::Gate { warm: true, .. })
-        ));
-        for bad in [
-            "run --gate-list a",
-            "serve --gate-list a",
-            "tune --gate-list a --ids-file b",
-            "bench --gate-list a --ids-file b",
-            "bench --gate-list a --force-ids b",
-            "bench --gate-list a --gate-list b",
-            "bench --ids-file b --gate-warm",
-        ] {
-            assert!(parse_with(bad).is_err(), "{bad}");
-        }
-    }
-
-    #[test]
-    fn force_ids_only_for_single_turn() {
-        let opts = "--model m --ids-file p --ctx 32 --max-new 2 --ram 8GiB";
-        let Cmd::Bench(job) = parse(&args(&format!("bench {opts} --force-ids f"))).unwrap() else {
-            panic!("expected bench");
-        };
-        assert_eq!(job.force_ids, Some(PathBuf::from("f")));
-        for bad in [
-            "run --force-ids",
-            "bench --force-ids a --force-ids b",
-            "tune --force-ids f",
-            "serve --force-ids f",
-        ] {
-            assert!(parse(&args(&format!("{bad} {opts}"))).is_err());
-        }
-    }
-
-    #[test]
-    fn parses_plan_flags() {
-        let cmd = parse(&args("plan --ram 24GiB --model m.gguf")).unwrap();
-        match cmd {
-            Cmd::Plan {
-                model,
-                ram,
-                state,
-                ssd_file_mib,
-                gpu,
-            } => {
-                assert_eq!(model, PathBuf::from("m.gguf"));
-                assert_eq!(ram, 24 * (1 << 30));
-                assert_eq!(state, 0);
-                assert_eq!(ssd_file_mib, 1024);
-                assert!(!gpu);
-            }
-            _ => panic!("không phải plan"),
-        }
-    }
-
-    #[test]
-    fn run_requires_ram_like_plan() {
-        let cmd = parse(&args(
-            "run --model m.gguf --ids-file p.ids --ctx 128 --max-new 4 --ram 16GiB",
-        ))
-        .unwrap();
-        match cmd {
-            Cmd::Run(job) => {
-                assert_eq!(job.ram, 16 * (1 << 30));
-                assert_eq!(job.state, 0);
-            }
-            _ => panic!("không phải run"),
-        }
-        let err = parse(&args(
-            "run --model m.gguf --ids-file p.ids --ctx 128 --max-new 4",
-        ));
-        assert!(err.is_err());
-    }
-
-    #[test]
-    fn gpu_flag_takes_no_value() {
-        let cmd = parse(&args("plan --model m.gguf --ram 1MiB --gpu")).unwrap();
-        match cmd {
-            Cmd::Plan { gpu, .. } => assert!(gpu),
-            _ => panic!("không phải plan"),
-        }
-        assert!(parse(&args("plan --model m.gguf --ram 1MiB --gpu 1")).is_err());
-    }
-}
+mod tests;
