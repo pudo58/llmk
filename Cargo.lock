@@ -48,3 +48,12 @@ dependencies = [
 [[package]]
 name = "llmk-env"
 version = "0.1.0"
+
+[[package]]
+name = "llmk-tok"
+version = "0.1.0"
+dependencies = [
+ "llmk-consts",
+ "llmk-core",
+ "llmk-env",
+]

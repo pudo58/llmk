@@ -1,0 +1,51 @@
+use llmk_core::GgufError;
+use std::collections::TryReserveError;
+use std::fmt;
+
+#[derive(Debug)]
+pub enum TokError {
+    Gguf(GgufError),
+    Missing(&'static str),
+    Unsupported(&'static str),
+    Data {
+        key: &'static str,
+        index: usize,
+        detail: &'static str,
+    },
+    InvalidId(u32),
+    Capacity,
+}
+
+impl From<GgufError> for TokError {
+    fn from(err: GgufError) -> Self {
+        Self::Gguf(err)
+    }
+}
+
+impl From<TryReserveError> for TokError {
+    fn from(_: TryReserveError) -> Self {
+        Self::Capacity
+    }
+}
+
+impl fmt::Display for TokError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Gguf(err) => err.fmt(f),
+            Self::Missing(key) => write!(f, "thiếu khoá {key}"),
+            Self::Unsupported(key) => write!(f, "chưa hỗ trợ giá trị của {key}"),
+            Self::Data { key, index, detail } => write!(f, "{key}[{index}]: {detail}"),
+            Self::InvalidId(id) => write!(f, "ID {id} ngoài vocab"),
+            Self::Capacity => write!(f, "không đủ bộ nhớ cho tokenizer"),
+        }
+    }
+}
+
+impl std::error::Error for TokError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Gguf(err) => Some(err),
+            _ => None,
+        }
+    }
+}

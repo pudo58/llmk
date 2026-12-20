@@ -4,6 +4,7 @@ members = [
     "crates/llmk-env",
     "crates/llmk-consts",
     "crates/llmk-core",
+    "crates/llmk-tok",
     "crates/llmk-cpu",
     "crates/llmk-decoder",
     "crates/llmk-cli",

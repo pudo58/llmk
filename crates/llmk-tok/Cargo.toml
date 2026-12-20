@@ -1,0 +1,14 @@
+[package]
+name = "llmk-tok"
+version = "0.1.0"
+edition = "2024"
+license.workspace = true
+publish = false
+description = "Byte vocab and BPE tables for llmk"
+
+[dependencies]
+llmk-core = { path = "../llmk-core" }
+llmk-consts = { path = "../llmk-consts" }
+
+[dev-dependencies]
+llmk-env = { path = "../llmk-env" }

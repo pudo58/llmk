@@ -1,0 +1,37 @@
+//! Khoá GGUF và bảng ký hiệu dùng khi nạp tokenizer.
+
+pub const MODEL: &str = "tokenizer.ggml.model";
+pub const PRE: &str = "tokenizer.ggml.pre";
+pub const NFC: &str = "tokenizer.ggml.normalizer.nfc";
+pub const EOS: &str = "tokenizer.ggml.eos_token_id";
+pub const ADD_BOS: &str = "tokenizer.ggml.add_bos_token";
+pub const ADD_EOS: &str = "tokenizer.ggml.add_eos_token";
+pub const TOKENS: &str = "tokenizer.ggml.tokens";
+pub const TOKEN_TYPE: &str = "tokenizer.ggml.token_type";
+pub const MERGES: &str = "tokenizer.ggml.merges";
+
+pub const NORMAL: u8 = 1;
+pub const CONTROL: u8 = 3;
+pub const USER_DEFINED: u8 = 4;
+pub const UNUSED: u8 = 5;
+
+pub const BYTE_COUNT: usize = 256;
+
+/// 68 byte ngoài ba dải trực tiếp dùng các ký hiệu từ U+0100 đến U+0143.
+pub const GPT2_BYTE: [Option<u8>; BYTE_COUNT + 68] = {
+    let mut table = [None; BYTE_COUNT + 68];
+    let mut next = BYTE_COUNT;
+    let mut byte = 0;
+    while byte < BYTE_COUNT {
+        let symbol = match byte {
+            33..=126 | 161..=172 | 174..=255 => byte,
+            _ => {
+                next += 1;
+                next - 1
+            }
+        };
+        table[symbol] = Some(byte as u8);
+        byte += 1;
+    }
+    table
+};
