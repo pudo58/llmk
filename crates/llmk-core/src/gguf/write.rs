@@ -7,7 +7,9 @@ use super::{MAGIC, VERSION};
 pub enum OutValue {
     U32(u32),
     U64(u64),
+    Bool(bool),
     Str(String),
+    StrArray(Vec<String>),
     U32Array(Vec<u32>),
     F32(f32),
     I32Array(Vec<i32>),
@@ -73,9 +75,21 @@ pub fn write_gguf(
                 push_u32(&mut out, 10);
                 push_u64(&mut out, *v);
             }
+            OutValue::Bool(v) => {
+                push_u32(&mut out, 7);
+                out.push(u8::from(*v));
+            }
             OutValue::Str(text) => {
                 push_u32(&mut out, 8);
                 push_str(&mut out, text);
+            }
+            OutValue::StrArray(items) => {
+                push_u32(&mut out, 9);
+                push_u32(&mut out, 8);
+                push_u64(&mut out, items.len() as u64);
+                for item in items {
+                    push_str(&mut out, item);
+                }
             }
             OutValue::U32Array(items) => {
                 push_u32(&mut out, 9);

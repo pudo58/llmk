@@ -16,6 +16,9 @@ pub mod read {
 
     /// Giữ payload mảng số tới mức này. Bảng token lớn hơn thì chỉ còn độ dài.
     pub const MAX_KEPT_ARRAY_BYTES: u64 = 4 * 1024 * 1024;
+
+    /// Tổng byte mảng chuỗi giữ trong một lần mở, kể cả tiền tố độ dài.
+    pub const MAX_KEPT_STRING_BYTES: u64 = 32 * 1024 * 1024;
 }
 
 pub const MAGIC: u32 = 0x4655_4747;

@@ -7,6 +7,22 @@ pub enum GgufError {
     Magic,
     Version(u32),
     Utf8,
+    MissingMeta(String),
+    ExpectedStringArray(String),
+    SkippedStringArray(String),
+    StringLength {
+        key: String,
+        index: u64,
+    },
+    StringCount {
+        key: String,
+        expected: u64,
+        got: u64,
+    },
+    TrailingBytes {
+        key: String,
+        extra: usize,
+    },
     Alignment(u64),
     UnknownType {
         name: String,
@@ -46,6 +62,14 @@ impl fmt::Display for GgufError {
             Self::Magic => write!(f, "không phải file GGUF"),
             Self::Version(v) => write!(f, "chỉ đọc GGUF phiên bản 3, gặp {v}"),
             Self::Utf8 => write!(f, "chuỗi GGUF không phải UTF-8"),
+            Self::MissingMeta(key) => write!(f, "thiếu khoá {key}"),
+            Self::ExpectedStringArray(key) => write!(f, "{key} không phải mảng chuỗi"),
+            Self::SkippedStringArray(key) => write!(f, "đã bỏ qua mảng {key} khi mở"),
+            Self::StringLength { key, index } => write!(f, "độ dài {key}[{index}] vượt biên"),
+            Self::StringCount { key, expected, got } => {
+                write!(f, "{key} có {got} chuỗi, cần {expected}")
+            }
+            Self::TrailingBytes { key, extra } => write!(f, "{key} thừa {extra} byte"),
             Self::Alignment(v) => write!(f, "alignment {v} không dùng được"),
             Self::UnknownType { name, type_id } => {
                 write!(f, "tensor {name} có dtype {type_id} chưa được kernel đọc")

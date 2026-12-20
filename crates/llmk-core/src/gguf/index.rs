@@ -2,6 +2,7 @@ use std::path::PathBuf;
 
 use super::class::TensorClass;
 use super::dtype::GgmlType;
+use super::error::GgufError;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum MetaValue {
@@ -10,7 +11,8 @@ pub enum MetaValue {
     F64(f64),
     Bool(bool),
     String(String),
-    /// Mảng số. `bytes` rỗng khi payload lớn hơn giới hạn giữ lại hoặc không phải số.
+    /// Mảng số nhỏ: payload LE. Mảng chuỗi có khoá được chọn khi mở: payload gốc, gồm cả
+    /// tiền tố u64 LE của từng chuỗi. Rỗng khi bị bỏ qua.
     Array {
         elem: u32,
         len: u64,
@@ -28,7 +30,7 @@ impl MetaValue {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TensorInfo {
     pub name: String,
     pub dims: Vec<u64>,
@@ -58,11 +60,23 @@ impl GgufIndex {
         &self.spec
     }
 
-    pub fn meta_u64(&self, key: &str) -> Option<u64> {
+    fn meta_value(&self, key: &str) -> Option<&MetaValue> {
         self.metadata
             .iter()
             .find(|(name, _)| name == key)
-            .and_then(|(_, value)| value.as_u64())
+            .map(|(_, value)| value)
+    }
+
+    pub fn meta_u64(&self, key: &str) -> Option<u64> {
+        self.meta_value(key)?.as_u64()
+    }
+
+    /// Chỉ nhận giá trị bool vô hướng.
+    pub fn meta_bool(&self, key: &str) -> Option<bool> {
+        match self.meta_value(key)? {
+            MetaValue::Bool(value) => Some(*value),
+            _ => None,
+        }
     }
 
     pub fn meta_u64_any(&self, keys: &[&str]) -> Option<u64> {
@@ -87,6 +101,54 @@ impl GgufIndex {
                 MetaValue::String(text) => Some(text.as_str()),
                 _ => None,
             })
+    }
+
+    /// Mượn chuỗi UTF-8 từ payload đã giữ, kiểm đủ số phần tử và hết đúng bộ đệm.
+    pub fn meta_strings(&self, key: &str) -> Result<Vec<&str>, GgufError> {
+        let (len, mut rest) = match self.meta_value(key) {
+            None => return Err(GgufError::MissingMeta(key.into())),
+            Some(MetaValue::Array {
+                elem: 8,
+                len,
+                bytes,
+            }) => (*len, bytes.as_slice()),
+            _ => return Err(GgufError::ExpectedStringArray(key.into())),
+        };
+        if len > 0 && rest.is_empty() {
+            return Err(GgufError::SkippedStringArray(key.into()));
+        }
+
+        // Mỗi chuỗi chiếm ít nhất 8 byte, kể cả chuỗi rỗng.
+        let mut strings = Vec::new();
+        let capacity = len.min((rest.len() / 8) as u64) as usize;
+        strings
+            .try_reserve_exact(capacity)
+            .map_err(|_| GgufError::Limit("không đủ bộ nhớ cho danh sách chuỗi".into()))?;
+        for index in 0..len {
+            if rest.is_empty() {
+                return Err(GgufError::StringCount {
+                    key: key.into(),
+                    expected: len,
+                    got: index,
+                });
+            }
+            let bad_len = || GgufError::StringLength {
+                key: key.into(),
+                index,
+            };
+            let (prefix, data) = rest.split_first_chunk::<8>().ok_or_else(bad_len)?;
+            let size = usize::try_from(u64::from_le_bytes(*prefix)).map_err(|_| bad_len())?;
+            let (text, tail) = data.split_at_checked(size).ok_or_else(bad_len)?;
+            strings.push(std::str::from_utf8(text).map_err(|_| GgufError::Utf8)?);
+            rest = tail;
+        }
+        if !rest.is_empty() {
+            return Err(GgufError::TrailingBytes {
+                key: key.into(),
+                extra: rest.len(),
+            });
+        }
+        Ok(strings)
     }
 
     pub fn meta_u32s(&self, key: &str) -> Option<Vec<u32>> {

@@ -9,14 +9,15 @@ use super::index::{GgufIndex, MetaValue, TensorInfo};
 use super::layout::{align_up, alignment_of, validate_ranges};
 use super::{MAGIC, VERSION};
 use llmk_consts::engine::gguf::read::{
-    MAX_ARRAY, MAX_DIMS, MAX_KEPT_ARRAY_BYTES, MAX_KV, MAX_META_DEPTH, MAX_META_ELEMS, MAX_STRING,
-    MAX_TENSORS,
+    MAX_ARRAY, MAX_DIMS, MAX_KEPT_ARRAY_BYTES, MAX_KEPT_STRING_BYTES, MAX_KV, MAX_META_DEPTH,
+    MAX_META_ELEMS, MAX_STRING, MAX_TENSORS,
 };
 
 struct Track<R> {
     inner: R,
     pos: u64,
     meta_elems_left: u64,
+    string_bytes_left: u64,
 }
 
 impl<R: Read> Read for Track<R> {
@@ -46,21 +47,43 @@ impl<R: Read> Track<R> {
         Ok(buf)
     }
 
-    fn string(&mut self) -> Result<String, GgufError> {
+    fn string_len(&mut self) -> Result<u64, GgufError> {
         let len = self.u64()?;
         if len > MAX_STRING {
             return Err(GgufError::Limit(format!("chuỗi dài {len} byte")));
         }
+        Ok(len)
+    }
+
+    fn string(&mut self) -> Result<String, GgufError> {
+        let len = self.string_len()?;
         let bytes = self.bytes(len as usize)?;
         String::from_utf8(bytes).map_err(|_| GgufError::Utf8)
     }
 
-    fn skip_string(&mut self) -> Result<(), GgufError> {
-        let len = self.u64()?;
-        if len > MAX_STRING {
-            return Err(GgufError::Limit(format!("chuỗi dài {len} byte")));
+    /// Trừ cả tiền tố và nội dung trước khi nới bộ đệm.
+    fn string_array(&mut self, count: u64, keep: bool) -> Result<Vec<u8>, GgufError> {
+        let mut bytes = Vec::new();
+        for _ in 0..count {
+            let len = self.string_len()?;
+            if !keep {
+                self.discard(len)?;
+                continue;
+            }
+            let size = 8 + len;
+            self.string_bytes_left = self
+                .string_bytes_left
+                .checked_sub(size)
+                .ok_or_else(|| GgufError::Limit("tổng byte mảng chuỗi giữ lại".into()))?;
+            bytes
+                .try_reserve(size as usize)
+                .map_err(|_| GgufError::Limit("không đủ bộ nhớ cho mảng chuỗi".into()))?;
+            bytes.extend_from_slice(&len.to_le_bytes());
+            let start = bytes.len();
+            bytes.resize(start + len as usize, 0);
+            self.read_exact(&mut bytes[start..])?;
         }
-        self.discard(len)
+        Ok(bytes)
     }
 
     fn discard(&mut self, mut n: u64) -> Result<(), GgufError> {
@@ -83,8 +106,12 @@ impl<R: Read> Track<R> {
         Ok(())
     }
 
-    /// Đọc một mảng. Mảng số nhỏ được giữ lại; chuỗi, mảng lồng và mảng quá dài chỉ bị bỏ.
-    fn consume_array(&mut self, depth: u32) -> Result<(u32, u64, Vec<u8>), GgufError> {
+    /// Chỉ giữ chuỗi ở mảng ngoài cùng có khoá được chọn.
+    fn consume_array(
+        &mut self,
+        depth: u32,
+        keep_strings: bool,
+    ) -> Result<(u32, u64, Vec<u8>), GgufError> {
         if depth >= MAX_META_DEPTH {
             return Err(GgufError::Limit(format!(
                 "mảng lồng sâu hơn {MAX_META_DEPTH}"
@@ -108,13 +135,10 @@ impl<R: Read> Track<R> {
                 Vec::new()
             }
         } else if elem == 8 {
-            for _ in 0..len {
-                self.skip_string()?;
-            }
-            Vec::new()
+            self.string_array(len, keep_strings)?
         } else if elem == 9 {
             for _ in 0..len {
-                let _ = self.consume_array(depth + 1)?;
+                self.consume_array(depth + 1, false)?;
             }
             Vec::new()
         } else {
@@ -123,13 +147,8 @@ impl<R: Read> Track<R> {
         Ok((elem, len, bytes))
     }
 
-    fn value(&mut self) -> Result<MetaValue, GgufError> {
-        let ty = self.u32()?;
-        self.read_typed(ty, 0)
-    }
-
-    fn read_typed(&mut self, ty: u32, depth: u32) -> Result<MetaValue, GgufError> {
-        Ok(match ty {
+    fn value(&mut self, keep_strings: bool) -> Result<MetaValue, GgufError> {
+        Ok(match self.u32()? {
             0 => MetaValue::U64(self.bytes(1)?[0] as u64),
             1 => MetaValue::I64(self.bytes(1)?[0] as i8 as i64),
             2 => MetaValue::U64(u16::from_le_bytes(self.fixed::<2>()?) as u64),
@@ -143,7 +162,7 @@ impl<R: Read> Track<R> {
             11 => MetaValue::I64(i64::from_le_bytes(self.fixed::<8>()?)),
             12 => MetaValue::F64(f64::from_le_bytes(self.fixed::<8>()?)),
             9 => {
-                let (elem, len, bytes) = self.consume_array(depth)?;
+                let (elem, len, bytes) = self.consume_array(0, keep_strings)?;
                 MetaValue::Array { elem, len, bytes }
             }
             other => return Err(GgufError::Limit(format!("metadata type {other}"))),
@@ -168,12 +187,26 @@ fn scalar_bytes(ty: u32) -> Option<u64> {
 }
 
 pub fn open(path: &Path) -> Result<GgufIndex, GgufError> {
+    open_with_strings(path, &[])
+}
+
+/// Mở GGUF và giữ nguyên payload mảng chuỗi cấp ngoài có khoá trong `keep`.
+pub fn open_with_strings(path: &Path, keep: &[&str]) -> Result<GgufIndex, GgufError> {
+    open_with_limit(path, keep, MAX_KEPT_STRING_BYTES)
+}
+
+pub(super) fn open_with_limit(
+    path: &Path,
+    keep: &[&str],
+    string_bytes_left: u64,
+) -> Result<GgufIndex, GgufError> {
     let file = File::open(path)?;
     let file_len = file.metadata()?.len();
     let mut reader = Track {
         inner: BufReader::new(file),
         pos: 0,
         meta_elems_left: MAX_META_ELEMS,
+        string_bytes_left,
     };
     let magic = reader.u32()?;
     if magic != MAGIC {
@@ -191,7 +224,7 @@ pub fn open(path: &Path) -> Result<GgufIndex, GgufError> {
     let mut metadata = Vec::with_capacity(n_kv.min(4096) as usize);
     for _ in 0..n_kv {
         let key = reader.string()?;
-        let value = reader.value()?;
+        let value = reader.value(keep.contains(&key.as_str()))?;
         metadata.push((key, value));
     }
     let alignment = alignment_of(&metadata)?;
@@ -269,8 +302,9 @@ mod tests {
             inner: reader,
             pos: 0,
             meta_elems_left: MAX_META_ELEMS,
+            string_bytes_left: MAX_KEPT_STRING_BYTES,
         };
-        track.value()
+        track.value(false)
     }
 
     /// `head`, rồi đúng `zeros` byte 0, rồi `tail`.
