@@ -44,6 +44,46 @@ pub(super) fn byte_tokens() -> Vec<String> {
         .collect()
 }
 
+pub(super) fn tiny(
+    pre: &str,
+    normal: Vec<String>,
+    rules: Vec<String>,
+    special: &[(&str, i32)],
+) -> Tokenizer {
+    let mut tokens = byte_tokens();
+    tokens.extend(normal);
+    let eos = tokens.len() as u32;
+    let mut types = vec![1; tokens.len()];
+    for &(name, kind) in special {
+        tokens.push(name.into());
+        types.push(kind);
+    }
+    open_fixture(&[
+        (
+            "general.architecture".into(),
+            OutValue::Str("qwen35moe".into()),
+        ),
+        (MODEL.into(), OutValue::Str("gpt2".into())),
+        (PRE.into(), OutValue::Str(pre.into())),
+        (TOKENS.into(), OutValue::StrArray(tokens)),
+        (TOKEN_TYPE.into(), OutValue::I32Array(types)),
+        (MERGES.into(), OutValue::StrArray(rules)),
+        (EOS.into(), OutValue::U32(eos)),
+        (NFC.into(), OutValue::Bool(true)),
+        (ADD_BOS.into(), OutValue::Bool(false)),
+        (ADD_EOS.into(), OutValue::Bool(false)),
+    ])
+}
+
+pub(super) fn random(mut seed: u32) -> impl FnMut(usize) -> usize {
+    move |bound| {
+        seed ^= seed << 13;
+        seed ^= seed >> 17;
+        seed ^= seed << 5;
+        seed as usize % bound
+    }
+}
+
 fn tokens() -> Vec<String> {
     // ID của byte b là 255 - b.
     let mut tokens = byte_tokens();

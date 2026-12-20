@@ -13,6 +13,11 @@ pub enum TokError {
         detail: &'static str,
     },
     InvalidId(u32),
+    /// Vị trí từ 0 trong dãy byte sau khi áp dụng chính sách hiển thị.
+    InvalidUtf8 {
+        offset: usize,
+    },
+    StreamFinished,
     TooManyIds {
         limit: usize,
     },
@@ -39,6 +44,8 @@ impl fmt::Display for TokError {
             Self::Unsupported(key) => write!(f, "chưa hỗ trợ giá trị của {key}"),
             Self::Data { key, index, detail } => write!(f, "{key}[{index}]: {detail}"),
             Self::InvalidId(id) => write!(f, "ID {id} ngoài vocab"),
+            Self::InvalidUtf8 { offset } => write!(f, "UTF-8 lỗi ở byte {offset}"),
+            Self::StreamFinished => write!(f, "luồng giải mã đã đóng"),
             Self::TooManyIds { limit } => write!(f, "vượt giới hạn {limit} ID"),
             Self::Capacity => write!(f, "không đủ bộ nhớ cho tokenizer"),
         }

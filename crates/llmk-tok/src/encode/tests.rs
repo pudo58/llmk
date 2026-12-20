@@ -1,33 +1,6 @@
 use super::*;
-use crate::tests::{byte_tokens, open_fixture};
+use crate::tests::{random, tiny};
 use SpecialPolicy::*;
-use llmk_core::OutValue;
-
-fn tiny(pre: &str, normal: Vec<String>, rules: Vec<String>, special: &[(&str, i32)]) -> Tokenizer {
-    let mut tokens = byte_tokens();
-    tokens.extend(normal);
-    let eos = tokens.len() as u32;
-    let mut types = vec![1; tokens.len()];
-    for &(name, kind) in special {
-        tokens.push(name.into());
-        types.push(kind);
-    }
-    open_fixture(&[
-        (
-            "general.architecture".into(),
-            OutValue::Str("qwen35moe".into()),
-        ),
-        (MODEL.into(), OutValue::Str("gpt2".into())),
-        (PRE.into(), OutValue::Str(pre.into())),
-        (TOKENS.into(), OutValue::StrArray(tokens)),
-        (TOKEN_TYPE.into(), OutValue::I32Array(types)),
-        (MERGES.into(), OutValue::StrArray(rules)),
-        (EOS.into(), OutValue::U32(eos)),
-        (NFC.into(), OutValue::Bool(true)),
-        (ADD_BOS.into(), OutValue::Bool(false)),
-        (ADD_EOS.into(), OutValue::Bool(false)),
-    ])
-}
 
 fn isolated(pre: &str) -> Tokenizer {
     tiny(
@@ -149,15 +122,6 @@ fn id_limit_counts_final_ids() {
         let err = run(text, limit).unwrap_err();
         assert!(matches!(err, TokError::TooManyIds { limit: n } if n == limit));
         assert!(err.to_string().contains(&limit.to_string()));
-    }
-}
-
-fn random(mut seed: u32) -> impl FnMut(usize) -> usize {
-    move |bound| {
-        seed ^= seed << 13;
-        seed ^= seed >> 17;
-        seed ^= seed << 5;
-        seed as usize % bound
     }
 }
 

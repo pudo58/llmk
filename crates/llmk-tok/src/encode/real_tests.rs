@@ -1,13 +1,7 @@
 use super::*;
+use crate::real_tests::{markdown_files, models};
 use std::fs;
 use std::time::Instant;
-
-fn models() -> [Tokenizer; 2] {
-    [
-        open(llmk_env::QWEN4_GGUF.os().expect("thiếu QWEN4_GGUF")).unwrap(),
-        open(llmk_env::GGUF.os().expect("thiếu GGUF")).unwrap(),
-    ]
-}
 
 fn check_ids(line: usize, text: &str, expected: &[u32], actual: &[u32]) {
     if expected != actual {
@@ -105,17 +99,10 @@ fn round_trip(tok: &Tokenizer, path: &Path) -> String {
 #[test]
 #[ignore = "cần GGUF Qwen4 và Qwen3.6"]
 fn markdown_and_speed() {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let mut docs: Vec<_> = fs::read_dir(root.join("docs"))
-        .unwrap()
-        .map(|entry| entry.unwrap().path())
-        .filter(|path| path.extension().is_some_and(|ext| ext == "md") && path.is_file())
-        .collect();
-    docs.sort();
-    assert!(!docs.is_empty());
+    let (readmes, docs) = markdown_files();
     for (name, tok) in ["Qwen4", "Qwen3.6"].into_iter().zip(models()) {
-        for file in ["README.md", "README.vi.md"] {
-            round_trip(&tok, &root.join(file));
+        for file in &readmes {
+            round_trip(&tok, file);
         }
         let mut text = String::new();
         for file in &docs {

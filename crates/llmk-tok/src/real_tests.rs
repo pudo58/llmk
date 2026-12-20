@@ -1,6 +1,27 @@
 use super::*;
+use std::fs;
 use std::path::PathBuf;
 use std::time::Instant;
+
+pub(super) fn models() -> [Tokenizer; 2] {
+    [
+        open(llmk_env::QWEN4_GGUF.os().expect("thiếu QWEN4_GGUF")).unwrap(),
+        open(llmk_env::GGUF.os().expect("thiếu GGUF")).unwrap(),
+    ]
+}
+
+pub(super) fn markdown_files() -> ([PathBuf; 3], Vec<PathBuf>) {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let readmes = ["README.md", "README.vi.md", "README.zh-CN.md"].map(|file| root.join(file));
+    let mut docs: Vec<_> = fs::read_dir(root.join("docs"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "md") && path.is_file())
+        .collect();
+    docs.sort();
+    assert!(!docs.is_empty());
+    (readmes, docs)
+}
 
 fn check_model(path: PathBuf, profile: Profile, controls: usize, users: usize) {
     let mut times = Vec::new();

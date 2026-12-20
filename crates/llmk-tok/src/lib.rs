@@ -4,11 +4,13 @@ use llmk_consts::tok::*;
 use llmk_core::GgufIndex;
 use std::path::Path;
 
+mod decode;
 mod encode;
 mod error;
 mod load;
 mod special;
 mod split;
+pub use decode::{DecodeOptions, StreamDecoder, Utf8Policy};
 pub use encode::EncodeOptions;
 pub use error::TokError;
 pub use special::SpecialPolicy;
