@@ -1,4 +1,6 @@
-//! Khoá GGUF và bảng ký hiệu dùng khi nạp tokenizer.
+//! Khoá GGUF, bảng ký hiệu và lớp Unicode của tokenizer.
+
+pub mod unicode;
 
 pub const MODEL: &str = "tokenizer.ggml.model";
 pub const PRE: &str = "tokenizer.ggml.pre";

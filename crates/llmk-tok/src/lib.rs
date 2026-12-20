@@ -6,6 +6,7 @@ use std::path::Path;
 
 mod error;
 mod load;
+mod split;
 pub use error::TokError;
 
 #[cfg(test)]

@@ -1,3 +1,7 @@
 # PTX và script sinh PTX luôn LF, để gen_gemv2.py tái tạo gemv.ptx trùng từng byte.
 *.ptx text eol=lf
 crates/llmk-decoder/src/gpu/gen_gemv2.py text eol=lf
+
+# Sinh lại bảng Unicode trùng từng byte trên Windows và Linux.
+ref/gen_tok_unicode.py text eol=lf
+crates/llmk-consts/src/tok/unicode.rs text eol=lf
