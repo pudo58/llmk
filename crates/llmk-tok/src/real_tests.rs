@@ -14,6 +14,7 @@ fn check_model(path: PathBuf, profile: Profile, controls: usize, users: usize) {
                 + tok.types.capacity()
                 + tok.offsets.capacity() * size_of::<u32>()
                 + tok.whole.capacity() * size_of::<u32>()
+                + tok.specials.iter().map(Vec::capacity).sum::<usize>() * size_of::<u32>()
                 + tok.merges.capacity() * size_of::<Merge>();
             println!("{}: các Vec thường trú {bytes} byte", path.display());
         }

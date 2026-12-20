@@ -13,6 +13,9 @@ pub enum TokError {
         detail: &'static str,
     },
     InvalidId(u32),
+    TooManyIds {
+        limit: usize,
+    },
     Capacity,
 }
 
@@ -36,6 +39,7 @@ impl fmt::Display for TokError {
             Self::Unsupported(key) => write!(f, "chưa hỗ trợ giá trị của {key}"),
             Self::Data { key, index, detail } => write!(f, "{key}[{index}]: {detail}"),
             Self::InvalidId(id) => write!(f, "ID {id} ngoài vocab"),
+            Self::TooManyIds { limit } => write!(f, "vượt giới hạn {limit} ID"),
             Self::Capacity => write!(f, "không đủ bộ nhớ cho tokenizer"),
         }
     }

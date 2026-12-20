@@ -40,7 +40,6 @@ pub(crate) struct Splits<'a> {
 }
 
 /// Mỗi đoạn là một lát không rỗng, lấy theo thứ tự từ trái sang phải.
-#[cfg_attr(not(test), allow(dead_code, reason = "Chờ nối vào encode ở patch 4"))]
 pub(crate) fn split(text: &str) -> Splits<'_> {
     Splits { rest: text }
 }

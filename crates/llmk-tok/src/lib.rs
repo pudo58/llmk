@@ -4,10 +4,14 @@ use llmk_consts::tok::*;
 use llmk_core::GgufIndex;
 use std::path::Path;
 
+mod encode;
 mod error;
 mod load;
+mod special;
 mod split;
+pub use encode::EncodeOptions;
 pub use error::TokError;
+pub use special::SpecialPolicy;
 
 #[cfg(test)]
 mod real_tests;
@@ -52,6 +56,9 @@ pub struct Tokenizer {
     byte_id: [u32; BYTE_COUNT],
     // Chỉ chứa ID thường, sắp theo byte của mảnh.
     whole: Vec<u32>,
+    max_piece_len: usize,
+    // Nhóm theo byte đầu, tên dài đứng trước.
+    specials: [Vec<u32>; BYTE_COUNT],
     merges: Vec<Merge>,
 }
 

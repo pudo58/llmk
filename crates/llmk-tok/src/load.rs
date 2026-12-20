@@ -118,6 +118,8 @@ fn vocab(index: &GgufIndex) -> Result<Tokenizer, TokError> {
         types,
         byte_id: [0; BYTE_COUNT],
         whole: Vec::new(),
+        max_piece_len: 0,
+        specials: std::array::from_fn(|_| Vec::new()),
         merges: Vec::new(),
     })
 }
@@ -127,14 +129,24 @@ pub(super) fn build(index: &GgufIndex) -> Result<Tokenizer, TokError> {
     let mut ids = HashMap::new();
     ids.try_reserve(tok.vocab_len())?;
     let mut whole = Vec::new();
+    let mut max_piece_len = 0;
+    let mut specials = std::array::from_fn(|_| Vec::new());
     whole.try_reserve_exact(tok.types.iter().filter(|&&k| k == NORMAL).count())?;
     for (i, &kind) in tok.types.iter().enumerate() {
+        let id = u32::try_from(i).map_err(|_| data(TOKENS, i, "ID vượt u32"))?;
+        let bytes = tok.bytes(id);
         if kind == NORMAL {
-            let id = u32::try_from(i).map_err(|_| data(TOKENS, i, "ID vượt u32"))?;
-            if ids.insert(tok.bytes(id), id).is_some() {
+            max_piece_len = max_piece_len.max(bytes.len());
+            if ids.insert(bytes, id).is_some() {
                 return Err(data(TOKENS, i, "trùng mảnh thường"));
             }
             whole.push(id);
+        } else if matches!(kind, CONTROL | USER_DEFINED)
+            && let Some(&first) = bytes.first()
+        {
+            let group = &mut specials[first as usize];
+            group.try_reserve(1)?;
+            group.push(id);
         }
     }
     let mut byte_id = [0; BYTE_COUNT];
@@ -148,6 +160,11 @@ pub(super) fn build(index: &GgufIndex) -> Result<Tokenizer, TokError> {
     whole.sort_unstable_by(|&a, &b| tok.bytes(a).cmp(tok.bytes(b)));
     tok.byte_id = byte_id;
     tok.whole = whole;
+    tok.max_piece_len = max_piece_len;
+    for group in &mut specials {
+        group.sort_unstable_by_key(|&id| (std::cmp::Reverse(tok.bytes(id).len()), id));
+    }
+    tok.specials = specials;
     tok.merges = merges;
     Ok(tok)
 }

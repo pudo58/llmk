@@ -25,10 +25,13 @@ impl Drop for TempGguf {
     }
 }
 
-fn tokens() -> Vec<String> {
-    // Bảng thuận độc lập với bảng nghịch. ID của byte b là 255 - b.
-    let mut tokens: Vec<_> = (0..=255u8)
-        .rev()
+pub(super) fn open_fixture(meta: &[(String, OutValue)]) -> Tokenizer {
+    open(&TempGguf::new(meta).0).unwrap()
+}
+
+/// Bảng thuận độc lập với bảng nghịch.
+pub(super) fn byte_tokens() -> Vec<String> {
+    (0..=255u8)
         .map(|b| {
             let code = match b {
                 0..=32 => 0x100 + u32::from(b),
@@ -38,7 +41,13 @@ fn tokens() -> Vec<String> {
             };
             char::from_u32(code).unwrap().to_string()
         })
-        .collect();
+        .collect()
+}
+
+fn tokens() -> Vec<String> {
+    // ID của byte b là 255 - b.
+    let mut tokens = byte_tokens();
+    tokens.reverse();
     tokens.extend(["abc", "ab", "xyz", "Ġa", "<eos>", "Ġ", "xy"].map(String::from));
     tokens
 }
