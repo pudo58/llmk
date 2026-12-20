@@ -98,7 +98,7 @@ fn gpu_flag_takes_no_value() {
 
 #[test]
 fn single_prompt_source_and_text_flags() {
-    for cmd in ["run", "bench"] {
+    for cmd in ["run", "bench", "tune"] {
         let parse_with = |s: &str| {
             parse(&args(&format!(
                 "{cmd} --model m --ctx 32 --max-new 2 --ram 2MiB {s}"
@@ -155,13 +155,39 @@ fn single_prompt_source_and_text_flags() {
 
 #[test]
 fn id_only_modes_reject_text() {
-    for mode in ["bench --gate-list g", "tune", "tune --ids-file i", "serve"] {
+    for mode in ["bench --gate-list g", "tune --ids-file i", "serve"] {
         for flag in ["--prompt p", "--prompt-file f"] {
             let input = format!("{mode} --model m --ctx 32 --max-new 2 --ram 2MiB {flag}");
             assert!(
                 matches!(parse(&args(&input)), Err(Stop::Usage(msg)) if msg.contains("--prompt")),
                 "{input}"
             );
+        }
+    }
+}
+
+#[test]
+fn tune_accepts_special_but_rejects_display_flags() {
+    let parse_with = |s: &str| {
+        parse(&args(&format!(
+            "tune --model m --ctx 32 --max-new 2 --ram 2MiB {s}"
+        )))
+    };
+    for source in ["--prompt p", "--prompt-file f"] {
+        for policy in ["literal", "user", "all"] {
+            let input = format!("{source} --special {policy} --repeats 2 --try LLMK_THREADS=1");
+            assert!(matches!(parse_with(&input), Ok(Cmd::Tune(..))), "{input}");
+        }
+        for mode in ["", "--chat"] {
+            for flag in [
+                "--output text",
+                "--output ids",
+                "--show-special",
+                "--show-thinking",
+            ] {
+                let input = format!("{source} {mode} {flag}");
+                assert!(matches!(parse_with(&input), Err(Stop::Usage(_))), "{input}");
+            }
         }
     }
 }
@@ -191,7 +217,7 @@ fn tokenizer_commands_reject_unrelated_flags() {
 
 #[test]
 fn chat_flags_require_text_and_chat() {
-    for cmd in ["run", "bench", "tokenize"] {
+    for cmd in ["run", "bench", "tune", "tokenize"] {
         let job = if cmd == "tokenize" {
             ""
         } else {

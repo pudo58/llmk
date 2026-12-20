@@ -100,7 +100,7 @@ fn run() -> Result<(), Stop> {
         Cmd::Run(job, prompt) => run_or_bench(job, prompt, false)?,
         Cmd::Bench(job, prompt) => run_or_bench(job, prompt, true)?,
         Cmd::Gate { job, list, warm } => gate::run(job, &list, warm)?,
-        Cmd::Tune(job) => tune::tune(job)?,
+        Cmd::Tune(job, prompt) => tune::tune(job, prompt)?,
         Cmd::Serve(job) => serve::serve(job)?,
     }
     Ok(())

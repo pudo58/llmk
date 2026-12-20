@@ -76,13 +76,19 @@ target/release/llmk run --chat --model Qwen4-35B-A3B-Q4_K_M.gguf --prompt "你�
 ```
 
 > [!NOTE]
-> `run` 和 `bench` 可通过 `--prompt` 或 `--prompt-file` 读取原始文本，也可通过 `--ids-file` 读取以空白分隔的十进制 ID。分词器支持 `pre` 为 `qwen4` 或 `qwen35` 的 GGUF `gpt2` 模型。`tune`、`serve` 和 `--gate-list` 仍只接受 ID。
+> `run`、`bench` 和 `tune` 可通过 `--prompt` 或 `--prompt-file` 读取原始文本，也可通过 `--ids-file` 读取以空白分隔的十进制 ID。分词器支持 `pre` 为 `qwen4` 或 `qwen35` 的 GGUF `gpt2` 模型。`tune` 只对文本编码一次，所有测量都复用这组 ID。`serve` 和 `--gate-list` 仍只接受 ID。
 
-`run`、`bench` 和 `tokenize` 支持在文本输入时使用 `--chat` 进行 Qwen4 或 Qwen3.6 单轮对话。`--system TEXT` 会单独添加一条系统消息。两条消息的内容都按字面编码，不能使用 `--special`。默认开启思考。只有 Qwen4 在开启思考时可以将默认的 `--effort high` 改为 `low` 或 `xhigh`。
+`run`、`bench`、`tune` 和 `tokenize` 支持在文本输入时使用 `--chat` 进行 Qwen4 或 Qwen3.6 单轮对话。`--system TEXT` 会单独添加一条系统消息。两条消息的内容都按字面编码，不能使用 `--special`。默认开启思考。只有 Qwen4 在开启思考时可以将默认的 `--effort high` 改为 `low` 或 `xhigh`。
 
 `run --chat` 默认隐藏新生成的内容，直到遇到第一个 `</think>`。用 `--show-thinking` 查看思考过程，或用 `--thinking off` 关闭思考。`--json` 保留全部 `token_ids`，并分别输出 `thinking` 和 `text`。
 
 ## 命令
+
+```text
+PROMPT = (--ids-file IDS | --prompt TEXT | --prompt-file FILE)
+
+llmk tune --model MODEL PROMPT --ctx 4096 --max-new 128 --ram 24GiB [--gpu] [--repeats 3] [--min-gain 3] [--try NAME=VALUE] [--tune-file FILE]
+```
 
 | 命令 | 作用 |
 | --- | --- |

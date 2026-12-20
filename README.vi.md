@@ -81,24 +81,26 @@ target/release/llmk bench --model "$model" --prompt-file greeting.txt --ctx 4096
 ```
 
 > [!NOTE]
-> `run` và `bench` nhận văn bản qua `--prompt` hoặc `--prompt-file`, hoặc nhận ID thập phân cách nhau bằng khoảng trắng qua `--ids-file`. Tokenizer hỗ trợ GGUF `gpt2` với `pre=qwen4` hoặc `pre=qwen35`. `tune`, `serve` và `--gate-list` vẫn chỉ nhận ID.
+> `run`, `bench` và `tune` nhận văn bản qua `--prompt` hoặc `--prompt-file`, hoặc nhận ID thập phân cách nhau bằng khoảng trắng qua `--ids-file`. Tokenizer hỗ trợ GGUF `gpt2` với `pre=qwen4` hoặc `pre=qwen35`. `tune` mã hoá văn bản một lần rồi dùng lại ID cho mọi lượt đo. `serve` và `--gate-list` vẫn chỉ nhận ID.
 
-`run`, `bench` và `tokenize` nhận `--chat` với prompt văn bản cho một lượt Qwen4 hoặc Qwen3.6. `--system TEXT` thêm một lượt system riêng. Chat luôn mã hoá cả hai nội dung theo literal và từ chối `--special`. Thinking mặc định bật. Chỉ Qwen4 cho đổi `--effort high` sang `low` hoặc `xhigh` khi bật thinking.
+`run`, `bench`, `tune` và `tokenize` nhận `--chat` với prompt văn bản cho một lượt Qwen4 hoặc Qwen3.6. `--system TEXT` thêm một lượt system riêng. Chat luôn mã hoá cả hai nội dung theo literal và từ chối `--special`. Thinking mặc định bật. Chỉ Qwen4 cho đổi `--effort high` sang `low` hoặc `xhigh` khi bật thinking.
 
 `run --chat` ẩn đến hết thẻ `</think>` đầu tiên trong phần mới sinh. Dùng `--show-thinking` để xem phần suy luận hoặc `--thinking off` để tắt. `--json` giữ toàn bộ `token_ids` và tách `thinking` khỏi `text`.
 
 ## Lệnh
 
 ```text
+PROMPT = (--ids-file IDS | --prompt TEXT | --prompt-file FILE)
+
 llmk probe  [--ssd-file-mib 1024]
 llmk tensors --model MODEL
 llmk plan   --model MODEL --ram 24GiB [--state 256MiB] [--ssd-file-mib 1024] [--gpu]
 llmk tokenize --model MODEL (--prompt TEXT | --prompt-file FILE) [--special literal|user|all | --chat] [--json]
 llmk detokenize --model MODEL --ids-file IDS [--show-special] [--strict]
-llmk run    --model MODEL (--ids-file IDS | --prompt TEXT | --prompt-file FILE) --ctx 4096 --max-new 128 --ram 24GiB [--state 256MiB] [--gpu]
-llmk bench  --model MODEL (--ids-file IDS | --prompt TEXT | --prompt-file FILE) --ctx 4096 --max-new 128 --ram 24GiB [--state 256MiB] [--json] [--gpu]
+llmk run    --model MODEL PROMPT --ctx 4096 --max-new 128 --ram 24GiB [--state 256MiB] [--gpu]
+llmk bench  --model MODEL PROMPT --ctx 4096 --max-new 128 --ram 24GiB [--state 256MiB] [--json] [--gpu]
 llmk bench  --model MODEL --gate-list FILE --ctx 4352 --max-new 32 --ram 24GiB [--gpu] [--gate-warm]
-llmk tune   --model MODEL --ids-file IDS --ctx 4096 --max-new 128 --ram 24GiB [--gpu] [--repeats 3] [--min-gain 3] [--try TÊN=GIÁ_TRỊ] [--tune-file FILE]
+llmk tune   --model MODEL PROMPT --ctx 4096 --max-new 128 --ram 24GiB [--gpu] [--repeats 3] [--min-gain 3] [--try TÊN=GIÁ_TRỊ] [--tune-file FILE]
 llmk serve  --model MODEL --ctx 4096 --ram 24GiB [--state 256MiB] [--gpu]
 ```
 

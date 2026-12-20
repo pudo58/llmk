@@ -226,13 +226,13 @@ Runtime suy luận Qwen4 MoE (GGUF). Planner, cache expert, greedy decode (mốc
   llmk run --model MODEL PROMPT --ctx 4096 --max-new 128 --ram 24GiB [--state 256MiB] [--gpu]
   llmk bench --model MODEL PROMPT --ctx 4096 --max-new 128 --ram 24GiB [--state 256MiB] [--gpu] [--json]
   llmk bench --model MODEL --gate-list FILE --ctx 4352 --max-new 32 --ram 24GiB [--gpu] [--gate-warm]
-  llmk tune --model MODEL --ids-file IDS --ctx 4096 --max-new 128 --ram 24GiB [--gpu] [--repeats 3] [--min-gain 3] [--try TÊN=GIÁ_TRỊ] [--tune-file FILE]
+  llmk tune --model MODEL PROMPT --ctx 4096 --max-new 128 --ram 24GiB [--gpu] [--repeats 3] [--min-gain 3] [--try TÊN=GIÁ_TRỊ] [--tune-file FILE]
   llmk serve --model MODEL --ctx 4096 --ram 24GiB [--state 256MiB] [--gpu]
 
 PROMPT là đúng một trong --ids-file IDS, --prompt TEXT hoặc --prompt-file FILE.
 Văn bản bắt đầu bằng -- phải dùng --prompt-file. Tệp UTF-8 giữ nguyên BOM và xuống dòng.
 Văn bản raw dùng --special literal|user|all, mặc định literal. user nhận tên loại 4, all nhận cả loại 3.
-run, bench và tokenize với văn bản nhận --chat [--system TEXT] [--thinking on|off] [--effort xhigh|high|low].
+run, bench, tune và tokenize với văn bản nhận --chat [--system TEXT] [--thinking on|off] [--effort xhigh|high|low].
 Chat một lượt Qwen4 và Qwen3.6 luôn mã hoá nội dung literal, không nhận --special.
 Mặc định bật thinking. Chỉ Qwen4 đổi được mức high và chỉ khi bật thinking.
 run --chat ẩn đến hết </think>. Dùng --show-thinking để xem hoặc --thinking off để tắt.
@@ -241,7 +241,8 @@ Ví dụ: llmk run --chat --model MODEL --prompt \"Xin chào\" --thinking off --
 run in phần mới sinh trước EOS (--output text), --output ids in toàn dãy, --json in cả hai.
 --show-special hiện tên token đặc biệt. detokenize --strict báo lỗi nếu UTF-8 không hợp lệ.
 Với --ids-file, run in mỗi ID một dòng. bench luôn in JSON toàn dãy, thời gian trên stderr.
-tune, serve và --gate-list chỉ nhận ID.
+tune mã hoá văn bản một lần rồi dùng lại ID cho mọi lượt đo.
+serve và --gate-list chỉ nhận ID.
 run và bench nhận [--force-ids FILE] gồm đúng max-new ID thay cho lựa chọn greedy.
 --gate-list đọc TSV gồm đường dẫn prompt, ID ép, dump mới. --gate-warm giữ cache expert giữa các mục.
 run, bench và serve nhận thêm [--tuned] [--tune-file FILE] để dùng cấu hình đã lưu bởi tune.

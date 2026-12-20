@@ -43,7 +43,7 @@ impl Fixture {
             .current_dir(&self.0)
             .args([cmd, "--model", "m.gguf"])
             .args(args);
-        if matches!(cmd, "run" | "bench") {
+        if matches!(cmd, "run" | "bench" | "tune") {
             child.args(["--ctx", "64", "--max-new", "5", "--ram", "2MiB"]);
         }
         child.output().unwrap()
@@ -98,7 +98,7 @@ fn utf8_round_trip_without_decoder() {
     assert_eq!(f.ok("tokenize", &["--prompt", ""]).stdout, b"\n");
     fs::write(f.0.join("p"), [0xff]).unwrap();
     f.data_error("tokenize", &["--prompt-file", "p"]);
-    for cmd in ["run", "bench"] {
+    for cmd in ["run", "bench", "tune"] {
         assert!(f.data_error(cmd, &["--prompt", ""]).contains("rỗng"));
     }
 }
@@ -178,6 +178,49 @@ fn run_and_bench_match_id_input() {
     let plain = f.ok("bench", &ids);
     assert_eq!(plain.stdout, bench.stdout);
     assert!(plain.stderr.starts_with(b"prefill: "));
+}
+
+#[test]
+fn tune_matches_tokenized_prompt_file() {
+    let f = Fixture::new("tune");
+    f.model("qwen4", &weights());
+    fs::write(f.0.join("p"), "Hà\r\n<tag>").unwrap();
+    let input = ["--prompt-file", "p", "--special", "user"];
+    let ids = f.ok("tokenize", &input).stdout;
+    assert_eq!(ids, b"72 195 160 13 10 257\n");
+    fs::write(f.0.join("ids"), ids).unwrap();
+
+    // Ép chọn cấu hình qua kiểm ID. Chỉ hai tốc độ phụ thuộc thời điểm đo.
+    let tune = |source: &[&str]| {
+        let mut args = source.to_vec();
+        args.extend([
+            "--repeats",
+            "2",
+            "--min-gain",
+            "-100",
+            "--try",
+            "LLMK_THREADS=1",
+        ]);
+        let out = f.ok("tune", &args);
+        assert!(String::from_utf8_lossy(&out.stdout).contains("chọn: LLMK_THREADS=1"));
+        let path = f.0.join("m.gguf.llmk-tune");
+        let file = fs::read_to_string(&path).unwrap();
+        fs::remove_file(path).unwrap();
+        assert!(file.contains("set=LLMK_THREADS=1\n"));
+        assert!(file.contains("runs=2\nprompt_ids=6\nend\n"));
+        let config = file
+            .lines()
+            .filter(|line| !line.starts_with("base_tok_s=") && !line.starts_with("tuned_tok_s="))
+            .collect::<Vec<_>>()
+            .join("\n");
+        (config, String::from_utf8(out.stderr).unwrap())
+    };
+    let (expected, log) = tune(&["--ids-file", "ids"]);
+    assert!(!log.contains("llmk tune: prompt"));
+    let (actual, log) = tune(&input);
+    assert_eq!(actual, expected);
+    assert!(log.starts_with("llmk tune: prompt 6 token\n"));
+    assert_eq!(log.matches("llmk tune: prompt").count(), 1);
 }
 
 #[test]

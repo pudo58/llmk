@@ -39,7 +39,7 @@ pub(crate) enum Cmd {
         list: PathBuf,
         warm: bool,
     },
-    Tune(TuneJob),
+    Tune(TuneJob, Prompt),
     /// D7: giữ model trong bộ nhớ, nhận yêu cầu qua stdin. `max_new` không dùng.
     Serve(Job),
 }
@@ -47,7 +47,6 @@ pub(crate) enum Cmd {
 /// D6: `llmk tune`.
 pub(crate) struct TuneJob {
     pub job: Job,
-    pub ids: PathBuf,
     /// Số lượt đo mỗi cấu hình.
     pub repeats: u32,
     /// Mức tăng tối thiểu so với mặc định, dạng tỉ lệ (0,03 là 3%).
@@ -189,13 +188,16 @@ pub(crate) fn parse(args: &[String]) -> Result<Cmd, Stop> {
                     .ok_or_else(|| Stop::Usage(format!("--try cần TÊN=GIÁ_TRỊ, nhận {text}")))?;
                 extra.push((name.to_string(), value.to_string()));
             }
-            Ok(Cmd::Tune(TuneJob {
-                ids: required(args, "--ids-file")?,
-                job: parse_job(args)?,
-                repeats,
-                min_gain: min_gain / 100.0,
-                extra,
-            }))
+            let prompt = parse_prompt(args)?;
+            Ok(Cmd::Tune(
+                TuneJob {
+                    job: parse_job(args)?,
+                    repeats,
+                    min_gain: min_gain / 100.0,
+                    extra,
+                },
+                prompt,
+            ))
         }
         other => Err(Stop::Usage(format!("lệnh không rõ: {other}"))),
     }
@@ -340,8 +342,18 @@ fn reject_unknown(args: &[String]) -> Result<(), Stop> {
                 arg.as_str(),
                 "--model" | "--ids-file" | "--show-special" | "--strict"
             ),
-            "run" | "bench" => KNOWN.contains(&arg.as_str()) || TEXT_FLAGS.contains(&arg.as_str()),
-            "tune" | "serve" if TEXT_FLAGS.contains(&arg.as_str()) => {
+            "tune"
+                if matches!(
+                    arg.as_str(),
+                    "--output" | "--show-special" | "--show-thinking"
+                ) =>
+            {
+                return Err(Stop::Usage(format!("tune không dùng {arg}")));
+            }
+            "run" | "bench" | "tune" => {
+                KNOWN.contains(&arg.as_str()) || TEXT_FLAGS.contains(&arg.as_str())
+            }
+            "serve" if TEXT_FLAGS.contains(&arg.as_str()) => {
                 return Err(Stop::Usage(format!("{cmd} chỉ nhận ID, không dùng {arg}")));
             }
             _ => KNOWN.contains(&arg.as_str()),

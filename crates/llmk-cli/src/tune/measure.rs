@@ -1,6 +1,8 @@
 //! `llmk tune`: thử từng cấu hình, đo, so với nền và chọn.
 
 use super::*;
+use crate::args::{Prompt, PromptSource};
+use crate::ids::format_ids;
 
 pub(super) struct Trial {
     pub(super) set: Vec<(String, String)>,
@@ -16,7 +18,29 @@ pub(super) fn first_diff(a: &[u32], b: &[u32]) -> String {
     }
 }
 
-pub(crate) fn tune(tune: TuneJob) -> Result<(), Stop> {
+/// Giữ đường dẫn ID gốc cho bench. Với văn bản, thả tokenizer ngay sau khi mã hoá.
+fn load_prompt(model: &Path, input: Prompt) -> Result<(Vec<u32>, Option<PathBuf>), Stop> {
+    if let PromptSource::Ids(path) = input.source {
+        let ids = read_ids(&path)?;
+        if ids.is_empty() {
+            return Err(Stop::Data("file ID rỗng".into()));
+        }
+        return Ok((ids, Some(path)));
+    }
+    let (ids, _) = crate::text::load(model, input.source, input.special, input.chat.as_ref())?;
+    if ids.is_empty() {
+        return Err(Stop::Data("prompt rỗng sau khi mã hoá".into()));
+    }
+    eprintln!("llmk tune: prompt {} token", ids.len());
+    Ok((ids, None))
+}
+
+fn write_ids(path: PathBuf, ids: &[u32]) -> Result<PathBuf, String> {
+    std::fs::write(&path, format_ids(ids, " ")).map_err(|err| err.to_string())?;
+    Ok(path)
+}
+
+pub(crate) fn tune(tune: TuneJob, input: Prompt) -> Result<(), Stop> {
     let job = &tune.job;
     if !job.model.is_file() {
         return Err(Stop::Data(format!(
@@ -27,10 +51,7 @@ pub(crate) fn tune(tune: TuneJob) -> Result<(), Stop> {
     if job.ctx == 0 || job.max_new == 0 {
         return Err(Stop::Usage("ctx và max-new phải lớn hơn 0".into()));
     }
-    let prompt = read_ids(&tune.ids)?;
-    if prompt.is_empty() {
-        return Err(Stop::Data("file ID rỗng".into()));
-    }
+    let (prompt, original) = load_prompt(&job.model, input)?;
     let mut settings: Vec<(String, String)> = Vec::new();
     if job.gpu {
         for (var, value) in GPU_TRIALS {
@@ -83,11 +104,23 @@ pub(crate) fn tune(tune: TuneJob) -> Result<(), Stop> {
     // 1. Kiểm ID với chính sách expert cố định.
     let dir = std::env::temp_dir().join(format!("llmk-tune-{}", std::process::id()));
     std::fs::create_dir_all(&dir).map_err(|err| Stop::Data(err.to_string()))?;
-    let check_file = dir.join("check.ids");
-    let (check_ids, check_new) = check_plan(&prompt, job.ctx);
-    let body: Vec<String> = check_ids.iter().map(u32::to_string).collect();
-    std::fs::write(&check_file, body.join(" ")).map_err(|err| Stop::Data(err.to_string()))?;
-    let outcome = measure(&tune, &bench, &mut trials, &check_file, check_new);
+    // Dọn thư mục cả khi ghi ID hoặc chạy bench thất bại.
+    let outcome = (|| {
+        let ids_file = match original {
+            Some(path) => path,
+            None => write_ids(dir.join("prompt.ids"), &prompt)?,
+        };
+        let (check_ids, check_new) = check_plan(&prompt, job.ctx);
+        let check_file = write_ids(dir.join("check.ids"), &check_ids)?;
+        measure(
+            &tune,
+            &bench,
+            &mut trials,
+            &ids_file,
+            &check_file,
+            check_new,
+        )
+    })();
     let _ = std::fs::remove_dir_all(&dir);
     let (base_rates, chosen) = outcome.map_err(Stop::Data)?;
 
@@ -146,6 +179,7 @@ pub(super) fn measure(
     tune: &TuneJob,
     bench: &Bench<'_>,
     trials: &mut [Trial],
+    ids_file: &Path,
     check_file: &Path,
     check_new: u32,
 ) -> Result<(Vec<f64>, Chosen), String> {
@@ -189,7 +223,7 @@ pub(super) fn measure(
             match (slot + round) % slots {
                 0 => {
                     let run = bench
-                        .run(&tune.ids, job.max_new, &[], false)
+                        .run(ids_file, job.max_new, &[], false)
                         .map_err(|err| format!("đo mặc định: {err}"))?;
                     eprintln!(
                         "llmk tune: vòng {} mặc định {:.2} token/s",
@@ -200,7 +234,7 @@ pub(super) fn measure(
                 }
                 pick => {
                     let trial = &mut trials[live[pick - 1]];
-                    match bench.run(&tune.ids, job.max_new, &trial.set, false) {
+                    match bench.run(ids_file, job.max_new, &trial.set, false) {
                         Ok(run) => {
                             eprintln!(
                                 "llmk tune: vòng {} {} {:.2} token/s",
@@ -281,7 +315,7 @@ pub(super) fn measure(
                 1 => (&single.0, &mut best2),
                 _ => (&combo, &mut combo2),
             };
-            match bench.run(&tune.ids, job.max_new, set, false) {
+            match bench.run(ids_file, job.max_new, set, false) {
                 Ok(run) => {
                     eprintln!(
                         "llmk tune: vòng gộp {} {} {:.2} token/s",
