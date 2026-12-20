@@ -112,6 +112,7 @@ fn vocab(index: &GgufIndex) -> Result<Tokenizer, TokError> {
     pieces.shrink_to_fit();
     Ok(Tokenizer {
         profile,
+        chat_kind: chat::identify(index),
         eos,
         pieces,
         offsets,

@@ -81,7 +81,7 @@ fn run() -> Result<(), Stop> {
             }
         }
         Cmd::Tokenize { model, prompt } => {
-            let (ids, _) = text::load(&model, prompt.source, prompt.special)?;
+            let (ids, _) = text::load(&model, prompt.source, prompt.special, prompt.chat.as_ref())?;
             if prompt.output == Output::Json {
                 print::print_token_ids(&ids, true);
             } else {
@@ -120,7 +120,8 @@ fn run_or_bench(job: args::Job, prompt: Prompt, bench: bool) -> Result<(), Stop>
             job.model.display()
         )));
     }
-    let (ids, tok) = text::load(&job.model, prompt.source, prompt.special)?;
+    let chat = prompt.chat.as_ref();
+    let (ids, tok) = text::load(&job.model, prompt.source, prompt.special, chat)?;
     if tok.is_some() {
         if ids.is_empty() {
             return Err(Stop::Data("prompt rỗng sau khi mã hoá".into()));
@@ -162,7 +163,14 @@ fn run_or_bench(job: args::Job, prompt: Prompt, bench: bool) -> Result<(), Stop>
     )
     .map_err(|err| Stop::Data(err.to_string()))?;
     if let Some(tok) = tok {
-        text::print_generated(&tok, &generated, ids.len(), prompt.display, prompt.output)?;
+        text::print_generated(
+            &tok,
+            &generated,
+            ids.len(),
+            prompt.display,
+            prompt.output,
+            chat,
+        )?;
     } else {
         print::print_token_ids(&generated, bench);
     }

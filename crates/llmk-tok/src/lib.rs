@@ -4,12 +4,14 @@ use llmk_consts::tok::*;
 use llmk_core::GgufIndex;
 use std::path::Path;
 
+mod chat;
 mod decode;
 mod encode;
 mod error;
 mod load;
 mod special;
 mod split;
+pub use chat::{ChatOptions, Effort, Thinking, ThinkingBoundary};
 pub use decode::{DecodeOptions, StreamDecoder, Utf8Policy};
 pub use encode::EncodeOptions;
 pub use error::TokError;
@@ -50,6 +52,7 @@ struct Merge {
 #[derive(Debug)]
 pub struct Tokenizer {
     profile: Profile,
+    chat_kind: Option<chat::ChatKind>,
     eos: u32,
     pieces: Vec<u8>,
     // offsets có thêm phần tử cuối bằng độ dài pieces.

@@ -134,6 +134,20 @@ fn check_data(err: TokError, key: &str, index: usize, reason: &str) {
 }
 
 #[test]
+fn unknown_chat_metadata_keeps_raw() {
+    let key = llmk_consts::tok::chat::TEMPLATE;
+    for tok in [
+        open_fixture(&fixture()),
+        with(key, OutValue::Str("template lạ".into())).unwrap(),
+        with(key, OutValue::StrArray(vec!["a".into()])).unwrap(),
+    ] {
+        assert_eq!(tok.encode("abc", EncodeOptions::default()).unwrap(), [256]);
+        let err = tok.chat("abc", ChatOptions::default()).unwrap_err();
+        assert!(err.to_string().contains("template chat chưa hỗ trợ"));
+    }
+}
+
+#[test]
 fn tables_survive_index() {
     let file = TempGguf::new(&fixture());
     let index = llmk_core::open_with_strings(&file.0, &[TOKENS, MERGES]).unwrap();

@@ -76,11 +76,16 @@ model=Qwen4-35B-A3B-Q4_K_M.gguf
 target/release/llmk tokenize --model "$model" --prompt "Xin chào" > greeting.ids
 target/release/llmk detokenize --model "$model" --ids-file greeting.ids > greeting.txt
 target/release/llmk run --model "$model" --prompt "Xin chào" --ctx 4096 --max-new 32 --ram 24GiB
+target/release/llmk run --chat --model "$model" --prompt "Xin chào" --thinking off --ctx 4096 --max-new 128 --ram 24GiB
 target/release/llmk bench --model "$model" --prompt-file greeting.txt --ctx 4096 --max-new 32 --ram 24GiB
 ```
 
 > [!NOTE]
-> `run` and `bench` accept raw text via `--prompt` or `--prompt-file`, or whitespace-separated decimal IDs via `--ids-file`. The GGUF tokenizer supports `gpt2` with `pre=qwen4` or `pre=qwen35`. Chat templates are not yet supported. `tune`, `serve` and `--gate-list` still require IDs.
+> `run` and `bench` accept raw text via `--prompt` or `--prompt-file`, or whitespace-separated decimal IDs via `--ids-file`. The GGUF tokenizer supports `gpt2` with `pre=qwen4` or `pre=qwen35`. `tune`, `serve` and `--gate-list` still require IDs.
+
+`run`, `bench` and `tokenize` accept `--chat` with a text prompt for one Qwen4 or Qwen3.6 turn. `--system TEXT` adds a separate message. Chat treats both messages as literal text and rejects `--special`. Thinking defaults to `on`. Only Qwen4 can change `--effort high` to `low` or `xhigh` while thinking is on.
+
+`run --chat` hides everything through the first generated `</think>`. Use `--show-thinking` to see the reasoning or `--thinking off` to skip it. `--json` keeps all `token_ids` and separates `thinking` from `text`.
 
 ## Commands
 
@@ -88,7 +93,7 @@ target/release/llmk bench --model "$model" --prompt-file greeting.txt --ctx 4096
 llmk probe  [--ssd-file-mib 1024]
 llmk tensors --model MODEL
 llmk plan   --model MODEL --ram 24GiB [--state 256MiB] [--ssd-file-mib 1024] [--gpu]
-llmk tokenize --model MODEL (--prompt TEXT | --prompt-file FILE) [--special literal|user|all] [--json]
+llmk tokenize --model MODEL (--prompt TEXT | --prompt-file FILE) [--special literal|user|all | --chat] [--json]
 llmk detokenize --model MODEL --ids-file IDS [--show-special] [--strict]
 llmk run    --model MODEL (--ids-file IDS | --prompt TEXT | --prompt-file FILE) --ctx 4096 --max-new 128 --ram 24GiB [--state 256MiB] [--gpu]
 llmk bench  --model MODEL (--ids-file IDS | --prompt TEXT | --prompt-file FILE) --ctx 4096 --max-new 128 --ram 24GiB [--state 256MiB] [--json] [--gpu]

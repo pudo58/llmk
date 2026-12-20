@@ -2,17 +2,24 @@ use std::fmt::Write;
 use std::io::{self, IsTerminal};
 use std::path::Path;
 
-use llmk_tok::{DecodeOptions, DisplayPolicy, EncodeOptions, SpecialPolicy, Tokenizer, Utf8Policy};
+use llmk_tok::{
+    ChatOptions, DecodeOptions, DisplayPolicy, EncodeOptions, SpecialPolicy, Thinking,
+    ThinkingBoundary, Tokenizer, Utf8Policy,
+};
 
-use crate::args::{Output, PromptSource};
+use crate::args::{ChatArgs, Output, PromptSource};
 use crate::error::Stop;
 use crate::ids::{format_ids, read_ids};
+
+#[cfg(test)]
+mod tests;
 
 /// Nguồn ID không cần metadata tokenizer.
 pub(crate) fn load(
     model: &Path,
     source: PromptSource,
     special: SpecialPolicy,
+    chat: Option<&ChatArgs>,
 ) -> Result<(Vec<u32>, Option<Tokenizer>), Stop> {
     let text = match source {
         PromptSource::Ids(path) => return Ok((read_ids(&path)?, None)),
@@ -21,14 +28,37 @@ pub(crate) fn load(
             .map_err(|err| Stop::Data(format!("{}: {err}", path.display())))?,
     };
     let tok = llmk_tok::open(model)?;
-    let ids = tok.encode(
-        &text,
-        EncodeOptions {
-            special,
-            max_ids: None,
-        },
-    )?;
+    let ids = match chat {
+        Some(chat) => tok.chat(
+            &text,
+            ChatOptions {
+                thinking: chat.thinking,
+                system: chat.system.as_deref(),
+            },
+        )?,
+        None => tok.encode(
+            &text,
+            EncodeOptions {
+                special,
+                max_ids: None,
+            },
+        )?,
+    };
     Ok((ids, Some(tok)))
+}
+
+enum View {
+    Raw,
+    Chat,
+    Split(ThinkingBoundary),
+}
+
+fn view(tok: &Tokenizer, chat: Option<&ChatArgs>, json: bool) -> Result<View, Stop> {
+    Ok(match chat {
+        None => View::Raw,
+        Some(c) if c.thinking == Thinking::Off || (c.show_thinking && !json) => View::Chat,
+        Some(_) => View::Split(tok.thinking_boundary()?),
+    })
 }
 
 /// Chỉ EOS trong phần mới sinh mới kết thúc văn bản. JSON vẫn giữ toàn bộ ID.
@@ -38,7 +68,36 @@ pub(crate) fn print_generated(
     prompt_len: usize,
     display: DisplayPolicy,
     output: Output,
+    chat: Option<&ChatArgs>,
 ) -> Result<(), Stop> {
+    let json = output == Output::Json;
+    let view = view(tok, chat, json)?;
+    let (text, unfinished) = render(tok, all, prompt_len, display, json, view)?;
+    if let Some(n) = unfinished {
+        eprintln!(
+            "llmk: chưa hết phần thinking sau {n} token, tăng --max-new hoặc dùng --show-thinking"
+        );
+        if !json {
+            return Ok(());
+        }
+    }
+    if json || io::stdout().is_terminal() {
+        println!("{text}");
+    } else {
+        print!("{text}");
+    }
+    Ok(())
+}
+
+/// Trả thêm số token trước EOS nếu chưa có thẻ đóng.
+fn render(
+    tok: &Tokenizer,
+    all: &[u32],
+    prompt_len: usize,
+    display: DisplayPolicy,
+    json: bool,
+    view: View,
+) -> Result<(String, Option<usize>), Stop> {
     let generated = all
         .get(prompt_len..)
         .ok_or_else(|| Stop::Data("dãy ID trả về ngắn hơn prompt".into()))?;
@@ -46,25 +105,49 @@ pub(crate) fn print_generated(
         .iter()
         .position(|&id| id == tok.eos_id())
         .unwrap_or(generated.len());
-    let text = tok.decode(
-        &generated[..end],
-        DecodeOptions {
-            display,
-            utf8: Utf8Policy::Replace,
-        },
-    )?;
-    if output == Output::Json {
-        println!(
-            r#"{{"token_ids":[{}],"text":"{}"}}"#,
+    let generated = &generated[..end];
+    let options = DecodeOptions {
+        display,
+        utf8: Utf8Policy::Replace,
+    };
+    let mut unfinished = None;
+    let mut thinking = String::new();
+    let text = if let View::Split(boundary) = view {
+        let (reason, answer) = match generated.iter().position(|&id| id == boundary.end_id) {
+            Some(i) => (&generated[..i], &generated[i + 1..]),
+            None => {
+                unfinished = Some(end);
+                (generated, &[][..])
+            }
+        };
+        if json {
+            thinking = tok.decode(reason, options)?;
+        }
+        let mut text = tok.decode(answer, options)?;
+        // Hai LF có thể nằm trong một hoặc nhiều token.
+        if text.starts_with(boundary.separator) {
+            text.drain(..boundary.separator.len());
+        }
+        text
+    } else {
+        tok.decode(generated, options)?
+    };
+    if !json {
+        return Ok((text, unfinished));
+    }
+    let field = if matches!(view, View::Raw) {
+        String::new()
+    } else {
+        format!(r#","thinking":"{}""#, escape_json(&thinking))
+    };
+    Ok((
+        format!(
+            r#"{{"token_ids":[{}],"text":"{}"{field}}}"#,
             format_ids(all, ","),
             escape_json(&text)
-        );
-    } else if io::stdout().is_terminal() {
-        println!("{text}");
-    } else {
-        print!("{text}");
-    }
-    Ok(())
+        ),
+        unfinished,
+    ))
 }
 
 fn escape_json(text: &str) -> String {

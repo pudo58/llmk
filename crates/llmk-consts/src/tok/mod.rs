@@ -1,5 +1,6 @@
 //! Khoá GGUF, bảng ký hiệu và lớp Unicode của tokenizer.
 
+pub mod chat;
 pub mod unicode;
 
 pub const MODEL: &str = "tokenizer.ggml.model";

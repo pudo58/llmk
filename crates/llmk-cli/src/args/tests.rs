@@ -188,3 +188,86 @@ fn tokenizer_commands_reject_unrelated_flags() {
         );
     }
 }
+
+#[test]
+fn chat_flags_require_text_and_chat() {
+    for cmd in ["run", "bench", "tokenize"] {
+        let job = if cmd == "tokenize" {
+            ""
+        } else {
+            "--ctx 32 --max-new 2 --ram 2MiB"
+        };
+        let parse_with = |s: &str| parse(&args(&format!("{cmd} --model m {job} {s}")));
+        for source in ["--prompt p", "--prompt-file p"] {
+            for flags in [
+                "",
+                "--thinking off",
+                "--system s --effort xhigh",
+                "--thinking on --effort low",
+                "--effort high",
+            ] {
+                assert!(
+                    parse_with(&format!("{source} --chat {flags}")).is_ok(),
+                    "{cmd} {flags}"
+                );
+            }
+        }
+        for bad in [
+            "--chat",
+            "--ids-file p --chat",
+            "--chat --prompt p --ids-file f",
+            "--prompt p --thinking on",
+            "--prompt-file f --system s",
+            "--prompt p --show-thinking",
+            "--prompt p --effort high",
+            "--chat --prompt p --special literal",
+            "--chat --prompt-file f --special user",
+            "--chat --prompt p --special all",
+            "--chat --prompt p --thinking yes",
+            "--chat --prompt p --effort off",
+            "--chat --prompt p --thinking off --effort high",
+            "--chat --prompt p --chat",
+            "--chat --prompt p --thinking on --thinking off",
+            "--chat --prompt p --effort low --effort low",
+            "--chat --prompt p --system a --system b",
+            "--chat --prompt p --show-thinking --show-thinking",
+            "--chat --prompt p --system",
+            "--chat --prompt p --effort",
+            "--chat --prompt p --thinking",
+        ] {
+            assert!(
+                matches!(parse_with(bad), Err(Stop::Usage(_))),
+                "{cmd} {bad}"
+            );
+        }
+        let show = parse_with("--chat --prompt p --show-thinking");
+        if cmd == "run" {
+            let Cmd::Run(_, prompt) = show.unwrap() else {
+                panic!()
+            };
+            let chat = prompt.chat.unwrap();
+            assert!(chat.show_thinking);
+            assert_eq!(
+                chat.thinking,
+                llmk_tok::Thinking::On(llmk_tok::Effort::High)
+            );
+        } else {
+            assert!(matches!(show, Err(Stop::Usage(_))));
+        }
+    }
+    for cmd in ["bench --gate-list g", "serve", "tune --ids-file p"] {
+        for flag in [
+            "--chat",
+            "--system s",
+            "--thinking on",
+            "--effort low",
+            "--show-thinking",
+        ] {
+            let input = format!("{cmd} --model m --ctx 32 --max-new 2 --ram 2MiB {flag}");
+            assert!(
+                matches!(parse(&args(&input)), Err(Stop::Usage(_))),
+                "{input}"
+            );
+        }
+    }
+}

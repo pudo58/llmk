@@ -7,6 +7,8 @@ pub enum TokError {
     Gguf(GgufError),
     Missing(&'static str),
     Unsupported(&'static str),
+    Chat(&'static str),
+    MissingChatToken(&'static str),
     Data {
         key: &'static str,
         index: usize,
@@ -42,6 +44,8 @@ impl fmt::Display for TokError {
             Self::Gguf(err) => err.fmt(f),
             Self::Missing(key) => write!(f, "thiếu khoá {key}"),
             Self::Unsupported(key) => write!(f, "chưa hỗ trợ giá trị của {key}"),
+            Self::Chat(detail) => f.write_str(detail),
+            Self::MissingChatToken(name) => write!(f, "thiếu token chat {name:?} hoặc sai loại"),
             Self::Data { key, index, detail } => write!(f, "{key}[{index}]: {detail}"),
             Self::InvalidId(id) => write!(f, "ID {id} ngoài vocab"),
             Self::InvalidUtf8 { offset } => write!(f, "UTF-8 lỗi ở byte {offset}"),

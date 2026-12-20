@@ -331,10 +331,11 @@ fn reject_unknown(args: &[String]) -> Result<(), Stop> {
         }
         let cmd = args[0].as_str();
         let known = match cmd {
-            "tokenize" => matches!(
-                arg.as_str(),
-                "--model" | "--prompt" | "--prompt-file" | "--special" | "--json"
-            ),
+            "tokenize" => {
+                matches!(arg.as_str(), "--model" | "--json")
+                    || (TEXT_FLAGS.contains(&arg.as_str())
+                        && !matches!(arg.as_str(), "--output" | "--show-special"))
+            }
             "detokenize" => matches!(
                 arg.as_str(),
                 "--model" | "--ids-file" | "--show-special" | "--strict"

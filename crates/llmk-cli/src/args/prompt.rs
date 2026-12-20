@@ -1,5 +1,5 @@
 use super::*;
-use llmk_tok::{DecodeOptions, DisplayPolicy, SpecialPolicy, Utf8Policy};
+use llmk_tok::{DecodeOptions, DisplayPolicy, Effort, SpecialPolicy, Thinking, Utf8Policy};
 
 pub(crate) enum PromptSource {
     Ids(PathBuf),
@@ -16,9 +16,60 @@ pub(crate) enum Output {
 
 pub(crate) struct Prompt {
     pub source: PromptSource,
+    pub chat: Option<ChatArgs>,
     pub special: SpecialPolicy,
     pub display: DisplayPolicy,
     pub output: Output,
+}
+
+pub(crate) struct ChatArgs {
+    pub thinking: Thinking,
+    pub system: Option<String>,
+    pub show_thinking: bool,
+}
+
+fn parse_chat(args: &[String]) -> Result<Option<ChatArgs>, Stop> {
+    if !switch(args, "--chat")? {
+        for flag in ["--thinking", "--effort", "--system", "--show-thinking"] {
+            if flag_on(args, flag) {
+                return Err(Stop::Usage(format!("{flag} cần --chat")));
+            }
+        }
+        return Ok(None);
+    }
+    if flag_on(args, "--special") {
+        return Err(Stop::Usage(
+            "--chat luôn dùng literal, không nhận --special".into(),
+        ));
+    }
+    let show_thinking = switch(args, "--show-thinking")?;
+    if show_thinking && args[0] != "run" {
+        return Err(Stop::Usage(
+            "--show-thinking chỉ dùng với run --chat".into(),
+        ));
+    }
+    let effort = match optional_raw(args, "--effort")?.as_deref() {
+        None => None,
+        Some("high") => Some(Effort::High),
+        Some("low") => Some(Effort::Low),
+        Some("xhigh") => Some(Effort::XHigh),
+        _ => return Err(Stop::Usage("--effort cần xhigh, high hoặc low".into())),
+    };
+    let thinking = match optional_raw(args, "--thinking")?.as_deref() {
+        None | Some("on") => effort.map(Thinking::On).unwrap_or_default(),
+        Some("off") if effort.is_none() => Thinking::Off,
+        Some("off") => {
+            return Err(Stop::Usage(
+                "--thinking off không dùng cùng --effort".into(),
+            ));
+        }
+        _ => return Err(Stop::Usage("--thinking cần on hoặc off".into())),
+    };
+    Ok(Some(ChatArgs {
+        thinking,
+        system: optional_raw(args, "--system")?,
+        show_thinking,
+    }))
 }
 
 pub(super) fn reject_text(args: &[String], mode: &str) -> Result<(), Stop> {
@@ -67,6 +118,7 @@ pub(super) fn parse_prompt(args: &[String]) -> Result<Prompt, Stop> {
             // run với ID luôn in từng dòng, kể cả khi có --json.
             return Ok(Prompt {
                 source: PromptSource::Ids(path.into()),
+                chat: None,
                 special: SpecialPolicy::Literal,
                 display: DisplayPolicy::HideSpecial,
                 output: Output::Ids,
@@ -96,6 +148,7 @@ pub(super) fn parse_prompt(args: &[String]) -> Result<Prompt, Stop> {
     };
     Ok(Prompt {
         source,
+        chat: parse_chat(args)?,
         special,
         display: display(args)?,
         output: if switch(args, "--json")? {
