@@ -32,7 +32,7 @@ impl ExpModel {
 
     /// D5: chạy `tokens` (token hiện tại rồi các token đoán) trong một lượt theo lô và trả đầu
     /// ra HC cuối của từng vị trí cùng điểm phục hồi lấy ngay trước lượt. `None`: đường card
-    /// không kiểm được, chưa đổi trạng thái nào. Caller gọi `rewind` nếu có token đoán sai.
+    /// không kiểm được, chưa đổi trạng thái nào. Caller chốt bằng `finish_verify`.
     pub(crate) fn verify_chunk(
         &self,
         seq: &mut ExpSequence,
@@ -43,21 +43,45 @@ impl ExpModel {
         if tokens.len() < 2 || !crate::gpu::gpu_on() || !self.plan.verify_chunk {
             return Ok(None);
         }
-        let Some(dev_kv) = crate::gpu::seq_save()? else {
+        let n = tokens.len();
+        let host = self.weights.layers.iter().enumerate().any(|(layer, lw)| {
+            matches!(&lw.block, BlockWeights::Delta(w)
+                if !super::super::deltanet::chunk_ready(session, &self.cfg, &seq.state, layer, w))
+        });
+        // Lô dense từ 16 hàng dùng kernel khác, không có điểm dừng từng hàng.
+        let save = !host
+            && self.plan.delta_batch
+            && n <= llmk_consts::decoder::decode::VERIFY_MAX + 1
+            && !llmk_env::VERIFY_REPLAY.on();
+        let buf = &mut seq.verify;
+        let Some(prefix) = crate::gpu::seq_save(if save { n - 1 } else { 0 }, &mut buf.dev_kv)?
+        else {
             return Ok(None);
         };
-        let mark = SeqMark {
-            state: seq.state.mark(),
-            dev_kv,
-        };
-        let mut heads = Vec::with_capacity(tokens.len());
-        // Lỗi giữa lượt: không biết kernel nào đã ghi, trả lỗi cho caller huỷ chuỗi.
-        Ok(self
-            .chunk_decode(seq, session, embeds, tokens, Some(&mut heads))?
-            .then_some((mark, heads)))
+        if host {
+            buf.s.clone_from(&seq.state.ssm_s);
+            buf.conv.clone_from(&seq.state.ssm_conv);
+        }
+        buf.active = if prefix { n - 1 } else { 0 };
+        let count = buf.active.max(1);
+        if buf.rows.len() < count {
+            buf.rows.resize_with(count, Default::default);
+        }
+        for (i, row) in buf.rows[..count].iter_mut().enumerate() {
+            row.prepare(&seq.state, if prefix { i + 1 } else { 0 });
+        }
+        seq.admission.verify_begin(seq.decode_cache.is_some());
+        if let Some(cache) = &mut seq.decode_cache {
+            cache.verify_begin();
+        }
+        let mut heads = Vec::with_capacity(n);
+        let ran = self.chunk_decode(seq, session, embeds, tokens, Some(&mut heads));
+        seq.verify.active = 0;
+        // Lỗi sau khi ghi trạng thái phải huỷ chuỗi.
+        Ok(ran?.then_some((SeqMark { prefix, n, host }, heads)))
     }
 
-    /// D5: nạp lại phần token đã được nhận sau `rewind`, một lượt theo lô không cần LM head.
+    /// D5: nạp lại phần token đã được nhận sau khi cuộn về trước lượt, một lượt theo lô không cần LM head.
     /// `false`: chưa đổi trạng thái nào, caller nạp từng token.
     pub(crate) fn replay_chunk(
         &self,
@@ -92,12 +116,39 @@ impl ExpModel {
         ran
     }
 
-    /// D5: bỏ mọi token nạp sau `mark` trên cả host và card.
-    pub(crate) fn rewind(&self, seq: &mut ExpSequence, mark: SeqMark) -> Result<(), ExpError> {
-        crate::gpu::seq_restore(&mark.dev_kv)?;
-        seq.state
-            .rewind(mark.state, self.cfg.n_kv * self.cfg.head_dim);
-        Ok(())
+    /// Chốt đúng số đầu vào đã nhận. Trả false khi caller cần nạp lại từ đầu lượt.
+    pub(crate) fn finish_verify(
+        &self,
+        seq: &mut ExpSequence,
+        mark: SeqMark,
+        accepted: usize,
+    ) -> Result<bool, ExpError> {
+        let full = accepted == mark.n;
+        let keep = if full || mark.prefix { accepted } else { 0 };
+        seq.admission.verify_end(mark.n, keep);
+        if let Some(cache) = &mut seq.decode_cache {
+            cache.verify_end(mark.n, keep);
+        }
+        if full {
+            return Ok(true);
+        }
+
+        let buf = &mut seq.verify;
+        let i = keep.saturating_sub(1);
+        let kv_dim = self.cfg.n_kv * self.cfg.head_dim;
+        if mark.prefix {
+            buf.rows[i].kv_lengths(kv_dim, &mut buf.dev_kv);
+            let width = seq.state.residual.len();
+            seq.state
+                .residual
+                .copy_from_slice(&buf.residuals[i * width..(i + 1) * width]);
+        } else if mark.host {
+            seq.state.ssm_s.clone_from(&buf.s);
+            seq.state.ssm_conv.clone_from(&buf.conv);
+        }
+        crate::gpu::seq_restore(i, &buf.dev_kv)?;
+        seq.state.rewind(&buf.rows[i], kv_dim);
+        Ok(mark.prefix)
     }
 
     /// D5: HC đầu ra của từng token trong lô, đọc từ residual riêng của token đó.

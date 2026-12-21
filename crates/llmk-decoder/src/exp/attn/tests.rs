@@ -1,7 +1,7 @@
 /// D5: cuộn chuỗi về điểm đánh dấu phải trả mọi phần host (token, K/V, khoá indexer, khoá
 /// khối, `k_lanes`, lịch sử PLE) về đúng như lúc đánh dấu, ở mọi slot attention. Riêng
 /// `k_lanes` còn phải xoá làn của khối cuối dở dang, để ghi lại các vị trí đó cho kết quả
-/// như chưa từng ghi. `idx_lanes` được xoá để dựng lại từ `idx_blk`.
+/// như chưa từng ghi. Giữ nhóm cuối của `idx_lanes`.
 #[test]
 fn rewind_restores_host_state() {
     use super::super::state::ExpState;
@@ -65,13 +65,24 @@ fn rewind_restores_host_state() {
             let tag = format!("kept={kept} extra={extra}");
             let mut st = built(kept);
             let at = snap(&st);
+            let packed = vec![-0.0_f32; 2 * 128 * 8];
+            st.idx_lanes[0].clone_from(&packed);
             let mark = st.mark();
             for p in kept..kept + extra {
                 push(&mut st, p, 0.5);
             }
-            st.rewind(mark, KV);
+            st.idx_lanes[0][128 * 8..].fill(0.5);
+            st.idx_lanes[0].extend([0.75; 128 * 8]);
+            st.rewind(&mark, KV);
             assert_eq!(snap(&st), at, "{tag}");
-            assert!(st.idx_lanes.iter().all(Vec::is_empty), "{tag}");
+            assert_eq!(st.idx_lanes[1], [1.0], "{tag}");
+            assert!(
+                st.idx_lanes[0]
+                    .iter()
+                    .map(|x| x.to_bits())
+                    .eq(packed.iter().map(|x| x.to_bits())),
+                "{tag}"
+            );
             // Ghi lại các vị trí đã bỏ bằng giá trị khác: phải trùng chuỗi ghi một mạch.
             for p in kept..kept + extra {
                 push(&mut st, p, 0.0);
@@ -83,7 +94,7 @@ fn rewind_restores_host_state() {
             for p in kept + extra..kept + extra + 3 {
                 push(&mut st, p, 0.25);
             }
-            st.rewind(mark, KV);
+            st.rewind(&mark, KV);
             assert_eq!(snap(&st), snap(&fresh), "{tag} lần hai");
         }
     }

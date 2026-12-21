@@ -315,13 +315,13 @@ pub(crate) fn delta_ba(job: &DeltaJob<'_>, out: u64) -> Result<bool, GemvError> 
 }
 
 /// D5: `ba` và `qkv` của `n` token liền nhau ở `job.x_dev` (`[n, hidden]`) bằng hai GEMM, ghi
-/// vào `ba_out` (`[n, beta_rows]`) và `qkv_out` (`[n, qkv_rows]`), không đợi. `false`: lớp không
-/// chạy được GEMM, chưa xếp lệnh nào.
+/// vào `ba_out` và `qkv_out`. Chỉ đợi phần beta và inject nằm liền nhau trên card.
 pub(crate) fn delta_pre(
     job: &DeltaJob<'_>,
     n: usize,
     ba_out: u64,
     qkv_out: u64,
+    host: &mut [f32],
 ) -> Result<bool, GemvError> {
     let mut slot = access();
     let Some(rt) = slot.as_mut() else {
@@ -335,12 +335,13 @@ pub(crate) fn delta_pre(
     if !quant(&qkv) || !quant(&beta) || !job.proj_rows.is_multiple_of(256) {
         return Ok(false);
     }
-    let run = |rt: &mut Runtime, mat, out| {
-        rt.dev
-            .gemm_dev(mat, job.x_dev, out, n)
-            .map_err(|err| GemvError::Device(err.msg))
-    };
-    Ok(run(rt, beta, ba_out)? && run(rt, qkv, qkv_out)?)
+    let err = |e: GpuError| GemvError::Device(e.msg);
+    if !rt.dev.gemm_dev(beta, job.x_dev, ba_out, n).map_err(err)? {
+        return Ok(false);
+    }
+    rt.dev
+        .delta_read_beta(ba_out, host, qkv, job.x_dev, qkv_out, n)
+        .map_err(err)
 }
 
 /// M4 lượt 2: qkv/conv/silu/L2/GDN/proj của một token từ `ba` đã đọc cả lô; đầu ra ở lại card.
@@ -424,6 +425,7 @@ pub(crate) fn delta_tails(
     n: usize,
     qkv_pre: u64,
     o_out: u64,
+    save: bool,
 ) -> Result<bool, GemvError> {
     let mut slot = access();
     let Some(rt) = slot.as_mut() else {
@@ -478,6 +480,7 @@ pub(crate) fn delta_tails(
             &gates,
             (o_out, job.n_v * job.d * 4),
             n,
+            (&rt.ckpt[..if save { n - 1 } else { 0 }], job.slot),
         )
         .map_err(err)?;
     Ok(true)

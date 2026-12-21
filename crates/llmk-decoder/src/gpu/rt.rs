@@ -50,7 +50,9 @@ mod cache;
 use cache::ExpertCache;
 mod settle;
 pub(crate) use settle::settle_decode;
+mod checkpoint;
 mod state;
+pub(crate) use checkpoint::*;
 #[cfg(test)]
 mod tests;
 
@@ -244,8 +246,8 @@ pub(crate) struct Runtime {
     /// Bước 2: `dev_alloc` đã gỡ expert để lấy chỗ cho activation prefill; `dev_free` kế
     /// mở lại sức chứa (`full = false`) để cache card lớn lại khi decode.
     shrunk: bool,
-    /// D5: bản lưu trạng thái DeltaNet và convolution trước lượt kiểm nhiều token.
-    ckpt: [u64; 2],
+    /// D5: mỗi hàng giữ S và conv của mọi lớp. Đường replay chỉ dùng ô đầu.
+    ckpt: Vec<[u64; 2]>,
     /// R8: khối VRAM chứa expert. `None` khi cỡ catalog khác slot: cấp từng expert như R7.
     arena: Option<Arena>,
     /// R8: chép expert lỗi và đợi card cũng lỗi. Ô đích có thể còn DMA dở nên không cấp lại;
@@ -294,7 +296,7 @@ pub(super) fn open(session: &Session) -> Result<Runtime, GpuError> {
         etab: 0,
         etab_pending: Vec::new(),
         shrunk: false,
-        ckpt: [0; 2],
+        ckpt: Vec::new(),
         arena: None,
         broken: false,
         lost: Vec::new(),
@@ -420,7 +422,7 @@ impl Drop for Runtime {
             .chain(self.vecs.values().copied())
             .chain(std::iter::once(self.ssm))
             .chain([self.conv, self.etab])
-            .chain(self.ckpt)
+            .chain(self.ckpt.iter().flatten().copied())
             .collect();
         for ptr in ptrs {
             self.dev.free_ptr(ptr);

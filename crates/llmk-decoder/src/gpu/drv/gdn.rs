@@ -22,6 +22,17 @@ pub(crate) struct GdnLaunch<'a> {
 
 /// DeltaNet (gated delta net) trên card: phase 1/2 của decode, phần đuôi theo lô.
 pub(crate) trait GdnOps {
+    /// Đọc beta và inject qua vùng ghim. Xếp QKV sau event để CPU tính gate khi QKV chạy.
+    fn delta_read_beta(
+        &mut self,
+        src: u64,
+        host: &mut [f32],
+        qkv: DevMat,
+        x: u64,
+        out: u64,
+        n: usize,
+    ) -> Result<bool, GpuError>;
+
     fn gdn_heads(&mut self, job: &mut GdnLaunch<'_>) -> Result<(), GpuError>;
 
     /// qkv, beta, conv, silu, L2 trên card. Chỉ kéo beta về host.
@@ -103,10 +114,42 @@ pub(crate) trait GdnOps {
         gates: &[f32],
         o_out_ostride: (u64, usize),
         n: usize,
+        checkpoints: (&[[u64; 2]], usize),
     ) -> Result<(), GpuError>;
 }
 
 impl GdnOps for Device {
+    fn delta_read_beta(
+        &mut self,
+        src: u64,
+        host: &mut [f32],
+        qkv: DevMat,
+        x: u64,
+        out: u64,
+        n: usize,
+    ) -> Result<bool, GpuError> {
+        let bytes = std::mem::size_of_val(host);
+        self.ensure_readback(bytes)?;
+        let stream = self.stream as *mut c_void;
+        // SAFETY: HC và beta đã ghi vùng liên tiếp trên cùng stream, rb_host đủ bytes.
+        self.check(unsafe {
+            (self.api.dtoh_async)(self.rb_host as *mut c_void, src, bytes, stream)
+        })?;
+        // SAFETY: event của ensure_readback. Nếu ghi event lỗi, đợi DMA trước khi trả vùng.
+        self.check(unsafe { (self.api.event_record)(self.rb_event as *mut c_void, stream) })
+            .inspect_err(|_| {
+                let _ = self.stream_sync();
+            })?;
+        let queued = self.gemm_dev(qkv, x, out, n);
+        // Cả khi QKV từ chối hoặc lỗi, không tái dùng rb_host trước event.
+        self.event_wait(self.rb_event)?;
+        // SAFETY: DMA đã xong, host nằm ngoài vùng ghim của driver.
+        unsafe {
+            std::ptr::copy_nonoverlapping(self.rb_host as *const f32, host.as_mut_ptr(), host.len())
+        };
+        queued
+    }
+
     fn gdn_heads(&mut self, job: &mut GdnLaunch<'_>) -> Result<(), GpuError> {
         let d = job.d;
         let n_qk = job.n_qk;
@@ -397,6 +440,7 @@ impl GdnOps for Device {
         gates: &[f32],
         (o_out, ostride): (u64, usize),
         n: usize,
+        (rows, slot): (&[[u64; 2]], usize),
     ) -> Result<(), GpuError> {
         let unit = d.saturating_mul(4);
         if k == 0
@@ -455,6 +499,13 @@ impl GdnOps for Device {
                 eps,
                 o_out + (t * ostride) as u64,
             )?;
+            // Cùng stream tính, trước khi hàng kế ghi đè S và lịch sử conv.
+            if let Some(&[s, c]) = rows.get(t) {
+                let sb = n_v * d * unit;
+                let cb = (k - 1) * channels * 4;
+                self.dtod(s + (slot * sb) as u64, state, sb)?;
+                self.dtod(c + (slot * cb) as u64, hist, cb)?;
+            }
         }
         Ok(())
     }

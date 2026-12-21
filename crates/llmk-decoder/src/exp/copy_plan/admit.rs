@@ -8,6 +8,40 @@ use llmk_core::ExpertKey;
 pub(crate) struct Admission {
     pub(in crate::exp) clock: u64,
     ghosts: std::collections::HashMap<ExpertKey, u64>,
+    verifying: bool,
+    before: std::collections::HashMap<ExpertKey, u64>,
+    events: Vec<(usize, ExpertKey, bool)>,
+}
+
+impl Admission {
+    pub(in crate::exp) fn record(&mut self, row: usize, key: ExpertKey, room: bool) {
+        if self.verifying {
+            self.events.push((row, key, room));
+        }
+    }
+
+    pub(in crate::exp) fn verify_begin(&mut self, g1: bool) {
+        self.verifying = !g1 && admit_window() > 0;
+        if self.verifying {
+            self.before.clone_from(&self.ghosts);
+            self.events.clear();
+        }
+    }
+
+    pub(in crate::exp) fn verify_end(&mut self, n: usize, keep: usize) {
+        self.clock -= (n - keep) as u64;
+        if self.verifying && keep < n {
+            std::mem::swap(&mut self.ghosts, &mut self.before);
+            let window = admit_window();
+            for i in 0..self.events.len() {
+                let (t, key, room) = self.events[i];
+                if t < keep {
+                    ghost(self, key, window, room);
+                }
+            }
+        }
+        self.verifying = false;
+    }
 }
 
 /// Kết quả xét một expert trượt, theo thứ tự trượt của token.

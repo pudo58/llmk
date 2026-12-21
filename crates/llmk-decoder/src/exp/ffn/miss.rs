@@ -365,6 +365,7 @@ fn admit_misses(
                     continue;
                 }
             } else {
+                admission.record(t, k, inserted < budget);
                 match admit(admission, k, window, inserted, budget) {
                     Decision::Take => {}
                     Decision::Skip => continue,

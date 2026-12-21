@@ -48,9 +48,8 @@ impl GreedyDecoder {
 
     /// D5: chạy `token` cùng các token đoán `draft` trong một lượt theo lô rồi kiểm từng vị trí
     /// bằng LM head. Trả các token greedy mới, ít nhất một: `draft[i]` được nhận khi trùng token
-    /// greedy thứ `i`. Gặp token đoán sai thì khôi phục chuỗi về trước lượt và nạp lại phần đúng
-    /// bằng đường từng token, nên sau lệnh chuỗi đã nạp đúng `token` và mọi token trả về trừ
-    /// token cuối. Không kiểm được (CPU, model khác, thiếu VRAM) thì chạy một bước thường.
+    /// greedy thứ `i`. Chuỗi giữ `token` và mọi token trả về trừ token cuối. Khi thiếu
+    /// mốc giữa lô thì nạp lại tiền tố. Không kiểm được thì chạy một bước thường.
     pub fn generate_verified(
         &mut self,
         token: u32,
@@ -99,22 +98,23 @@ impl GreedyDecoder {
                     chunk_time = lm;
                     lm_time = tick.elapsed() - lm;
                 }
-                if out.len() == chunk.len() {
-                    seq.tokens_seen += chunk.len() as u32;
-                    return Ok(Some((out, true)));
+                let before = tick
+                    .filter(|_| out.len() < chunk.len())
+                    .map(|_| std::time::Instant::now());
+                let ready = exp.finish_verify(state, mark, out.len()).map_err(layout)?;
+                if ready {
+                    seq.tokens_seen += out.len() as u32;
                 }
-                let before = tick.map(|_| std::time::Instant::now());
-                exp.rewind(state, mark).map_err(layout)?;
                 if let Some(before) = before {
                     rewind = before.elapsed();
                 }
-                Ok(Some((out, false)))
+                Ok(Some((out, ready)))
             },
         )?;
-        let Some((out, full)) = checked else {
+        let Some((out, ready)) = checked else {
             return Ok(vec![self.generate_next(token)?]);
         };
-        if !full {
+        if !ready {
             let before = tick.map(|_| std::time::Instant::now());
             // Phần đúng đã kiểm xong: nạp lại một lượt theo lô, không cần LM head.
             let keep = &chunk[..out.len()];

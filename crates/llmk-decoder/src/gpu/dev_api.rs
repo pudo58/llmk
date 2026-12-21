@@ -90,24 +90,36 @@ pub(crate) fn dev_free(ptr: u64) {
 }
 
 /// D5: xem `rt::seq_save`.
-pub(crate) fn seq_save() -> Result<Option<Vec<usize>>, GemvError> {
+pub(crate) fn seq_save(rows: usize, kv: &mut Vec<usize>) -> Result<Option<bool>, GemvError> {
     #[cfg(any(windows, target_os = "linux"))]
     {
-        rt::seq_save()
+        rt::seq_save(rows, kv)
     }
     #[cfg(not(any(windows, target_os = "linux")))]
     Ok(None)
 }
 
-/// D5: xem `rt::seq_restore`.
-pub(crate) fn seq_restore(kv: &[usize]) -> Result<(), GemvError> {
+pub(crate) fn seq_slot(t: usize, layer: usize, slots: usize) -> Result<(), GemvError> {
     #[cfg(any(windows, target_os = "linux"))]
     {
-        rt::seq_restore(kv)
+        rt::seq_slot(t, layer, slots)
     }
     #[cfg(not(any(windows, target_os = "linux")))]
     {
-        let _ = kv;
+        let _ = (t, layer, slots);
+        Ok(())
+    }
+}
+
+/// D5: xem `rt::seq_restore`.
+pub(crate) fn seq_restore(row: usize, kv: &[usize]) -> Result<(), GemvError> {
+    #[cfg(any(windows, target_os = "linux"))]
+    {
+        rt::seq_restore(row, kv)
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        let _ = (row, kv);
         Err(GemvError::Device("GPU cần Windows".into()))
     }
 }
@@ -475,3 +487,6 @@ pub(crate) fn profile_note() -> String {
     #[cfg(not(any(windows, target_os = "linux")))]
     String::new()
 }
+
+#[cfg(all(test, any(windows, target_os = "linux")))]
+pub(crate) use rt::sequence_bits;

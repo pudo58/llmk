@@ -147,9 +147,7 @@ pub fn step(
     Ok(out)
 }
 
-/// DeltaNet với `x` đã nằm trên card (mixed của HC, L1). Đọc kèm `inject` ở lần đợi
-/// phase 1; đầu ra ở lại card và trả con trỏ device. `None` khi card không nhận lớp này.
-/// `w` sống suốt model nên runtime ghim được trọng số conv lên card (L5).
+/// Đọc `inject` cùng beta, giữ đầu ra trên card. Trọng số conv sống suốt model.
 pub fn step_dev(
     session: &Session,
     cfg: &ExpConfig,
@@ -196,9 +194,7 @@ pub fn step_dev(
     .map_err(ExpError::from)
 }
 
-/// M4: đường DeltaNet hai lượt cho prefill theo lô. Bước 3: mặc định bật từ khi cả prompt đi
-/// một lô (`linear_ms` 2,85 s → 1,02 s ở 400 token, 28,6 s → 10,3 s ở 4.000 token; token sinh ra
-/// không đổi). `LLMK_GPU_DELTANET=0` tắt.
+/// DeltaNet hai lượt cho prefill theo lô. `LLMK_GPU_DELTANET=0` tắt.
 pub fn chunk_on() -> bool {
     llmk_env::GPU_DELTANET.on()
 }
@@ -275,8 +271,8 @@ pub fn chunk_ba(
     Ok(())
 }
 
-/// D5: lượt 1 của cả lô bằng GEMM: `ba` vào `ba_out`, `qkv` vào `qkv_out`, không đợi. `x_dev`
-/// là `[n, hidden]` liền nhau. `false`: lớp này không có GEMM, caller chạy `chunk_ba` từng token.
+/// D5: xếp hai GEMM cho cả lô, chỉ đợi đọc beta và inject về host.
+/// Khi lớp không có GEMM, caller chạy `chunk_ba` từng token.
 pub fn chunk_pre(
     session: &Session,
     cfg: &ExpConfig,
@@ -284,12 +280,12 @@ pub fn chunk_pre(
     layer: usize,
     w: &DeltaWeights,
     (x_dev, n): (u64, usize),
-    (ba_out, qkv_out): (u64, u64),
+    (ba_out, qkv_out, host): (u64, u64, &mut [f32]),
 ) -> Result<bool, ExpError> {
     let Some(job) = chunk_job(session, cfg, state, layer, w, x_dev) else {
         return Ok(false);
     };
-    Ok(crate::gpu::delta_pre(&job, n, ba_out, qkv_out)?)
+    Ok(crate::gpu::delta_pre(&job, n, ba_out, qkv_out, host)?)
 }
 
 /// Số hàng của `qkv · x` mỗi token (`chunk_pre`).
@@ -316,8 +312,7 @@ pub fn chunk_tail(
         .ok_or_else(|| ExpError::Layout(format!("DeltaNet lô lớp {layer} rời card")))
 }
 
-/// D5: phần tuần tự của cả lô trong một lần gọi, `proj` hoãn cho `chunk_proj`. `ba` là
-/// `[n, 2·n_v]`, `qkv_pre` do `chunk_pre` ghi, đầu vào `proj` của từng token vào `o`.
+/// Chạy conv và GDN theo thứ tự hàng, lưu từng tiền tố nếu `save`, hoãn `proj`.
 #[allow(clippy::too_many_arguments)]
 pub fn chunk_tails(
     session: &Session,
@@ -328,9 +323,10 @@ pub fn chunk_tails(
     ba: &[f32],
     n: usize,
     (qkv_pre, o): (u64, u64),
+    save: bool,
 ) -> Result<(), ExpError> {
     let run = chunk_job(session, cfg, state, layer, w, qkv_pre)
-        .map(|job| crate::gpu::delta_tails(&job, ba, n, qkv_pre, o))
+        .map(|job| crate::gpu::delta_tails(&job, ba, n, qkv_pre, o, save))
         .transpose()?;
     if run != Some(true) {
         return Err(ExpError::Layout(format!(
@@ -352,8 +348,7 @@ pub fn chunk_proj_ready(
         .is_some_and(|job| crate::gpu::delta_proj_ready(&job))
 }
 
-/// D5: `proj` của cả lô sau vòng token: `o` (`[n, n_v·d]`, do `chunk_tail` ghi khi nhận
-/// `o_out`) thành `ys` (`[n, hidden]`), không đợi.
+/// Chiếu `o` của từng hàng vào `ys` bằng một GEMM, không đợi.
 #[allow(clippy::too_many_arguments)]
 pub fn chunk_proj(
     session: &Session,
@@ -552,27 +547,4 @@ pub fn causal_conv(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn state_update_matches_the_delta_rule() {
-        let q = [1.0, 0.0];
-        let k = [1.0, 0.0];
-        let v = [0.0, 1.0];
-        let mut s = vec![0f32; 4];
-        let mut o = [0.0; 2];
-        gdn(&q, &k, &v, 0.0, 1.0, &mut s, &mut o);
-        let scale = 1.0 / 2.0f32.sqrt();
-        assert!((o[0]).abs() < 1e-6);
-        assert!((o[1] - scale).abs() < 1e-5);
-        // S[i=0][j=1] = 1 nằm ở hàng j=1, cột i=0.
-        assert!((s[2] - 1.0).abs() < 1e-6);
-        let q2 = [0.0, 1.0];
-        let k2 = [0.0, 1.0];
-        let v2 = [1.0, 0.0];
-        gdn(&q2, &k2, &v2, 0.0, 1.0, &mut s, &mut o);
-        assert!((o[0] - scale).abs() < 1e-5);
-        assert!(o[1].abs() < 1e-5);
-    }
-}
+mod tests;

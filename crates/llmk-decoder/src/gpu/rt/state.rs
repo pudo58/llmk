@@ -58,40 +58,6 @@ impl Runtime {
         [(self.ssm, self.ssm_bytes), (self.conv, self.conv_bytes)]
     }
 
-    pub(super) fn seq_save(&mut self) -> Result<Option<Vec<usize>>, GpuError> {
-        if self.gdn_cpu || self.ssm == 0 {
-            return Ok(None);
-        }
-        for (i, (src, bytes)) in self.recurrent().into_iter().enumerate() {
-            if src == 0 || bytes == 0 {
-                continue;
-            }
-            if self.ckpt[i] == 0 {
-                self.ckpt[i] = match self.dev.alloc(bytes) {
-                    Ok(ptr) => ptr,
-                    Err(err) if err.code == CUDA_OOM => return Ok(None),
-                    Err(err) => return Err(err),
-                };
-            }
-            // Cùng stream với kernel DeltaNet: bản lưu thấy đúng trạng thái sau token trước.
-            self.dev.dtod(self.ckpt[i], src, bytes)?;
-        }
-        Ok(Some(self.dev.attn_kv_lens()))
-    }
-
-    pub(super) fn seq_restore(&mut self, kv: &[usize]) -> Result<(), GpuError> {
-        for (i, (dst, bytes)) in self.recurrent().into_iter().enumerate() {
-            if dst != 0 && bytes != 0 {
-                if self.ckpt[i] == 0 {
-                    return Err(GpuError::msg("chưa có bản lưu trạng thái chuỗi"));
-                }
-                self.dev.dtod(dst, self.ckpt[i], bytes)?;
-            }
-        }
-        self.dev.attn_kv_truncate(kv);
-        Ok(())
-    }
-
     /// D3: phân loại phần llmk đang giữ trên card. `other` là vùng tạm của prefill và mọi
     /// thứ chưa thuộc nhóm nào, nên ở trạng thái nghỉ nó phải về 0.
     pub(super) fn mem_stats(&mut self) -> Result<super::super::GpuMemory, GpuError> {
@@ -115,7 +81,14 @@ impl Runtime {
             .arena
             .as_ref()
             .map_or(0, |a| (a.free() * a.stride) as u64);
-        let recurrent = size(self.ssm) + size(self.conv) + size(self.ckpt[0]) + size(self.ckpt[1]);
+        let recurrent = size(self.ssm)
+            + size(self.conv)
+            + self
+                .ckpt
+                .iter()
+                .flatten()
+                .map(|&ptr| size(ptr))
+                .sum::<u64>();
         let d = self.dev.mem_snapshot();
         let sequence = d.sequence as u64 + recurrent;
         let known = weights + experts + sequence + d.scratch as u64;

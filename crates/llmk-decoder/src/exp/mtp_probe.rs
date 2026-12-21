@@ -274,7 +274,7 @@ impl MtpProbe {
         // run ghi đè residual từ đầu. H chính cho bước kế nằm riêng trong prev.
         self.variants[v]
             .state
-            .rewind(mark, self.cfg.n_kv * self.cfg.head_dim);
+            .rewind(&mark, self.cfg.n_kv * self.cfg.head_dim);
         result
     }
 }

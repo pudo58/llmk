@@ -10,6 +10,7 @@ pub use llmk_consts::decoder::exp::forward::PREFILL_WARM_DEFAULT;
 mod chunk;
 mod prefill;
 use chunk::{ChunkRun, Pass1};
+mod chunk_attn;
 mod chunk_ffn;
 mod chunk_layer;
 mod ple_stream;
@@ -26,6 +27,7 @@ pub struct ExpModel {
 pub(crate) struct ExpSequence {
     pub(super) state: ExpState,
     admission: super::copy_plan::Admission,
+    verify: VerifyBuffer,
     /// Bước 1: expert (lớp, ID) router chọn trong `LLMK_PREFILL_WARM` token cuối của lô prefill
     /// gần nhất, xếp từ nguội tới nóng, cắt còn số slot card. `prefill_warm` dùng rồi xoá.
     warm_keys: Vec<llmk_core::ExpertKey>,
@@ -39,11 +41,29 @@ pub(crate) struct ExpSequence {
 /// D5: điểm phục hồi trước lượt kiểm và đầu ra HC cuối của từng vị trí trong lượt.
 pub(crate) type Verified = (SeqMark, Vec<Vec<f32>>);
 
-/// D5: điểm phục hồi của một chuỗi, lấy ngay trước lượt kiểm nhiều token.
+/// Mốc chỉ có hiệu lực tới lần kiểm tiếp theo của cùng chuỗi.
 pub(crate) struct SeqMark {
-    state: super::state::StateMark,
-    /// Số vị trí KV trên card của từng slot attention.
+    prefix: bool,
+    n: usize,
+    host: bool,
+}
+
+#[derive(Default)]
+struct VerifyBuffer {
+    rows: Vec<super::state::StateMark>,
+    active: usize,
     dev_kv: Vec<usize>,
+    residuals: Vec<f32>,
+    s: Vec<Vec<f32>>,
+    conv: Vec<Vec<f32>>,
+}
+
+impl VerifyBuffer {
+    fn capture_ple(&mut self, state: &ExpState, slot: usize, t: usize) {
+        if t < self.active {
+            self.rows[t].ple_hist[slot].clone_from(&state.ple_hist[slot]);
+        }
+    }
 }
 
 pub fn prefill_warm_window() -> usize {
@@ -108,6 +128,7 @@ impl ExpModel {
             warm_all: Vec::new(),
             decode_cache: None,
             admission: Default::default(),
+            verify: Default::default(),
             mtp: None,
         }
     }

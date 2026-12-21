@@ -232,9 +232,14 @@ pub fn step_dev_pre(
                 .collect();
         let q_norm = session.resident(w.q_norm);
         let k_norm = session.resident(w.k_norm);
-        let mut kv_new = vec![0f32; 2 * kv_dim + cfg.indexer_dim];
+        let mut proj = proj_rows(session, cfg, w);
+        // D5 đã nối khoá vào idx_k khi chọn sel. Ma trận rỗng để attn_inner
+        // bỏ cả GEMV thứ tư và DtoH khoá, giữ nguyên thứ tự chọn và cộng.
+        if !sel.is_empty() && super::ffn::MissOnCpu::active() {
+            proj[3] = (&[], 0);
+        }
+        let mut kv_new = vec![0f32; 2 * kv_dim + proj[3].1];
         let mut since = std::time::Instant::now();
-        let proj = proj_rows(session, cfg, w);
         let pos_count = n_pos / compress.max(1);
         let raw = &mut state.idx_k[slot];
         let blocks = &mut state.idx_blk[slot];

@@ -92,6 +92,17 @@ pub(in crate::exp) struct DecodeCache {
     lookahead: bool,
     pub uploads: usize,
     pub hits: usize,
+    journal: Vec<MissUndo>,
+    verifying: bool,
+}
+
+struct MissUndo {
+    layer: usize,
+    id: usize,
+    ahead: usize,
+    missed: [u64; 2],
+    recent: u32,
+    repeats: u32,
 }
 
 impl DecodeCache {
@@ -121,6 +132,8 @@ impl DecodeCache {
             lookahead,
             uploads: 0,
             hits: 0,
+            journal: Vec::new(),
+            verifying: false,
         }
     }
 
@@ -131,7 +144,39 @@ impl DecodeCache {
     /// D5: như `miss` cho token thứ `ahead` (từ 0) của một lô chạy theo lớp, trước khi
     /// `advance` đưa đồng hồ qua cả lô.
     pub fn miss_ahead(&mut self, layer: usize, id: u32, ahead: usize, room: bool) -> bool {
-        self.layers[layer].miss(id as usize, self.token + 1 + ahead as u64, room)
+        let slot = &mut self.layers[layer];
+        let id = id as usize;
+        if self.verifying {
+            self.journal.push(MissUndo {
+                layer,
+                id,
+                ahead,
+                missed: slot.missed[id],
+                recent: slot.recent,
+                repeats: slot.repeats,
+            });
+        }
+        slot.miss(id, self.token + 1 + ahead as u64, room)
+    }
+
+    pub fn verify_begin(&mut self) {
+        self.journal.clear();
+        self.verifying = true;
+    }
+
+    /// Mỗi lớp ghi theo thứ tự token. Hoàn tác ngược các lần trượt ở đuôi.
+    pub fn verify_end(&mut self, n: usize, keep: usize) {
+        self.verifying = false;
+        if keep < n {
+            self.token -= (n - keep) as u64;
+            for old in self.journal.iter().rev().filter(|m| m.ahead >= keep) {
+                let slot = &mut self.layers[old.layer];
+                slot.missed[old.id] = old.missed;
+                slot.recent = old.recent;
+                slot.repeats = old.repeats;
+            }
+        }
+        self.journal.clear();
     }
 
     /// D5: lô `n` token đã chạy xong mọi lớp.
@@ -219,6 +264,33 @@ mod tests {
             *id = (first + i as u32) % 256;
         }
         rb
+    }
+
+    #[test]
+    fn verify_rolls_back_only_rejected_misses() {
+        let run = |n, keep| {
+            let mut c = DecodeCache::new(2, true);
+            c.verify_begin();
+            for layer in 0..2 {
+                for t in 0..n {
+                    for id in [1, 2, 1, 3, 7] {
+                        c.miss_ahead(layer, id, t, t % 2 == 0);
+                    }
+                }
+            }
+            c.advance(n);
+            c.verify_end(n, keep);
+            c
+        };
+        for keep in [0, 1, 2, 13, 15] {
+            let got = run(15, keep);
+            let want = run(keep, keep);
+            assert_eq!(got.token, want.token);
+            for (a, b) in got.layers.iter().zip(want.layers) {
+                assert_eq!(a.missed, b.missed);
+                assert_eq!((a.recent, a.repeats), (b.recent, b.repeats));
+            }
+        }
     }
 
     #[test]

@@ -345,7 +345,20 @@ impl ExpModel {
             cache.advance(cx.n);
         }
         // Chạy combine cuối trước khi trả buffer; host giữ `starts` tới đây.
-        crate::gpu::res_read(&mut seq.state.residual)?;
+        if seq.verify.active == 0 {
+            crate::gpu::res_read(&mut seq.state.residual)?;
+        } else {
+            let rows = &mut seq.verify.residuals;
+            rows.resize(n * width, 0.);
+            if let Some(ptr) = packed {
+                crate::gpu::dev_read(ptr, rows)?;
+            } else {
+                for (&ptr, row) in slots.iter().zip(rows.chunks_exact_mut(width)) {
+                    crate::gpu::dev_read(ptr, row)?;
+                }
+            }
+            seq.state.residual.copy_from_slice(&rows[(n - 1) * width..]);
+        }
         cx.tmp.finish()?;
         drop(starts);
         if cx.profile && cx.dense.stage > 0 {

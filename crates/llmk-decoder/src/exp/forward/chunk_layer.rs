@@ -42,7 +42,15 @@ impl ExpModel {
                     crate::gpu::res_read(&mut residuals[t * cx.width..(t + 1) * cx.width])?;
                 }
             }
-            super::super::ple::apply_batch(cfg, &mut seq.state, pw, keys, values, &mut residuals)?;
+            super::super::ple::apply_batch(
+                cfg,
+                &mut seq.state,
+                pw,
+                keys,
+                values,
+                &mut residuals,
+                &mut seq.verify.rows[..seq.verify.active],
+            )?;
             if let Some(base_ptr) = cx.packed {
                 crate::gpu::dev_write(base_ptr, &residuals)?;
                 crate::gpu::res_swap(cx.slots[cx.n - 1], cx.bytes)?;
@@ -151,6 +159,7 @@ impl ExpModel {
                     if cx.qbuf == 0 {
                         cx.qbuf = cx.tmp.alloc(cx.n * cx.qrow)?;
                     }
+                    let mut all = vec![0f32; cx.n * (cx.nba + cx.hcp)];
                     if super::super::deltanet::chunk_pre(
                         session,
                         cfg,
@@ -158,10 +167,8 @@ impl ExpModel {
                         layer,
                         w,
                         (cx.d2buf, cx.n),
-                        (bab, cx.qbuf),
+                        (bab, cx.qbuf, &mut all),
                     )? {
-                        let mut all = vec![0f32; cx.n * (cx.nba + cx.hcp)];
-                        crate::gpu::dev_read(bab, &mut all)?;
                         d2 = Some(all);
                         qpre = cx.qbuf;
                     }
@@ -183,6 +190,7 @@ impl ExpModel {
                                 let tick = cx.profile.then(std::time::Instant::now);
                                 crate::gpu::res_read(&mut seq.state.residual)?;
                                 super::super::ple::apply(session, cfg, &mut seq.state, pw, ple)?;
+                                seq.verify.capture_ple(&seq.state, pw.slot, t);
                                 crate::gpu::res_write(&seq.state.residual)?;
                                 if let Some(tick) = tick {
                                     cx.ple_t += tick.elapsed();
@@ -232,83 +240,6 @@ impl ExpModel {
             qpre,
             block_done,
         })
-    }
-
-    /// Bước 9: HC trước khối và attention của cả lô trên card. Trả `true` khi khối đã xong.
-    pub(super) fn chunk_attn_batch(
-        &self,
-        cx: &mut ChunkRun<'_>,
-        seq: &mut ExpSequence,
-        session: &mut Session,
-        layer: usize,
-        lw: &LayerWeights,
-        ple_done: bool,
-    ) -> Result<bool, ExpError> {
-        let cfg = &self.cfg;
-        let mut block_done = false;
-        // Bước 9: lớp không đi DeltaNet hai lượt (attention): HC trước khối của cả lô theo lô;
-        // attention có indexer thì q/khoá indexer của các token quá `indexer_topk` vị trí
-        // cũng tính trước cả lô (một lần đợi card).
-        if cx.dense.stage >= 5
-            && self.plan.idx_batch
-            && (ple_done || lw.ple.is_none())
-            && let BlockWeights::Attn(w) = &lw.block
-            && w.plan.batch_allowed(cx.base + cx.n)
-        {
-            if cx.xbuf == 0 {
-                cx.xbuf = cx.tmp.alloc(cx.n * self.plan.bytes.hidden)?;
-                cx.injbuf = cx.tmp.alloc((cx.n * cx.hc).next_multiple_of(4) * 4)?;
-            }
-            let tick = cx.profile.then(std::time::Instant::now);
-            let ok = crate::gpu::hc_batch(
-                &hc_job(session, cfg, &lw.hc_attn, true),
-                cx.slots,
-                (cx.xbuf, cx.hidden, cx.injbuf, cx.hc),
-                cx.hc_mma,
-            )?;
-            if let Some(tick) = tick {
-                cx.hc_t += tick.elapsed();
-            }
-            if ok {
-                let tick = cx.profile.then(std::time::Instant::now);
-                if super::super::attn::dense_batch(
-                    session,
-                    cfg,
-                    &mut seq.state,
-                    layer,
-                    w,
-                    &mut cx.dense,
-                    &mut cx.rope,
-                    cx.xbuf,
-                    cx.ys,
-                    cx.n,
-                )? {
-                    crate::gpu::dev_read(cx.injbuf, &mut cx.tok_inj)?;
-                    for (inj, gain) in cx
-                        .tok_inj
-                        .chunks_exact(cx.hc)
-                        .zip(cx.tok_gains.chunks_exact_mut(cx.hc))
-                    {
-                        gains_of(inj, gain);
-                    }
-                    crate::gpu::combine_batch(
-                        cx.slots,
-                        cx.ys,
-                        0,
-                        &cx.no_extra,
-                        &[],
-                        &cx.tok_gains,
-                        cx.hidden,
-                    )?;
-                    cx.dense_layers[1] += 1;
-                    block_done = true;
-                }
-                if let Some(tick) = tick {
-                    cx.attn_t += tick.elapsed();
-                }
-            }
-        }
-        Ok(block_done)
     }
 
     /// Khối của lớp cho các token chưa xong ở bước trước: HC trước khối theo lô, q/khoá
@@ -400,6 +331,7 @@ impl ExpModel {
                 &all[..cx.n * cx.nba],
                 cx.n,
                 (qpre, cx.obuf),
+                seq.verify.active != 0,
             )?;
             for t in 0..cx.n {
                 let io = cx.n * cx.nba + t * cx.hcp;
@@ -458,6 +390,7 @@ impl ExpModel {
                     let tick = cx.profile.then(std::time::Instant::now);
                     crate::gpu::res_read(&mut seq.state.residual)?;
                     super::super::ple::apply(session, cfg, &mut seq.state, pw, ple)?;
+                    seq.verify.capture_ple(&seq.state, pw.slot, t);
                     crate::gpu::res_write(&seq.state.residual)?;
                     if let Some(tick) = tick {
                         cx.ple_t += tick.elapsed();
@@ -525,6 +458,13 @@ impl ExpModel {
                     } else {
                         cx.attn_t += tick.elapsed();
                     }
+                }
+            }
+            if t < seq.verify.active {
+                if let Some(slot) = seq.state.attn_slot[layer] {
+                    seq.verify.rows[t].attention(&seq.state, slot);
+                } else if let Some(slot) = seq.state.linear_slot[layer] {
+                    crate::gpu::seq_slot(t, slot, seq.state.ssm_s.len())?;
                 }
             }
         }

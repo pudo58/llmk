@@ -128,14 +128,15 @@ pub(crate) fn delta_tails(
     n: usize,
     qkv_pre: u64,
     o_out: u64,
+    save: bool,
 ) -> Result<bool, GemvError> {
     #[cfg(any(windows, target_os = "linux"))]
     {
-        rt::delta_tails(job, ba, n, qkv_pre, o_out)
+        rt::delta_tails(job, ba, n, qkv_pre, o_out, save)
     }
     #[cfg(not(any(windows, target_os = "linux")))]
     {
-        let _ = (job, ba, n, qkv_pre, o_out);
+        let _ = (job, ba, n, qkv_pre, o_out, save);
         Ok(false)
     }
 }
@@ -169,14 +170,15 @@ pub(crate) fn delta_pre(
     n: usize,
     ba_out: u64,
     qkv_out: u64,
+    host: &mut [f32],
 ) -> Result<bool, GemvError> {
     #[cfg(any(windows, target_os = "linux"))]
     {
-        rt::delta_pre(job, n, ba_out, qkv_out)
+        rt::delta_pre(job, n, ba_out, qkv_out, host)
     }
     #[cfg(not(any(windows, target_os = "linux")))]
     {
-        let _ = (job, n, ba_out, qkv_out);
+        let _ = (job, n, ba_out, qkv_out, host);
         Ok(false)
     }
 }

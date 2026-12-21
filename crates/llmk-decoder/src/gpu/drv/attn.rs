@@ -38,8 +38,12 @@ pub(crate) trait AttnOps {
         preserve: bool,
     ) -> Result<(), GpuError>;
 
+    /// Kiểm bit K/V còn hiệu lực ở mọi slot.
+    #[cfg(test)]
+    fn kv_bits(&mut self, dim: usize) -> Vec<Vec<u32>>;
+
     /// D5: số vị trí mỗi slot KV đang có trên card.
-    fn attn_kv_lens(&self) -> Vec<usize>;
+    fn attn_kv_lens(&self, lens: &mut Vec<usize>);
 
     /// D5: bỏ các vị trí ghi sau `attn_kv_lens`. Tiền tố trên card giữ nguyên nên không chép lại.
     fn attn_kv_truncate(&mut self, lens: &[usize]);
@@ -99,8 +103,22 @@ impl AttnOps for Device {
         Ok(())
     }
 
-    fn attn_kv_lens(&self) -> Vec<usize> {
-        self.attn_kv.iter().map(|&(_, _, have)| have).collect()
+    #[cfg(test)]
+    fn kv_bits(&mut self, dim: usize) -> Vec<Vec<u32>> {
+        let mut out = Vec::new();
+        for (p, cap, have) in self.attn_kv.clone() {
+            for ptr in [p, p + (cap * dim * 4) as u64] {
+                let mut values = vec![0.; have * dim];
+                self.read_f32(ptr, &mut values).unwrap();
+                out.push(values.into_iter().map(f32::to_bits).collect());
+            }
+        }
+        out
+    }
+
+    fn attn_kv_lens(&self, lens: &mut Vec<usize>) {
+        lens.clear();
+        lens.extend(self.attn_kv.iter().map(|&(_, _, have)| have));
     }
 
     fn attn_kv_truncate(&mut self, lens: &[usize]) {

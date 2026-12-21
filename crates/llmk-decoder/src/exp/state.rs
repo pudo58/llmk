@@ -78,47 +78,83 @@ impl ExpState {
     }
 }
 
-/// D5: điểm phục hồi phía host của một chuỗi. Giữ độ dài các phần chỉ lớn dần theo token và
-/// bản sao lịch sử PLE (nhỏ). Trạng thái DeltaNet nằm trên card và do runtime GPU lưu.
-pub struct StateMark {
+/// Mốc của một hàng. Các lớp chạy lần lượt nên ghi từng slot ngay khi xong hàng.
+#[derive(Default)]
+pub(super) struct StateMark {
     tokens: usize,
-    /// Mỗi slot attention: độ dài `k_cache`, `v_cache`, `idx_k`, `idx_blk`, `k_lanes`.
-    attn: Vec<[usize; 5]>,
-    ple_hist: Vec<Vec<f32>>,
+    attn: Vec<AttentionMark>,
+    pub(super) ple_hist: Vec<Vec<f32>>,
 }
 
-impl ExpState {
-    pub fn mark(&self) -> StateMark {
-        StateMark {
-            tokens: self.tokens.len(),
-            attn: (0..self.k_cache.len())
-                .map(|s| {
-                    [
-                        self.k_cache[s].len(),
-                        self.v_cache[s].len(),
-                        self.idx_k[s].len(),
-                        self.idx_blk[s].len(),
-                        self.k_lanes[s].len(),
-                    ]
-                })
-                .collect(),
-            ple_hist: self.ple_hist.clone(),
+#[derive(Default)]
+struct AttentionMark {
+    lengths: [usize; 6],
+    // pack_indexer có thể bổ sung khoá vào nhóm cuối dù độ dài chưa đổi.
+    tail: Vec<f32>,
+}
+
+impl StateMark {
+    pub(super) fn prepare(&mut self, state: &ExpState, accepted: usize) {
+        self.tokens = state.tokens.len() + accepted;
+        self.attn.resize_with(state.k_cache.len(), Default::default);
+        self.ple_hist.resize_with(state.ple_hist.len(), Vec::new);
+        if accepted == 0 {
+            self.ple_hist.clone_from(&state.ple_hist);
+            for slot in 0..self.attn.len() {
+                self.attention(state, slot);
+            }
         }
     }
 
-    /// Bỏ mọi token nạp sau `mark`. `kv_dim` là số f32 của một hàng K.
-    pub fn rewind(&mut self, mark: StateMark, kv_dim: usize) {
+    pub(super) fn attention(&mut self, state: &ExpState, s: usize) {
+        let mark = &mut self.attn[s];
+        let lanes = &state.idx_lanes[s];
+        mark.lengths = [
+            state.k_cache[s].len(),
+            state.v_cache[s].len(),
+            state.idx_k[s].len(),
+            state.idx_blk[s].len(),
+            state.k_lanes[s].len(),
+            lanes.len(),
+        ];
+        mark.tail.clear();
+        mark.tail
+            .extend_from_slice(&lanes[lanes.len().saturating_sub(128 * LANES)..]);
+    }
+
+    pub(super) fn kv_lengths(&self, kv_dim: usize, out: &mut Vec<usize>) {
+        out.clear();
+        out.extend(self.attn.iter().map(|m| m.lengths[0] / kv_dim.max(1)));
+    }
+}
+
+impl ExpState {
+    pub(super) fn mark(&self) -> StateMark {
+        let mut mark = StateMark::default();
+        mark.prepare(self, 0);
+        mark
+    }
+
+    /// Bỏ đuôi chưa nhận. K/V và khoá khối chỉ nối thêm, làn K cuối phải xoá đuôi.
+    pub(super) fn rewind(&mut self, mark: &StateMark, kv_dim: usize) {
         self.tokens.truncate(mark.tokens);
-        for (s, [k, v, idx_k, idx_blk, lanes]) in mark.attn.into_iter().enumerate() {
+        for (s, m) in mark.attn.iter().enumerate() {
+            let [k, v, idx_k, idx_blk, lanes, packed] = m.lengths;
             self.k_cache[s].truncate(k);
             self.v_cache[s].truncate(v);
             self.idx_k[s].truncate(idx_k);
             self.idx_blk[s].truncate(idx_blk);
-            // Nhóm 8 cuối có thể đã nhận khoá của token bị bỏ: dựng lại từ `idx_blk`.
-            self.idx_lanes[s].clear();
+            let keys = &mut self.idx_lanes[s];
+            let start = packed - m.tail.len();
+            if keys.len() >= start {
+                keys.truncate(start);
+                keys.extend_from_slice(&m.tail);
+            } else {
+                // Attention đã huỷ cache dẫn xuất khi lùi về CPU.
+                keys.clear();
+            }
             let rows = &mut self.k_lanes[s];
             rows.truncate(lanes);
-            // Khối cuối còn làn của vị trí bị bỏ: đưa về 0 như lúc chưa ghi.
             let kept = k / kv_dim.max(1);
             let (blk, lane) = (kept / LANES, kept % LANES);
             let at = blk * kv_dim * LANES;
@@ -128,6 +164,6 @@ impl ExpState {
                 }
             }
         }
-        self.ple_hist = mark.ple_hist;
+        self.ple_hist.clone_from(&mark.ple_hist);
     }
 }

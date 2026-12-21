@@ -158,3 +158,74 @@ fn copy_wait_profile_counts_once_and_resets() {
     }
     dev.free_ptr(dst);
 }
+
+/// GDN gộp của Qwen4, slot 1 để bắt sai offset giữa các lớp.
+#[test]
+fn delta_prefix_matches_short_batch_bits() {
+    let Some(mut dev) = open_or_skip() else {
+        return;
+    };
+    const N: usize = 4;
+    const Q: usize = 12288;
+    const S: usize = 32 * 128 * 128 * 4;
+    const C: usize = 3 * 8192 * 4;
+    let mut buffers = Vec::new();
+    let mut alloc = |size| {
+        let p = dev.alloc_zero(size).unwrap();
+        buffers.push(p);
+        p
+    };
+    let rows = [(); N - 1].map(|_| [alloc(2 * S), alloc(2 * C)]);
+    let [s, c, q, w, out] = [
+        alloc(S),
+        alloc(C),
+        alloc(4 * N * Q),
+        alloc(8192 * 4 * 4),
+        alloc(N * 4096 * 4),
+    ];
+    let wave = |n: usize| {
+        (0..n)
+            .map(|i| ((i * 7 % 31) as f32 - 15.) * 0.015625)
+            .collect::<Vec<_>>()
+    };
+    let data = wave(N * Q);
+    dev.upload(w, f32_bytes(&wave(8192 * 4))).unwrap();
+    let gates = wave(N * 64);
+    let run = |dev: &mut Device, n: usize, save: &[[u64; 2]]| {
+        dev.upload(q, f32_bytes(&data[..n * Q])).unwrap();
+        dev.upload(s, f32_bytes(&wave(S / 4))).unwrap();
+        dev.upload(c, f32_bytes(&wave(C / 4))).unwrap();
+        dev.delta_tails(
+            (q, Q * 4),
+            Q,
+            w,
+            c,
+            (8192, 4, 16, 32, 128),
+            1e-6,
+            s,
+            &[1.; 128],
+            &gates[..n * 64],
+            (out, 4096 * 4),
+            n,
+            (save, 1),
+        )
+        .unwrap();
+    };
+    run(&mut dev, N, &rows);
+    let read = |dev: &mut Device, p, len| {
+        let mut bytes = vec![0u8; len];
+        dev.download_staged(p, &mut bytes).unwrap();
+        bytes
+    };
+    for (i, [sp, cp]) in rows.into_iter().enumerate() {
+        dev.dtod(s, sp + S as u64, S).unwrap();
+        dev.dtod(c, cp + C as u64, C).unwrap();
+        let got = (read(&mut dev, s, S), read(&mut dev, c, C));
+        run(&mut dev, i + 1, &[]);
+        assert!(got.0 == read(&mut dev, s, S), "S hàng {i}");
+        assert!(got.1 == read(&mut dev, c, C), "conv hàng {i}");
+    }
+    for p in buffers {
+        dev.free_ptr(p);
+    }
+}

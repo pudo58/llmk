@@ -34,25 +34,6 @@ pub(crate) fn dev_settle() {
     }
 }
 
-/// D5: lưu trạng thái tuần tự trên card (DeltaNet, convolution) và trả số vị trí KV của từng
-/// slot. `None` khi DeltaNet không chạy trên card hoặc thiếu VRAM cho bản lưu: chưa đổi gì.
-pub(crate) fn seq_save() -> Result<Option<Vec<usize>>, GemvError> {
-    let mut slot = access();
-    let Some(rt) = slot.as_mut() else {
-        return Ok(None);
-    };
-    rt.seq_save().map_err(|err| GemvError::Device(err.msg))
-}
-
-/// D5: đưa card về điểm `seq_save` gần nhất. `kv` là kết quả của lần lưu đó.
-pub(crate) fn seq_restore(kv: &[usize]) -> Result<(), GemvError> {
-    let mut slot = access();
-    let Some(rt) = slot.as_mut() else {
-        return Err(GemvError::Device("GPU đã tắt giữa lượt kiểm".into()));
-    };
-    rt.seq_restore(kv).map_err(|err| GemvError::Device(err.msg))
-}
-
 pub(crate) fn mem_stats() -> Option<super::super::GpuMemory> {
     let mut slot = access();
     let rt = slot.as_mut()?;
