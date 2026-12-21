@@ -1,37 +1,46 @@
 //! D7: `llmk serve` mở model một lần rồi phục vụ lần lượt các yêu cầu đọc từ stdin.
 //!
-//! Mỗi dòng stdin là một lệnh. Mỗi dòng `gen` nhận đúng một dòng trả lời trên stdout, theo
-//! thứ tự gửi:
+//! Mỗi yêu cầu nhận đúng một dòng trả lời trên stdout, theo thứ tự gửi.
+//! Dòng đầu là `ready` sau khi mở model.
 //!
 //! ```text
-//! gen MAX_NEW ID ID ...   ->  ok ID ID ...        (chỉ các token mới sinh)
-//!                             stopped ID ID ...   (bị `stop` cắt, kèm phần đã sinh)
-//!                             err LÝ DO
-//! stop                    ->  dừng mọi yêu cầu đã gửi trước dòng này mà chưa xong
-//! quit                    ->  thoát
+//! gen MAX_NEW ID ID ...        ->  ok ID ... | stopped ID ... | err LÝ DO
+//! text MAX_NEW PAYLOAD         ->  ok-text TEXT | stopped-text TEXT | err LÝ DO
+//! chat MAX_NEW on|off PAYLOAD  ->  ok-text TEXT | stopped-text TEXT | err LÝ DO
+//! stop                         ->  dừng mọi yêu cầu trước đó chưa xong
+//! quit                         ->  thoát
 //! ```
 //!
-//! `stop` không có dòng trả lời riêng: yêu cầu đang chạy trả `stopped` kèm phần đã sinh, yêu
-//! cầu còn xếp hàng trả `stopped` rỗng. Yêu cầu gửi sau `stop` chạy bình thường.
+//! Khi dừng, trả phần đã sinh hoặc rỗng nếu đang xếp hàng. Không trả lời riêng cho stop.
 //! Hết stdin thì thoát sau khi xong các yêu cầu đã nhận. Mỗi yêu cầu bắt đầu từ chuỗi rỗng
 //! (`DecodeSession::run`), nên kết quả không phụ thuộc yêu cầu trước. Xem `docs/D7.md`.
 
+use std::cell::OnceCell;
 use std::io::{BufRead, Write};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
 
+use llmk_consts::cli::serve::*;
 use llmk_core::{open, plan_file};
 use llmk_decoder::DecodeSession;
 
-use crate::args::Job;
+use llmk_tok::{DisplayPolicy, SpecialPolicy, Thinking, TokError, Tokenizer};
+
+use crate::args::{ChatArgs, Job};
 use crate::error::Stop;
+use crate::text;
+
+mod text_cmd;
+use text_cmd::*;
+#[cfg(test)]
+mod tests;
 
 /// `gen MAX_NEW ID ID ...` thành `(max_new, ids)`.
 fn parse_gen(line: &str) -> Result<(u32, Vec<u32>), String> {
     let mut words = line.split_whitespace();
     match words.next() {
-        Some("gen") => {}
+        Some(GEN) => {}
         Some(other) => return Err(format!("lệnh không rõ: {other}")),
         None => return Err("dòng rỗng".into()),
     }
@@ -59,6 +68,68 @@ fn reply(head: &str, ids: &[u32]) -> String {
         out.push_str(&id.to_string());
     }
     out
+}
+
+/// Bỏ đúng một CR, kể cả dòng cuối không có LF.
+fn command_line(line: &str) -> &str {
+    let line = line.strip_suffix('\n').unwrap_or(line);
+    line.strip_suffix('\r').unwrap_or(line).trim_start()
+}
+
+fn answer(
+    line: &str,
+    job: &Job,
+    session: &mut DecodeSession,
+    tokenizer: &OnceCell<Result<Tokenizer, TokError>>,
+    stopped: &dyn Fn() -> bool,
+) -> Result<String, Stop> {
+    let (max_new, ids, output) = match parse_text(line).map_err(Stop::Data)? {
+        Some(cmd) => {
+            if stopped() {
+                return Ok(STOPPED_TEXT.into());
+            }
+            // Giữ cả lỗi mở để các yêu cầu sau không đọc lại GGUF.
+            let tok = tokenizer
+                .get_or_init(|| llmk_tok::open(&job.model))
+                .as_ref()
+                .map_err(|err| Stop::Data(err.to_string()))?;
+            let chat = cmd.thinking.map(|thinking| ChatArgs {
+                thinking,
+                system: None,
+                show_thinking: false,
+            });
+            let ids = text::encode(tok, &cmd.payload, SpecialPolicy::Literal, chat.as_ref())?;
+            if ids.is_empty() {
+                return Err(Stop::Data("prompt rỗng sau khi mã hoá".into()));
+            }
+            (cmd.max_new, ids, Some((tok, chat)))
+        }
+        None => {
+            let (max_new, ids) = parse_gen(line).map_err(Stop::Data)?;
+            if stopped() {
+                return Ok(STOPPED.into());
+            }
+            (max_new, ids, None)
+        }
+    };
+    let (all, timing) = session
+        .run(&ids, job.ctx, max_new, stopped)
+        .map_err(|err| Stop::Data(err.to_string()))?;
+    crate::print::eprint_timing(&timing);
+    if let Some((tok, chat)) = output {
+        let (text, unfinished) = text::render_generated(
+            tok,
+            &all,
+            ids.len(),
+            DisplayPolicy::HideSpecial,
+            false,
+            chat.as_ref(),
+        )?;
+        text_reply(&text, unfinished, timing.stopped).map_err(Stop::Data)
+    } else {
+        let head = if timing.stopped { STOPPED } else { OK };
+        Ok(reply(head, &all[ids.len().min(all.len())..]))
+    }
 }
 
 pub(crate) fn serve(job: Job) -> Result<(), Stop> {
@@ -96,16 +167,18 @@ pub(crate) fn serve(job: Job) -> Result<(), Stop> {
     // Luồng đọc tách khỏi luồng tính để `stop` tới được khi một yêu cầu đang chạy.
     std::thread::spawn(move || {
         let mut seen = 0u64;
-        for line in std::io::stdin().lock().lines() {
-            let Ok(line) = line else {
+        let mut stdin = std::io::stdin().lock();
+        loop {
+            let mut line = String::new();
+            if !matches!(stdin.read_line(&mut line), Ok(1..)) {
                 break;
-            };
+            }
             let text = line.trim();
-            if text == "stop" {
+            if text == STOP {
                 mark.store(seen, Ordering::Release);
             } else if !text.is_empty() {
                 seen += 1;
-                if tx.send((seen, text.to_string())).is_err() {
+                if tx.send((seen, line)).is_err() {
                     break;
                 }
             }
@@ -118,50 +191,25 @@ pub(crate) fn serve(job: Job) -> Result<(), Stop> {
         let _ = writeln!(stdout, "{text}");
         let _ = stdout.flush();
     };
-    say("ready");
+    say(READY);
+    let tokenizer = OnceCell::new();
     for (seq, line) in rx {
-        if line == "quit" {
+        if line.trim() == QUIT {
             break;
         }
         let stopped = || stop_upto.load(Ordering::Acquire) >= seq;
-        let answer = match parse_gen(&line) {
-            Err(why) => format!("err {why}"),
-            Ok(_) if stopped() => "stopped".to_string(),
-            Ok((max_new, ids)) => match session.run(&ids, job.ctx, max_new, &stopped) {
-                Ok((all, timing)) => {
-                    crate::print::eprint_timing(&timing);
-                    let head = if timing.stopped { "stopped" } else { "ok" };
-                    reply(head, &all[ids.len().min(all.len())..])
-                }
-                Err(err) => format!("err {err}"),
-            },
-        };
-        say(&answer);
+        match answer(
+            command_line(&line),
+            &job,
+            &mut session,
+            &tokenizer,
+            &stopped,
+        ) {
+            Ok(line) => say(&line),
+            Err(Stop::Data(why) | Stop::Usage(why) | Stop::Unbuilt(why)) => {
+                say(&format!("err {why}"))
+            }
+        }
     }
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn gen_lines_are_parsed_strictly() {
-        assert_eq!(parse_gen("gen 4 1 2 3"), Ok((4, vec![1, 2, 3])));
-        assert_eq!(parse_gen("  gen   1   7 "), Ok((1, vec![7])));
-        for bad in [
-            "",
-            "run 4 1",
-            "gen",
-            "gen 0 1",
-            "gen x 1",
-            "gen 4",
-            "gen 4 1 -2",
-            "gen 4 1 2.5",
-        ] {
-            assert!(parse_gen(bad).is_err(), "{bad}");
-        }
-        assert_eq!(reply("ok", &[]), "ok");
-        assert_eq!(reply("stopped", &[5, 6]), "stopped 5 6");
-    }
 }

@@ -242,11 +242,17 @@ run in phần mới sinh trước EOS (--output text), --output ids in toàn dã
 --show-special hiện tên token đặc biệt. detokenize --strict báo lỗi nếu UTF-8 không hợp lệ.
 Với --ids-file, run in mỗi ID một dòng. bench luôn in JSON toàn dãy, thời gian trên stderr.
 tune mã hoá văn bản một lần rồi dùng lại ID cho mọi lượt đo.
-serve và --gate-list chỉ nhận ID.
+--gate-list chỉ nhận ID.
 run và bench nhận [--force-ids FILE] gồm đúng max-new ID thay cho lựa chọn greedy.
 --gate-list đọc TSV gồm đường dẫn prompt, ID ép, dump mới. --gate-warm giữ cache expert giữa các mục.
 run, bench và serve nhận thêm [--tuned] [--tune-file FILE] để dùng cấu hình đã lưu bởi tune.
-serve đọc từng dòng stdin: `gen MAX_NEW ID ID ...`, `stop`, `quit`."
+serve đọc từng dòng stdin sau khi mở model và in ready:
+  gen MAX_NEW ID ID ...        -> ok ID ... | stopped ID ... | err LÝ DO
+  text MAX_NEW PAYLOAD         -> ok-text TEXT | stopped-text TEXT | err LÝ DO
+  chat MAX_NEW on|off PAYLOAD  -> ok-text TEXT | stopped-text TEXT | err LÝ DO
+  stop dừng các yêu cầu trước đó chưa xong. quit thoát.
+text và chat dùng một dấu cách giữa các trường, giữ khoảng trắng trong PAYLOAD.
+PAYLOAD và TEXT dùng bốn escape \\n \\r \\t \\\\."
     );
 }
 

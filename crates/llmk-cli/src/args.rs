@@ -354,7 +354,9 @@ fn reject_unknown(args: &[String]) -> Result<(), Stop> {
                 KNOWN.contains(&arg.as_str()) || TEXT_FLAGS.contains(&arg.as_str())
             }
             "serve" if TEXT_FLAGS.contains(&arg.as_str()) => {
-                return Err(Stop::Usage(format!("{cmd} chỉ nhận ID, không dùng {arg}")));
+                return Err(Stop::Usage(format!(
+                    "serve không dùng {arg}, hãy gửi văn bản qua lệnh text hoặc chat trên stdin"
+                )));
             }
             _ => KNOWN.contains(&arg.as_str()),
         };

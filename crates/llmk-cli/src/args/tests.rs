@@ -154,7 +154,7 @@ fn single_prompt_source_and_text_flags() {
 }
 
 #[test]
-fn id_only_modes_reject_text() {
+fn modes_without_text_flags_reject_prompt() {
     for mode in ["bench --gate-list g", "tune --ids-file i", "serve"] {
         for flag in ["--prompt p", "--prompt-file f"] {
             let input = format!("{mode} --model m --ctx 32 --max-new 2 --ram 2MiB {flag}");
@@ -163,6 +163,18 @@ fn id_only_modes_reject_text() {
                 "{input}"
             );
         }
+    }
+}
+
+#[test]
+fn serve_points_to_stdin_for_every_text_flag() {
+    for flag in TEXT_FLAGS {
+        let input = format!("serve --model m --ctx 32 --ram 2MiB {flag}");
+        assert!(
+            matches!(parse(&args(&input)), Err(Stop::Usage(msg))
+                if msg.contains(flag) && msg.contains("text") && msg.contains("chat") && msg.contains("stdin")),
+            "{input}"
+        );
     }
 }
 

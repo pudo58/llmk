@@ -76,7 +76,7 @@ target/release/llmk run --chat --model Qwen4-35B-A3B-Q4_K_M.gguf --prompt "你�
 ```
 
 > [!NOTE]
-> `run`、`bench` 和 `tune` 可通过 `--prompt` 或 `--prompt-file` 读取原始文本，也可通过 `--ids-file` 读取以空白分隔的十进制 ID。分词器支持 `pre` 为 `qwen4` 或 `qwen35` 的 GGUF `gpt2` 模型。`tune` 只对文本编码一次，所有测量都复用这组 ID。`serve` 和 `--gate-list` 仍只接受 ID。
+> `run`、`bench` 和 `tune` 可通过 `--prompt` 或 `--prompt-file` 读取原始文本，也可通过 `--ids-file` 读取以空白分隔的十进制 ID。分词器支持 `pre` 为 `qwen4` 或 `qwen35` 的 GGUF `gpt2` 模型。`tune` 只对文本编码一次，所有测量都复用这组 ID。`serve` 通过 stdin 接收文本和 ID。`--gate-list` 仍只接受 ID。
 
 `run`、`bench`、`tune` 和 `tokenize` 支持在文本输入时使用 `--chat` 进行 Qwen4 或 Qwen3.6 单轮对话。`--system TEXT` 会单独添加一条系统消息。两条消息的内容都按字面编码，不能使用 `--special`。默认开启思考。只有 Qwen4 在开启思考时可以将默认的 `--effort high` 改为 `low` 或 `xhigh`。
 
@@ -88,6 +88,7 @@ target/release/llmk run --chat --model Qwen4-35B-A3B-Q4_K_M.gguf --prompt "你�
 PROMPT = (--ids-file IDS | --prompt TEXT | --prompt-file FILE)
 
 llmk tune --model MODEL PROMPT --ctx 4096 --max-new 128 --ram 24GiB [--gpu] [--repeats 3] [--min-gain 3] [--try NAME=VALUE] [--tune-file FILE]
+llmk serve --model MODEL --ctx 4096 --ram 24GiB [--state 256MiB] [--gpu]
 ```
 
 | 命令 | 作用 |
@@ -97,7 +98,15 @@ llmk tune --model MODEL PROMPT --ctx 4096 --max-new 128 --ram 24GiB [--gpu] [--r
 | `tokenize` / `detokenize` | 将文本转换为一行 ID，或将 ID 文件解码为 UTF-8 文本。 |
 | `run` / `bench` | 输入文本时，`run` 输出新生成的文本，遇到首个生成的 EOS 即停止显示。`--output ids` 输出完整 ID 序列，`--json` 同时输出两者。`bench` 将完整 ID 序列以 JSON 写入 stdout，耗时写入 stderr。加 `--tuned` 使用已保存的配置。 |
 | `tune` | 测试部分默认关闭的 `LLMK_*` 选项（[D6](docs/D6.md)），只保留生成 id 相同且每轮都快于默认值的配置，按显卡、驱动、模型和内存预算保存到 `MODEL.llmk-tune`。你手动设置的变量始终优先。 |
-| `serve` | 只加载一次模型，从 stdin 读取 `gen MAX_NEW ID ID ...`，在 stdout 返回 `ok ID ...`（[D7](docs/D7.md)）。每个请求从空序列开始；`stop` 停止当前请求，`quit` 退出。同一时间只运行一个序列。 |
+| `serve` | 加载一次模型后输出 `ready`。从 stdin 逐行读取请求。每个请求从空序列开始，按顺序在 stdout 输出一行结果（[D7](docs/D7.md)）。 |
+
+```text
+gen MAX_NEW ID ID ...        -> ok ID ... | stopped ID ... | err 原因
+text MAX_NEW PAYLOAD         -> ok-text TEXT | stopped-text TEXT | err 原因
+chat MAX_NEW on|off PAYLOAD  -> ok-text TEXT | stopped-text TEXT | err 原因
+```
+
+`text` 和 `chat` 的字段之间用一个 ASCII 空格分隔，其余空白均属于正文。输入和输出都使用 `\n`、`\r`、`\t` 和 `\\` 转义。`text` 按字面编码。`chat` 接收单轮用户消息，`on` 开启高强度思考，`off` 关闭思考。两者的显示规则与 `run` 默认设置相同。`stop` 取消此前正在运行和排队的请求，`quit` 退出。
 
 完整参数与 logits 对比方法（`--force-ids`、`--gate-list`）见[英文 README](README.md#commands)。
 

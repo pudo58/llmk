@@ -81,7 +81,7 @@ target/release/llmk bench --model "$model" --prompt-file greeting.txt --ctx 4096
 ```
 
 > [!NOTE]
-> `run`, `bench` and `tune` accept raw text via `--prompt` or `--prompt-file`, or whitespace-separated decimal IDs via `--ids-file`. The GGUF tokenizer supports `gpt2` with `pre=qwen4` or `pre=qwen35`. `tune` encodes text once and reuses the IDs for every measurement. `serve` and `--gate-list` still require IDs.
+> `run`, `bench` and `tune` accept raw text via `--prompt` or `--prompt-file`, or whitespace-separated decimal IDs via `--ids-file`. The GGUF tokenizer supports `gpt2` with `pre=qwen4` or `pre=qwen35`. `tune` encodes text once and reuses the IDs for every measurement. `serve` accepts text and IDs on stdin. `--gate-list` still requires IDs.
 
 `run`, `bench`, `tune` and `tokenize` accept `--chat` with a text prompt for one Qwen4 or Qwen3.6 turn. `--system TEXT` adds a separate message. Chat treats both messages as literal text and rejects `--special`. Thinking defaults to `on`. Only Qwen4 can change `--effort high` to `low` or `xhigh` while thinking is on.
 
@@ -111,7 +111,15 @@ llmk serve  --model MODEL --ctx 4096 --ram 24GiB [--state 256MiB] [--gpu]
 | `tokenize` / `detokenize` | Turn text into one line of IDs, or an ID file back into UTF-8 text. |
 | `run` / `bench` | Generate greedily. With text input, `run` prints new text up to the first generated EOS; with `--ids-file` it prints every ID, one per line. Use `--output ids` for all IDs or `--json` for both. `bench` writes all IDs as JSON to stdout and timings to stderr. Add `--tuned` to use saved settings. |
 | `tune` | Benchmarks some `LLMK_*` options that are off by default ([D6](docs/D6.md)). It keeps a setting only if it produces the same ids and beats the default in every run, then saves it to `MODEL.llmk-tune` keyed by GPU, driver, model and RAM budget. Variables you set yourself always win. |
-| `serve` | Loads the model once, reads `gen MAX_NEW ID ID ...` lines on stdin and answers `ok ID ...` on stdout ([D7](docs/D7.md)). Each request starts from an empty sequence; `stop` cancels the running request and `quit` exits. One sequence runs at a time. |
+| `serve` | Loads the model once and prints `ready`. Send one request per line on stdin. Each starts from an empty sequence and gets one stdout line in order ([D7](docs/D7.md)). |
+
+```text
+gen MAX_NEW ID ID ...        -> ok ID ... | stopped ID ... | err REASON
+text MAX_NEW PAYLOAD         -> ok-text TEXT | stopped-text TEXT | err REASON
+chat MAX_NEW on|off PAYLOAD  -> ok-text TEXT | stopped-text TEXT | err REASON
+```
+
+For `text` and `chat`, separate fields with one ASCII space. All remaining spaces belong to the payload. Use `\n`, `\r`, `\t` and `\\` in both directions. `text` encodes literal input. `chat` takes one user message with thinking on (high) or off. Both show only the answer as in `run`. `stop` cancels earlier running and queued requests. `quit` exits.
 
 <details>
 <summary><b>Comparing logits</b></summary>

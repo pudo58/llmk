@@ -28,23 +28,32 @@ pub(crate) fn load(
             .map_err(|err| Stop::Data(format!("{}: {err}", path.display())))?,
     };
     let tok = llmk_tok::open(model)?;
-    let ids = match chat {
+    let ids = encode(&tok, &text, special, chat)?;
+    Ok((ids, Some(tok)))
+}
+
+pub(crate) fn encode(
+    tok: &Tokenizer,
+    text: &str,
+    special: SpecialPolicy,
+    chat: Option<&ChatArgs>,
+) -> Result<Vec<u32>, llmk_tok::TokError> {
+    match chat {
         Some(chat) => tok.chat(
-            &text,
+            text,
             ChatOptions {
                 thinking: chat.thinking,
                 system: chat.system.as_deref(),
             },
-        )?,
+        ),
         None => tok.encode(
-            &text,
+            text,
             EncodeOptions {
                 special,
                 max_ids: None,
             },
-        )?,
-    };
-    Ok((ids, Some(tok)))
+        ),
+    }
 }
 
 enum View {
@@ -71,8 +80,7 @@ pub(crate) fn print_generated(
     chat: Option<&ChatArgs>,
 ) -> Result<(), Stop> {
     let json = output == Output::Json;
-    let view = view(tok, chat, json)?;
-    let (text, unfinished) = render(tok, all, prompt_len, display, json, view)?;
+    let (text, unfinished) = render_generated(tok, all, prompt_len, display, json, chat)?;
     if let Some(n) = unfinished {
         eprintln!(
             "llmk: chưa hết phần thinking sau {n} token, tăng --max-new hoặc dùng --show-thinking"
@@ -89,7 +97,18 @@ pub(crate) fn print_generated(
     Ok(())
 }
 
-/// Trả thêm số token trước EOS nếu chưa có thẻ đóng.
+/// Dùng chung cho run và serve. Trả số token trước EOS nếu chưa có thẻ đóng.
+pub(crate) fn render_generated(
+    tok: &Tokenizer,
+    all: &[u32],
+    prompt_len: usize,
+    display: DisplayPolicy,
+    json: bool,
+    chat: Option<&ChatArgs>,
+) -> Result<(String, Option<usize>), Stop> {
+    render(tok, all, prompt_len, display, json, view(tok, chat, json)?)
+}
+
 fn render(
     tok: &Tokenizer,
     all: &[u32],

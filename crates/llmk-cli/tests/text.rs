@@ -6,6 +6,9 @@ use std::fs;
 use std::path::PathBuf;
 use std::process::{Command, Output};
 
+#[path = "text/serve.rs"]
+mod serve;
+
 struct Fixture(PathBuf);
 
 impl Fixture {
@@ -36,7 +39,7 @@ impl Fixture {
         fs::write(self.0.join("m.gguf"), write_gguf(&meta, tensors).unwrap()).unwrap();
     }
 
-    fn invoke(&self, cmd: &str, args: &[&str]) -> Output {
+    fn command(&self, cmd: &str, args: &[&str]) -> Command {
         let mut child = Command::new(env!("CARGO_BIN_EXE_llmk"));
         llmk_env::scrub(&mut child);
         child
@@ -46,7 +49,11 @@ impl Fixture {
         if matches!(cmd, "run" | "bench" | "tune") {
             child.args(["--ctx", "64", "--max-new", "5", "--ram", "2MiB"]);
         }
-        child.output().unwrap()
+        child
+    }
+
+    fn invoke(&self, cmd: &str, args: &[&str]) -> Output {
+        self.command(cmd, args).output().unwrap()
     }
 
     fn ok(&self, cmd: &str, args: &[&str]) -> Output {

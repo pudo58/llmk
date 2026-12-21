@@ -81,7 +81,7 @@ target/release/llmk bench --model "$model" --prompt-file greeting.txt --ctx 4096
 ```
 
 > [!NOTE]
-> `run`, `bench` và `tune` nhận văn bản qua `--prompt` hoặc `--prompt-file`, hoặc nhận ID thập phân cách nhau bằng khoảng trắng qua `--ids-file`. Tokenizer hỗ trợ GGUF `gpt2` với `pre=qwen4` hoặc `pre=qwen35`. `tune` mã hoá văn bản một lần rồi dùng lại ID cho mọi lượt đo. `serve` và `--gate-list` vẫn chỉ nhận ID.
+> `run`, `bench` và `tune` nhận văn bản qua `--prompt` hoặc `--prompt-file`, hoặc nhận ID thập phân cách nhau bằng khoảng trắng qua `--ids-file`. Tokenizer hỗ trợ GGUF `gpt2` với `pre=qwen4` hoặc `pre=qwen35`. `tune` mã hoá văn bản một lần rồi dùng lại ID cho mọi lượt đo. `serve` nhận văn bản và ID qua stdin. `--gate-list` vẫn chỉ nhận ID.
 
 `run`, `bench`, `tune` và `tokenize` nhận `--chat` với prompt văn bản cho một lượt Qwen4 hoặc Qwen3.6. `--system TEXT` thêm một lượt system riêng. Chat luôn mã hoá cả hai nội dung theo literal và từ chối `--special`. Thinking mặc định bật. Chỉ Qwen4 cho đổi `--effort high` sang `low` hoặc `xhigh` khi bật thinking.
 
@@ -111,7 +111,15 @@ llmk serve  --model MODEL --ctx 4096 --ram 24GiB [--state 256MiB] [--gpu]
 | `tokenize` / `detokenize` | Chuyển văn bản thành một dòng ID, hoặc giải tệp ID ngược ra văn bản UTF-8. |
 | `run` / `bench` | Sinh greedy. Với đầu vào văn bản, `run` in phần mới sinh đến trước EOS đầu tiên; với `--ids-file` thì in mọi ID, mỗi dòng một ID. Dùng `--output ids` để xem toàn dãy ID hoặc `--json` để xem cả hai. `bench` in JSON toàn dãy trên stdout và thời gian trên stderr. Thêm `--tuned` để dùng cấu hình đã lưu. |
 | `tune` | Đo vài tuỳ chọn `LLMK_*` đang tắt mặc định ([D6](docs/D6.md)). Chỉ giữ tuỳ chọn sinh đúng ID và nhanh hơn mặc định ở mọi lượt, rồi lưu vào `MODEL.llmk-tune` theo card, driver, model và ngân sách RAM. Biến bạn tự đặt luôn thắng. |
-| `serve` | Mở model một lần, nhận từng dòng `gen MAX_NEW ID ID ...` trên stdin và trả `ok ID ...` trên stdout ([D7](docs/D7.md)). Mỗi yêu cầu bắt đầu từ chuỗi rỗng; `stop` dừng yêu cầu đang chạy, `quit` thoát. Mỗi lúc chỉ chạy một chuỗi. |
+| `serve` | Mở model một lần và in `ready`. Gửi từng dòng qua stdin. Mỗi yêu cầu bắt đầu từ chuỗi rỗng và nhận một dòng stdout theo thứ tự gửi ([D7](docs/D7.md)). |
+
+```text
+gen MAX_NEW ID ID ...        -> ok ID ... | stopped ID ... | err LÝ DO
+text MAX_NEW PAYLOAD         -> ok-text TEXT | stopped-text TEXT | err LÝ DO
+chat MAX_NEW on|off PAYLOAD  -> ok-text TEXT | stopped-text TEXT | err LÝ DO
+```
+
+Với `text` và `chat`, dùng một dấu cách ASCII giữa các trường. Mọi khoảng trắng còn lại thuộc payload. Hai chiều dùng `\n`, `\r`, `\t` và `\\`. `text` mã hoá literal. `chat` nhận một lượt user với thinking bật (`on`, mức high) hoặc tắt (`off`). Cả hai hiển thị như `run` mặc định. `stop` dừng các yêu cầu đã gửi đang chạy hoặc xếp hàng. `quit` thoát.
 
 Cách so logits (`--force-ids`, `--gate-list`) xem [README tiếng Anh](README.md#commands).
 
