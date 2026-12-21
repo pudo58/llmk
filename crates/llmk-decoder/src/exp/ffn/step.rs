@@ -220,6 +220,7 @@ pub(super) fn gpu_route_rest(
     if route.ids().iter().any(|&id| id as usize >= cfg.experts) {
         return Err(ExpError::Layout("moe_route trả ID expert lệch".into()));
     }
+    trace_route(0, layer, route);
     let mut hits = [key(0); ROUTE_SLOTS];
     let mut count = 0;
     for hit in route.hit_keys(layer) {

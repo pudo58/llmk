@@ -134,7 +134,7 @@ impl Device {
     /// Đợi card, cộng thời gian mọi kernel đã đo từ lần trước theo khoá, rồi đặt lại.
     /// `kprof span_us=.. sum_us=.. tên:rows:cols:n=calls,us,bytes;...`; rỗng khi tắt.
     pub(crate) fn kprof_flush(&mut self) -> Result<String, GpuError> {
-        let Some(prof) = &self.kprof else {
+        let (Some(prof), Some(elapsed)) = (&self.kprof, self.api.event_elapsed) else {
             return Ok(String::new());
         };
         self.bind()?;
@@ -148,9 +148,7 @@ impl Device {
             let (start, end) = prof.events[i];
             let mut ms = 0f32;
             // SAFETY: hai event đã ghi trên stream vừa sync.
-            self.check(unsafe {
-                (self.api.event_elapsed)(&mut ms, start as *mut c_void, end as *mut c_void)
-            })?;
+            self.check(unsafe { elapsed(&mut ms, start as *mut c_void, end as *mut c_void) })?;
             let (key, bytes) = prof.keys[i];
             let entry = acc.entry(key).or_default();
             entry.0 += 1;
@@ -162,9 +160,7 @@ impl Device {
             let first = prof.events[0].0;
             let last = prof.events[prof.used - 1].1;
             // SAFETY: như trên.
-            self.check(unsafe {
-                (self.api.event_elapsed)(&mut span, first as *mut c_void, last as *mut c_void)
-            })?;
+            self.check(unsafe { elapsed(&mut span, first as *mut c_void, last as *mut c_void) })?;
         }
         prof.used = 0;
         prof.keys.clear();

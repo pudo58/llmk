@@ -51,6 +51,9 @@ pub(crate) trait CopyOps {
     /// Stream tính đợi mọi copy expert đã xếp. Không chặn host.
     fn wait_copies(&self) -> Result<(), GpuError>;
 
+    /// Đọc thời gian sau điểm đồng bộ cuối token hoặc cuối lô, rồi đặt lại bộ đếm.
+    fn copy_wait_note(&self) -> String;
+
     fn copy_sync(&self) -> Result<(), GpuError>;
 
     fn grow_copy_slot(&mut self, index: usize, bytes: usize) -> Result<(), GpuError>;
@@ -341,6 +344,7 @@ impl CopyOps for Device {
         if !self.copies_pending.get() {
             return Ok(());
         }
+        let end = self.copy_profile.as_ref().and_then(|p| p.begin(self));
         // SAFETY: event và stream do context này tạo.
         self.check(unsafe {
             (self.api.stream_wait_event)(
@@ -349,8 +353,17 @@ impl CopyOps for Device {
                 0,
             )
         })?;
+        if let Some((prof, event)) = end {
+            prof.record(self, event);
+        }
         self.copies_pending.set(false);
         Ok(())
+    }
+
+    fn copy_wait_note(&self) -> String {
+        self.copy_profile
+            .as_ref()
+            .map_or_else(String::new, CopyProfile::take)
     }
 
     fn copy_sync(&self) -> Result<(), GpuError> {

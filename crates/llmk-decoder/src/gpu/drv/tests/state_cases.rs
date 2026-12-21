@@ -129,3 +129,32 @@ fn graph_cache_recovers_at_cap_and_skips_borrowed_residual() {
     d.free_ptr(ptr);
     d.free_ptr(lent);
 }
+
+#[test]
+#[ignore = "cần GPU CUDA và LLMK_PROFILE=1"]
+fn copy_wait_profile_counts_once_and_resets() {
+    let mut dev = Device::open().unwrap();
+    let src = vec![37; 1 << 20];
+    let dst = dev.alloc(src.len()).unwrap();
+    let mut got = vec![0; src.len()];
+    for ready in [true, false, false] {
+        dev.upload_queued(dst, &src).unwrap();
+        if ready {
+            dev.copy_sync().unwrap();
+        }
+        dev.wait_copies().unwrap();
+        dev.wait_copies().unwrap();
+        dev.read_device(dst, &mut got).unwrap();
+        assert_eq!(src, got);
+        let note = dev.copy_wait_note();
+        assert!(note.starts_with(" copy_wait_n=1 copy_wait_pending_n="));
+        let (pending, stall) = note.split_once(" copy_stall_ms=").unwrap();
+        assert!(pending.ends_with("=0") || (!ready && pending.ends_with("=1")));
+        assert!(stall.parse::<f64>().unwrap() >= 0.0);
+        assert_eq!(
+            dev.copy_wait_note(),
+            " copy_wait_n=0 copy_wait_pending_n=0 copy_stall_ms=0.000"
+        );
+    }
+    dev.free_ptr(dst);
+}

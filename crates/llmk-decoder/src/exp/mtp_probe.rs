@@ -3,6 +3,7 @@
 //! Ở bước t (token x[t]), mỗi phương án nối dựng residual HC cho lớp MTP từ trạng thái
 //! cuối lớp chính của bước trước H[t−1] và embedding x[t], chạy lớp MTP với KV riêng, rồi
 //! đoán token kế. Dòng `mtp_probe` in greedy của model chính cùng bước để chấm tỉ lệ trùng.
+//! Dòng `mtp_chain` ghi chuỗi A và biên logit, t đếm từ 0 (pos = t + 1).
 //! Chỉ dùng để chọn ngữ nghĩa nối và đo tỉ lệ đúng; không đổi đầu ra của model chính.
 
 use llmk_core::Session;
@@ -15,6 +16,9 @@ use super::state::ExpState;
 use super::tensor::{Matrix, f32_named};
 use super::weights::{HcWeights, LayerWeights, load_block, load_ffn};
 use crate::norm::rms_norm;
+
+#[cfg(test)]
+mod tests;
 
 /// Cách dựng residual lớp MTP từ H (4 luồng) và E = enorm(emb).
 #[derive(Clone, Copy)]
@@ -40,6 +44,7 @@ pub(crate) struct MtpProbe {
     hnorm: Vec<f32>,
     head: HcWeights,
     lm: Matrix,
+    depth: usize,
     prev: Option<Vec<f32>>,
     variants: Vec<Variant>,
 }
@@ -66,14 +71,27 @@ fn hc_named(session: &Session, prefix: &str) -> Result<HcWeights, ExpError> {
     })
 }
 
-fn argmax(x: &[f32]) -> u32 {
+struct Guess {
+    id: u32,
+    margin: f32,
+}
+
+/// Giữ ID đầu khi hoà như probe cũ. Hai ID đồng hạng cho biên bằng 0.
+fn top_two(x: &[f32]) -> Guess {
     let mut best = 0usize;
-    for (i, &v) in x.iter().enumerate() {
+    let mut second = f32::NEG_INFINITY;
+    for (i, &v) in x.iter().enumerate().skip(1) {
         if v > x[best] {
+            second = x[best];
             best = i;
+        } else if v > second {
+            second = v;
         }
     }
-    best as u32
+    Guess {
+        id: best as u32,
+        margin: x[best] - second,
+    }
 }
 
 impl MtpProbe {
@@ -85,6 +103,13 @@ impl MtpProbe {
             .meta_bools("qwen4exp.attention.recurrent_layers")
             .and_then(|v| v.get(layer_ix).copied())
             .ok_or_else(|| bad("thiếu recurrent_layers"))?;
+        let depth = llmk_env::MTP_PROBE_DEPTH
+            .parse::<usize>()
+            .unwrap_or(1)
+            .clamp(1, 3);
+        if depth > 1 && recurrent {
+            return Err(bad("rewind trên CPU chỉ hỗ trợ lớp MTP attention"));
+        }
         let compress = index
             .meta_i32s("qwen4exp.attention.compress_ratios")
             .and_then(|v| v.get(layer_ix).copied())
@@ -114,6 +139,10 @@ impl MtpProbe {
             "llmk: MTP probe lớp {layer_ix} recurrent={recurrent} compress={compress}, {} phương án",
             joins.len()
         );
+        // Chưa có H[-1]. Dùng 0 để hàng KV đầu chỉ phụ thuộc embedding x[0].
+        let prev = llmk_env::MTP_PROBE_KV0
+            .on()
+            .then(|| vec![0.0; cfg.hc * cfg.hidden]);
         Ok(Self {
             eh: Matrix::load(session, &name("nextn.eh_proj.weight"))?,
             enorm: f32_named(session, &name("nextn.enorm.weight"))?,
@@ -123,15 +152,16 @@ impl MtpProbe {
             cfg,
             layer_ix,
             layer,
-            prev: None,
+            depth,
+            prev,
             variants,
         })
     }
 
-    fn greedy(&self, session: &Session, mixed: &[f32]) -> Result<u32, ExpError> {
+    fn greedy(&self, session: &Session, mixed: &[f32]) -> Result<Guess, ExpError> {
         let mut logits = vec![0f32; self.cfg.vocab];
         self.lm.gemv(session, mixed, &mut logits)?;
-        Ok(argmax(&logits))
+        Ok(top_two(&logits))
     }
 
     /// Residual HC đầu lớp MTP theo phương án `join`.
@@ -165,14 +195,14 @@ impl MtpProbe {
         Ok(out)
     }
 
-    /// Chạy lớp MTP của một phương án trên residual `r`, trả token đoán.
+    /// Sau FFN, hc_head chỉ đọc residual nên còn đủ bốn luồng cho lần nối kế.
     fn run(
         &mut self,
         session: &mut Session,
         v: usize,
         r: Vec<f32>,
         token: u32,
-    ) -> Result<u32, ExpError> {
+    ) -> Result<Guess, ExpError> {
         let cfg = &self.cfg;
         let (hc, hidden, rank, eps) = (cfg.hc, cfg.hidden, cfg.rank, cfg.eps);
         let state = &mut self.variants[v].state;
@@ -217,6 +247,36 @@ impl MtpProbe {
         )?;
         self.greedy(session, &out.mixed)
     }
+
+    /// Chỉ giữ KV đến x[t], kể cả khi đọc embedding hoặc chạy bước tạm gặp lỗi.
+    fn extend(
+        &mut self,
+        session: &mut Session,
+        v: usize,
+        chain: &mut Vec<Guess>,
+    ) -> Result<(), ExpError> {
+        let mark = self.variants[v].state.mark();
+        let result = (|| {
+            let mut embed = vec![0.0; self.cfg.hidden];
+            let mut e = vec![0.0; self.cfg.hidden];
+            let table = session.gather_plan("token_embd.weight")?;
+            while chain.len() < self.depth {
+                let token = chain.last().expect("đã đoán bước 1").id;
+                crate::embedding::gather_bound(session, table, token, self.cfg.hidden, &mut embed)
+                    .map_err(|err| ExpError::Layout(format!("MTP probe: {err}")))?;
+                rms_norm(&embed, &self.enorm, self.cfg.eps, &mut e)?;
+                let h = &self.variants[v].state.residual;
+                let r = self.join(session, Join::Stream, h, &e)?;
+                chain.push(self.run(session, v, r, token)?);
+            }
+            Ok(())
+        })();
+        // run ghi đè residual từ đầu. H chính cho bước kế nằm riêng trong prev.
+        self.variants[v]
+            .state
+            .rewind(mark, self.cfg.n_kv * self.cfg.head_dim);
+        result
+    }
 }
 
 /// Gọi cuối bước CPU, khi `seq.state.residual` là H[t] và `mixed` là đầu ra HC chính.
@@ -236,14 +296,39 @@ pub(super) fn observe(
     let Some(prev) = probe.prev.replace(h) else {
         return Ok(());
     };
-    let main = probe.greedy(session, mixed)?;
+    let pos = seq.state.tokens.len();
     let mut e = vec![0f32; probe.cfg.hidden];
     rms_norm(embed, &probe.enorm, probe.cfg.eps, &mut e)?;
-    let mut line = format!("mtp_probe pos={} main={main}", seq.state.tokens.len());
+    // KV0 chỉ căn mốc nén, không chấm dự đoán từ H giả.
+    if pos == 1 {
+        for v in 0..probe.variants.len() {
+            let r = probe.join(session, probe.variants[v].join, &prev, &e)?;
+            probe.run(session, v, r, token)?;
+        }
+        return Ok(());
+    }
+    let main = probe.greedy(session, mixed)?.id;
+    let mut line = format!("mtp_probe pos={pos} main={main}");
+    let mut chain = Vec::with_capacity(probe.depth);
     for v in 0..probe.variants.len() {
-        let r = probe.join(session, probe.variants[v].join, &prev, &e)?;
+        let join = probe.variants[v].join;
+        let r = probe.join(session, join, &prev, &e)?;
         let guess = probe.run(session, v, r, token)?;
-        line.push_str(&format!(" {}={guess}", probe.variants[v].name));
+        line.push_str(&format!(" {}={}", probe.variants[v].name, guess.id));
+        if matches!(join, Join::Stream) {
+            chain.push(guess);
+            if probe.depth > 1 {
+                probe.extend(session, v, &mut chain)?;
+            }
+        }
+    }
+    eprintln!("{line}");
+    let mut line = format!("mtp_chain t={}", pos - 1);
+    for (i, guess) in chain.iter().enumerate() {
+        line.push_str(&format!(" y{}={}", i + 1, guess.id));
+    }
+    for (i, guess) in chain.iter().enumerate() {
+        line.push_str(&format!(" m{}={}", i + 1, guess.margin));
     }
     eprintln!("{line}");
     Ok(())

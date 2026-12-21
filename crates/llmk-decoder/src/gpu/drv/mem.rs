@@ -2,6 +2,8 @@
 
 use super::*;
 
+mod copy_profile;
+pub(super) use copy_profile::CopyProfile;
 mod copy;
 pub(crate) use copy::CopyOps;
 mod prefetch;

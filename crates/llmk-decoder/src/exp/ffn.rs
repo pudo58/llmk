@@ -24,6 +24,8 @@ mod stats;
 pub use stats::*;
 mod chunk;
 pub(crate) use chunk::*;
+mod route_trace;
+pub(crate) use route_trace::*;
 mod routed;
 pub(crate) use routed::*;
 mod miss;

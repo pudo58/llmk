@@ -69,6 +69,10 @@ impl GreedyDecoder {
             )));
         }
         let tick = llmk_env::PROFILE.on().then(std::time::Instant::now);
+        let mut chunk_time = std::time::Duration::ZERO;
+        let mut lm_time = std::time::Duration::ZERO;
+        let mut rewind = std::time::Duration::ZERO;
+        let mut replay = std::time::Duration::ZERO;
         let checked = self.run(
             |model, seq| -> Result<Option<(Vec<u32>, bool)>, DecoderError> {
                 let embeds =
@@ -92,50 +96,63 @@ impl GreedyDecoder {
                     }
                 }
                 if let (Some(tick), Some(lm)) = (tick, lm) {
-                    let ms = |d: std::time::Duration| d.as_secs_f64() * 1000.0;
-                    eprintln!(
-                        "LLMK_PROFILE verify_pass={} accepted={} chunk_ms={:.1} lm_ms={:.1}",
-                        chunk.len(),
-                        out.len(),
-                        ms(lm),
-                        ms(tick.elapsed() - lm)
-                    );
+                    chunk_time = lm;
+                    lm_time = tick.elapsed() - lm;
                 }
                 if out.len() == chunk.len() {
                     seq.tokens_seen += chunk.len() as u32;
                     return Ok(Some((out, true)));
                 }
+                let before = tick.map(|_| std::time::Instant::now());
                 exp.rewind(state, mark).map_err(layout)?;
+                if let Some(before) = before {
+                    rewind = before.elapsed();
+                }
                 Ok(Some((out, false)))
             },
         )?;
-        match checked {
-            None => Ok(vec![self.generate_next(token)?]),
-            Some((out, true)) => Ok(out),
-            Some((out, false)) => {
-                // Phần đúng đã kiểm xong: nạp lại một lượt theo lô, không cần LM head.
-                let keep = &chunk[..out.len()];
-                let replayed = self.run(|model, seq| -> Result<bool, DecoderError> {
-                    let embeds =
-                        gather_bound_many(&mut model.session, model.embed, keep, model.cfg.hidden)?;
-                    let exp = model.exp.as_ref().expect("qwen4exp");
-                    let state = seq.exp.as_mut().expect("qwen4exp");
-                    let ran = exp
-                        .replay_chunk(state, &mut model.session, &embeds, keep)
-                        .map_err(|err| DecoderError::Layout(err.to_string()))?;
-                    if ran {
-                        seq.tokens_seen += keep.len() as u32;
-                    }
-                    Ok(ran)
-                })?;
-                if !replayed {
-                    for &id in keep {
-                        self.step_token(id, false)?;
-                    }
+        let Some((out, full)) = checked else {
+            return Ok(vec![self.generate_next(token)?]);
+        };
+        if !full {
+            let before = tick.map(|_| std::time::Instant::now());
+            // Phần đúng đã kiểm xong: nạp lại một lượt theo lô, không cần LM head.
+            let keep = &chunk[..out.len()];
+            let replayed = self.run(|model, seq| -> Result<bool, DecoderError> {
+                let embeds =
+                    gather_bound_many(&mut model.session, model.embed, keep, model.cfg.hidden)?;
+                let exp = model.exp.as_ref().expect("qwen4exp");
+                let state = seq.exp.as_mut().expect("qwen4exp");
+                let ran = exp
+                    .replay_chunk(state, &mut model.session, &embeds, keep)
+                    .map_err(|err| DecoderError::Layout(err.to_string()))?;
+                if ran {
+                    seq.tokens_seen += keep.len() as u32;
                 }
-                Ok(out)
+                Ok(ran)
+            })?;
+            if !replayed {
+                for &id in keep {
+                    self.step_token(id, false)?;
+                }
+            }
+            if let Some(before) = before {
+                replay = before.elapsed();
             }
         }
+        if tick.is_some() {
+            let ms = |d: std::time::Duration| d.as_secs_f64() * 1000.0;
+            eprintln!(
+                "LLMK_PROFILE verify_pass={} accepted={} chunk_ms={:.1} lm_ms={:.1} replay_ms={:.3} rewind_ms={:.3}",
+                chunk.len(),
+                out.len(),
+                ms(chunk_time),
+                ms(lm_time),
+                ms(replay),
+                ms(rewind)
+            );
+        }
+        Ok(out)
     }
 
     /// Bước 1: làm nóng cache expert trên card sau lô prefill cuối (`ExpModel::prefill_warm`).

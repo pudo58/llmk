@@ -172,7 +172,12 @@ vars! {
     GPU_G3 = Int, "0";
     GPU_G4 = Int, "0";
     VERIFY = Int, "0";
+    VERIFY_ORACLE = Text, "";
+    VERIFY_WRONG = Int, "tắt";
+    ROUTE_TRACE = Text, "";
     MTP_PROBE = Off, "tắt";
+    MTP_PROBE_DEPTH = Int, "1";
+    MTP_PROBE_KV0 = Off, "tắt";
     GPU_KERNEL_PROFILE = Off, "tắt";
     GPU_MEM = Off, "tắt";
     GPU_VRAM_LIMIT = Int, "tắt";

@@ -230,6 +230,11 @@ impl ExpModel {
             run.finish(session)?;
         }
         let tick = cx.profile.then(std::time::Instant::now);
+        if cx.verify {
+            for (t, tok) in routed.iter().enumerate() {
+                super::super::ffn::trace_route(t, layer, tok.route(cfg.top_k));
+            }
+        }
         if cx.warm > 0 {
             for (t, tok) in routed.iter().enumerate().skip(cx.warm_from) {
                 cx.heat

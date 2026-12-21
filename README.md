@@ -260,7 +260,7 @@ The defaults are the fastest measured configuration. The `LLMK_*` variables belo
 | Variable | Default | Effect |
 | --- | --- | --- |
 | `LLMK_THREADS` | 3/4 số luồng logic | Số luồng decode CPU (cũng dùng cho `examples/gemv_bench`) |
-| `LLMK_PROFILE` | tắt | Đặt (giá trị bất kỳ) để in thời gian từng phần mỗi token, kèm bộ đếm cache expert RAM (`ram_hit`, `ram_miss`, `ram_read_mib`, `ram_io_ms`, `ram_alloc_ms`, `ram_evict_ms`) |
+| `LLMK_PROFILE` | tắt | Đặt (giá trị bất kỳ) để in thời gian từng phần mỗi token. GPU báo số lần chờ DMA (`copy_wait_n`), số lần DMA chưa xong (`copy_wait_pending_n`) và tổng thời gian chờ trên stream tính (`copy_stall_ms`, tối đa 64 lần chưa xong mỗi token hoặc lô). Kèm bộ đếm cache expert RAM (`ram_hit`, `ram_miss`, `ram_read_mib`, `ram_io_ms`, `ram_alloc_ms`, `ram_evict_ms`) |
 | `LLMK_ACT_F32` | tắt | `1`: bỏ lượng tử hoá activation Q8_K, dùng f32 (chậm hơn; dùng để so hai bản build, bắt buộc cho `gpu_matches_cpu`) |
 | `LLMK_FORCE_SCALAR` | tắt | `1`: tắt AVX2/FMA trên x86-64, chạy đường scalar |
 | `LLMK_GPU_ROUTE` | bật | `0`: tắt route MoE trên card (L16), quay về chọn expert trên host |
@@ -283,8 +283,13 @@ The defaults are the fastest measured configuration. The `LLMK_*` variables belo
 | `LLMK_GPU_IDX_BATCH` | bật | Bước 9: prefill theo lô, lớp attention: HC trước khối của cả lô theo lô (`hc_batch`), và với attention có indexer thì q/khoá indexer của các token quá `indexer_topk` vị trí tính trước cả lô trên card (GEMV từng token, một lần đợi), đưa vào `positions_q`. `0`: tắt phần indexer (HC attention theo lô theo `LLMK_GPU_HC_BATCH`). 4.000 token, 24 GiB: `attn_idx_ms` 5,24 s → 2,17 s; token sinh ra giống hệt |
 | `LLMK_GPU_G3` | `0` | [G3 khi decode](docs/DECODE_G3.md). `1` gộp convolution, SiLU, L2 của DeltaNet, `2` chạy HC bằng CUDA Graph, `3` bật cả hai. Thử nghiệm trên Windows. |
 | `LLMK_GPU_G4` | `0` | [G4 khi decode greedy](docs/DECODE_G4.md). `1` chọn top-1 trên GPU, `2` chuẩn bị thêm embedding và PLE cho một token dự đoán. Windows, tắt khi profile hoặc ghi logits. |
+| `LLMK_VERIFY_ORACLE` | tắt | Tệp ID greedy sau prompt, chỉ để đo D5 với `LLMK_VERIFY=N` trên GPU. Ghi ID thập phân cách nhau bằng khoảng trắng. Dùng vị trí đã sinh dù chuỗi lệch, hết ID thì ngừng đoán. |
+| `LLMK_VERIFY_WRONG` | tắt | Vị trí `j` (từ 0), chỉ để đo rewind và replay với oracle. Mỗi lượt có vị trí này thì thay ID tương ứng bằng `(id+1) % vocab`. |
+| `LLMK_ROUTE_TRACE` | tắt | Tệp mới, chỉ để đo router GPU khi decode. Mỗi dòng `step layer id0 … id7 hitmask` theo hệ thập phân, bước và lớp từ 0. Bit i bằng 1 khi ô i trúng cache card. D5 chỉ ghi các bước được nhận, bỏ replay. Đọc bằng `python -X utf8 -I ref/route_union.py trace.txt`. |
 | `LLMK_VERIFY` | `0` | [D5](docs/D5.md): số token đoán trước tối đa mỗi lượt khi decode greedy trên GPU (1–14). Token đoán bằng n-gram, chạy cùng token hiện tại trong một lượt theo lô và chỉ được nhận khi trùng kết quả greedy của LM head; đoán sai thì khôi phục chuỗi rồi chạy lại từng token. `0` tắt |
 | `LLMK_MTP_PROBE` | tắt | [MTP](docs/MTP.md): chỉ Qwen4, đường CPU. Nạp thêm lớp MTP `blk.40` và ở mỗi bước in dòng `mtp_probe` gồm greedy của model chính và token lớp MTP đoán theo từng cách nối, để đo tỉ lệ trùng. Không đổi đầu ra của model chính |
+| `LLMK_MTP_PROBE_DEPTH` | 1 | Chỉ với `LLMK_MTP_PROBE=1`, chỉ để đo. Đoán tự hồi tiếp 1–3 bước theo A, in ID và biên logit trong `mtp_chain` cho [ref/mtp_chain.py](ref/mtp_chain.py) |
+| `LLMK_MTP_PROBE_KV0` | tắt | Chỉ với `LLMK_MTP_PROBE=1`, chỉ để đo. Đặt `1` để dựng thêm hàng KV lớp 40 từ token đầu prompt với H ban đầu bằng 0, căn nhóm nén 4 từ vị trí 0 |
 | `LLMK_GPU_G2` | `2` | [Sparse attention khi decode](docs/DECODE_G2.md). `0` gom K/V như cũ, `1` đọc KV trực tiếp, `2` thêm đọc sớm indexer và chọn block song song với Q/K/V. |
 | `LLMK_GPU_G1` | tự động | [G1 khi decode](docs/DECODE_G1.md). `1` lọc expert theo lớp và chép sớm, `2` thêm dự đoán lớp kế, `0` dùng chính sách cũ. Mặc định `1` sau prefill có làm nóng cache nếu chưa đặt `LLMK_GPU_ADMIT`. |
 | `LLMK_GPU_INSERT` | `2` | Số expert miss mỗi lớp được chép lên VRAM mỗi token |

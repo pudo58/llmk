@@ -3,6 +3,9 @@
 
 use super::*;
 
+pub(super) type EventQuery = unsafe extern "system" fn(*mut c_void) -> i32;
+pub(super) type EventElapsed = unsafe extern "system" fn(*mut f32, *mut c_void, *mut c_void) -> i32;
+
 pub(super) struct Api {
     pub(super) graph: Option<graph::GraphApi>,
     pub(super) init: unsafe extern "system" fn(u32) -> i32,
@@ -49,7 +52,8 @@ pub(super) struct Api {
     pub(super) event_create: unsafe extern "system" fn(*mut *mut c_void, u32) -> i32,
     pub(super) event_destroy: unsafe extern "system" fn(*mut c_void) -> i32,
     pub(super) event_record: unsafe extern "system" fn(*mut c_void, *mut c_void) -> i32,
-    pub(super) event_elapsed: unsafe extern "system" fn(*mut f32, *mut c_void, *mut c_void) -> i32,
+    pub(super) event_query: Option<EventQuery>,
+    pub(super) event_elapsed: Option<EventElapsed>,
     pub(super) event_sync: unsafe extern "system" fn(*mut c_void) -> i32,
     pub(super) dtoh_async: unsafe extern "system" fn(*mut c_void, u64, usize, *mut c_void) -> i32,
     pub(super) stream_wait_event: unsafe extern "system" fn(*mut c_void, *mut c_void, u32) -> i32,
@@ -90,7 +94,8 @@ impl Api {
             event_create: sym(lib, "cuEventCreate")?,
             event_destroy: sym(lib, "cuEventDestroy_v2")?,
             event_record: sym(lib, "cuEventRecord")?,
-            event_elapsed: sym(lib, "cuEventElapsedTime")?,
+            event_query: sym(lib, "cuEventQuery").ok(),
+            event_elapsed: sym(lib, "cuEventElapsedTime").ok(),
             event_sync: sym(lib, "cuEventSynchronize")?,
             dtoh_async: sym(lib, "cuMemcpyDtoHAsync_v2")?,
             stream_wait_event: sym(lib, "cuStreamWaitEvent")?,
@@ -172,7 +177,7 @@ impl Api {
         }
         Ok(Device {
             graphs: graph::Graphs::default(),
-            api: self,
+            copy_profile: mem::CopyProfile::new(&self),
             ctx: ctx as usize,
             device,
             module: module as usize,
@@ -216,7 +221,8 @@ impl Api {
             hcb: 0,
             hcb_cap: 0,
             hc_shape: (0, 0, 0, 0),
-            kprof: kernel_profile_on().then(|| std::cell::RefCell::new(KernelProfile::default())),
+            kprof: (kernel_profile_on() && self.event_elapsed.is_some())
+                .then(|| std::cell::RefCell::new(KernelProfile::default())),
             kshape: Cell::new((0, 0, 0, 0)),
             comb: 0,
             comb_cap: 0,
@@ -232,6 +238,7 @@ impl Api {
             mem: Default::default(),
             res_own: 0,
             prefetcher: None,
+            api: self,
         })
     }
 }

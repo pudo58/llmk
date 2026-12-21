@@ -387,6 +387,8 @@ fn run_on(
     let layers = dec.config().block_count as usize;
     let _ = crate::exp::moe_layers_take(layers);
     timing.prefill_secs = tick.elapsed().as_secs_f64();
+    let mut spec = Speculation::for_turn(request, dec.config().vocab)?;
+    let mut routes = crate::exp::RouteTrace::open(request.use_gpu)?;
     let tick = std::time::Instant::now();
     let mut cur = *out.last().expect("ids không rỗng");
     #[cfg(any(windows, target_os = "linux"))]
@@ -405,14 +407,6 @@ fn run_on(
     };
     #[cfg(any(windows, target_os = "linux"))]
     let (mut prepared, mut attempts, mut hits) = (None, 0usize, 0usize);
-    let mut spec = Speculation::new(if request.forced.is_none() && request.use_gpu {
-        llmk_env::VERIFY
-            .parse::<usize>()
-            .unwrap_or(0)
-            .min(VERIFY_MAX)
-    } else {
-        0
-    });
     while timing.gen_tokens < request.max_new {
         let seen = dec.tokens_seen() as usize;
         if seen >= ctx {
@@ -434,6 +428,9 @@ fn run_on(
                 prepared = None;
             }
             let ids = dec.generate_verified(cur, &draft)?;
+            if let Some(log) = &mut routes {
+                log.commit(timing.gen_tokens, ids.len())?;
+            }
             spec.note(draft.len(), ids.len() - 1);
             for id in ids {
                 out.push(id);
@@ -471,6 +468,9 @@ fn run_on(
                 .expect("generate phải trả token"),
         };
         let next = select_next(request.forced, timing.gen_tokens, next);
+        if let Some(log) = &mut routes {
+            log.commit(timing.gen_tokens, 1)?;
+        }
         spec.observe(&out, next);
         out.push(next);
         cur = next;
@@ -480,6 +480,9 @@ fn run_on(
         }
     }
     timing.gen_secs = tick.elapsed().as_secs_f64();
+    if let Some(log) = routes {
+        log.finish()?;
+    }
     dec.gpu_memory_report("decode_done");
     if llmk_env::PROFILE.on() && timing.gen_tokens > 0 {
         // D4: trung bình mỗi token của từng lớp. `cpu` là expert trượt thật (tính trên CPU),
@@ -535,60 +538,3 @@ fn run_on(
 
 #[cfg(test)]
 mod tests;
-
-impl Speculation {
-    fn new(width: usize) -> Self {
-        Self {
-            width,
-            streak: 0,
-            passes: 0,
-            drafted: 0,
-            accepted: 0,
-            rejected: 0,
-        }
-    }
-
-    fn draft(&self, history: &[u32], room: usize) -> Vec<u32> {
-        let cap = self.width.min(room);
-        if cap == 0 {
-            return Vec::new();
-        }
-        let count = if self.streak >= VERIFY_LONG_STREAK && long_match(history) {
-            cap
-        } else if self.streak >= VERIFY_MIN_STREAK {
-            cap.min(self.streak / 2)
-        } else {
-            0
-        };
-        if count == 0 {
-            return Vec::new();
-        }
-        predict_many(history, count, VERIFY_MIN_MATCH)
-    }
-
-    /// Token `next` vừa sinh bằng một bước thường sau `history`.
-    fn observe(&mut self, history: &[u32], next: u32) {
-        if self.width == 0 {
-            return;
-        }
-        if predict_many(history, 1, VERIFY_MIN_MATCH) == [next] {
-            self.streak += 1;
-        } else {
-            self.streak = 0;
-        }
-    }
-
-    fn note(&mut self, drafted: usize, accepted: usize) {
-        self.passes += 1;
-        self.drafted += drafted as u32;
-        self.accepted += accepted as u32;
-        if accepted == drafted {
-            self.streak += accepted;
-        } else {
-            self.rejected += 1;
-            self.streak = 0;
-        }
-    }
-}
-
-// Longest matching suffix, preferring the most recent continuation on ties.

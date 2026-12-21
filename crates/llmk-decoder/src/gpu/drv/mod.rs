@@ -153,6 +153,7 @@ pub(crate) struct Device {
     /// Ghi trên `stream` trước mỗi copy: copy đè slot cũ chỉ chạy sau kernel đã xếp.
     compute_done: usize,
     copies_pending: Cell<bool>,
+    copy_profile: Option<mem::CopyProfile>,
     /// Buffer ghim + event cho lần đọc sớm `ba`/`inject` của DeltaNet phase 1 (L2).
     rb_host: usize,
     rb_cap: usize,
@@ -223,6 +224,9 @@ impl Drop for Device {
         if self.rb_host != 0 {
             // SAFETY: buffer ghim do ensure_readback cấp; stream đã sync phía trên.
             unsafe { (self.api.host_free)(self.rb_host as *mut c_void) };
+        }
+        if let Some(prof) = self.copy_profile.take() {
+            prof.destroy(&self.api);
         }
         if let Some(prof) = self.kprof.take() {
             for (start, end) in prof.into_inner().events {

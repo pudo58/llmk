@@ -133,6 +133,9 @@ pub(crate) fn profile_note() -> String {
         .filter(|s| !s.is_empty())
         .map(|s| format!(" {s}"))
         .unwrap_or_default();
+    let copies = slot
+        .as_ref()
+        .map_or_else(String::new, |rt| rt.dev.copy_wait_note());
     let (sync_n, sync_us) = super::drv::sync_take();
     let [launch, htod, dtod] = super::drv::call_take();
     let (up_mb, up_full, up_ms) = super::drv::upload_take();
@@ -141,7 +144,7 @@ pub(crate) fn profile_note() -> String {
     let pad_skip_mb = PAD_SKIP_BYTES.swap(0, Relaxed) as f64 / 1e6;
     let tmp_grow = super::drv::batch_tmp_take();
     format!(
-        "gpu_hit={hits} gpu_miss={misses} pack_ms={:.1} gemv_n={gemv_n} gemv_ms={:.1} fallback={fallback} evict={evict} wait_ms={:.1} gpu_resident={resident} hc_graphs={graphs} hc_graph_launches={replays} sync_n={sync_n} sync_ms={:.1} launch_n={} launch_ms={:.1} htod_n={} htod_ms={:.1} htod_mb={up_mb:.2} htod_copy_ms={up_ms:.2} htod_full={up_full} pin_up={pin_up} pad_skip_mb={pad_skip_mb:.3} hc_tmp_grow_n={tmp_grow} hc_mma_n={hc_mma_n} hc_mma_fallback_n={hc_mma_fb} ins_room_ms={:.1} ins_info_ms={:.1} ins_alloc_ms={:.1} ins_scan_ms={:.1} ins_detach_ms={:.1} ins_up_ms={:.1} shared_mma_fallback_n={} dtod_n={} dtod_ms={:.1}{idle}{arena}{kprof}",
+        "gpu_hit={hits} gpu_miss={misses} pack_ms={:.1} gemv_n={gemv_n} gemv_ms={:.1} fallback={fallback} evict={evict} wait_ms={:.1} gpu_resident={resident} hc_graphs={graphs} hc_graph_launches={replays} sync_n={sync_n} sync_ms={:.1} launch_n={} launch_ms={:.1} htod_n={} htod_ms={:.1} htod_mb={up_mb:.2} htod_copy_ms={up_ms:.2} htod_full={up_full} pin_up={pin_up} pad_skip_mb={pad_skip_mb:.3} hc_tmp_grow_n={tmp_grow} hc_mma_n={hc_mma_n} hc_mma_fallback_n={hc_mma_fb} ins_room_ms={:.1} ins_info_ms={:.1} ins_alloc_ms={:.1} ins_scan_ms={:.1} ins_detach_ms={:.1} ins_up_ms={:.1} shared_mma_fallback_n={} dtod_n={} dtod_ms={:.1}{idle}{arena}{copies}{kprof}",
         pack_us as f64 / 1000.0,
         gemv_us as f64 / 1000.0,
         wait_us as f64 / 1000.0,
