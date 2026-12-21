@@ -2,10 +2,13 @@
 use std::sync::OnceLock;
 
 use super::gemv::{GemvError, gemv_bf16, gemv_f32, gemv_q8_0};
+use super::pool::{self, RowPtr};
 use super::q4k::gemv_q4_k;
 use super::q5_0::gemv_q5_0;
-use super::q6k::{gemv_q6_k, gemv_q6_k_llama};
-use super::quant::{gemv_q4_k_llama, gemv_q8_0_llama};
+use super::q6k::{Q6_K_BLOCK, dot_q6_k_q8_k, gemv_q6_k};
+use super::quant::{
+    Q4_K_BLOCK, Q8_K_BLOCK, QK_K, dot_q4_k_q8_k, gemv_q8_0_llama, quantize_row_q8_k,
+};
 
 /// Kiểu lượng tử GGUF mà `llmk-cpu` đã có GEMV scalar.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -82,9 +85,10 @@ pub fn gemv_mode(
         (GemvDType::Q8_0, ActMode::F32) => gemv_q8_f32(weight, rows, cols, x, y),
         (GemvDType::Q8_0, ActMode::LlamaCompat) => gemv_q8_llama(weight, rows, cols, x, y),
         (GemvDType::Q4K, ActMode::F32) => gemv_q4_f32(weight, rows, cols, x, y),
-        (GemvDType::Q4K, ActMode::LlamaCompat) => gemv_q4_llama(weight, rows, cols, x, y),
         (GemvDType::Q6K, ActMode::F32) => gemv_q6_k(weight, rows, cols, x, y),
-        (GemvDType::Q6K, ActMode::LlamaCompat) => gemv_q6_llama(weight, rows, cols, x, y),
+        (GemvDType::Q4K | GemvDType::Q6K, ActMode::LlamaCompat) => {
+            gemv_q8k(ty, weight, rows, cols, &Q8kAct::new(x)?, y)
+        }
     }
 }
 
@@ -133,34 +137,81 @@ fn gemv_q4_f32(
     gemv_q4_k(weight, rows, cols, x, y)
 }
 
-fn gemv_q6_llama(
-    weight: &[u8],
-    rows: usize,
-    cols: usize,
-    x: &[f32],
-    y: &mut [f32],
-) -> Result<(), GemvError> {
-    #[cfg(target_arch = "x86_64")]
-    if use_avx() {
-        // SAFETY: `use_avx` đã kiểm AVX2 và FMA.
-        return unsafe { super::avx2::gemv_q6_k_llama(weight, rows, cols, x, y) };
-    }
-    gemv_q6_k_llama(weight, rows, cols, x, y)
+/// Đường mặc định của `gemv` có dùng activation Q8_K cho kiểu này hay không.
+pub fn uses_q8k(ty: GemvDType) -> bool {
+    matches!(ty, GemvDType::Q4K | GemvDType::Q6K) && default_mode() == ActMode::LlamaCompat
 }
 
-fn gemv_q4_llama(
+/// Một hàng activation Q8_K có thể chia sẻ chỉ đọc giữa các ma trận và khúc hàng.
+pub struct Q8kAct(Vec<u8>);
+
+impl Q8kAct {
+    pub fn new(x: &[f32]) -> Result<Self, GemvError> {
+        let mut bytes = vec![0; x.len() / QK_K * Q8_K_BLOCK];
+        quantize_row_q8_k(x, &mut bytes)?;
+        Ok(Self(bytes))
+    }
+
+    fn map_rows(
+        &self,
+        weight: &[u8],
+        block_bytes: usize,
+        y: &mut [f32],
+        dot: impl Fn(&[u8], &[u8]) -> f32 + Sync,
+    ) -> Result<(), GemvError> {
+        let row_bytes = self.0.len() / Q8_K_BLOCK * block_bytes;
+        if y.len().checked_mul(row_bytes) != Some(weight.len()) {
+            return Err(GemvError::Shape);
+        }
+        let y_ptr = RowPtr::new(y.as_mut_ptr());
+        pool::map_rows_bytes(y.len(), weight.len(), &|start, end| {
+            for row in start..end {
+                let w = &weight[row * row_bytes..(row + 1) * row_bytes];
+                let acc = dot(w, &self.0);
+                // SAFETY: mỗi hàng chỉ có một luồng ghi, pool join trước khi trả.
+                unsafe { y_ptr.get().add(row).write(acc) };
+            }
+        });
+        Ok(())
+    }
+
+    pub(crate) fn q6_scalar(&self, weight: &[u8], y: &mut [f32]) -> Result<(), GemvError> {
+        self.map_rows(weight, Q6_K_BLOCK, y, |w, a| {
+            dot_q6_k_q8_k(w, a).unwrap_or(f32::NAN)
+        })
+    }
+}
+
+/// GEMV `LlamaCompat` với activation đã lượng tử. Chỉ nhận Q4_K và Q6_K.
+/// Dùng `uses_q8k` để chọn đường này theo chế độ mặc định của `gemv`.
+pub fn gemv_q8k(
+    ty: GemvDType,
     weight: &[u8],
     rows: usize,
     cols: usize,
-    x: &[f32],
+    act: &Q8kAct,
     y: &mut [f32],
 ) -> Result<(), GemvError> {
-    #[cfg(target_arch = "x86_64")]
-    if use_avx() {
-        // SAFETY: `use_avx` đã kiểm AVX2 và FMA.
-        return unsafe { super::avx2::gemv_q4_k_llama(weight, rows, cols, x, y) };
+    if cols != act.0.len() / Q8_K_BLOCK * QK_K || rows != y.len() {
+        return Err(GemvError::Shape);
     }
-    gemv_q4_k_llama(weight, rows, cols, x, y)
+    match ty {
+        #[cfg(target_arch = "x86_64")]
+        GemvDType::Q4K if use_avx() => act.map_rows(weight, Q4_K_BLOCK, y, |w, a| {
+            // SAFETY: `use_avx` đã kiểm AVX2 và FMA, hai hàng có cùng số khối.
+            unsafe { super::avx2::dot_q4_k_row(w, a) }
+        }),
+        #[cfg(target_arch = "x86_64")]
+        GemvDType::Q6K if use_avx() => act.map_rows(weight, Q6_K_BLOCK, y, |w, a| {
+            // SAFETY: `use_avx` đã kiểm AVX2, hai hàng có cùng số khối.
+            unsafe { super::avx2::dot_q6_k_row(w, a) }
+        }),
+        GemvDType::Q4K => act.map_rows(weight, Q4_K_BLOCK, y, |w, a| {
+            dot_q4_k_q8_k(w, a).unwrap_or(0.0)
+        }),
+        GemvDType::Q6K => act.q6_scalar(weight, y),
+        _ => Err(GemvError::Shape),
+    }
 }
 
 #[cfg(test)]
@@ -188,5 +239,62 @@ mod tests {
         assert!(gemv(GemvDType::F32, &w, 1, 2, &[1.0], &mut y).is_err());
         assert!(gemv(GemvDType::Q4K, &w, 1, 256, &[0f32; 256], &mut y).is_err());
         assert!(gemv(GemvDType::Q8_0, &w, 1, 32, &[0f32; 32], &mut y).is_err());
+    }
+
+    #[test]
+    fn q8k_matches_gemv_bitwise_whole_and_chunked() {
+        let rows = 17;
+        let cols = 3 * QK_K;
+        let x: Vec<_> = (0..cols).map(|i| (i % 37) as f32 * 0.13 - 2.1).collect();
+        let act = Q8kAct::new(&x).unwrap();
+        for (ty, block) in [(GemvDType::Q4K, Q4_K_BLOCK), (GemvDType::Q6K, Q6_K_BLOCK)] {
+            let stride = cols / QK_K * block;
+            let mut w: Vec<u8> = (0..rows * stride)
+                .map(|i| (i * 47 + i / 29) as u8)
+                .collect();
+            for b in w.chunks_exact_mut(block) {
+                if ty == GemvDType::Q4K {
+                    b[..4].copy_from_slice(&[0x12, 0x24, 0x34, 0x20]);
+                } else {
+                    b[block - 2..].copy_from_slice(&[0x42, 0x1a]);
+                }
+            }
+            let mut expected = vec![0.; rows];
+            if default_mode() == ActMode::LlamaCompat {
+                gemv(ty, &w, rows, cols, &x, &mut expected).unwrap();
+            } else {
+                gemv_mode(ty, ActMode::LlamaCompat, &w, rows, cols, &x, &mut expected).unwrap();
+            }
+            assert!(expected.iter().all(|v| v.is_finite()));
+            assert!(expected.windows(2).any(|v| v[0] != v[1]));
+            for step in [rows, 5, 1] {
+                let mut got = vec![f32::NAN; rows];
+                for (part, dst) in w.chunks(step * stride).zip(got.chunks_mut(step)) {
+                    gemv_q8k(ty, part, dst.len(), cols, &act, dst).unwrap();
+                }
+                for (i, (&a, &b)) in got.iter().zip(&expected).enumerate() {
+                    assert_eq!(a.to_bits(), b.to_bits(), "{ty:?} step={step} row={i}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn q8k_rejects_invalid_shapes_and_other_types() {
+        use GemvDType::*;
+        assert!(Q8kAct::new(&[0.; QK_K - 1]).is_err());
+        let act = Q8kAct::new(&[0.; QK_K]).unwrap();
+        let w = [0; Q4_K_BLOCK];
+        let mut y = [0.];
+        for ty in [F32, BF16, Q5_0, Q8_0] {
+            assert!(!uses_q8k(ty));
+            assert!(gemv_q8k(ty, &w, 1, QK_K, &act, &mut y).is_err());
+        }
+        for ty in [Q4K, Q6K] {
+            assert_eq!(uses_q8k(ty), default_mode() == ActMode::LlamaCompat);
+        }
+        assert!(gemv_q8k(Q4K, &w, 1, QK_K + 1, &act, &mut y).is_err());
+        assert!(gemv_q8k(Q4K, &w, 2, QK_K, &act, &mut y).is_err());
+        assert!(gemv_q8k(Q4K, &w[1..], 1, QK_K, &act, &mut y).is_err());
     }
 }

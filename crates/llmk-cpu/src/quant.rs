@@ -257,38 +257,6 @@ pub fn gemv_q8_0_llama(
     Ok(())
 }
 
-pub fn gemv_q4_k_llama(
-    weight: &[u8],
-    rows: usize,
-    cols: usize,
-    x: &[f32],
-    y: &mut [f32],
-) -> Result<(), GemvError> {
-    if !cols.is_multiple_of(QK_K) || x.len() != cols || y.len() != rows {
-        return Err(GemvError::Shape);
-    }
-    let row_bytes = cols / QK_K * Q4_K_BLOCK;
-    if weight.len() != rows * row_bytes {
-        return Err(GemvError::Shape);
-    }
-    let mut act = vec![0u8; x.len() / QK_K * Q8_K_BLOCK];
-    quantize_row_q8_k(x, &mut act)?;
-    let y_ptr = pool::RowPtr::new(y.as_mut_ptr());
-    let weight_ptr = pool::SrcPtr::new(weight.as_ptr());
-    pool::map_rows_bytes(rows, weight.len(), &|start, end| {
-        for row in start..end {
-            // SAFETY: `weight` sống đến khi `map_rows` trả về; mỗi luồng đọc một hàng riêng.
-            let w = unsafe {
-                std::slice::from_raw_parts(weight_ptr.get().add(row * row_bytes), row_bytes)
-            };
-            let acc = dot_q4_k_q8_k(w, &act).unwrap_or(0.0);
-            // SAFETY: mỗi hàng một luồng, ghi đúng `row`, join trước khi trả `y`.
-            unsafe { y_ptr.get().add(row).write(acc) };
-        }
-    });
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -332,14 +300,11 @@ mod tests {
         }
         block[16..].fill(0x11);
         let x = vec![0.25f32; 256];
-        let mut y = [0f32];
-        gemv_q4_k_llama(&block, 1, 256, &x, &mut y).unwrap();
-        assert!(y[0].is_finite());
-        let (aux, sum_min) = {
-            let mut act = vec![0u8; Q8_K_BLOCK];
-            quantize_row_q8_k(&x, &mut act).unwrap();
-            q4k_block_ints(&block, &act).unwrap()
-        };
-        assert!(aux.iter().any(|v| *v != 0) || sum_min != 0 || y[0] == 0.0);
+        let mut act = vec![0u8; Q8_K_BLOCK];
+        quantize_row_q8_k(&x, &mut act).unwrap();
+        let y = dot_q4_k_q8_k(&block, &act).unwrap();
+        assert!(y.is_finite());
+        let (aux, sum_min) = q4k_block_ints(&block, &act).unwrap();
+        assert!(aux.iter().any(|v| *v != 0) || sum_min != 0 || y == 0.0);
     }
 }

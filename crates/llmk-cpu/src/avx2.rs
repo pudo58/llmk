@@ -176,43 +176,8 @@ unsafe fn dot_q8_0_row(weight: &[u8], act: &[u8]) -> f32 {
     sumf
 }
 
-/// SAFETY: caller đã kiểm AVX2+FMA và shape.
 #[target_feature(enable = "avx2,fma")]
-pub unsafe fn gemv_q4_k_llama(
-    weight: &[u8],
-    rows: usize,
-    cols: usize,
-    x: &[f32],
-    y: &mut [f32],
-) -> Result<(), GemvError> {
-    if !cols.is_multiple_of(QK_K) || x.len() != cols || y.len() != rows {
-        return Err(GemvError::Shape);
-    }
-    let row_bytes = cols / QK_K * Q4_K_BLOCK;
-    if weight.len() != rows * row_bytes {
-        return Err(GemvError::Shape);
-    }
-    let mut act = vec![0u8; x.len() / QK_K * Q8_K_BLOCK];
-    quant::quantize_row_q8_k(x, &mut act)?;
-    let y_ptr = RowPtr::new(y.as_mut_ptr());
-    let weight_ptr = SrcPtr::new(weight.as_ptr());
-    pool::map_rows_bytes(rows, weight.len(), &|start, end| {
-        for row in start..end {
-            // SAFETY: hàng không chồng; weight và act sống đến hết vòng.
-            let acc = unsafe {
-                let w =
-                    std::slice::from_raw_parts(weight_ptr.get().add(row * row_bytes), row_bytes);
-                dot_q4_k_row(w, &act)
-            };
-            // SAFETY: `y` dài `rows`; mỗi hàng do đúng một luồng ghi; `map_rows` join trước khi trả.
-            unsafe { y_ptr.get().add(row).write(acc) };
-        }
-    });
-    Ok(())
-}
-
-#[target_feature(enable = "avx2,fma")]
-unsafe fn dot_q4_k_row(weight: &[u8], act: &[u8]) -> f32 {
+pub(super) unsafe fn dot_q4_k_row(weight: &[u8], act: &[u8]) -> f32 {
     let mut sums = _mm256_setzero_ps();
     let mut sumf = 0f32;
     for (wb, ab) in weight
@@ -411,45 +376,8 @@ pub unsafe fn q6k_block_ints(block: &[u8], q8_block: &[u8]) -> [i32; 8] {
     }
 }
 
-/// SAFETY: caller đã kiểm AVX2. `y = Wx` với activation Q8_K, cùng thứ tự cộng làn với scalar.
 #[target_feature(enable = "avx2")]
-pub unsafe fn gemv_q6_k_llama(
-    weight: &[u8],
-    rows: usize,
-    cols: usize,
-    x: &[f32],
-    y: &mut [f32],
-) -> Result<(), GemvError> {
-    if !cols.is_multiple_of(QK_K) || x.len() != cols || y.len() != rows {
-        return Err(GemvError::Shape);
-    }
-    let row_bytes = cols / QK_K * Q6_K_BLOCK;
-    if weight.len() != rows * row_bytes {
-        return Err(GemvError::Shape);
-    }
-    let mut act = vec![0u8; cols / QK_K * Q8_K_BLOCK];
-    quant::quantize_row_q8_k(x, &mut act)?;
-    let y_ptr = RowPtr::new(y.as_mut_ptr());
-    let weight_ptr = SrcPtr::new(weight.as_ptr());
-    let act_ptr = SrcPtr::new(act.as_ptr());
-    pool::map_rows_bytes(rows, weight.len(), &|start, end| {
-        for row in start..end {
-            // SAFETY: hàng không chồng; weight và act sống đến hết vòng.
-            let acc = unsafe {
-                let w =
-                    std::slice::from_raw_parts(weight_ptr.get().add(row * row_bytes), row_bytes);
-                let a = std::slice::from_raw_parts(act_ptr.get(), act.len());
-                dot_q6_k_row(w, a)
-            };
-            // SAFETY: `y` dài `rows`; mỗi hàng do đúng một luồng ghi; `map_rows` join trước khi trả.
-            unsafe { y_ptr.get().add(row).write(acc) };
-        }
-    });
-    Ok(())
-}
-
-#[target_feature(enable = "avx2")]
-unsafe fn dot_q6_k_row(weight: &[u8], act: &[u8]) -> f32 {
+pub(super) unsafe fn dot_q6_k_row(weight: &[u8], act: &[u8]) -> f32 {
     let mut sums = [0f32; 8];
     for (wb, ab) in weight
         .as_chunks::<Q6_K_BLOCK>()
@@ -494,6 +422,7 @@ unsafe fn dot_f32_256(w: &[f32], x: &[f32]) -> f32 {
 mod tests {
     use super::*;
     use crate::quant::{dot_q8_0_block_i32, q4k_block_ints, quantize_row_q8_0, quantize_row_q8_k};
+    use crate::{GemvDType, Q8kAct, gemv_q8k};
 
     fn avx() -> bool {
         std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma")
@@ -596,8 +525,8 @@ mod tests {
             crate::q6k::gemv_q6_k_llama(&weight, rows, cols, &x, &mut scalar).unwrap();
             let pool = crate::pool::WorkerPool::new(4);
             pool.install(|| {
-                // SAFETY: test chỉ chạy khi CPU có AVX2.
-                unsafe { super::gemv_q6_k_llama(&weight, rows, cols, &x, &mut simd).unwrap() };
+                let act = Q8kAct::new(&x).unwrap();
+                gemv_q8k(GemvDType::Q6K, &weight, rows, cols, &act, &mut simd).unwrap();
             });
             assert_eq!(scalar, simd);
         }
@@ -610,8 +539,8 @@ mod tests {
         }
         let weight = vec![0u8; Q6_K_BLOCK];
         let mut y = [0f32; 2];
-        // SAFETY: hàm kiểm shape trước khi đụng AVX2.
-        let err = unsafe { super::gemv_q6_k_llama(&weight, 2, QK_K, &[0f32; QK_K], &mut y) };
+        let act = Q8kAct::new(&[0f32; QK_K]).unwrap();
+        let err = gemv_q8k(GemvDType::Q6K, &weight, 2, QK_K, &act, &mut y);
         assert!(err.is_err());
     }
 }

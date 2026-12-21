@@ -1,7 +1,7 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use llmk_core::{ExpertKey, Session, SessionError};
-use llmk_cpu::{GemvDType, GemvError, WorkerPool, gemv};
+use llmk_cpu::{GemvDType, GemvError, Q8kAct, WorkerPool, gemv, gemv_q8k, uses_q8k};
 
 use super::ExpError;
 use super::config::ExpConfig;
@@ -48,6 +48,8 @@ pub(crate) fn gpu_route_on() -> bool {
 
 #[cfg(test)]
 mod group_size_tests;
+#[cfg(test)]
+mod routed_tests;
 
 /// Bước 1: `LLMK_PREFILL_WARM_RAM` (mặc định bật): làm nóng cache RAM trước cache card.
 pub(crate) fn warm_ram_on() -> bool {
@@ -117,13 +119,19 @@ impl Drop for MissOnCpu {
     }
 }
 
+#[derive(Clone, Copy)]
+enum MatInput<'a> {
+    F32(&'a [f32]),
+    Q8k(&'a Q8kAct),
+}
+
 /// Một ma trận trong một pha: `rows` hàng nhân `input`, ghi vào `out[out_at..out_at + rows]`.
 struct Mat<'a> {
     ty: GemvDType,
     w: &'a [u8],
     rows: usize,
     cols: usize,
-    input: &'a [f32],
+    input: MatInput<'a>,
     out_at: usize,
 }
 
@@ -169,7 +177,11 @@ fn run_mats(mats: &[Mat<'_>], out: &mut [f32]) -> Result<(), GemvError> {
             std::slice::from_raw_parts_mut(ptr.get().add(mat.out_at + start), end - start)
         };
         let w = &mat.w[start * row_bytes..end * row_bytes];
-        if gemv(mat.ty, w, end - start, mat.cols, mat.input, dst).is_err() {
+        let result = match mat.input {
+            MatInput::F32(x) => gemv(mat.ty, w, end - start, mat.cols, x, dst),
+            MatInput::Q8k(act) => gemv_q8k(mat.ty, w, end - start, mat.cols, act, dst),
+        };
+        if result.is_err() {
             failed.store(true, Ordering::Relaxed);
         }
     };
@@ -207,6 +219,14 @@ fn routed_batched(
         .collect::<Result<Vec<_>, _>>()
         .map_err(|_| GemvError::Shape)?;
     let [gate_ty, up_ty, down_ty] = types;
+    // Cả pha gate + up của mọi expert đọc cùng một hàng x.
+    let shared;
+    let input = if k != 0 && uses_q8k(gate_ty) && uses_q8k(up_ty) {
+        shared = Q8kAct::new(x)?;
+        MatInput::Q8k(&shared)
+    } else {
+        MatInput::F32(x)
+    };
     let mut gu = vec![0f32; 2 * k * inter];
     let mats: Vec<Mat<'_>> = ews
         .iter()
@@ -218,7 +238,7 @@ fn routed_batched(
                     w: ew.gate,
                     rows: inter,
                     cols: hidden,
-                    input: x,
+                    input,
                     out_at: 2 * e * inter,
                 },
                 Mat {
@@ -226,7 +246,7 @@ fn routed_batched(
                     w: ew.up,
                     rows: inter,
                     cols: hidden,
-                    input: x,
+                    input,
                     out_at: (2 * e + 1) * inter,
                 },
             ]
@@ -234,6 +254,7 @@ fn routed_batched(
         .collect();
     run_mats(&mats, &mut gu)?;
     let mut act = vec![0f32; k * inter];
+    let mut quantized = uses_q8k(down_ty).then(|| Vec::with_capacity(k));
     for (e, a) in act.chunks_exact_mut(inter).enumerate() {
         let gate = &gu[2 * e * inter..(2 * e + 1) * inter];
         let up = &gu[(2 * e + 1) * inter..(2 * e + 2) * inter];
@@ -241,6 +262,10 @@ fn routed_batched(
         llmk_cpu::silu_inplace(a);
         for (a, u) in a.iter_mut().zip(up) {
             *a *= u;
+        }
+        // Mỗi expert có một hàng SwiGLU riêng, dùng chung cho mọi khúc down.
+        if let Some(rows) = &mut quantized {
+            rows.push(Q8kAct::new(a)?);
         }
     }
     let mut down = vec![0f32; k * hidden];
@@ -252,7 +277,10 @@ fn routed_batched(
             w: ew.down,
             rows: hidden,
             cols: inter,
-            input: &act[e * inter..(e + 1) * inter],
+            input: match &quantized {
+                Some(rows) => MatInput::Q8k(&rows[e]),
+                None => MatInput::F32(&act[e * inter..(e + 1) * inter]),
+            },
             out_at: e * hidden,
         })
         .collect();

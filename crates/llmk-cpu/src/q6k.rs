@@ -7,7 +7,7 @@
 use super::convert::f16_to_f32;
 use super::gemv::GemvError;
 use super::pool::{self, RowPtr};
-use super::quant::{Q8_K_BLOCK, quantize_row_q8_k};
+use super::quant::Q8_K_BLOCK;
 use llmk_consts::cpu::q6k::{D, QH, QL, SCALES};
 pub use llmk_consts::cpu::q6k::{Q6_K_BLOCK, QK_K};
 
@@ -169,25 +169,15 @@ pub fn gemv_q6_k_llama(
     x: &[f32],
     y: &mut [f32],
 ) -> Result<(), GemvError> {
-    let row_bytes = check_shape(weight, rows, cols, x, y)?;
-    let mut act = vec![0u8; cols / QK_K * Q8_K_BLOCK];
-    quantize_row_q8_k(x, &mut act)?;
-    let y_ptr = RowPtr::new(y.as_mut_ptr());
-    pool::map_rows_bytes(rows, weight.len(), &|start, end| {
-        for row in start..end {
-            let w = &weight[row * row_bytes..(row + 1) * row_bytes];
-            let acc = dot_q6_k_q8_k(w, &act).unwrap_or(f32::NAN);
-            // SAFETY: như `gemv_q6_k`.
-            unsafe { y_ptr.get().add(row).write(acc) };
-        }
-    });
-    Ok(())
+    check_shape(weight, rows, cols, x, y)?;
+    crate::Q8kAct::new(x)?.q6_scalar(weight, y)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::convert::f32_to_f16;
+    use crate::quantize_row_q8_k;
 
     fn unit_block() -> Vec<u8> {
         let mut b = vec![0u8; Q6_K_BLOCK];
