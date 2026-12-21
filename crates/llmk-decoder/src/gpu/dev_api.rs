@@ -3,11 +3,11 @@
 use super::*;
 
 pub(crate) fn try_delta(job: &mut DeltaJob<'_>) -> Result<bool, GemvError> {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     {
         rt::try_delta(job)
     }
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         let _ = job;
         Ok(false)
@@ -15,11 +15,11 @@ pub(crate) fn try_delta(job: &mut DeltaJob<'_>) -> Result<bool, GemvError> {
 }
 
 pub(crate) fn try_gdn(job: &mut GdnJob<'_>) -> Result<bool, GemvError> {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     {
         rt::try_gdn(job)
     }
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         let _ = job;
         Ok(false)
@@ -33,11 +33,11 @@ pub(crate) fn try_gemv_many(
     x: &[f32],
     ys: &mut [&mut [f32]],
 ) -> Result<bool, GemvError> {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     {
         rt::try_gemv_many(weights, x, ys)
     }
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         let _ = (weights, x, ys);
         Ok(false)
@@ -45,11 +45,11 @@ pub(crate) fn try_gemv_many(
 }
 
 pub(crate) fn res_write(data: &[f32]) -> Result<bool, GemvError> {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     {
         rt::res_write(data)
     }
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         let _ = data;
         Ok(false)
@@ -58,11 +58,11 @@ pub(crate) fn res_write(data: &[f32]) -> Result<bool, GemvError> {
 
 /// Prefill theo lô: buffer device, đổi residual đang dùng, chép device → device.
 pub(crate) fn dev_alloc(bytes: usize) -> Result<u64, GemvError> {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     {
         rt::dev_alloc(bytes)
     }
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         let _ = bytes;
         Err(GemvError::Device("GPU cần Windows".into()))
@@ -71,11 +71,11 @@ pub(crate) fn dev_alloc(bytes: usize) -> Result<u64, GemvError> {
 
 /// Bước B: xem `rt::dev_zero`.
 pub(crate) fn dev_zero(ptr: u64, bytes: usize) -> Result<(), GemvError> {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     {
         rt::dev_zero(ptr, bytes)
     }
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         let _ = (ptr, bytes);
         Err(GemvError::Device("GPU cần Windows".into()))
@@ -83,29 +83,29 @@ pub(crate) fn dev_zero(ptr: u64, bytes: usize) -> Result<(), GemvError> {
 }
 
 pub(crate) fn dev_free(ptr: u64) {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     rt::dev_free(ptr);
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "linux")))]
     let _ = ptr;
 }
 
 /// D5: xem `rt::seq_save`.
 pub(crate) fn seq_save() -> Result<Option<Vec<usize>>, GemvError> {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     {
         rt::seq_save()
     }
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "linux")))]
     Ok(None)
 }
 
 /// D5: xem `rt::seq_restore`.
 pub(crate) fn seq_restore(kv: &[usize]) -> Result<(), GemvError> {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     {
         rt::seq_restore(kv)
     }
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         let _ = kv;
         Err(GemvError::Device("GPU cần Windows".into()))
@@ -114,11 +114,11 @@ pub(crate) fn seq_restore(kv: &[usize]) -> Result<(), GemvError> {
 
 /// R8: xem `rt::batch_tmp_release`.
 pub(crate) fn batch_tmp_release() -> Result<(), String> {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     {
         rt::batch_tmp_release()
     }
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         Ok(())
     }
@@ -126,7 +126,7 @@ pub(crate) fn batch_tmp_release() -> Result<(), String> {
 
 /// D3: xem `rt::dev_settle`.
 pub(crate) fn dev_settle() {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     rt::dev_settle();
 }
 
@@ -158,11 +158,11 @@ pub struct GpuMemory {
 }
 
 pub(crate) fn mem_stats() -> Option<GpuMemory> {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     {
         rt::mem_stats()
     }
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "linux")))]
     None
 }
 
@@ -207,11 +207,11 @@ pub(crate) fn mem_report(phase: &str) {
 }
 
 pub(crate) fn res_swap(ptr: u64, cap: usize) -> Result<(u64, usize), GemvError> {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     {
         rt::res_swap(ptr, cap)
     }
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         let _ = (ptr, cap);
         Err(GemvError::Device("GPU cần Windows".into()))
@@ -219,22 +219,22 @@ pub(crate) fn res_swap(ptr: u64, cap: usize) -> Result<(u64, usize), GemvError> 
 }
 
 pub(crate) fn hc_inject_ptr() -> u64 {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     {
         rt::hc_inject_ptr()
     }
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         0
     }
 }
 
 pub(crate) fn dev_read(src: u64, out: &mut [f32]) -> Result<(), GemvError> {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     {
         rt::dev_read(src, out)
     }
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         let _ = (src, out);
         Err(GemvError::Device("không có GPU".into()))
@@ -243,11 +243,11 @@ pub(crate) fn dev_read(src: u64, out: &mut [f32]) -> Result<(), GemvError> {
 
 /// Ghi `data` vào vùng device `dst` rồi đợi xong (vùng lớn đi qua buffer ghim).
 pub(crate) fn dev_write(dst: u64, data: &[f32]) -> Result<(), GemvError> {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     {
         rt::dev_write(dst, data)
     }
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         let _ = (dst, data);
         Err(GemvError::Device("không có GPU".into()))
@@ -255,11 +255,11 @@ pub(crate) fn dev_write(dst: u64, data: &[f32]) -> Result<(), GemvError> {
 }
 
 pub(crate) fn dev_copy(dst: u64, src: u64, bytes: usize) -> Result<(), GemvError> {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     {
         rt::dev_copy(dst, src, bytes)
     }
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         let _ = (dst, src, bytes);
         Err(GemvError::Device("GPU cần Windows".into()))
@@ -267,11 +267,11 @@ pub(crate) fn dev_copy(dst: u64, src: u64, bytes: usize) -> Result<(), GemvError
 }
 
 pub(crate) fn res_read(out: &mut [f32]) -> Result<(), GemvError> {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     {
         rt::res_read(out)
     }
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         let _ = out;
         Err(GemvError::Device("GPU cần Windows".into()))
@@ -279,11 +279,11 @@ pub(crate) fn res_read(out: &mut [f32]) -> Result<(), GemvError> {
 }
 
 pub(crate) fn hc_res(job: &HcResJob<'_>) -> Result<Option<u64>, GemvError> {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     {
         rt::hc_res(job)
     }
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         let _ = job;
         Ok(None)
@@ -299,11 +299,11 @@ pub(crate) fn hc_batch(
     out: (u64, usize, u64, usize),
     mma: u8,
 ) -> Result<bool, GemvError> {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     {
         rt::hc_batch(job, res, out, mma)
     }
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         let _ = (job, res, out, mma);
         Ok(false)
@@ -318,11 +318,11 @@ pub(crate) fn try_gemv_rows_dev(
     x: (u64, usize, usize),
     ys: &mut [&mut [f32]],
 ) -> Result<bool, GemvError> {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     {
         rt::try_gemv_rows_dev(weights, cols, x, ys)
     }
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         let _ = (weights, cols, x, ys);
         Ok(false)
@@ -330,11 +330,11 @@ pub(crate) fn try_gemv_rows_dev(
 }
 
 pub(crate) fn mix_read(inject: &mut [f32], mixed: Option<&mut [f32]>) -> Result<(), GemvError> {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     {
         rt::mix_read(inject, mixed)
     }
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         let _ = (inject, mixed);
         Err(GemvError::Device("GPU cần Windows".into()))
@@ -348,11 +348,11 @@ pub(crate) fn combine(
     gains: &[f32],
     hidden: usize,
 ) -> Result<(), GemvError> {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     {
         rt::combine(src, host, extra, gains, hidden)
     }
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         let _ = (src, host, extra, gains, hidden);
         Err(GemvError::Device("GPU cần Windows".into()))
@@ -370,11 +370,11 @@ pub(crate) fn combine_batch(
     gains: &[f32],
     hidden: usize,
 ) -> Result<(), GemvError> {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     {
         rt::combine_batch(res, src, extra, flags, host, gains, hidden)
     }
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         let _ = (res, src, extra, flags, host, gains, hidden);
         Err(GemvError::Device("GPU cần Windows".into()))
@@ -387,11 +387,11 @@ pub(crate) fn try_gemv_many_dev(
     cols: usize,
     ys: &mut [&mut [f32]],
 ) -> Result<bool, GemvError> {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     {
         rt::try_gemv_many_dev(weights, x_dev, cols, ys)
     }
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         let _ = (weights, x_dev, cols, ys);
         Ok(false)
@@ -404,11 +404,11 @@ pub(crate) fn try_gemm_host(
     xs: &[f32],
     ys: &mut [&mut [f32]],
 ) -> Result<bool, GemvError> {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     {
         rt::try_gemm_host(weights, cols, xs, ys)
     }
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         let _ = (weights, cols, xs, ys);
         Ok(false)
@@ -420,11 +420,11 @@ pub(crate) fn gemv_enqueue(
     rows: usize,
     x: &[f32],
 ) -> Result<Option<u64>, GemvError> {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     {
         rt::gemv_enqueue(weight, rows, x)
     }
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         let _ = (weight, rows, x);
         Ok(None)
@@ -432,11 +432,11 @@ pub(crate) fn gemv_enqueue(
 }
 
 pub(crate) fn try_attn_dev(job: AttnJob<'_>) -> Result<Option<u64>, GemvError> {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     {
         rt::try_attn_dev(job)
     }
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         let _ = job;
         Ok(None)
@@ -444,11 +444,11 @@ pub(crate) fn try_attn_dev(job: AttnJob<'_>) -> Result<Option<u64>, GemvError> {
 }
 
 pub(crate) fn try_delta_dev(job: &mut DeltaJob<'_>) -> Result<Option<u64>, GemvError> {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     {
         rt::try_delta_dev(job)
     }
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         let _ = job;
         Ok(None)
@@ -456,11 +456,11 @@ pub(crate) fn try_delta_dev(job: &mut DeltaJob<'_>) -> Result<Option<u64>, GemvE
 }
 
 pub(crate) fn try_hc(job: &mut HcJob<'_>) -> Result<bool, GemvError> {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     {
         rt::try_hc(job)
     }
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         let _ = job;
         Ok(false)
@@ -468,10 +468,10 @@ pub(crate) fn try_hc(job: &mut HcJob<'_>) -> Result<bool, GemvError> {
 }
 
 pub(crate) fn profile_note() -> String {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     {
         rt::profile_note()
     }
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "linux")))]
     String::new()
 }

@@ -157,7 +157,7 @@ impl GreedyDecoder {
         Ok(self.step_token(token_id, true)?.expect("generate"))
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     pub(crate) fn generate_g4(
         &mut self,
         token: u32,

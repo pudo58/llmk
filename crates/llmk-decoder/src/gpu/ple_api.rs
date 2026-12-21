@@ -1,6 +1,6 @@
 //! PLE lớp 1 của prefill theo lô trên card (xem `rt/ple.rs`, `gen_ple.py`).
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 use super::rt;
 use llmk_cpu::GemvError;
 
@@ -30,17 +30,17 @@ pub(crate) struct PleSpec<'a> {
 
 /// Lô PLE đang tính trên card. Residual của lô được sửa tại chỗ trên card.
 pub(crate) struct PleDev {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     bufs: rt::PleBufs,
 }
 
 /// `None` khi không chạy được trên card: caller tính trên CPU như cũ.
 pub(crate) fn ple_dev_begin(spec: &PleSpec<'_>) -> Result<Option<PleDev>, GemvError> {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     {
         Ok(rt::ple_begin(spec)?.map(|bufs| PleDev { bufs }))
     }
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         let _ = spec;
         Ok(None)
@@ -57,11 +57,11 @@ impl PleDev {
         sigmoid: fn(f32) -> f32,
         silu: fn(f32) -> f32,
     ) -> Result<(), GemvError> {
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         {
             self.bufs.part(xs, m, sigmoid, silu)
         }
-        #[cfg(not(windows))]
+        #[cfg(not(any(windows, target_os = "linux")))]
         {
             let _ = (xs, m, sigmoid, silu);
             Err(GemvError::Device("không có GPU".into()))
@@ -70,11 +70,11 @@ impl PleDev {
 
     /// Lịch sử conv mới (`hist` hàng normed cuối) và thả vùng device.
     pub(crate) fn finish(self) -> Result<Vec<f32>, GemvError> {
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         {
             self.bufs.finish()
         }
-        #[cfg(not(windows))]
+        #[cfg(not(any(windows, target_os = "linux")))]
         {
             Err(GemvError::Device("không có GPU".into()))
         }

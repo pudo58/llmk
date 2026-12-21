@@ -214,7 +214,7 @@ impl DecoderModel {
         for hidden in hiddens {
             xs.extend_from_slice(&self.normalize_output(hidden)?);
         }
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         if let Some(ids) = crate::gpu::try_greedy_many(
             &self.session,
             self.output,

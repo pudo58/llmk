@@ -2,7 +2,7 @@
 //! Worker threads and independent CPU decoders see no device.
 use std::sync::atomic::{AtomicBool, Ordering};
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 use super::rt::Runtime;
 
 static RESERVED: AtomicBool = AtomicBool::new(false);
@@ -17,7 +17,7 @@ impl Drop for Reservation {
 
 pub(crate) struct Owner {
     // Drop the runtime (including streams) before releasing the reservation.
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     runtime: Option<Box<Runtime>>,
     _reservation: Reservation,
 }
@@ -29,31 +29,31 @@ impl Owner {
             .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
             .map_err(|_| "GPU đang được decoder khác sử dụng".to_owned())?;
         Ok(Self {
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "linux"))]
             runtime: None,
             _reservation: Reservation,
         })
     }
 
     pub(crate) fn attach(&mut self, session: &llmk_core::Session) -> Result<(), String> {
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         {
             self.runtime = Some(Box::new(
                 super::rt::open(session).map_err(|e| e.to_string())?,
             ));
             Ok(())
         }
-        #[cfg(not(windows))]
+        #[cfg(not(any(windows, target_os = "linux")))]
         {
             let _ = session;
-            Err("GPU cần nvcuda.dll trên Windows".into())
+            Err("GPU cần driver NVIDIA trên Windows hoặc Linux".into())
         }
     }
 
     pub(crate) fn reset(&mut self, keep_experts: bool) -> Result<(), String> {
-        #[cfg(not(windows))]
+        #[cfg(not(any(windows, target_os = "linux")))]
         let _ = keep_experts;
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         self.runtime
             .as_mut()
             .expect("attached")
@@ -63,16 +63,16 @@ impl Owner {
     }
 
     pub(crate) fn install<T>(&mut self, f: impl FnOnce() -> T) -> T {
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         let _scope = scoped::enter(&mut self.runtime);
         f()
     }
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 pub(super) use scoped::access;
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 mod scoped {
     use super::Runtime;
     use std::cell::Cell;

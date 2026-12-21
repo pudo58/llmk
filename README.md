@@ -138,8 +138,10 @@ For `text` and `chat`, separate fields with one ASCII space. All remaining space
 | Platform | CPU | GPU (`--gpu`) |
 | --- | --- | --- |
 | Windows x86-64 | ✅ AVX2/FMA with scalar fallback | ✅ CUDA Driver API loaded from `nvcuda.dll`, no toolkit needed |
-| Linux x86-64 | ✅ | ❌ The GPU backend is `#[cfg(windows)]`; `--gpu` returns an error |
-| Linux aarch64 | ✅ Builds (CI runs `cargo check`), scalar path | ❌ |
+| Linux x86-64 | ✅ | ⚠️ Builds; CUDA Driver API loaded from `libcuda.so.1`. Not yet run on a Linux GPU |
+| Linux aarch64 | ✅ Builds (CI runs `cargo check`), scalar path | ⚠️ Builds, not run |
+
+On Linux in a container (Docker, RunPod), the RAM probe caps `/proc/meminfo` by the cgroup memory limit, so `--ram` budgets match the pod rather than the host. Linux has no Direct I/O yet, so expert reads go through the page cache.
 
 The PTX targets `sm_80`, so `--gpu` needs an Ampere or newer NVIDIA GPU. Older cards (RTX 20xx, GTX 16xx) fail when the module is loaded.
 

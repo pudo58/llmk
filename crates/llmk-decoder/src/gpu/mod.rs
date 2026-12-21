@@ -19,11 +19,11 @@ pub(crate) use layout::*;
 mod weight_plan;
 pub(crate) use weight_plan::*;
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 mod drv;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 mod rt;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 pub(crate) use rt::{try_greedy, try_greedy_many};
 
 mod owner;
@@ -44,7 +44,7 @@ pub(crate) enum GpuErrorKind {
     /// Máy không chạy được CUDA: thiếu `nvcuda.dll`, thiếu hàm driver, `cuInit` lỗi hoặc không có GPU.
     Unavailable,
     /// Chưa gửi HC. Chỉ vùng tạm mở rộng này có thể thay bằng vùng FP32 nhỏ hơn.
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     HcMmaOom,
     /// Lỗi driver CUDA hoặc lỗi kiểm tra kích thước của runtime.
     Other,
@@ -128,9 +128,9 @@ pub struct GpuIdentity {
 
 pub fn gpu_identity() -> Result<GpuIdentity, String> {
     let (name, _, total_bytes) = probe_device()?;
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     let driver = drv::nvml_driver_version();
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "linux")))]
     let driver: Option<String> = None;
     Ok(GpuIdentity {
         name,
@@ -277,11 +277,11 @@ pub(crate) fn gemv_or_cpu(
 
 /// Giữ expert trên card đến hết SwiGLU. `_hold` phải sống đến sau GEMV.
 pub(crate) fn hold_expert(job: ExpertJob<'_>) -> Result<Option<ExpertHold>, GemvError> {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     {
         rt::hold_expert(job)
     }
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         let _ = job;
         Ok(None)
@@ -289,19 +289,19 @@ pub(crate) fn hold_expert(job: ExpertJob<'_>) -> Result<Option<ExpertHold>, Gemv
 }
 
 pub(crate) fn gpu_on() -> bool {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     {
         rt::gpu_is_on()
     }
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         false
     }
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 pub(crate) type SharedMats = (drv::DevMat, drv::DevMat, drv::DevMat);
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "linux")))]
 pub(crate) type SharedMats = ();
 
 // Residual HC sống trên card (L1). Mỗi hàm chỉ có nghĩa khi `gpu_on()`; ngoài Windows
@@ -332,7 +332,7 @@ impl DenseOptions {
 }
 impl Drop for DenseBatch {
     fn drop(&mut self) {
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         if self.ptr != 0 {
             rt::free_dense(self.ptr);
         }

@@ -54,7 +54,7 @@ pub(super) fn long_match(history: &[u32]) -> bool {
         >= VERIFY_LONG_MATCH
 }
 
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "linux", test))]
 pub(super) fn predict(history: &[u32]) -> Option<u32> {
     let h = &history[history.len().saturating_sub(8192)..];
     longest_match(h).map(|(end, _)| h[end])

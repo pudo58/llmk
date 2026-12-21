@@ -81,7 +81,7 @@ fn reset_block_group_preserves_session() {
     std::fs::remove_file(path).unwrap();
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 #[test]
 #[ignore = "LLMK_GGUF, CUDA, fixed expert policy (see docs/D0_D1.md)"]
 fn reset_qwen_gpu_matches_fresh() {
@@ -120,7 +120,7 @@ fn reset_qwen_gpu_matches_fresh() {
 
 /// D3: nhiều vòng prefill → decode → reset trên một decoder không được làm bộ nhớ device
 /// tăng dần, không để lại vùng tạm và không vượt sức chứa expert.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 #[test]
 #[ignore = "LLMK_GGUF, CUDA (see docs/D3.md)"]
 fn reset_cycles_keep_gpu_memory_bounded() {
@@ -198,7 +198,7 @@ fn reset_cycles_keep_gpu_memory_bounded() {
 /// D3: chuỗi dài đi qua 2.048 → 2.049 (attention dense sang sparse) và 4.096 → 4.097 (cấp
 /// lại KV trên card) khi sinh token. Sau reset, decoder đã dùng phải cho đúng logits của
 /// decoder mở mới và không giữ thêm bộ nhớ ngoài KV đã lớn hơn.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 #[test]
 #[ignore = "LLMK_GGUF, CUDA, fixed expert policy (see docs/D3.md)"]
 fn reset_cycles_cross_kv_boundaries() {

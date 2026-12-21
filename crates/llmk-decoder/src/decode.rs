@@ -389,7 +389,7 @@ fn run_on(
     timing.prefill_secs = tick.elapsed().as_secs_f64();
     let tick = std::time::Instant::now();
     let mut cur = *out.last().expect("ids không rỗng");
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     let g4 = if request.forced.is_none()
         && request.use_gpu
         && !llmk_env::LOGITS_DUMP.is_set()
@@ -403,7 +403,7 @@ fn run_on(
     } else {
         0
     };
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     let (mut prepared, mut attempts, mut hits) = (None, 0usize, 0usize);
     let mut spec = Speculation::new(if request.forced.is_none() && request.use_gpu {
         llmk_env::VERIFY
@@ -429,7 +429,7 @@ fn run_on(
         if !draft.is_empty() {
             // G4 mức 2 chuẩn bị embedding và PLE cho đúng một bước kế. Lượt kiểm tiến nhiều
             // token, kể cả khi nó về đường từng token, nên phần chuẩn bị đó hết hạn ở đây.
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "linux"))]
             {
                 prepared = None;
             }
@@ -445,7 +445,7 @@ fn run_on(
             }
             continue;
         }
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         let fast = if g4 > 0 {
             let draft = if g4 == 2
                 && timing.gen_tokens + 1 < request.max_new
@@ -462,7 +462,7 @@ fn run_on(
         } else {
             None
         };
-        #[cfg(not(windows))]
+        #[cfg(not(any(windows, target_os = "linux")))]
         let fast: Option<u32> = None;
         let next = match fast {
             Some(id) => id,
@@ -520,7 +520,7 @@ fn run_on(
             );
         }
     }
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     if g4 > 0 {
         eprintln!("LLMK_GPU_G4={g4} attempts={attempts} reused={hits}");
     }

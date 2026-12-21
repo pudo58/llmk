@@ -51,11 +51,11 @@ pub(crate) fn attention_dense(
     plan: &mut DenseBatch,
     job: &mut DenseAttention<'_>,
 ) -> Result<Option<usize>, GemvError> {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     {
         rt::attention_dense(plan, job)
     }
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         let _ = (plan, job);
         Ok(None)
@@ -70,11 +70,11 @@ pub(crate) fn delta_dense(
     host: &mut [f32],
     out: u64,
 ) -> Result<bool, GemvError> {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     {
         rt::delta_dense(plan, job, n, bab, host, out)
     }
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         let _ = (plan, job, n, bab, host, out);
         Ok(false)
@@ -82,11 +82,11 @@ pub(crate) fn delta_dense(
 }
 
 pub(crate) fn delta_ready(job: &DeltaJob<'_>) -> bool {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     {
         rt::delta_ready(job)
     }
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         let _ = job;
         false
@@ -94,11 +94,11 @@ pub(crate) fn delta_ready(job: &DeltaJob<'_>) -> bool {
 }
 
 pub(crate) fn delta_ba(job: &DeltaJob<'_>, out: u64) -> Result<bool, GemvError> {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     {
         rt::delta_ba(job, out)
     }
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         let _ = (job, out);
         Ok(false)
@@ -111,11 +111,11 @@ pub(crate) fn delta_tail(
     qkv_pre: u64,
     o_out: u64,
 ) -> Result<Option<u64>, GemvError> {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     {
         rt::delta_tail(job, ba, qkv_pre, o_out)
     }
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         let _ = (job, ba, qkv_pre, o_out);
         Ok(None)
@@ -129,11 +129,11 @@ pub(crate) fn delta_tails(
     qkv_pre: u64,
     o_out: u64,
 ) -> Result<bool, GemvError> {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     {
         rt::delta_tails(job, ba, n, qkv_pre, o_out)
     }
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         let _ = (job, ba, n, qkv_pre, o_out);
         Ok(false)
@@ -141,11 +141,11 @@ pub(crate) fn delta_tails(
 }
 
 pub(crate) fn delta_proj_ready(job: &DeltaJob<'_>) -> bool {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     {
         rt::delta_proj_ready(job)
     }
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         let _ = job;
         false
@@ -153,11 +153,11 @@ pub(crate) fn delta_proj_ready(job: &DeltaJob<'_>) -> bool {
 }
 
 pub(crate) fn delta_proj(job: &DeltaJob<'_>, n: usize, o: u64, ys: u64) -> Result<bool, GemvError> {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     {
         rt::delta_proj(job, n, o, ys)
     }
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         let _ = (job, n, o, ys);
         Ok(false)
@@ -170,11 +170,11 @@ pub(crate) fn delta_pre(
     ba_out: u64,
     qkv_out: u64,
 ) -> Result<bool, GemvError> {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     {
         rt::delta_pre(job, n, ba_out, qkv_out)
     }
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         let _ = (job, n, ba_out, qkv_out);
         Ok(false)

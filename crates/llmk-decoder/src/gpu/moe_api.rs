@@ -9,11 +9,11 @@ pub(crate) fn lookup_shared(
     intermediate: usize,
     hidden: usize,
 ) -> Option<SharedMats> {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     {
         rt::lookup_shared(gate, up, down, intermediate, hidden)
     }
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         let _ = (gate, up, down, intermediate, hidden);
         None
@@ -22,11 +22,11 @@ pub(crate) fn lookup_shared(
 
 /// Số slot expert tối đa trên card (0 khi card tắt).
 pub(crate) fn expert_slots() -> usize {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     {
         rt::expert_slots()
     }
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         0
     }
@@ -34,11 +34,11 @@ pub(crate) fn expert_slots() -> usize {
 
 /// Mục 4 PLAN_V3: so bảng expert trên card với bảng host. `Ok(số ô có expert)`.
 pub(crate) fn etab_check() -> Result<usize, String> {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     {
         rt::etab_check()
     }
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         Err("card tắt".into())
     }
@@ -46,11 +46,11 @@ pub(crate) fn etab_check() -> Result<usize, String> {
 
 /// R8i: runtime GPU đang gắn chưa hỏng. Gọi ở đầu mỗi lượt suy luận của decoder.
 pub(crate) fn healthy() -> Result<(), String> {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     {
         rt::healthy()
     }
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         Ok(())
     }
@@ -59,22 +59,22 @@ pub(crate) fn healthy() -> Result<(), String> {
 /// Đầu decode: chốt sức chứa cache card và chỉ giữ `n` expert cuối của `keep`; trả `n`. Xem
 /// `rt::settle_decode`.
 pub(crate) fn settle_decode(keep: &[ExpertKey]) -> Result<usize, GemvError> {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     {
         rt::settle_decode(keep)
     }
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         Ok(keep.len())
     }
 }
 
 pub(crate) fn expert_cached(key: ExpertKey) -> bool {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     {
         rt::expert_cached(key)
     }
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         let _ = key;
         false
@@ -97,11 +97,11 @@ pub(crate) fn moe_cold(
     hidden: usize,
     intermediate: usize,
 ) -> Result<bool, GemvError> {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     {
         rt::moe_cold(toks, hidden, intermediate)
     }
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         let _ = (toks, hidden, intermediate);
         Ok(false)
@@ -119,11 +119,11 @@ pub(crate) fn moe_routed_begin(
     intermediate: usize,
     shared: Option<(SharedMats, f32)>,
 ) -> Result<Option<u64>, GemvError> {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     {
         rt::moe_routed_begin(keys, weights, x, x_dev, hidden, intermediate, shared)
     }
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         let _ = (keys, weights, x, x_dev, hidden, intermediate, shared);
         Ok(None)
@@ -143,13 +143,13 @@ pub(crate) fn moe_gpu_dev(
     inject: &mut [f32],
     mixed: &mut [f32],
 ) -> Result<Option<(u64, [u32; 25])>, GemvError> {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     {
         rt::moe_gpu_dev(
             router, layer, x_dev, hidden, shared, sgate, types, inject, mixed,
         )
     }
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         let _ = (
             router, layer, x_dev, hidden, shared, sgate, types, inject, mixed,
@@ -169,11 +169,11 @@ pub(crate) fn moe_route_batch(
     ys: u64,
     rbs: &mut [[u32; 25]],
 ) -> Result<bool, GemvError> {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     {
         rt::moe_route_batch(router, x, hidden, shared, sgate, ys, rbs)
     }
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         let _ = (router, x, hidden, shared, sgate, ys, rbs);
         Ok(false)
@@ -194,13 +194,13 @@ pub(crate) fn moe_gpu_many(
     inj: (u64, usize),
     early: &mut [f32],
 ) -> Result<bool, GemvError> {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     {
         rt::moe_gpu_many(
             router, layer, hidden, shared, sgate, types, bufs, n, inj, early,
         )
     }
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         let _ = (
             router, layer, hidden, shared, sgate, types, bufs, n, inj, early,
@@ -210,18 +210,18 @@ pub(crate) fn moe_gpu_many(
 }
 
 pub(crate) fn touch_experts(keys: &[ExpertKey]) {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     rt::touch_experts(keys);
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "linux")))]
     let _ = keys;
 }
 
 pub(crate) fn expert_room(count: usize, bytes: usize) -> bool {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     {
         rt::expert_room(count, bytes)
     }
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         let _ = (count, bytes);
         false
@@ -230,11 +230,11 @@ pub(crate) fn expert_room(count: usize, bytes: usize) -> bool {
 
 /// PF48: chép trước các expert `srcs` vào vùng VRAM riêng. Trả số expert đã giao.
 pub(crate) fn prefetch_kick(srcs: &[(ExpertKey, &[u8])]) -> Result<usize, GemvError> {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     {
         rt::prefetch_kick(srcs).map_err(|err| GemvError::Device(err.msg))
     }
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         let _ = srcs;
         Ok(0)
@@ -243,11 +243,11 @@ pub(crate) fn prefetch_kick(srcs: &[(ExpertKey, &[u8])]) -> Result<usize, GemvEr
 
 /// PF48: đợi luồng chép trước xếp xong; lệnh chép expert xếp sau đợi DMA của nó.
 pub(crate) fn prefetch_join() -> Result<(), GemvError> {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     {
         rt::prefetch_join().map_err(|err| GemvError::Device(err.msg))
     }
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         Ok(())
     }
@@ -255,11 +255,11 @@ pub(crate) fn prefetch_join() -> Result<(), GemvError> {
 
 /// PF48: trả vùng chép trước khi hết lô prefill.
 pub(crate) fn prefetch_release() -> Result<(), GemvError> {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     {
         rt::prefetch_release().map_err(|err| GemvError::Device(err.msg))
     }
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         Ok(())
     }
@@ -267,11 +267,11 @@ pub(crate) fn prefetch_release() -> Result<(), GemvError> {
 
 /// Số expert cỡ `bytes` cache card còn nhận mà không đẩy expert nào.
 pub(crate) fn expert_free_slots(bytes: usize) -> usize {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     {
         rt::expert_free_slots(bytes)
     }
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         let _ = bytes;
         0
@@ -283,11 +283,11 @@ pub(crate) fn prewarm_expert<'a>(
     job: &ExpertJob<'a>,
     direct: &mut Vec<(u64, &'a [u8])>,
 ) -> Result<bool, GemvError> {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     {
         rt::prewarm_expert(job, direct).map_err(|err| GemvError::Device(err.msg))
     }
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         let _ = (job, direct);
         Ok(false)
@@ -296,11 +296,11 @@ pub(crate) fn prewarm_expert<'a>(
 
 /// Giao lô nạp sẵn cho luồng chép phụ.
 pub(crate) fn prewarm_kick(direct: &[(u64, &[u8])]) -> Result<(), GemvError> {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     {
         rt::prewarm_kick(direct).map_err(|err| GemvError::Device(err.msg))
     }
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         let _ = direct;
         Ok(())
@@ -309,11 +309,11 @@ pub(crate) fn prewarm_kick(direct: &[(u64, &[u8])]) -> Result<(), GemvError> {
 
 /// Cho stream chép đợi DMA của lô nạp sẵn.
 pub(crate) fn prewarm_fence() -> Result<(), GemvError> {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     {
         rt::prewarm_fence().map_err(|err| GemvError::Device(err.msg))
     }
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         Ok(())
     }
@@ -321,29 +321,29 @@ pub(crate) fn prewarm_fence() -> Result<(), GemvError> {
 
 /// Đợi mọi lệnh chép expert đã xếp xong.
 pub(crate) fn copy_wait() -> Result<(), GemvError> {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     {
         rt::copy_wait().map_err(|err| GemvError::Device(err.msg))
     }
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         Ok(())
     }
 }
 
 pub(crate) fn restamp_experts(keys: &[ExpertKey]) {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     rt::restamp_experts(keys);
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "linux")))]
     let _ = keys;
 }
 
 pub(crate) fn moe_routed_finish(src: u64, y: &mut [f32]) -> Result<(), GemvError> {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     {
         rt::moe_routed_finish(src, y)
     }
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         let _ = (src, y);
         Err(GemvError::Device("GPU cần Windows".into()))
@@ -352,18 +352,18 @@ pub(crate) fn moe_routed_finish(src: u64, y: &mut [f32]) -> Result<(), GemvError
 
 /// M3: kết quả router hoãn cho prefill theo lô (`rt::route_slots_read`).
 pub(crate) fn route_slot_bytes() -> usize {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     {
         rt::route_slot_bytes()
     }
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "linux")))]
     0
 }
 
 pub(crate) fn set_route_defer(ptr: u64) {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     rt::set_route_defer(ptr);
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "linux")))]
     let _ = ptr;
 }
 
@@ -373,11 +373,11 @@ pub(crate) fn route_slots_read(
     inject: &mut [f32],
     mixed: &mut [f32],
 ) -> Result<(), GemvError> {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     {
         rt::route_slots_read(base, rbs, inject, mixed)
     }
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         let _ = (base, rbs, inject, mixed);
         Err(GemvError::Device("GPU cần Windows".into()))
@@ -386,11 +386,11 @@ pub(crate) fn route_slots_read(
 
 /// M3: copy expert chỉ đợi kernel đã xếp tới lúc gọi (`rt::copy_fence`).
 pub(crate) fn copy_fence(freeze: bool) -> Result<(), GemvError> {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     {
         rt::copy_fence(freeze)
     }
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         let _ = freeze;
         Ok(())
@@ -414,11 +414,11 @@ pub(crate) fn moe_group_begin(
     hidden: usize,
     inter: usize,
 ) -> Result<Option<MoeGroup>, GemvError> {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     {
         rt::moe_group_begin(ids, wts, tokens, hidden, inter)
     }
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         let _ = (ids, wts, tokens, hidden, inter);
         Ok(None)
@@ -434,11 +434,11 @@ pub(crate) fn moe_group_run(
     hidden: usize,
     inter: usize,
 ) -> Result<bool, GemvError> {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     {
         rt::moe_group_run(space, jobs, x, out, hidden, inter)
     }
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         let _ = (space, jobs, x, out, hidden, inter);
         Ok(false)
@@ -447,11 +447,11 @@ pub(crate) fn moe_group_run(
 
 /// R11: xem `rt::mma_reserve`.
 pub(crate) fn mma_reserve(m: usize, hidden: usize, inter: usize) -> Result<(), GemvError> {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     {
         rt::mma_reserve(m, hidden, inter)
     }
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         let _ = (m, hidden, inter);
         Ok(())
@@ -466,11 +466,11 @@ pub(crate) fn moe_mma(
     hidden: usize,
     inter: usize,
 ) -> Result<bool, GemvError> {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     {
         rt::moe_mma(jobs, x, out, hidden, inter)
     }
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         let _ = (jobs, x, out, hidden, inter);
         Ok(false)
@@ -478,8 +478,8 @@ pub(crate) fn moe_mma(
 }
 
 pub(super) fn release_expert(key: ExpertKey) {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     rt::release_expert(key);
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "linux")))]
     let _ = key;
 }

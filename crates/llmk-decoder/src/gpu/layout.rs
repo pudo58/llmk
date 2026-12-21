@@ -9,11 +9,11 @@ pub(super) fn weight_on_device(
     x: &[f32],
     y: &mut [f32],
 ) -> Result<bool, GemvError> {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     {
         rt::try_gemv(weight, rows, cols, x, y)
     }
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         let _ = (weight, rows, cols, x, y);
         Ok(false)
@@ -21,16 +21,16 @@ pub(super) fn weight_on_device(
 }
 
 pub(super) fn probe_device() -> Result<(String, u64, u64), String> {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     {
         let dev = drv::Device::open().map_err(|err| err.to_string())?;
         let name = dev.name().map_err(|err| err.to_string())?;
         let (free, total) = dev.mem_info().map_err(|err| err.to_string())?;
         Ok((name, free, total))
     }
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
-        Err("GPU cần nvcuda.dll trên Windows".into())
+        Err("GPU cần driver NVIDIA trên Windows hoặc Linux".into())
     }
 }
 

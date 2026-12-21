@@ -4,6 +4,7 @@
 
 mod attn;
 mod dense;
+mod dl;
 mod ffi;
 mod gdn;
 mod gemv;
@@ -515,7 +516,7 @@ impl Device {
     }
 
     fn describe(&self, code: i32) -> String {
-        let mut ptr: *const i8 = std::ptr::null();
+        let mut ptr: *const std::ffi::c_char = std::ptr::null();
         // SAFETY: err_name ghi con trỏ chuỗi tĩnh của driver khi thành công.
         let rc = unsafe { (self.api.err_name)(code, &mut ptr) };
         if rc == 0 && !ptr.is_null() {

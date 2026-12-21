@@ -36,11 +36,39 @@ fn linux_memory() -> io::Result<MemoryStatus> {
         .ok_or_else(|| io::Error::other("không thấy MemAvailable"))?;
     let total_kb =
         find_kb(&info, "MemTotal:").ok_or_else(|| io::Error::other("không thấy MemTotal"))?;
-    Ok(MemoryStatus {
+    let mut out = MemoryStatus {
         rss_bytes: rss_kb * 1024,
         available_bytes: avail_kb * 1024,
         total_bytes: total_kb * 1024,
-    })
+    };
+    if let Some((limit, used)) = cgroup_memory() {
+        out.total_bytes = out.total_bytes.min(limit);
+        out.available_bytes = out.available_bytes.min(limit.saturating_sub(used));
+    }
+    Ok(out)
+}
+
+/// Giới hạn và mức dùng RAM của cgroup chứa tiến trình (container như Docker, RunPod).
+/// `/proc/meminfo` trong container báo RAM của cả máy chủ, nên phải chặn theo cgroup.
+/// `None` khi không có giới hạn. Đọc cgroup v2 trước, rồi v1.
+#[cfg(target_os = "linux")]
+fn cgroup_memory() -> Option<(u64, u64)> {
+    let read =
+        |path: &str| -> Option<u64> { std::fs::read_to_string(path).ok()?.trim().parse().ok() };
+    let pairs = [
+        ("/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory.current"),
+        (
+            "/sys/fs/cgroup/memory/memory.limit_in_bytes",
+            "/sys/fs/cgroup/memory/memory.usage_in_bytes",
+        ),
+    ];
+    for (max, cur) in pairs {
+        // "max" (v2) không parse được: không giới hạn. v1 không giới hạn là số cực lớn.
+        if let Some(limit) = read(max).filter(|&v| v < 1 << 60) {
+            return Some((limit, read(cur).unwrap_or(0)));
+        }
+    }
+    None
 }
 
 #[cfg(target_os = "linux")]

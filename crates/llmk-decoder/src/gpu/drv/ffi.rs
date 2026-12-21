@@ -1,4 +1,5 @@
-//! FFI CUDA Driver API: bảng hàm `Api` lấy từ `nvcuda.dll`, mở device, nạp module PTX.
+//! FFI CUDA Driver API: bảng hàm `Api` lấy từ thư viện driver (`dl::cuda_lib`), mở device,
+//! nạp module PTX.
 
 use super::*;
 
@@ -23,7 +24,8 @@ pub(super) struct Api {
     pub(super) host_register: unsafe extern "system" fn(*mut c_void, usize, u32) -> i32,
     pub(super) host_unregister: unsafe extern "system" fn(*mut c_void) -> i32,
     pub(super) load: unsafe extern "system" fn(*mut *mut c_void, *const u8) -> i32,
-    pub(super) get_fn: unsafe extern "system" fn(*mut *mut c_void, *mut c_void, *const i8) -> i32,
+    pub(super) get_fn:
+        unsafe extern "system" fn(*mut *mut c_void, *mut c_void, *const std::ffi::c_char) -> i32,
     pub(super) unload: unsafe extern "system" fn(*mut c_void) -> i32,
     pub(super) launch: unsafe extern "system" fn(
         *mut c_void,
@@ -38,7 +40,7 @@ pub(super) struct Api {
         *mut *mut c_void,
         *mut *mut c_void,
     ) -> i32,
-    pub(super) err_name: unsafe extern "system" fn(i32, *mut *const i8) -> i32,
+    pub(super) err_name: unsafe extern "system" fn(i32, *mut *const std::ffi::c_char) -> i32,
     pub(super) stream_create: unsafe extern "system" fn(*mut *mut c_void, u32) -> i32,
     pub(super) stream_destroy: unsafe extern "system" fn(*mut c_void) -> i32,
     pub(super) stream_sync: unsafe extern "system" fn(*mut c_void) -> i32,
@@ -51,12 +53,6 @@ pub(super) struct Api {
     pub(super) event_sync: unsafe extern "system" fn(*mut c_void) -> i32,
     pub(super) dtoh_async: unsafe extern "system" fn(*mut c_void, u64, usize, *mut c_void) -> i32,
     pub(super) stream_wait_event: unsafe extern "system" fn(*mut c_void, *mut c_void, u32) -> i32,
-}
-
-#[link(name = "kernel32")]
-unsafe extern "system" {
-    fn LoadLibraryW(name: *const u16) -> *mut c_void;
-    fn GetProcAddress(module: *mut c_void, name: *const i8) -> *mut c_void;
 }
 
 impl Api {
@@ -308,18 +304,11 @@ pub(super) fn load_module(api: &Api) -> Result<*mut c_void, GpuError> {
 }
 
 pub(super) fn ptx_log(image: &[u8]) -> Option<String> {
-    let name: Vec<u16> = "nvcuda.dll"
-        .encode_utf16()
-        .chain(std::iter::once(0))
-        .collect();
-    // SAFETY: tên DLL là UTF-16 kết thúc bằng NUL.
-    let lib = unsafe { LoadLibraryW(name.as_ptr()) };
+    let lib = super::dl::open_cuda();
     if lib.is_null() {
         return None;
     }
-    let sym = b"cuModuleLoadDataEx\0";
-    // SAFETY: lib khác null; tên hàm là chuỗi byte kết thúc bằng NUL.
-    let func = unsafe { GetProcAddress(lib, sym.as_ptr().cast()) };
+    let func = super::dl::symbol(lib, b"cuModuleLoadDataEx\0");
     if func.is_null() {
         return None;
     }
@@ -359,20 +348,14 @@ pub(super) fn ptx_log(image: &[u8]) -> Option<String> {
     }
 }
 
-/// D6: phiên bản driver NVIDIA đọc qua NVML (`nvml.dll`). `None` khi máy không có NVML.
+/// D6: phiên bản driver NVIDIA đọc qua NVML. `None` khi máy không có NVML.
 pub(crate) fn nvml_driver_version() -> Option<String> {
-    let name: Vec<u16> = "nvml.dll"
-        .encode_utf16()
-        .chain(std::iter::once(0))
-        .collect();
-    // SAFETY: tên DLL là UTF-16 kết thúc bằng NUL.
-    let lib = unsafe { LoadLibraryW(name.as_ptr()) };
+    let lib = super::dl::open_nvml();
     if lib.is_null() {
         return None;
     }
     let find = |sym: &[u8]| {
-        // SAFETY: lib khác null; tên hàm là chuỗi byte kết thúc bằng NUL.
-        let ptr = unsafe { GetProcAddress(lib, sym.as_ptr().cast()) };
+        let ptr = super::dl::symbol(lib, sym);
         (!ptr.is_null()).then_some(ptr)
     };
     type Plain = unsafe extern "C" fn() -> i32;
@@ -404,14 +387,12 @@ pub(crate) fn nvml_driver_version() -> Option<String> {
 }
 
 pub(super) fn load_nvcuda() -> Result<*mut c_void, GpuError> {
-    let name: Vec<u16> = "nvcuda.dll"
-        .encode_utf16()
-        .chain(std::iter::once(0))
-        .collect();
-    // SAFETY: tên DLL kết thúc bằng NUL.
-    let lib = unsafe { LoadLibraryW(name.as_ptr()) };
+    let lib = super::dl::open_cuda();
     if lib.is_null() {
-        Err(GpuError::unavailable(0, "không thấy nvcuda.dll"))
+        Err(GpuError::unavailable(
+            0,
+            format!("không thấy {}", super::dl::cuda_lib()),
+        ))
     } else {
         Ok(lib)
     }
@@ -421,11 +402,13 @@ pub(super) fn sym<T>(lib: *mut c_void, name: &str) -> Result<T, GpuError> {
     let mut cstr = Vec::with_capacity(name.len() + 1);
     cstr.extend(name.bytes());
     cstr.push(0);
-    // SAFETY: lib là nvcuda.dll; tên hàm kết thúc bằng NUL.
-    let ptr = unsafe { GetProcAddress(lib, cstr.as_ptr().cast()) };
+    let ptr = super::dl::symbol(lib, &cstr);
     if ptr.is_null() {
-        return Err(GpuError::unavailable(0, format!("nvcuda.dll thiếu {name}")));
+        return Err(GpuError::unavailable(
+            0,
+            format!("{} thiếu {name}", super::dl::cuda_lib()),
+        ));
     }
-    // SAFETY: GetProcAddress trả con trỏ hàm cùng kích thước với *mut c_void.
+    // SAFETY: GetProcAddress/dlsym trả con trỏ hàm cùng kích thước với *mut c_void.
     Ok(unsafe { std::mem::transmute_copy::<*mut c_void, T>(&ptr) })
 }

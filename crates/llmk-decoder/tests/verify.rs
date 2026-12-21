@@ -5,7 +5,7 @@
 //! trùng từng bit với đường từng token. Ở cấu hình khác nơi tính expert đổi theo cache, hai
 //! lượt chạy của cùng một đường đã có thể lệch làm tròn, nên hai test đầu chỉ in độ lệch và
 //! các test chuỗi dài từ chối chạy.
-#![cfg(windows)]
+#![cfg(any(windows, target_os = "linux"))]
 use llmk_decoder::{GreedyDecoder, argmax_greedy, runtime_state_bytes};
 use std::path::PathBuf;
 
