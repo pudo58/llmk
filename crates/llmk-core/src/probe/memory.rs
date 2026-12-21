@@ -50,22 +50,38 @@ fn linux_memory() -> io::Result<MemoryStatus> {
 
 /// Giới hạn và mức dùng RAM của cgroup chứa tiến trình (container như Docker, RunPod).
 /// `/proc/meminfo` trong container báo RAM của cả máy chủ, nên phải chặn theo cgroup.
+/// Mức dùng trừ page cache không hoạt động (`inactive_file`), vì kernel thu hồi được nó;
+/// nếu không, file model vừa đọc làm RAM trống trông như bằng 0.
 /// `None` khi không có giới hạn. Đọc cgroup v2 trước, rồi v1.
 #[cfg(target_os = "linux")]
 fn cgroup_memory() -> Option<(u64, u64)> {
     let read =
         |path: &str| -> Option<u64> { std::fs::read_to_string(path).ok()?.trim().parse().ok() };
-    let pairs = [
-        ("/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory.current"),
+    let stat_kb = |path: &str, key: &str| -> u64 {
+        let text = std::fs::read_to_string(path).unwrap_or_default();
+        text.lines()
+            .find_map(|line| line.strip_prefix(key)?.trim().parse().ok())
+            .unwrap_or(0)
+    };
+    let groups = [
+        (
+            "/sys/fs/cgroup/memory.max",
+            "/sys/fs/cgroup/memory.current",
+            "/sys/fs/cgroup/memory.stat",
+            "inactive_file ",
+        ),
         (
             "/sys/fs/cgroup/memory/memory.limit_in_bytes",
             "/sys/fs/cgroup/memory/memory.usage_in_bytes",
+            "/sys/fs/cgroup/memory/memory.stat",
+            "total_inactive_file ",
         ),
     ];
-    for (max, cur) in pairs {
+    for (max, cur, stat, key) in groups {
         // "max" (v2) không parse được: không giới hạn. v1 không giới hạn là số cực lớn.
         if let Some(limit) = read(max).filter(|&v| v < 1 << 60) {
-            return Some((limit, read(cur).unwrap_or(0)));
+            let used = read(cur).unwrap_or(0).saturating_sub(stat_kb(stat, key));
+            return Some((limit, used));
         }
     }
     None
