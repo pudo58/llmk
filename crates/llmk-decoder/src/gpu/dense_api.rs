@@ -2,9 +2,14 @@
 
 use super::*;
 
+/// Mức prefill dense: `0` tắt, còn lại là `7` (DeltaNet, attention, shared expert MMA và
+/// activation MoE gọn trên card).
 pub(crate) fn dense_stage() -> u8 {
     static STAGE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
-    *STAGE.get_or_init(|| llmk_env::GPU_DENSE_STAGE.parse::<u8>().unwrap_or(7))
+    *STAGE.get_or_init(|| match llmk_env::GPU_DENSE_STAGE.parse::<u8>() {
+        Some(0) => 0,
+        _ => 7,
+    })
 }
 
 /// Workspace dùng chung cho các lớp, giải phóng trước khi làm nóng cache decode.
@@ -12,14 +17,12 @@ pub(crate) fn dense_stage() -> u8 {
 pub(crate) struct DenseBatch {
     pub stage: u8,
     pub window: usize,
-    pub wide: bool,
     pub(super) ptr: u64,
 }
 
 pub(crate) struct DenseOptions {
     pub stage: u8,
     pub window: usize,
-    pub wide: bool,
 }
 
 #[cfg_attr(not(windows), allow(dead_code))]

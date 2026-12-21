@@ -174,12 +174,6 @@ pub(super) fn long_match(history: &[u32]) -> bool {
         >= VERIFY_LONG_MATCH
 }
 
-#[cfg(any(windows, target_os = "linux", test))]
-pub(super) fn predict(history: &[u32]) -> Option<u32> {
-    let h = &history[history.len().saturating_sub(8192)..];
-    longest_match(h).map(|(end, _)| h[end])
-}
-
 /// Vị trí ngay sau lần khớp và độ dài khớp (2–16 ID) của hậu tố dài nhất.
 pub(super) fn longest_match(h: &[u32]) -> Option<(usize, usize)> {
     let mut best = 1;
@@ -218,7 +212,10 @@ fn predict_many_copies_after_longest_match() {
     // Chu kỳ 3 lặp tới cuối lịch sử: đoạn chép đi tiếp qua chính phần vừa đoán.
     let periodic = [7, 8, 9, 7, 8, 9, 7, 8, 9];
     assert_eq!(predict_many(&periodic, 5, 4), [7, 8, 9, 7, 8]);
-    assert_eq!(predict(&periodic), Some(7));
+    assert_eq!(
+        longest_match(&periodic).map(|(end, _)| periodic[end]),
+        Some(7)
+    );
 }
 
 #[test]
@@ -281,6 +278,7 @@ fn speculation_drafts_early_on_a_long_copy() {
 
 #[test]
 fn draft_matches_longest_recent_suffix() {
+    let predict = |h: &[u32]| longest_match(h).map(|(end, _)| h[end]);
     assert_eq!(predict(&[]), None);
     assert_eq!(predict(&[1, 2, 1]), None);
     assert_eq!(predict(&[1, 1, 1]), Some(1));

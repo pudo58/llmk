@@ -184,9 +184,9 @@ fn dense_tiles_match_f32_with_strided_tail() {
     dev.upload(a, f32_bytes(&x)).unwrap();
     dev.upload(b, &w).unwrap();
     let mut got = vec![0.; (m + 1) * n];
-    for wide in [true, false] {
+    {
         dev.zero_dev(c, got.len() * 4).unwrap();
-        dev.dense(a, s, b, c, h, m, n, k, wide).unwrap();
+        dev.dense(a, s, b, c, h, m, n, k).unwrap();
         dev.finish_into(c, &mut got).unwrap();
         for (i, &v) in got[..m * n].iter().enumerate() {
             let want: f32 = (0..k)
@@ -199,7 +199,7 @@ fn dense_tiles_match_f32_with_strided_tail() {
                     }
                 })
                 .sum();
-            assert_eq!(v, want, "wide {wide} i={i}");
+            assert_eq!(v, want, "i={i}");
         }
         assert!(got[m * n..].iter().all(|&v| v == 0.));
     }
@@ -227,16 +227,46 @@ fn dense_recurrence_preserves_state_history_and_gate() {
     let data: Vec<f32> = (0usize..32 * 128 * 128)
         .map(|i| ((i.wrapping_mul(2654435761) >> 14) % 121) as f32 / 128. - 0.5)
         .collect();
+    // Mốc là đường từng token: conv, SiLU, L2 rồi `gdn_prepared` cho mỗi hàng.
+    let per_token = |dev: &Device, m: usize| {
+        for t in 0..m as u64 {
+            let row = raw + t * 12288 * 4;
+            let g = ba + t * 256;
+            dev.launch_dwconv(row, hist, conv, row, 8192, 4)?;
+            dev.launch_silu(row, 8192)?;
+            dev.launch_l2(row, 32, 1e-6)?;
+            dev.gdn_prepared(
+                state,
+                row,
+                row + 8192,
+                row + 16384,
+                row + 32768,
+                g,
+                g + 128,
+                norm,
+                16,
+                32,
+                128,
+                1e-6,
+                r + t * 4096 * 4,
+            )?;
+        }
+        Ok::<(), GpuError>(())
+    };
     let mut reference: Option<Vec<u32>> = None;
-    for stage in [2, 3, 4] {
+    for batched in [false, true] {
         for (p, size) in bufs.into_iter().zip(sizes) {
             dev.upload(p, f32_bytes(&data[..size])).unwrap();
         }
         let mut bits = Vec::new();
         for m in [17, 1, 2, 5] {
             dev.upload(raw, f32_bytes(&data[..m * 12288])).unwrap();
-            dev.delta_window(stage, m, raw, ba, conv, hist, state, norm, 1e-6, r)
-                .unwrap();
+            if batched {
+                dev.delta_window(m, raw, ba, conv, hist, state, norm, 1e-6, r)
+                    .unwrap();
+            } else {
+                per_token(&dev, m).unwrap();
+            }
             for (p, len) in [(r, m * 4096), (hist, 3 * 8192), (state, 32 * 128 * 128)] {
                 let mut y = vec![0f32; len];
                 dev.finish_into(p, &mut y).unwrap();
@@ -248,7 +278,7 @@ fn dense_recurrence_preserves_state_history_and_gate() {
             assert_eq!(
                 bits.iter().zip(want).position(|(a, b)| a != b),
                 None,
-                "stage {stage}"
+                "delta_window lệch đường từng token"
             );
         } else {
             reference = Some(bits);

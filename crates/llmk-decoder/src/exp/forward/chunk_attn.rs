@@ -17,7 +17,7 @@ impl ExpModel {
         // Bước 9: lớp không đi DeltaNet hai lượt (attention): HC trước khối của cả lô theo lô;
         // attention có indexer thì q/khoá indexer của các token quá `indexer_topk` vị trí
         // cũng tính trước cả lô (một lần đợi card).
-        if cx.dense.stage >= 5
+        if cx.dense.stage > 0
             && self.plan.idx_batch
             && (ple_done || lw.ple.is_none())
             && let BlockWeights::Attn(w) = &lw.block

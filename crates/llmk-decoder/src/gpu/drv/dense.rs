@@ -17,7 +17,7 @@ pub(crate) trait DenseOps {
     /// `W ≈ W_hi + 2^-11 · W_lo_scaled` (`dequant_split`).
     fn expand_dense_split(&self, mat: DevMat, dst_hi: u64, dst_lo: u64) -> Result<(), GpuError>;
 
-    /// x16 chứa đủ hàng đệm tới bội 64. K chia hết 256, N chia hết tile_n (64 hoặc 256).
+    /// x16 chứa đủ hàng đệm tới bội 64. K chia hết 256, N chia hết 64.
     #[allow(clippy::too_many_arguments)]
     fn dense(
         &self,
@@ -29,27 +29,11 @@ pub(crate) trait DenseOps {
         rows: usize,
         cols: usize,
         width: usize,
-        wide: bool,
-    ) -> Result<(), GpuError>;
-
-    /// Như `dense`, nhưng ghi hình dạng `(N, K, M)` vào `kprof` để tách phép chiếu HC MMA.
-    #[allow(clippy::too_many_arguments)]
-    fn dense_shaped(
-        &self,
-        x: u64,
-        stride: usize,
-        w: u64,
-        y: u64,
-        x16: u64,
-        rows: usize,
-        cols: usize,
-        width: usize,
-        wide: bool,
     ) -> Result<(), GpuError>;
 
     /// Prefill HC tách FP16 hi+lo tích lũy FP32 (Ootomo & Yokota 2022 / Dekker-Ozaki):
-    /// - `w_lo == None` (chế độ 3/4): 2 MMA `W_hi·x_hi + 2^-11·(W_hi·x_lo)`.
-    /// - `w_lo == Some` (chế độ 5): 3 MMA `W_hi·x_hi + 2^-11·(W_hi·x_lo + W_lo·x_hi)`.
+    /// - `w_lo == None`: 2 MMA `W_hi·x_hi + 2^-11·(W_hi·x_lo)`.
+    /// - `w_lo == Some` (`LLMK_GPU_HC_MMA=5`): 3 MMA `W_hi·x_hi + 2^-11·(W_hi·x_lo + W_lo·x_hi)`.
     /// - `split_k == Some((part, splits))`: chia K thành `splits` đoạn bằng `mma_proj_splitk`
     ///   rồi cộng tất định bằng `mma_splitk_reduce`.
     ///
@@ -65,21 +49,6 @@ pub(crate) trait DenseOps {
         x_hi_x_lo: (u64, u64),
         rows_cols_width: (usize, usize, usize),
         split_k: Option<(u64, usize)>,
-    ) -> Result<(), GpuError>;
-
-    #[allow(clippy::too_many_arguments)]
-    fn dense_in(
-        &self,
-        x: u64,
-        stride: usize,
-        w: u64,
-        y: u64,
-        x16: u64,
-        rows: usize,
-        cols: usize,
-        width: usize,
-        wide: bool,
-        shaped: bool,
     ) -> Result<(), GpuError>;
 
     fn dense_bytes(plan: &DenseBatch) -> usize;
@@ -139,38 +108,6 @@ impl DenseOps for Device {
             DEQUANT_BLOCK,
             &mut args![psrc, phi, plo, pkind],
         )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn dense(
-        &self,
-        x: u64,
-        stride: usize,
-        w: u64,
-        y: u64,
-        x16: u64,
-        rows: usize,
-        cols: usize,
-        width: usize,
-        wide: bool,
-    ) -> Result<(), GpuError> {
-        self.dense_in(x, stride, w, y, x16, rows, cols, width, wide, false)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn dense_shaped(
-        &self,
-        x: u64,
-        stride: usize,
-        w: u64,
-        y: u64,
-        x16: u64,
-        rows: usize,
-        cols: usize,
-        width: usize,
-        wide: bool,
-    ) -> Result<(), GpuError> {
-        self.dense_in(x, stride, w, y, x16, rows, cols, width, wide, true)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -282,7 +219,7 @@ impl DenseOps for Device {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn dense_in(
+    fn dense(
         &self,
         mut x: u64,
         stride: usize,
@@ -292,10 +229,8 @@ impl DenseOps for Device {
         rows: usize,
         cols: usize,
         width: usize,
-        wide: bool,
-        shaped: bool,
     ) -> Result<(), GpuError> {
-        let (tile_m, tile_n) = if wide { (16, 256) } else { (64, 64) };
+        let (tile_m, tile_n) = (64, 64);
         if rows == 0
             || rows > 32768
             || stride < width
@@ -306,12 +241,8 @@ impl DenseOps for Device {
             return Err(GpuError::msg("dense lệch kích thước"));
         }
         let mut m = rows as u32;
-        let n = cols as u32;
         let mut k = width as u32;
         let mut s = stride as u32;
-        if shaped && self.kprof.is_some() {
-            self.kshape.set((n, k, m, (rows * width * 4) as u64));
-        }
         self.enqueue_2d(
             self.kernels[K_CAST_ROWS],
             k / 256,
@@ -319,9 +250,6 @@ impl DenseOps for Device {
             128,
             &mut args![x, x16, m, k, s],
         )?;
-        if shaped && self.kprof.is_some() {
-            self.kshape.set((n, k, m, (cols * width * 2) as u64));
-        }
         self.launch_proj_tiled(x16, w, y, rows, cols, width)
     }
 

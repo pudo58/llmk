@@ -302,7 +302,7 @@ impl GdnOps for Device {
         // SAFETY: event do ensure_readback tạo.
         self.check(unsafe { (self.api.event_record)(self.rb_event as *mut c_void, stream) })?;
         self.launch_kind(qkv, xp, self.y)?;
-        if g3_mode() & 1 != 0 && (channels, k, n_qk) == (8192, 4, 16) {
+        if g3_on() && (channels, k, n_qk) == (8192, 4, 16) {
             self.delta_fused(self.y, hist, conv_ptr, eps)?;
         } else {
             self.launch_dwconv(self.y, hist, conv_ptr, self.y, channels, k)?;

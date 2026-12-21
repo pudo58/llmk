@@ -11,46 +11,12 @@ fn hc_mma_layout_sizes_and_rejects_bad_shapes() {
         hc_mma_layout(6, base, 256, (4, 8192, 256), (DevKind::Q4, DevKind::Q4)),
         None
     );
-    let l1 = hc_mma_layout(1, base, 256, (4, 8192, 256), (DevKind::Q4, DevKind::Q4)).unwrap();
-    assert_eq!(l1.down_splits, 1);
-    assert_eq!(l1.off_w_up, base);
-    assert_eq!(l1.off_w_up_lo, 0);
-    assert_eq!(l1.off_w_down, 0);
-    assert_eq!(l1.off_w_down_lo, 0);
-    assert_eq!(l1.off_x16, base + 8192 * 256 * 2);
-    assert_eq!(l1.off_x16_lo, 0);
-    assert_eq!(l1.off_part, 0);
-    assert_eq!(l1.total, l1.off_x16 + 256 * 256 * 2);
-
-    let l2 = hc_mma_layout(2, base, 256, (4, 8192, 256), (DevKind::Q6, DevKind::Q4)).unwrap();
-    assert_eq!(l2.down_splits, 1);
-    assert_eq!(l2.off_w_up, base);
-    assert_eq!(l2.off_w_down, base + 8192 * 256 * 2);
-    assert_eq!(l2.off_x16, l2.off_w_down + 256 * 8192 * 2);
-    assert_eq!(l2.off_part, 0);
-    assert_eq!(l2.total, l2.off_x16 + 256 * 8192 * 2);
-
-    let l3 = hc_mma_layout(3, base, 256, (4, 8192, 256), (DevKind::Q4, DevKind::Q4)).unwrap();
-    assert_eq!(l3.down_splits, 1);
-    assert_eq!(l3.off_w_up, base);
-    assert_eq!(l3.off_w_up_lo, 0);
-    assert_eq!(l3.off_w_down, 0);
-    assert_eq!(l3.off_x16, base + 8192 * 256 * 2);
-    assert_eq!(l3.off_x16_lo, l3.off_x16 + 256 * 256 * 2);
-    assert_eq!(l3.off_part, 0);
-    assert_eq!(l3.total, l3.off_x16_lo + 256 * 256 * 2);
-
-    let l4 = hc_mma_layout(4, base, 256, (4, 8192, 256), (DevKind::Q6, DevKind::Q4)).unwrap();
-    assert_eq!(l4.down_splits, HC_DOWN_SPLITK);
-    assert_eq!(l4.off_w_up, base);
-    assert_eq!(l4.off_w_up_lo, 0);
-    assert_eq!(l4.off_w_down, base + 8192 * 256 * 2);
-    assert_eq!(l4.off_w_down_lo, 0);
-    assert_eq!(l4.off_x16, l4.off_w_down + 256 * 8192 * 2);
-    assert_eq!(l4.off_x16_lo, l4.off_x16 + 256 * 8192 * 2);
-    assert_eq!(l4.off_part, l4.off_x16_lo + 256 * 8192 * 2);
-    assert_eq!(l4.total, l4.off_part + HC_DOWN_SPLITK * 256 * 256 * 4);
-
+    for gone in 1..=4 {
+        assert_eq!(
+            hc_mma_layout(gone, base, 256, (4, 8192, 256), (DevKind::Q4, DevKind::Q4)),
+            None
+        );
+    }
     let l5 = hc_mma_layout(5, base, 256, (4, 8192, 256), (DevKind::Q6, DevKind::Q4)).unwrap();
     assert_eq!(l5.down_splits, HC_DOWN_SPLITK);
     assert_eq!(l5.off_w_up, base);
@@ -63,8 +29,8 @@ fn hc_mma_layout_sizes_and_rejects_bad_shapes() {
     assert_eq!(l5.total, l5.off_part + HC_DOWN_SPLITK * 256 * 256 * 4);
 
     // Tail chunk < 64 still pads x16 up to 64 rows for mma_proj.
-    let small = hc_mma_layout(2, 4096, 5, (4, 8192, 256), (DevKind::Q4, DevKind::Q4)).unwrap();
-    assert_eq!(small.total - small.off_x16, 64 * 8192 * 2);
+    let small = hc_mma_layout(5, 4096, 5, (4, 8192, 256), (DevKind::Q4, DevKind::Q4)).unwrap();
+    assert_eq!(small.off_x16_lo - small.off_x16, 64 * 8192 * 2);
     let small5 = hc_mma_layout(5, 4096, 5, (4, 512, 256), (DevKind::Q4, DevKind::Q4)).unwrap();
     assert_eq!(small5.down_splits, 1);
     assert_eq!(small5.off_part, 0);
@@ -72,11 +38,11 @@ fn hc_mma_layout_sizes_and_rejects_bad_shapes() {
 
     // Unsupported shapes fall back to None.
     assert_eq!(
-        hc_mma_layout(1, base, 256, (4, 8192, 128), (DevKind::Q4, DevKind::Q4)),
+        hc_mma_layout(5, base, 256, (4, 8192, 128), (DevKind::Q4, DevKind::Q4)),
         None
     );
     assert_eq!(
-        hc_mma_layout(2, base, 256, (4, 128, 256), (DevKind::Q4, DevKind::Q4)),
+        hc_mma_layout(5, base, 256, (4, 8192, 256), (DevKind::F16, DevKind::Q4)),
         None
     );
     assert_eq!(
@@ -84,7 +50,7 @@ fn hc_mma_layout_sizes_and_rejects_bad_shapes() {
         None
     );
     assert_eq!(
-        hc_mma_layout(1, base, 256, (4, 8192, 256), (DevKind::Q4, DevKind::F16)),
+        hc_mma_layout(5, base, 256, (4, 8192, 256), (DevKind::Q4, DevKind::F16)),
         None
     );
 

@@ -286,7 +286,7 @@ PF43 hỏng vì DMA chép trước chiếm copy engine trên chính stream tính
 
 **PF48.** Luồng phụ chép vào một vùng VRAM riêng ngoài cache expert (khoảng 260 MB cho 128 expert). Sổ cache không đổi gì: tới MoE lớp kế, expert vẫn là cache trượt và được cấp ô, chọn nạn nhân, ghi dấu LRU như cũ. Chỉ có lệnh chép vào ô đi từ vùng này (`cuMemcpyDtoDAsync`, device → device) thay vì từ RAM. Lô mới chỉ ghi đè vùng sau mọi lệnh đọc vùng đã xếp trên stream chép. Nếu không cấp được vùng thì bỏ qua, không đẩy expert khỏi cache. Hết lô prefill thì trả vùng. Mọi cổng kiểm đều đặt `LLMK_GPU_EXPERT_CAP` tối đa 2048, nên VRAM còn khoảng 450 MB. Ở cấu hình mặc định không giới hạn, vùng này làm cache trong prefill nhỏ đi khoảng 130 ô.
 
-Cờ: `LLMK_GPU_PREFETCH` (bật), `LLMK_GPU_PREFETCH_MAX` (128), `LLMK_GPU_PREFETCH_RING` (4).
+Cờ: `LLMK_GPU_PREFETCH` (bật; đã bỏ ở đợt dọn cờ 2), `LLMK_GPU_PREFETCH_MAX` (128), `LLMK_GPU_PREFETCH_RING` (4).
 
 **PF48** (SHA `1bb29e9173ef660c`):
 - fmt, Clippy, ARM và limits qua; 240 test qua.

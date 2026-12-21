@@ -19,13 +19,11 @@ use super::{
 };
 
 mod arena;
-mod idle_lru;
 
 use arena::{Arena, Backing};
-use idle_lru::{IdleLru, Pick, SlotView};
 use llmk_consts::decoder::gpu::rt::{
-    DECODE_CAP_STEP, DECODE_WORK, ETAB_EXPERTS, ETAB_LAYERS, LRU_INDEX_DEFAULT, PIN_AUTO_MIN_FREE,
-    PIN_AUTO_SHARE, REGROW_BYTES, SSM_BUDGET,
+    DECODE_CAP_STEP, DECODE_WORK, ETAB_EXPERTS, ETAB_LAYERS, PIN_AUTO_MIN_FREE, PIN_AUTO_SHARE,
+    REGROW_BYTES, SSM_BUDGET,
 };
 
 mod gemv;
@@ -81,9 +79,6 @@ static INS_DETACH_NS: AtomicU64 = AtomicU64::new(0);
 /// trả lời); số lần chỉ mục trả lời, số lần phải quét, số lần bản kiểm (`=2`) thấy chỉ mục khác
 /// quét.
 static INS_PICK_NS: AtomicU64 = AtomicU64::new(0);
-static IDLE_PICK_N: AtomicU64 = AtomicU64::new(0);
-static IDLE_SCAN_N: AtomicU64 = AtomicU64::new(0);
-static IDLE_SHADOW_BAD_N: AtomicU64 = AtomicU64::new(0);
 /// R8: khối arena cấp được, lần cấp khối bị OOM, khối trả driver, expert mất theo khối trả,
 /// expert không vừa ô arena.
 static ARENA_ALLOC_N: AtomicU64 = AtomicU64::new(0);
@@ -104,16 +99,10 @@ pub(crate) fn profile_note() -> String {
     // LLMK_GPU_KERNEL_PROFILE=1: thời gian GPU từng kernel của token vừa xong (đợi card).
     let mut slot = access();
     let resident = slot.as_ref().map_or(0, |rt| rt.experts.len());
-    let idle = slot.as_mut().map_or(String::new(), |rt| {
-        let (probes, adds, dels) = (rt.idle.probes, rt.idle.adds, rt.idle.dels);
-        (rt.idle.probes, rt.idle.adds, rt.idle.dels) = (0, 0, 0);
+    let idle = slot.as_mut().map_or(String::new(), |_| {
         format!(
-            " ins_pick_ms={:.1} idle_pick_n={} idle_scan_n={} idle_probe_n={probes} idle_add_n={adds} idle_del_n={dels} idle_lru_fallback_n={} idle_shadow_bad_n={}",
-            INS_PICK_NS.swap(0, Relaxed) as f64 / 1e6,
-            IDLE_PICK_N.swap(0, Relaxed),
-            IDLE_SCAN_N.swap(0, Relaxed),
-            u8::from(rt.idle.is_fallback()),
-            IDLE_SHADOW_BAD_N.swap(0, Relaxed),
+            " ins_pick_ms={:.1}",
+            INS_PICK_NS.swap(0, Relaxed) as f64 / 1e6
         )
     });
     let (blocks, slots, free) = slot
@@ -255,12 +244,6 @@ pub(crate) struct Runtime {
     broken: bool,
     /// R8: slot cấp riêng bị cách ly như trên, trả ở `Drop`.
     lost: Vec<u64>,
-    /// R8e: chỉ mục expert rảnh theo lần dùng gần nhất (`LLMK_GPU_EXPERT_LRU_INDEX`). Mọi chỗ
-    /// đổi `users` hay `last` của expert đi qua `acquire_cached`/`release_cached`/`stamp_cached`
-    /// hoặc `detach_expert` để cây khớp sổ.
-    idle: IdleLru<ExpertKey>,
-    /// R8e: `LLMK_GPU_EXPERT_LRU_INDEX=2`, mỗi lần chọn còn quét để so (kiểm, không đo tốc độ).
-    idle_shadow: bool,
 }
 
 pub(super) fn open(session: &Session) -> Result<Runtime, GpuError> {
@@ -300,8 +283,6 @@ pub(super) fn open(session: &Session) -> Result<Runtime, GpuError> {
         arena: None,
         broken: false,
         lost: Vec::new(),
-        idle: IdleLru::new(lru_index_mode() >= 1),
-        idle_shadow: lru_index_mode() == 2,
     };
     rt.pin(session, &mats)?;
     let (free, _) = rt.dev.mem_info()?;
@@ -350,14 +331,6 @@ pub(super) fn open(session: &Session) -> Result<Runtime, GpuError> {
 }
 
 // The callback may read host rows only. It runs under the GPU lock.
-
-/// R8e: `LLMK_GPU_EXPERT_LRU_INDEX`: 0 quét như R8i, 1 dùng chỉ mục, 2 dùng chỉ mục và quét để
-/// so mỗi lần chọn. Mặc định đặt ở đây (giá trị trong registry `llmk-env` chỉ để hiển thị).
-fn lru_index_mode() -> u32 {
-    llmk_env::GPU_EXPERT_LRU_INDEX
-        .parse::<u32>()
-        .unwrap_or(LRU_INDEX_DEFAULT)
-}
 
 pub(crate) fn gpu_is_on() -> bool {
     access().as_ref().is_some()

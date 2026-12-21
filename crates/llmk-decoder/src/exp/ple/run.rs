@@ -6,7 +6,7 @@ use super::*;
 
 /// PLE của một lô tính theo đoạn. Đường CPU chỉ sửa bản residual trên host; `finish` mới ghi lên
 /// card và đổi lịch sử conv, nên bỏ giữa chừng (caller về đường cũ) không để lại dấu. Đường card
-/// (`LLMK_GPU_PLE_DEV`) cộng thẳng vào residual trên card, cùng phép tính và thứ tự cộng; chỉ đoạn
+/// cộng thẳng vào residual trên card, cùng phép tính và thứ tự cộng; chỉ đoạn
 /// đầu còn được bỏ, lỗi ở đoạn sau là lỗi của cả lô.
 pub(crate) struct PleRun {
     /// Residual `[n, hc * hidden]` của cả lô sau lớp trước, cộng PLE tại chỗ.
@@ -39,7 +39,7 @@ impl PleRun {
         if kernel == 0 || init.len() != hist * width || weights.conv.len() < kernel * width {
             return Err(ExpError::Layout("PLE conv lô lệch kích thước".into()));
         }
-        if llmk_env::GPU_PLE_DEV.on() {
+        {
             let spec = crate::gpu::PleSpec {
                 key_w: weights.key.bytes(session),
                 value_w: weights.value.bytes(session),

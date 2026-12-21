@@ -141,7 +141,7 @@ impl MoeBatchOps for Device {
         let off_rb = off_h + pad(tile * inter * 4);
         let total = off_rb + n * 128;
         let mma =
-            (hidden, inter) == (2048, 512) && n >= 16 && super::super::super::dense_stage() >= 6;
+            (hidden, inter) == (2048, 512) && n >= 16 && super::super::super::dense_stage() > 0;
         let extra = if mma {
             3 * hidden * inter * 2 + tile.next_multiple_of(16) * (hidden + inter) * 2
         } else {

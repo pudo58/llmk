@@ -53,13 +53,6 @@ mod group_size_tests;
 #[cfg(test)]
 mod routed_tests;
 
-/// Bước 1: `LLMK_PREFILL_WARM_RAM` (mặc định bật): làm nóng cache RAM trước cache card.
-pub(crate) fn warm_ram_on() -> bool {
-    use std::sync::OnceLock;
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| llmk_env::PREFILL_WARM_RAM.on())
-}
-
 /// Bước A2: `LLMK_GPU_MOE_ROUTE_BATCH` (mặc định bật): router + shared expert của cả lô prefill
 /// chạy theo lô trên card thay cho vòng `chunk_route` từng token. `0` về đường từng token.
 pub(crate) fn route_batch_on() -> bool {

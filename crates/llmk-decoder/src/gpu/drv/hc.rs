@@ -235,7 +235,7 @@ impl HcOps for Device {
             dev.launch_mix_sig(xn, gate, mixed, hidden, hc, scale)?;
             Ok(())
         };
-        if g3_mode() & 2 != 0 && self.res_owned() {
+        if g3_on() && self.res_owned() {
             let (src, extra, gain, _, _) = fused.unwrap_or_default();
             let key = [
                 self.res,

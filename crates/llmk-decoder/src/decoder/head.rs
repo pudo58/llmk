@@ -227,11 +227,10 @@ impl DecoderModel {
         each(self)
     }
 
-    pub(super) fn forward_prepared(
+    pub(super) fn forward_token(
         &mut self,
         seq: &mut Sequence,
         token_id: u32,
-        prepared: Option<Prepared>,
     ) -> Result<Vec<f32>, DecoderError> {
         if token_id as usize >= self.cfg.vocab {
             return Err(DecoderError::Layout(format!(
@@ -241,19 +240,14 @@ impl DecoderModel {
         }
         let profile = profile_enabled();
         let tick = profile.then(std::time::Instant::now);
-        let Prepared { embed, ple } = if let Some(input) = prepared {
-            input
-        } else {
-            let mut embed = vec![0f32; self.cfg.hidden];
-            gather_bound(
-                &mut self.session,
-                self.embed,
-                token_id,
-                self.cfg.hidden,
-                &mut embed,
-            )?;
-            Prepared { embed, ple: None }
-        };
+        let mut embed = vec![0f32; self.cfg.hidden];
+        gather_bound(
+            &mut self.session,
+            self.embed,
+            token_id,
+            self.cfg.hidden,
+            &mut embed,
+        )?;
         if let Some(tick) = tick {
             eprintln!(
                 "LLMK_PROFILE embed_ms={:.1}",
@@ -262,12 +256,11 @@ impl DecoderModel {
         }
 
         let hidden = if let Some(exp) = &self.exp {
-            exp.step_prepared(
+            exp.step_embed(
                 seq.exp.as_mut().expect("qwen4exp"),
                 &mut self.session,
                 &embed,
                 token_id,
-                ple,
             )
             .map_err(|err| DecoderError::Layout(err.to_string()))?
         } else if let Some(group) = &mut self.group {

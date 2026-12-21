@@ -14,16 +14,16 @@ pub(super) struct PleStream<'w> {
 }
 
 impl<'w> PleStream<'w> {
-    /// `None` thì đi đường cũ: `LLMK_GPU_PLE_PARTS` <= 1, PLE không chạy theo lô, lớp 1
-    /// không có PLE, hoặc residual của lô không liền nhau.
+    /// `None` thì đi đường cũ: PLE không chạy theo lô, lô ngắn hơn số đoạn, lớp 1 không có
+    /// PLE, hoặc residual của lô không liền nhau.
     pub(super) fn plan(
         batch: bool,
         layers: &'w [LayerWeights],
         packed: Option<u64>,
         n: usize,
     ) -> Option<Self> {
-        let parts = llmk_env::GPU_PLE_PARTS.parse::<usize>().unwrap_or(2).min(8);
-        if parts <= 1 || !batch || n < parts {
+        let parts = llmk_consts::decoder::exp::forward::PLE_PARTS;
+        if !batch || n < parts {
             return None;
         }
         let weights = layers.get(1)?.ple.as_ref()?;

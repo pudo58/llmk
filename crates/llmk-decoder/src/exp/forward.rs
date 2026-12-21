@@ -31,7 +31,7 @@ pub(crate) struct ExpSequence {
     /// Bước 1: expert (lớp, ID) router chọn trong `LLMK_PREFILL_WARM` token cuối của lô prefill
     /// gần nhất, xếp từ nguội tới nóng, cắt còn số slot card. `prefill_warm` dùng rồi xoá.
     warm_keys: Vec<llmk_core::ExpertKey>,
-    /// Mọi expert trong cửa sổ, nguội tới nóng: làm nóng cache RAM trước (`LLMK_PREFILL_WARM_RAM`).
+    /// Mọi expert trong cửa sổ, nguội tới nóng: làm nóng cache RAM trước.
     warm_all: Vec<llmk_core::ExpertKey>,
     decode_cache: Option<super::copy_plan::DecodeCache>,
     /// `LLMK_MTP_PROBE`: trạng thái đo thử lớp MTP trên CPU.
@@ -146,22 +146,18 @@ impl ExpModel {
         Ok(None)
     }
 
-    pub(crate) fn step_prepared(
+    pub(crate) fn step_embed(
         &self,
         seq: &mut ExpSequence,
         session: &mut Session,
         embed: &[f32],
         token: u32,
-        prepared: Option<Vec<f32>>,
     ) -> Result<Vec<f32>, ExpError> {
         if embed.len() != self.cfg.hidden {
             return Err(ExpError::Layout("embedding không khớp hidden".into()));
         }
         let cfg = &self.cfg;
-        let ple = match prepared {
-            Some(v) => Some(v),
-            None => self.gather_ple(seq, session, token)?,
-        };
+        let ple = self.gather_ple(seq, session, token)?;
         let hidden = cfg.hidden;
         let hc = cfg.hc;
         for s in 0..hc {

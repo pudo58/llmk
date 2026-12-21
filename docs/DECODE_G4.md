@@ -6,7 +6,7 @@
 |---|---|
 | 0 | Tải toàn bộ logits về CPU và chọn token. |
 | 1 | Giữ nguyên GEMV của LM head. Mỗi warp lấy điểm cao nhất và ID trong 1.024 hàng. CPU chọn kết quả cuối từ các nhóm. |
-| 2 | Như mức 1, thêm dự đoán trước một token bằng n-gram. |
+| 2 | Đã bỏ ở Đợt dọn cờ 3 (21/12/2026, `docs/DON_CO_LLMK.md`). Như mức 1, thêm chuẩn bị embedding và PLE cho một token đoán bằng n-gram. |
 
 Với 248.320 hàng, dữ liệu tải về giảm từ 993.280 xuống 1.944 byte mỗi bước. Khi bằng điểm, ID lớn hơn thắng, kể cả khi so sánh hai dấu của số 0. Gặp NaN hoặc thiếu ma trận resident thì chạy lại đường lấy logits đầy đủ.
 

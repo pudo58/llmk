@@ -315,7 +315,6 @@ impl DenseOptions {
                 .parse::<usize>()
                 .unwrap_or(512)
                 .clamp(64, 4096),
-            wide: llmk_env::GPU_DENSE_TILE.raw().as_deref() == Some("16x64"),
         }
     }
 
@@ -325,7 +324,6 @@ impl DenseOptions {
         DenseBatch {
             stage: if (16..=32768).contains(&n) { stage } else { 0 },
             window,
-            wide: self.wide,
             ptr: 0,
         }
     }

@@ -17,9 +17,11 @@ Mục tiêu là giảm thời gian xử lý prompt trên RTX 4060 8 GiB. Lệnh 
 | 6 | Shared expert dùng `mma_gu` và phép nhân down ghi liên tiếp |
 | 7 | MoE lấy activation trực tiếp từ GPU. Chỉ đọc hàng cần thiết khi chạy CPU. Dùng chung mốc đồng bộ copy cho các expert được giữ trong lớp |
 
+Đợt dọn cờ 3 (21/12/2026, `docs/DON_CO_LLMK.md`) chỉ giữ mức 0 và 7; giá trị khác 0 chạy mức 7. Bảng trên giữ lại để biết mỗi bước thêm gì.
+
 `LLMK_GPU_DENSE_WINDOW=512` chia riêng phần tính DeltaNet, vẫn giải lượng tử mỗi ma trận một lần mỗi lớp. Dùng chung vùng nhớ tạm 64 MiB cho trọng số FP16 và 104 KiB mỗi hàng cho activation, tổng 116 MiB với 512 hàng. Khi cấp phát thất bại do thiếu VRAM, giảm cửa sổ đến 64 rồi quay về đường cũ. Attention dùng tối đa 256 hàng trong vùng nhớ này. Bộ đệm được giải phóng trước khi làm nóng cache expert cho decode.
 
-`LLMK_GPU_DENSE_TILE=16x64` thử cấu hình warp rộng hơn thay cho 32×32. Cả hai biến thể đều có đầu vào FP16, tích lũy FP32 và chỉ ghi các hàng hợp lệ. Chạy `python crates/llmk-decoder/src/gpu/gen_dense.py` để sinh lại `prefill.ptx`. Hai tệp `delta.ptx` và `attention_rows.ptx` được viết riêng, cùng nạp vào module PTX của driver.
+Kernel chiếu dense dùng ô 64×64. Biến thể warp rộng `LLMK_GPU_DENSE_TILE=16x64` đã bỏ ở Đợt dọn cờ 3 (21/12/2026, `docs/DON_CO_LLMK.md`). Kernel có đầu vào FP16, tích lũy FP32 và chỉ ghi các hàng hợp lệ. Chạy `python crates/llmk-decoder/src/gpu/gen_dense.py` để sinh lại `prefill.ptx`. Hai tệp `delta.ptx` và `attention_rows.ptx` được viết riêng, cùng nạp vào module PTX của driver.
 
 ## Phạm vi đã triển khai
 

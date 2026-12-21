@@ -49,10 +49,8 @@ impl ExpModel {
                 if !super::super::deltanet::chunk_ready(session, &self.cfg, &seq.state, layer, w))
         });
         // Lô dense từ 16 hàng dùng kernel khác, không có điểm dừng từng hàng.
-        let save = !host
-            && self.plan.delta_batch
-            && n <= llmk_consts::decoder::decode::VERIFY_MAX + 1
-            && !llmk_env::VERIFY_REPLAY.on();
+        let save =
+            !host && self.plan.delta_batch && n <= llmk_consts::decoder::decode::VERIFY_MAX + 1;
         let buf = &mut seq.verify;
         let Some(prefix) = crate::gpu::seq_save(if save { n - 1 } else { 0 }, &mut buf.dev_kv)?
         else {
@@ -280,16 +278,12 @@ impl ExpModel {
         // thuộc thời điểm chép của prefill.
         let fit = crate::gpu::settle_decode(&keys, self.cfg.n_layers * self.cfg.experts)?;
         let hot = super::super::copy_plan::hot_tail(&keys, fit);
-        let ram_read = if super::super::ffn::warm_ram_on() {
-            super::super::ffn::warm_ram(session, &all)?
-        } else {
-            0
-        };
+        let ram_read = super::super::ffn::warm_ram(session, &all)?;
         let ram_ms = tick.elapsed().as_secs_f64() * 1000.0;
         let (up, touched, skipped) = super::super::ffn::warm(session, &self.cfg, &ffns, hot)?;
         // Đợi chép xong: thời gian prefill gồm cả lượt chép làm nóng, như khi còn đẩy ra rồi chép lại.
         crate::gpu::copy_wait()?;
-        if super::super::ffn::warm_ram_on() {
+        {
             // Decode chỉ đọc RAM khi trượt card: expert vừa lên card xuống cuối LRU RAM, phần
             // còn lại của cửa sổ (theo lần dùng gần nhất) về lại đầu MRU. Đều trúng, không đọc.
             let on_card: std::collections::HashSet<llmk_core::ExpertKey> =
@@ -451,7 +445,7 @@ impl ExpModel {
             hc_t += tick.elapsed();
             let ple_gather = super::super::ple::gather_take();
             eprintln!(
-                "LLMK_PROFILE ple_ms={:.1} ple_gather_ms={:.2} ple_rows={} hc_ms={:.1} linear_ms={:.1} attn_ms={:.1} moe_ms={:.1} {} {} {} {} g1_mode={} g1_pf={} g1_hit={}",
+                "LLMK_PROFILE ple_ms={:.1} ple_gather_ms={:.2} ple_rows={} hc_ms={:.1} linear_ms={:.1} attn_ms={:.1} moe_ms={:.1} {} {} {} {} g1_mode={}",
                 ple_t.as_secs_f64() * 1000.0,
                 ple_gather.0,
                 ple_gather.1,
@@ -463,9 +457,7 @@ impl ExpModel {
                 super::super::ffn::moe_note(),
                 super::super::attn::attn_note(),
                 session.expert_cache_mut().take_stats().note(),
-                seq.decode_cache.as_ref().map_or(0, |c| c.mode()),
-                seq.decode_cache.as_ref().map_or(0, |c| c.uploads),
-                seq.decode_cache.as_ref().map_or(0, |c| c.hits),
+                u8::from(seq.decode_cache.is_some()),
             );
         }
         Ok(Some(mixed))

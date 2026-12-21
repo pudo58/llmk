@@ -45,7 +45,7 @@ impl CopyGuard {
     /// shared chỉ đọc trọng số resident. Khi router từ chối, bỏ mốc trước
     /// khi quay về đường từng token có thể đọc expert trong cache.
     pub(crate) fn before_shared(n: usize) -> Result<Self, ExpError> {
-        let early = n >= 1024 && chunk_gpu_on() && crate::gpu::dense_stage() >= 7;
+        let early = n >= 1024 && chunk_gpu_on() && crate::gpu::dense_stage() > 0;
         if early {
             crate::gpu::copy_fence(true)?;
         }
@@ -236,7 +236,7 @@ fn miss_layer(
         grouped: vec![false; toks.len()],
     };
     // GEMM xếp trong vòng chỉ đọc expert đang giữ: copy không cần đợi chúng.
-    let fenced = gpu_miss && crate::gpu::dense_stage() >= 7;
+    let fenced = gpu_miss && crate::gpu::dense_stage() > 0;
     let mut guard = fence.unwrap_or(CopyGuard(false));
     if fenced && !guard.0 {
         crate::gpu::copy_fence(true).map_err(layout_err)?;

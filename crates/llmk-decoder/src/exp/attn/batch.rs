@@ -84,7 +84,7 @@ pub(crate) fn dense_batch(
         let norms = [session.resident(w.q_norm), session.resident(w.k_norm)];
         // Hàng dưới `t0` không cần indexer chọn block: xếp các tile của chúng lên card trước,
         // để card chạy trong lúc CPU chấm điểm các hàng còn lại. Thứ tự kernel không đổi.
-        let split = !q.is_empty() && t0 > 0 && llmk_env::GPU_ATTN_SPLIT.on();
+        let split = !q.is_empty() && t0 > 0;
         let mut from = None;
         if split {
             let Some(done) = crate::gpu::attention_dense(

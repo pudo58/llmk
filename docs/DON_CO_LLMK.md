@@ -95,12 +95,48 @@ Phần lớn các cờ trong hàng cuối chỉ để so prefill theo lô với 
 
 ## D. Hai cờ mới của PJ51
 
-`GPU_ATTN_SPLIT` và `GPU_PREFETCH_LATE` mới vào `main`. Đề xuất giữ tới hết vòng tối ưu prefill hiện tại, vì A/B trên cùng binary còn cần chúng, rồi xoá theo nhóm B.
+`GPU_ATTN_SPLIT` và `GPU_PREFETCH_LATE` mới vào `main`. Đề xuất giữ tới hết vòng tối ưu prefill hiện tại, vì A/B trên cùng binary còn cần chúng, rồi xoá theo nhóm B. Cả hai đã xoá ở đợt 3.
 
 ## Ngoài đợt này
 
-- **`GPU_EXPERT_LRU_INDEX`** (số, mặc định `0`): ngược với các cờ trên, đường mặc định lại là đường thua ở prefill (+1,5% khi bật). Decode prompt lặp chậm 1,6% khi bật. Cần quyết định riêng: bật chỉ cho prefill, hoặc xoá.
+- **`GPU_EXPERT_LRU_INDEX`** (số, mặc định `0`; đã xoá ở đợt 3): ngược với các cờ trên, đường mặc định lại là đường thua ở prefill (+1,5% khi bật). Decode prompt lặp chậm 1,6% khi bật. Cần quyết định riêng: bật chỉ cho prefill, hoặc xoá.
 - **`GPU_G1`–`GPU_G4`, `GPU_INSERT`, `GPU_ADMIT`:** tham số chính sách cache, nên xem cùng `llmk tune`.
+
+## Đợt 3 đã làm (21/12/2026)
+
+Xoá 10 biến và các mức thua A/B của 5 biến khác. Registry còn 53 biến. Khoảng 50 file, bớt khoảng 1.500 dòng, thêm khoảng 330. Mặc định không đổi: mọi nhánh bỏ đi chỉ tới được qua biến môi trường.
+
+Biến xoá hẳn:
+
+| Biến | Giữ lại |
+|---|---|
+| `PREFILL_WARM_RAM` | Luôn nạp trước expert vào RAM (`warm_ram`), kể cả lượt kiểm D5. |
+| `GPU_PLE_PARTS` | Hằng `PLE_PARTS = 2` trong `llmk-consts`. |
+| `GPU_PLE_DEV` | Luôn tính PLE lớp 1 trên card. |
+| `GPU_STAGE_THREADS` | Hằng `STAGE_THREADS = 4` trong `llmk-consts`. |
+| `GPU_ATTN_SPLIT`, `GPU_PREFETCH_LATE` | Đường mặc định (bật). |
+| `GPU_G2` | Mức 2. Bỏ trường `g2`, biến thể `AttentionKernel::Direct` và mục `g2=` trong `LLMK_PLAN`. |
+| `VERIFY_REPLAY` | Lượt kiểm D5 luôn khôi phục từ checkpoint từng hàng (S2). |
+| `GPU_EXPERT_LRU_INDEX` | Quét LRU tuyến tính. Bỏ `gpu/rt/idle_lru.rs` (498 dòng); khi tắt, chỉ mục cũ luôn trả `Pick::Scan` nên kết quả không đổi. |
+| `GPU_DENSE_TILE` | Ô 64×64. Bỏ tham số `wide` khỏi `dense` và `DenseBatch`. |
+
+Mức bỏ:
+
+- `GPU_G1=2` (đoán và tải trước expert lớp kế): bỏ `Route`, `observe`, `prefetched`, `uploaded` và ba test của nó. `g1_pf`/`g1_hit` rời dòng profile.
+- `GPU_G4=2` (chuẩn bị embedding và PLE cho token đoán): bỏ `Prepared`, `predict` và test `llmk-cli/tests/g4_verify.rs`. `forward_prepared` thành `forward_token`, `step_prepared` thành `step_embed`.
+- `GPU_G3=1`, `=2`: `g3_mode()` thành `g3_on()`, chỉ `3` bật.
+- `GPU_DENSE_STAGE=1..6`: giá trị khác 0 chạy mức 7. DeltaNet theo lô bỏ nhánh beta từng token, chiếu output từng token và vòng conv/SiLU/L2 từng token. Test `dense_recurrence_preserves_state_history_and_gate` nay so `delta_window` với đường từng token viết ngay trong test.
+- `GPU_HC_MMA=1..4`: còn 0, 5, 6–8; giá trị khác về 5. Bố cục `HcMmaLayout` bỏ trường `mode`; `dense_shaped`, `dense_in` và `expand_hc` không còn chỗ gọi nên bỏ.
+
+`ref/decode_cache_check.py` chỉ nhận G1=1, G3=3, G4=1.
+
+Còn mở:
+
+- `GPU_G3=3` và `GPU_ADMIT`: chính sách cache, xem cùng `llmk tune`.
+- Hằng chỉnh theo RTX 4060: `GPU_PREFETCH_MAX`, `GPU_PREFETCH_RING`, `GPU_DENSE_WINDOW`, `GPU_MOE_MMA_MIN`, `GPU_PLE_READ`. Cần đo lại trên card lớn trước khi gộp thành hằng.
+- Hàng cuối nhóm C (6 công tắc prefill theo lô): chưa gom.
+
+Kiểm tra trên `D3C.exe`: accept `LLMK_GPU_HC_MMA=0` lệch 0/14, m5 lệch 0/12. fmt, Clippy, ARM, `cargo test` và `ref/limits.py` sạch; cảnh báo ARM (`F32Ptr`) giống `main`.
 
 ## Cách làm khi xoá
 

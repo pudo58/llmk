@@ -414,37 +414,9 @@ impl ExpertCache for Runtime {
     }
 
     fn pick_victim(&mut self, bytes: usize) -> Option<ExpertKey> {
-        let experts = &self.experts;
-        let pick = self.idle.pick(bytes, |key| {
-            experts.get(key).map(|s| SlotView {
-                users: s.users,
-                bytes: s.bytes,
-                last: s.last,
-            })
-        });
-        let scan = |rt: &Self| {
-            let tick = std::time::Instant::now();
-            let key = lru_victim(rt.lru_view(), bytes);
-            INS_SCAN_NS.fetch_add(tick.elapsed().as_nanos() as u64, Relaxed);
-            key
-        };
-        let key = match pick {
-            Pick::Found(key) => Some(key),
-            Pick::Empty => None,
-            Pick::Scan => {
-                IDLE_SCAN_N.fetch_add(1, Relaxed);
-                return scan(self);
-            }
-        };
-        IDLE_PICK_N.fetch_add(1, Relaxed);
-        if self.idle_shadow {
-            let want = scan(self);
-            if want != key {
-                IDLE_SHADOW_BAD_N.fetch_add(1, Relaxed);
-                self.idle.disable();
-                return want;
-            }
-        }
+        let tick = std::time::Instant::now();
+        let key = lru_victim(self.lru_view(), bytes);
+        INS_SCAN_NS.fetch_add(tick.elapsed().as_nanos() as u64, Relaxed);
         key
     }
 
@@ -453,9 +425,6 @@ impl ExpertCache for Runtime {
         let Some(slot) = self.experts.get_mut(&key) else {
             return;
         };
-        if slot.users == 0 {
-            self.idle.remove(slot.last, key);
-        }
         slot.last = last;
         slot.users = slot.users.saturating_add(1);
     }
@@ -464,11 +433,7 @@ impl ExpertCache for Runtime {
         let Some(slot) = self.experts.get_mut(&key) else {
             return;
         };
-        let before = slot.users;
         slot.users = slot.users.saturating_sub(1);
-        if before == 1 {
-            self.idle.insert(slot.last, key);
-        }
     }
 
     fn stamp_cached(&mut self, key: ExpertKey) -> bool {
@@ -477,10 +442,6 @@ impl ExpertCache for Runtime {
         }
         let last = self.tick();
         let slot = self.experts.get_mut(&key).expect("expert vừa thấy");
-        if slot.users == 0 {
-            self.idle.remove(slot.last, key);
-            self.idle.insert(last, key);
-        }
         slot.last = last;
         true
     }
@@ -488,9 +449,6 @@ impl ExpertCache for Runtime {
     fn detach_expert(&mut self, key: ExpertKey) -> Option<Slot> {
         let slot = self.experts.remove(&key)?;
         debug_assert_eq!(slot.users, 0, "chỉ đẩy expert rảnh");
-        if slot.users == 0 {
-            self.idle.remove(slot.last, key);
-        }
         self.etab_note(key, None);
         for host in slot.host {
             if host.len == 0 {

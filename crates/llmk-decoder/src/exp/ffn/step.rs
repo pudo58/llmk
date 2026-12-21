@@ -232,24 +232,7 @@ pub(super) fn gpu_route_rest(
     if stats {
         layer_add(layer, 0, count as u64);
     }
-    let prefetched = cache.as_ref().is_some_and(|c| c.prefetched(layer));
-    let budget = insert_budget().saturating_sub(usize::from(prefetched));
-    if let Some(policy) = cache.as_deref_mut()
-        && let Some(id) = policy.observe(layer, route)
-        && insert_budget() > 0
-        && let Some(next) = layers.get(layer + 1)
-    {
-        let k = ExpertKey {
-            layer: (layer + 1) as u32,
-            expert: id as u32,
-        };
-        // Chỉ dùng expert có sẵn trong RAM. GPU đọc xong lớp hiện tại
-        // trước khi stream copy ghi đè slot, lớp sau đợi DMA trước khi route.
-        if !crate::gpu::expert_cached(k) && upload_from_ram(session, cfg, &next.ffn, k)? {
-            policy.uploaded(layer + 1, id);
-        }
-        moe_tick(4, since);
-    }
+    let budget = insert_budget();
     let miss: Vec<usize> = route.miss_slots().collect();
     moe_tick(1, since);
     moe_tick(2, since);

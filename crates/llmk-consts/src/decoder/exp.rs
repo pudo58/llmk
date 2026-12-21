@@ -48,23 +48,24 @@ pub mod forward {
     /// Bước 1: số token cuối lô prefill dùng để đếm tần suất expert (`LLMK_PREFILL_WARM`, mặc định
     /// `PREFILL_WARM_DEFAULT`). `0` tắt làm nóng cache card.
     pub const PREFILL_WARM_DEFAULT: usize = 128;
+
+    /// PLE lớp 1 của lô gom song song chia thành chừng này đoạn: đoạn sau đang gom thì PLE của
+    /// đoạn trước đã tính.
+    pub const PLE_PARTS: usize = 2;
 }
 
 pub mod plan {
     /// Mặc định thật của `LLMK_GPU_HC_MMA` (registry `llmk-env` chỉ để hiển thị):
     /// - `0`: giữ FP32 (`q4gemmr`/`q6gemm8`);
-    /// - `1`: HC up FP16 MMA đơn;
-    /// - `2`: HC up và `rank` hàng đầu HC down FP16 MMA đơn;
-    /// - `3`: HC up tách activation FP16 hi+lo (2 MMA), down FP32;
-    /// - `4`: HC up + down tách activation FP16 hi+lo (2 MMA, down chia K), `hc` hàng inject FP32;
-    /// - `5`: như `4` và tách cả trọng số FP16 hi+lo (3 MMA: `W_hi·x_hi + W_hi·x_lo + W_lo·x_hi`);
+    /// - `5`: HC up và `rank` hàng đầu HC down tách activation và trọng số FP16 hi+lo (3 MMA:
+    ///   `W_hi·x_hi + W_hi·x_lo + W_lo·x_hi`, down chia K), `hc` hàng inject FP32;
     /// - `6`: đối chứng FP32 chỉ đổi thứ tự cộng cho cả HC up và toàn bộ `rank + hc` hàng HC down
     ///   (`q4gemm_sk`/`q6gemm_sk`, split-K liền đoạn + đổi cây reduce, không FP16/MMA);
     /// - `7`: như `6` nhưng chỉ HC up (down giữ `q4gemmr`/`q6gemm8`).
     /// - 8 như 6, giới hạn HC down ở 4 đoạn K.
     ///
     /// Mặc định `5` từ 15/12/2026: qua cổng KL v2 (dải nhiễu FP32, `docs/PREFILL_1000.md` vòng 9) và
-    /// A/B docs_4000 có ghim +6,2% prefill (4/4 cặp). Giá trị ngoài 0–8 cũng về mặc định.
+    /// A/B docs_4000 có ghim +6,2% prefill (4/4 cặp). Giá trị khác 0 và 5–8 về mặc định.
     pub const HC_MMA_DEFAULT: u8 = 5;
 }
 

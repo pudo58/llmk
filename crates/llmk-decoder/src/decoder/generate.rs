@@ -175,42 +175,21 @@ impl GreedyDecoder {
     }
 
     #[cfg(any(windows, target_os = "linux"))]
-    pub(crate) fn generate_g4(
-        &mut self,
-        token: u32,
-        prepared: &mut Option<Prepared>,
-        draft: Option<u32>,
-    ) -> Result<u32, DecoderError> {
+    pub(crate) fn generate_g4(&mut self, token: u32) -> Result<u32, DecoderError> {
         self.run(|model, seq| {
-            let hidden = model.forward_prepared(seq, token, prepared.take())?;
+            let hidden = model.forward_token(seq, token)?;
             let x = model.normalize_output(&hidden)?;
-            let cfg = &model.cfg;
-            let mut candidate = None;
             let best = crate::gpu::try_greedy(
                 &mut model.session,
                 model.output,
                 model.output_rows,
                 &x,
-                |session| {
-                    let (Some(id), Some(exp)) = (draft, model.exp.as_ref()) else {
-                        return;
-                    };
-                    let mut embed = vec![0.; cfg.hidden];
-                    if gather_bound(session, model.embed, id, cfg.hidden, &mut embed).is_ok()
-                        && let Ok(ple) =
-                            exp.gather_ple(seq.exp.as_ref().expect("qwen4exp"), session, id)
-                    {
-                        candidate = Some(Prepared { embed, ple });
-                    }
-                },
+                |_| {},
             )?;
-            let Some(best) = best else {
-                return model.select(&hidden, None);
-            };
-            if Some(best) == draft {
-                *prepared = candidate;
+            match best {
+                Some(best) => Ok(best),
+                None => model.select(&hidden, None),
             }
-            Ok(best)
         })
     }
 }

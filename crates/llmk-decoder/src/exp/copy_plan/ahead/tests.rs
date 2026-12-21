@@ -17,7 +17,7 @@ fn fixed_copy_short_circuits_in_order() {
     ));
     assert_eq!(asked, 0);
     assert!(!fixed_copy(1024, || false, || panic!("không đọc stage")));
-    assert!(!fixed_copy(1024, || true, || 6));
+    assert!(!fixed_copy(1024, || true, || 0));
     assert!(fixed_copy(1024, || true, || 7));
 }
 

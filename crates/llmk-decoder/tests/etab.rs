@@ -4,7 +4,7 @@
 //! không báo lỗi, nên test so từng ô sau mỗi bước.
 //!
 //! Chạy dưới nhiều cấu hình (docs/PLAN_V3.md mục 4): mặc định (VRAM đầy thì đuổi),
-//! `LLMK_GPU_EXPERT_CAP=64` (đuổi và dùng lại slot liên tục), thêm `LLMK_GPU_G1=2`, và
+//! `LLMK_GPU_EXPERT_CAP=64` (đuổi và dùng lại slot liên tục), và
 //! `LLMK_GPU_VRAM_LIMIT` (thiếu VRAM thật trong lúc prefill và decode).
 #![cfg(any(windows, target_os = "linux"))]
 use llmk_decoder::GreedyDecoder;

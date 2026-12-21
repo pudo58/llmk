@@ -6,7 +6,9 @@
 |---|---|
 | 0 | GPU gom K/V trước split-K như G1. |
 | 1 | Dùng kernel `part_rows` và `merge_rows` của prefill cho một hàng, đọc trực tiếp K/V. Giữ prefix trên card bằng hai lệnh DtoD khi tăng dung lượng KV. |
-| 2 (mặc định) | Như 1, tính K/Q indexer trước, đọc sớm qua bộ nhớ ghim, tính Q/K/V trên GPU trong lúc CPU chọn block. Dùng lại K indexer của bước đó. |
+| 2 (mặc định, nay là đường duy nhất) | Như 1, tính K/Q indexer trước, đọc sớm qua bộ nhớ ghim, tính Q/K/V trên GPU trong lúc CPU chọn block. Dùng lại K indexer của bước đó. |
+
+Đợt dọn cờ 3 (21/12/2026, `docs/DON_CO_LLMK.md`) bỏ biến `LLMK_GPU_G2`: decode luôn chạy mức 2. Lệnh đo bên dưới chỉ còn giá trị lịch sử.
 
 Hai event trên cùng stream dùng chung một handle, lần đầu xác nhận bản đọc indexer, lần sau xác nhận KV, inject và bảng vị trí. Callback chọn block chỉ được tính trên CPU vì runtime CUDA đang giữ khoá. Khi driver từ chối hoặc trả lỗi, khôi phục độ dài lịch sử indexer. Nếu sau này thêm thao tác cắt KV, cần cắt cả `idx_k`, `idx_blk` và xoá `idx_lanes` để dựng lại.
 

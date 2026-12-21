@@ -6,7 +6,7 @@
 |---|---|
 | `0` | Tắt G1. Bộ lọc cũ nhận expert khi trượt lần thứ hai trong `LLMK_GPU_ADMIT` token, mặc định 16. |
 | `1` | Cache theo lớp, xếp copy trước khi CPU tính phần trượt. Mặc định khi có danh sách làm nóng cache và người dùng không đặt `LLMK_GPU_ADMIT`. |
-| `2` | Như 1, thêm dự đoán và tải trước tối đa một expert cho lớp kế. Thử nghiệm. |
+| `2` | Đã bỏ ở Đợt dọn cờ 3 (21/12/2026, `docs/DON_CO_LLMK.md`). Như 1, thêm dự đoán và tải trước tối đa một expert cho lớp kế; không nhanh hơn `1`. |
 
 Nếu đặt cả hai biến, `LLMK_GPU_G1` điều khiển riêng nhánh decode có router trên GPU. Khi không có lô prefill cuối và không gọi `prefill_warm`, đường từng token cũ vẫn hoạt động. `LLMK_GPU_INSERT=0` chặn cả chèn và tải trước khi decode.
 

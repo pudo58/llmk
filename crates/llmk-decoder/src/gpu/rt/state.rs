@@ -495,10 +495,6 @@ impl Runtime {
 
     pub(super) fn tick(&mut self) -> u64 {
         self.clock = self.clock.wrapping_add(1);
-        if self.clock == 0 {
-            // R8e: sau quay vòng `last` có thể trùng thứ tự cũ; chọn bằng quét từ đây.
-            self.idle.disable();
-        }
         self.clock
     }
 }

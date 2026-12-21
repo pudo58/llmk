@@ -272,18 +272,7 @@ pub(crate) fn delta_dense(
             }
         };
         rt.dev.dense_delta(
-            plan,
-            [qkv, proj],
-            job.x_dev,
-            bab,
-            n,
-            &mut fill,
-            conv,
-            hist,
-            state,
-            norm,
-            job.eps,
-            out,
+            plan, job.x_dev, bab, n, &mut fill, conv, hist, state, norm, job.eps, out,
         )?;
         Ok(true)
     };

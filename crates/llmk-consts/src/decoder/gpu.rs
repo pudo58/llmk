@@ -1,4 +1,10 @@
 pub mod drv {
+    pub mod mem {
+        /// Số luồng riêng chép expert chưa ghim vào vòng bộ đệm lúc prefill có mốc DMA cố định,
+        /// và số luồng của pool chép trước.
+        pub const STAGE_THREADS: usize = 4;
+    }
+
     pub mod attn {
         /// L12: số vị trí mỗi phần split-K của attention decode (mục tiêu).
         pub const ATTN_SPLIT_POS: usize = 64;
@@ -394,15 +400,7 @@ pub mod rt {
         pub const HARD_CAP: usize = 1 << 18;
     }
 
-    pub mod idle_lru {
-        /// Số entry tối đa xét ở một lần chọn trước khi trả `Pick::Scan`. Với model hiện tại mọi slot
-        /// cùng cỡ nên entry đầu là đáp án; giới hạn chỉ chặn trường hợp nhiều slot nhỏ hơn yêu cầu.
-        pub const PROBES: usize = 8;
-    }
-
     pub const SSM_BUDGET: u64 = 64 * 1024 * 1024;
-
-    pub const LRU_INDEX_DEFAULT: u32 = 0;
 
     /// `LLMK_GPU_PIN_RAM=auto`: ghim tối đa `1 / PIN_AUTO_SHARE` RAM vật lý của máy, phần còn lại
     /// Windows vẫn đẩy ra đĩa được khi ứng dụng khác cần.

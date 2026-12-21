@@ -580,7 +580,7 @@ Cả hai coi HC FP16 qua cổng KL là phép thử quyết định.
 
 ### Thử HC trên tensor core (chỉ trong bản sao `ws-neon`, chưa vào repo chính)
 
-`LLMK_GPU_HC_MMA` (chỉ prefill theo lô, mặc định 0, `=0` trùng byte R8e). Đo trên docs_4000 và prompt lặp, 8 bước, so tham chiếu F32. Thời gian HC là kprof một lượt; R8e 1.334 ms.
+`LLMK_GPU_HC_MMA` (chỉ prefill theo lô, lúc đó mặc định 0, `=0` trùng byte R8e; nay mặc định 5 và Đợt dọn cờ 3 (21/12/2026, `docs/DON_CO_LLMK.md`) chỉ giữ 0, 5, 6–8). Đo trên docs_4000 và prompt lặp, 8 bước, so tham chiếu F32. Thời gian HC là kprof một lượt; R8e 1.334 ms.
 
 | Chế độ | Cách tính | HC (ms) | Docs: bước trượt quy tắc cũ | Docs: KL trung bình | Lặp: KL lớn nhất |
 |---|---|---:|---:|---:|---:|

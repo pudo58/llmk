@@ -35,8 +35,6 @@ pub(crate) trait HcBatchOps {
     /// - `cuMemFree` lỗi (R11 review C2): con trỏ đã rời `Device`, không giải phóng lại lần nữa.
     fn release_batch_tmp(&mut self) -> Result<usize, (u64, GpuError)>;
 
-    fn expand_hc(&self, mat: DevMat, dst: u64) -> Result<(), GpuError>;
-
     fn expand_hc_split(&self, mat: DevMat, dst_hi: u64, dst_lo: u64) -> Result<(), GpuError>;
 
     #[allow(clippy::too_many_arguments)]
@@ -153,7 +151,7 @@ impl HcBatchOps for Device {
         let kinds = (down.kind, up.kind);
         let alt = match mma {
             6..=8 => hc_fp32_reord_ok(mma, (width, rank), kinds),
-            1..=5 if !self.hc_fp32_only => {
+            5 if !self.hc_fp32_only => {
                 hc_mma_layout(mma, total, chunk, (hc, width, rank), kinds).map(HcAlt::Mma)
             }
             _ => None,
@@ -222,14 +220,6 @@ impl HcBatchOps for Device {
         Ok(bytes)
     }
 
-    fn expand_hc(&self, mat: DevMat, dst: u64) -> Result<(), GpuError> {
-        if self.kprof.is_some() {
-            self.kshape
-                .set((mat.rows as u32, mat.cols as u32, 1, mat_bytes(&mat)));
-        }
-        self.expand_dense(mat, dst)
-    }
-
     fn expand_hc_split(&self, mat: DevMat, dst_hi: u64, dst_lo: u64) -> Result<(), GpuError> {
         if self.kprof.is_some() {
             self.kshape
@@ -290,42 +280,30 @@ impl HcBatchOps for Device {
         let scale = 1.0 / hc as f32;
         let [xn, y, pack, gate] = offs.map(|o| buf + o as u64);
         let down_inj = if let Some(HcAlt::Mma(lay)) = alt {
-            if lay.mode == 5 {
-                self.expand_hc_split(up, buf + lay.off_w_up as u64, buf + lay.off_w_up_lo as u64)?;
-            } else {
-                self.expand_hc(up, buf + lay.off_w_up as u64)?;
-            }
-            if matches!(lay.mode, 2 | 4 | 5) {
-                let down_rank = DevMat {
-                    ptr: down.ptr,
-                    rows: rank,
-                    cols: width,
-                    kind: down.kind,
-                };
-                if lay.mode == 5 {
-                    self.expand_hc_split(
-                        down_rank,
-                        buf + lay.off_w_down as u64,
-                        buf + lay.off_w_down_lo as u64,
-                    )?;
-                } else {
-                    self.expand_hc(down_rank, buf + lay.off_w_down as u64)?;
-                }
-                let block_bytes = match down.kind {
-                    DevKind::Q4 => 144usize,
-                    DevKind::Q6 => 210usize,
-                    _ => return Err(GpuError::msg("HC MMA down cần Q4_K/Q6_K")),
-                };
-                let inj_off = rank * (width / 256) * block_bytes;
-                Some(DevMat {
-                    ptr: down.ptr + inj_off as u64,
-                    rows: hc,
-                    cols: width,
-                    kind: down.kind,
-                })
-            } else {
-                None
-            }
+            self.expand_hc_split(up, buf + lay.off_w_up as u64, buf + lay.off_w_up_lo as u64)?;
+            let down_rank = DevMat {
+                ptr: down.ptr,
+                rows: rank,
+                cols: width,
+                kind: down.kind,
+            };
+            self.expand_hc_split(
+                down_rank,
+                buf + lay.off_w_down as u64,
+                buf + lay.off_w_down_lo as u64,
+            )?;
+            let block_bytes = match down.kind {
+                DevKind::Q4 => 144usize,
+                DevKind::Q6 => 210usize,
+                _ => return Err(GpuError::msg("HC MMA down cần Q4_K/Q6_K")),
+            };
+            let inj_off = rank * (width / 256) * block_bytes;
+            Some(DevMat {
+                ptr: down.ptr + inj_off as u64,
+                rows: hc,
+                cols: width,
+                kind: down.kind,
+            })
         } else {
             None
         };
@@ -354,26 +332,22 @@ impl HcBatchOps for Device {
             let inj_ptr = inj_out + (t0 * inj_stride * 4) as u64;
             match (alt, down_inj) {
                 (Some(HcAlt::Mma(lay)), Some(inj_mat)) => {
-                    // Chế độ 2/4/5: `rank` hàng đầu của down chạy FP16 MMA; `hc` hàng `inject` giữ FP32.
+                    // `rank` hàng đầu của down chạy FP16 MMA hi+lo; `hc` hàng `inject` giữ FP32.
                     let w_down = buf + lay.off_w_down as u64;
+                    let w_down_lo = Some(buf + lay.off_w_down_lo as u64);
                     let x16 = buf + lay.off_x16 as u64;
-                    if lay.mode == 2 {
-                        self.dense_shaped(xn, width, w_down, y, x16, m, rank, width, false)?;
-                    } else {
-                        let w_down_lo = (lay.mode == 5).then_some(buf + lay.off_w_down_lo as u64);
-                        let x16_lo = buf + lay.off_x16_lo as u64;
-                        let split_k = (lay.down_splits > 1)
-                            .then_some((buf + lay.off_part as u64, lay.down_splits));
-                        self.dense_split_shaped(
-                            xn,
-                            width,
-                            (w_down, w_down_lo),
-                            y,
-                            (x16, x16_lo),
-                            (m, rank, width),
-                            split_k,
-                        )?;
-                    }
+                    let x16_lo = buf + lay.off_x16_lo as u64;
+                    let split_k = (lay.down_splits > 1)
+                        .then_some((buf + lay.off_part as u64, lay.down_splits));
+                    self.dense_split_shaped(
+                        xn,
+                        width,
+                        (w_down, w_down_lo),
+                        y,
+                        (x16, x16_lo),
+                        (m, rank, width),
+                        split_k,
+                    )?;
                     let y_inj = y + (m * rank * 4) as u64;
                     self.launch_q2_multi(inj_mat, xn, y_inj, m)?;
                     self.launch_hcb_ss(y, pack, inj_ptr, rank, rank, inj_stride, m * rank, scale)?;
@@ -414,25 +388,20 @@ impl HcBatchOps for Device {
             }
             match alt {
                 Some(HcAlt::Mma(lay)) => {
+                    // HC up chạy FP16 MMA tách hi+lo (3 MMA).
                     let w_up = buf + lay.off_w_up as u64;
+                    let w_up_lo = Some(buf + lay.off_w_up_lo as u64);
                     let x16 = buf + lay.off_x16 as u64;
-                    if lay.mode <= 2 {
-                        // Chế độ 1 & 2: HC up chạy FP16 MMA đơn.
-                        self.dense_shaped(pack, rank, w_up, gate, x16, m, width, rank, false)?;
-                    } else {
-                        // Chế độ 3/4/5: HC up chạy FP16 MMA tách hi+lo (2 hoặc 3 MMA).
-                        let w_up_lo = (lay.mode == 5).then_some(buf + lay.off_w_up_lo as u64);
-                        let x16_lo = buf + lay.off_x16_lo as u64;
-                        self.dense_split_shaped(
-                            pack,
-                            rank,
-                            (w_up, w_up_lo),
-                            gate,
-                            (x16, x16_lo),
-                            (m, width, rank),
-                            None,
-                        )?;
-                    }
+                    let x16_lo = buf + lay.off_x16_lo as u64;
+                    self.dense_split_shaped(
+                        pack,
+                        rank,
+                        (w_up, w_up_lo),
+                        gate,
+                        (x16, x16_lo),
+                        (m, width, rank),
+                        None,
+                    )?;
                 }
                 Some(HcAlt::Fp32Reord { .. }) => {
                     // Chế độ 6/7/8: HC up dùng kernel FP32 đổi thứ tự cộng.

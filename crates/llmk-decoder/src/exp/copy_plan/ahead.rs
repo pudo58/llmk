@@ -11,7 +11,7 @@ pub(in crate::exp) fn fixed_copy(
     gpu_miss: impl FnOnce() -> bool,
     stage: impl FnOnce() -> u8,
 ) -> bool {
-    n >= 1024 && gpu_miss() && stage() >= 7
+    n >= 1024 && gpu_miss() && stage() > 0
 }
 
 /// Khoá PF48 của `layer` theo ID tăng: card chưa có (hỏi trước) và RAM đã có, tối đa `max`.

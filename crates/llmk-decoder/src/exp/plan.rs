@@ -16,16 +16,14 @@ pub enum AttentionKernel {
     HostSparse,
     Dense,
     Gather,
-    Direct,
     Pipeline,
 }
 
 impl AttentionKernel {
-    fn sparse(enabled: bool, direct_shape: bool, g2: u8) -> Self {
-        match (enabled, direct_shape, g2) {
-            (false, _, _) => Self::HostSparse,
-            (_, false, _) | (_, _, 0) => Self::Gather,
-            (_, _, 1) => Self::Direct,
+    fn sparse(enabled: bool, direct_shape: bool) -> Self {
+        match (enabled, direct_shape) {
+            (false, _) => Self::HostSparse,
+            (_, false) => Self::Gather,
             _ => Self::Pipeline,
         }
     }
@@ -47,7 +45,7 @@ impl AttentionPlan {
         use AttentionKernel::*;
         if self.compress > 1 && n > self.topk {
             return match self.sparse {
-                Pipeline | Direct if precomputed => Gather,
+                Pipeline if precomputed => Gather,
                 kernel => kernel,
             };
         }
@@ -81,15 +79,18 @@ pub struct Workspace {
     pub hc_mix: usize,
 }
 
+/// Chế độ HC theo lô: `0` FP32, `5` FP16 MMA hi+lo, `6..=8` đối chứng FP32 đổi thứ tự cộng.
+/// Giá trị khác dùng mặc định.
 pub(crate) fn hc_mma_mode_from(parsed: Option<u8>) -> u8 {
-    parsed.filter(|&v| v <= 8).unwrap_or(HC_MMA_DEFAULT)
+    parsed
+        .filter(|v| matches!(v, 0 | 5..=8))
+        .unwrap_or(HC_MMA_DEFAULT)
 }
 
 pub struct ExecutionPlan {
     pub gpu: bool,
     attention: bool,
     sparse: bool,
-    g2: u8,
     pub gpu_route: bool,
     pub prefill: Prefill,
     pub verify_chunk: bool,
@@ -116,7 +117,6 @@ impl ExecutionPlan {
             hc_mma: f.hc_mma,
             attention: gpu && llmk_env::GPU_ATTN.on(),
             sparse: llmk_env::GPU_ATTN_SPARSE.on(),
-            g2: llmk_env::GPU_G2.parse().unwrap_or(2),
             idx_batch: f.idx_batch,
             ple_batch: f.ple_batch,
             delta_batch: f.delta_batch,
@@ -162,7 +162,7 @@ impl ExecutionPlan {
             cfg.indexer_topk,
         ) == (16, 2, 256, 128, 4, 2048)
             && compress <= 256;
-        let sparse = AttentionKernel::sparse(dense && self.sparse, special, self.g2);
+        let sparse = AttentionKernel::sparse(dense && self.sparse, special);
         let full = cfg.indexer_dim == 0
             && compress <= 1
             && (cfg.n_q, cfg.n_kv, cfg.head_dim) == (16, 2, 256);
@@ -171,7 +171,7 @@ impl ExecutionPlan {
             topk: cfg.indexer_topk,
             dense,
             batch: self.idx_batch
-                && self.dense.stage >= 5
+                && self.dense.stage > 0
                 && dense
                 && (special || full)
                 && cfg.hidden == 2048,
@@ -183,18 +183,16 @@ impl ExecutionPlan {
     pub fn report(&self, weights: &Weights) {
         let b = &self.bytes;
         eprintln!(
-            "LLMK_PLAN gpu={} prefill_batch={} stage={} window={} wide={} hc_batch={} hc_mma={} idx_batch={} route_batch={} combine_batch={} g2={} verify=unsupported",
+            "LLMK_PLAN gpu={} prefill_batch={} stage={} window={} hc_batch={} hc_mma={} idx_batch={} route_batch={} combine_batch={} verify=unsupported",
             self.gpu,
             self.prefill != Prefill::Off,
             self.dense.stage,
             self.dense.window,
-            self.dense.wide,
             self.hc_batch,
             self.hc_mma,
             self.idx_batch,
             self.route_batch,
-            self.combine_batch,
-            self.g2
+            self.combine_batch
         );
         match self.prefill {
             Prefill::HostToken => eprintln!("LLMK_PLAN prefill_schedule=host_token ffn=step_dev"),
@@ -209,7 +207,7 @@ impl ExecutionPlan {
         );
         if self.gpu {
             eprintln!(
-                "LLMK_PLAN Dense=attn_dec|attn_part+attn_merge>HostDense Gather=attn_gather+Dense>HostSparse Direct=part_rows+merge_rows>HostSparse Pipeline=pick+Direct>HostSparse precomputed=Gather"
+                "LLMK_PLAN Dense=attn_dec|attn_part+attn_merge>HostDense Gather=attn_gather+Dense>HostSparse Pipeline=pick+part_rows+merge_rows>HostSparse precomputed=Gather"
             );
         }
         for (i, l) in weights.layers.iter().enumerate() {
@@ -275,11 +273,9 @@ mod tests {
     #[test]
     fn sparse_kernel_respects_shape_and_policy() {
         let sparse = super::AttentionKernel::sparse;
-        assert_eq!(sparse(false, true, 2), HostSparse);
-        assert_eq!(sparse(true, false, 2), Gather);
-        assert_eq!(sparse(true, true, 0), Gather);
-        assert_eq!(sparse(true, true, 1), Direct);
-        assert_eq!(sparse(true, true, 2), Pipeline);
+        assert_eq!(sparse(false, true), HostSparse);
+        assert_eq!(sparse(true, false), Gather);
+        assert_eq!(sparse(true, true), Pipeline);
     }
 
     #[test]
@@ -296,9 +292,6 @@ mod tests {
         assert_eq!(plan.select(2049, false), Pipeline);
         assert_eq!(plan.select(2049, true), Gather);
         assert!(plan.batch_allowed(2049));
-        plan.sparse = Direct;
-        assert_eq!(plan.select(2049, true), Gather);
-        assert_eq!(plan.select(2049, false), Direct);
         plan.sparse = HostSparse;
         assert_eq!(plan.select(2049, true), HostSparse);
         assert!(!plan.batch_allowed(2049));
@@ -332,10 +325,9 @@ mod tests {
         assert_eq!(super::HC_MMA_DEFAULT, 5);
         assert_eq!(super::hc_mma_mode_from(None), 5);
         assert_eq!(super::hc_mma_mode_from(Some(0)), 0);
-        assert_eq!(super::hc_mma_mode_from(Some(1)), 1);
-        assert_eq!(super::hc_mma_mode_from(Some(2)), 2);
-        assert_eq!(super::hc_mma_mode_from(Some(3)), 3);
-        assert_eq!(super::hc_mma_mode_from(Some(4)), 4);
+        for gone in 1..=4 {
+            assert_eq!(super::hc_mma_mode_from(Some(gone)), 5);
+        }
         assert_eq!(super::hc_mma_mode_from(Some(5)), 5);
         assert_eq!(super::hc_mma_mode_from(Some(6)), 6);
         assert_eq!(super::hc_mma_mode_from(Some(7)), 7);

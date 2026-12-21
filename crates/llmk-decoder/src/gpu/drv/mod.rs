@@ -19,9 +19,10 @@ mod ple;
 #[cfg(test)]
 mod tests;
 
-fn g3_mode() -> u8 {
-    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
-    *MODE.get_or_init(|| llmk_env::GPU_G3.parse().filter(|v| *v <= 3).unwrap_or(0))
+/// `LLMK_GPU_G3=3`: decode gộp convolution, SiLU, L2 của DeltaNet và chạy HC bằng CUDA Graph.
+fn g3_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| llmk_env::GPU_G3.parse::<u8>() == Some(3))
 }
 
 use std::cell::Cell;

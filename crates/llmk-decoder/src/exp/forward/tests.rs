@@ -48,7 +48,7 @@ fn verified_prefix_state_bits() {
                     .unwrap()
             );
             if n == 1 {
-                exp.step_prepared(&mut seq, &mut session, &embeds[7], ids[7], None)
+                exp.step_embed(&mut seq, &mut session, &embeds[7], ids[7])
                     .unwrap();
                 // Bước đơn giữ residual cuối trên card.
                 crate::gpu::res_read(&mut seq.state.residual).unwrap();

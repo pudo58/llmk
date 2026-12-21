@@ -9,6 +9,8 @@
 | 2 | CUDA Graph | Ba kernel riêng |
 | 3 | CUDA Graph | Gộp ba phép tính |
 
+Đợt dọn cờ 3 (21/12/2026, `docs/DON_CO_LLMK.md`) bỏ mức 1 và 2: `LLMK_GPU_G3=3` bật cả hai phần, giá trị khác tắt.
+
 ## Cách hoạt động
 
 - Mỗi bước decode Qwen4-35B-A3B chạy 81 lần HC. Mỗi Graph ghi lại RMS (có thể kèm combine), hai GEMV và bước mix. Dữ liệu mới được đọc từ các địa chỉ trên GPU. Khoá cache gồm địa chỉ residual, vùng tạm, nguồn combine, trọng số, kiểu dữ liệu, kích thước, cờ inject và epsilon. Không đưa bảng expert hay bản sao bộ nhớ host vào Graph.

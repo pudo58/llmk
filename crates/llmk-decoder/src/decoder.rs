@@ -133,11 +133,6 @@ impl BlockGroupRunner {
     }
 }
 
-pub(crate) struct Prepared {
-    embed: Vec<f32>,
-    ple: Option<Vec<f32>>,
-}
-
 pub struct GreedyDecoder {
     // Rust drops fields in declaration order. Release CUDA before its host keys.
     runtime: DecoderRuntime,
@@ -422,7 +417,7 @@ impl GreedyDecoder {
         dump: Option<&std::fs::File>,
     ) -> Result<Option<u32>, DecoderError> {
         self.run(|model, seq| {
-            let hidden = model.forward_prepared(seq, token_id, None)?;
+            let hidden = model.forward_token(seq, token_id)?;
             generate.then(|| model.select(&hidden, dump)).transpose()
         })
     }
@@ -430,7 +425,7 @@ impl GreedyDecoder {
     /// Nạp `token_id` rồi trả logits cho token kế tiếp. Dùng cho so sánh teacher-forced.
     pub fn next_logits(&mut self, token_id: u32) -> Result<Vec<f32>, DecoderError> {
         self.run(|model, seq| {
-            let hidden = model.forward_prepared(seq, token_id, None)?;
+            let hidden = model.forward_token(seq, token_id)?;
             model.lm_head(&hidden)
         })
     }

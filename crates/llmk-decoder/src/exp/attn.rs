@@ -186,8 +186,8 @@ pub fn step_dev_pre(
     }
     if kernel != AttentionKernel::HostDense {
         let sparse = kernel != AttentionKernel::Dense;
-        let direct = matches!(kernel, AttentionKernel::Direct | AttentionKernel::Pipeline);
         let pipeline = kernel == AttentionKernel::Pipeline;
+        let direct = pipeline;
         let mut sel: Vec<u32> = Vec::new();
         let old_idx = state.idx_k[slot].len();
         let old_blk = state.idx_blk[slot].len();

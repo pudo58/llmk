@@ -130,11 +130,7 @@ fn helper(
             *event = e as usize;
         }
     }
-    let threads = llmk_env::GPU_STAGE_THREADS
-        .parse::<usize>()
-        .unwrap_or(4)
-        .clamp(1, 8);
-    let pool = llmk_cpu::WorkerPool::new(threads);
+    let pool = llmk_cpu::WorkerPool::new(llmk_consts::decoder::gpu::drv::mem::STAGE_THREADS);
     for batch in jobs {
         let result = if code != 0 {
             Err(code)

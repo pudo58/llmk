@@ -184,17 +184,7 @@ impl DenseAttnOps for Device {
             if width != 0 {
                 self.htod_bytes(tab, f32_bytes(&j.table[start * width..(start + m) * width]))?;
             }
-            self.dense(
-                j.x + start as u64 * 8192,
-                2048,
-                wi,
-                raw,
-                tmp,
-                m,
-                9216,
-                2048,
-                plan.wide,
-            )?;
+            self.dense(j.x + start as u64 * 8192, 2048, wi, raw, tmp, m, 9216, 2048)?;
             self.enqueue_2d(
                 self.kernels[K_PREP_ROWS],
                 18,
@@ -212,7 +202,6 @@ impl DenseAttnOps for Device {
                 m,
                 2048,
                 4096,
-                plan.wide,
             )?;
         }
         if !last {

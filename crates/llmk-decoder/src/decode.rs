@@ -399,14 +399,11 @@ fn run_on(
     {
         match llmk_env::GPU_G4.raw().as_deref() {
             Some("1") => 1,
-            Some("2") => 2,
             _ => 0,
         }
     } else {
         0
     };
-    #[cfg(any(windows, target_os = "linux"))]
-    let (mut prepared, mut attempts, mut hits) = (None, 0usize, 0usize);
     while timing.gen_tokens < request.max_new {
         let seen = dec.tokens_seen() as usize;
         if seen >= ctx {
@@ -421,12 +418,6 @@ fn run_on(
         let room = (ctx - seen).min((request.max_new - timing.gen_tokens) as usize);
         let draft = spec.draft(&out, room - 1);
         if !draft.is_empty() {
-            // G4 mức 2 chuẩn bị embedding và PLE cho đúng một bước kế. Lượt kiểm tiến nhiều
-            // token, kể cả khi nó về đường từng token, nên phần chuẩn bị đó hết hạn ở đây.
-            #[cfg(any(windows, target_os = "linux"))]
-            {
-                prepared = None;
-            }
             let ids = dec.generate_verified(cur, &draft)?;
             if let Some(log) = &mut routes {
                 log.commit(timing.gen_tokens, ids.len())?;
@@ -444,18 +435,7 @@ fn run_on(
         }
         #[cfg(any(windows, target_os = "linux"))]
         let fast = if g4 > 0 {
-            let draft = if g4 == 2
-                && timing.gen_tokens + 1 < request.max_new
-                && (dec.tokens_seen() as usize) + 1 < ctx
-            {
-                predict(&out)
-            } else {
-                None
-            };
-            let id = dec.generate_g4(cur, &mut prepared, draft)?;
-            attempts += usize::from(draft.is_some());
-            hits += usize::from(prepared.is_some());
-            Some(id)
+            Some(dec.generate_g4(cur)?)
         } else {
             None
         };
@@ -522,10 +502,6 @@ fn run_on(
                 percentile(95)
             );
         }
-    }
-    #[cfg(any(windows, target_os = "linux"))]
-    if g4 > 0 {
-        eprintln!("LLMK_GPU_G4={g4} attempts={attempts} reused={hits}");
     }
     if spec.width > 0 {
         eprintln!(
