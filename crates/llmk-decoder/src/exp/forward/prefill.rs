@@ -227,7 +227,7 @@ impl ExpModel {
             weights.layers.iter().map(|l| &l.ffn).collect();
         // Card chỉ giữ expert nóng nhất của cửa sổ cuối, vừa sức chứa decode: decode không phụ
         // thuộc thời điểm chép của prefill.
-        let fit = crate::gpu::settle_decode(&keys)?;
+        let fit = crate::gpu::settle_decode(&keys, self.cfg.n_layers * self.cfg.experts)?;
         let hot = super::super::copy_plan::hot_tail(&keys, fit);
         let ram_read = if super::super::ffn::warm_ram_on() {
             super::super::ffn::warm_ram(session, &all)?

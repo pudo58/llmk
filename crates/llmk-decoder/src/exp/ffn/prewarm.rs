@@ -20,7 +20,7 @@ pub(crate) struct Prewarm {
 
 impl Prewarm {
     /// Ghi sổ và giao DMA cho các expert của `layers` (lớp `first`, `first + 1`, ...) có trong
-    /// RAM mà card chưa có, tới khi cache card hết ô trống.
+    /// RAM mà card chưa có, tới khi cache card hết ô trống (card lớn: đủ `PREWARM_MAX` expert).
     pub(crate) fn start(
         session: &mut Session,
         cfg: &ExpConfig,
@@ -64,7 +64,13 @@ impl Prewarm {
             self.ram.push((key, slot));
             let room = *room.get_or_insert_with(|| {
                 let bytes = session.expert_cache().bytes(slot).map_or(0, <[u8]>::len);
-                crate::gpu::expert_free_slots(bytes)
+                use llmk_consts::decoder::exp::ffn::{PREWARM_CAP_ABOVE, PREWARM_MAX};
+                let free = crate::gpu::expert_free_slots(bytes);
+                if free > PREWARM_CAP_ABOVE {
+                    PREWARM_MAX
+                } else {
+                    free
+                }
             });
             match pick_step(self.ram.len(), room) {
                 PickStep::More => {}

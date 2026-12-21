@@ -56,15 +56,16 @@ pub(crate) fn healthy() -> Result<(), String> {
     }
 }
 
-/// Đầu decode: chốt sức chứa cache card và chỉ giữ `n` expert cuối của `keep`; trả `n`. Xem
-/// `rt::settle_decode`.
-pub(crate) fn settle_decode(keep: &[ExpertKey]) -> Result<usize, GemvError> {
+/// Đầu decode: chốt sức chứa cache card và chỉ giữ `n` expert cuối của `keep`; trả `n`.
+/// `total`: số expert routed của model. Xem `rt::settle_decode`.
+pub(crate) fn settle_decode(keep: &[ExpertKey], total: usize) -> Result<usize, GemvError> {
     #[cfg(any(windows, target_os = "linux"))]
     {
-        rt::settle_decode(keep)
+        rt::settle_decode(keep, total)
     }
     #[cfg(not(any(windows, target_os = "linux")))]
     {
+        let _ = total;
         Ok(keep.len())
     }
 }

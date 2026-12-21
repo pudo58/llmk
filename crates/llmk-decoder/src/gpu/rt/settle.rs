@@ -11,13 +11,19 @@ use super::*;
 /// và `decode_cap` chừa đủ VRAM để decode không chạm sàn. `warm` chạm hoặc nạp đuôi đó theo
 /// thứ tự, nên tập và thứ tự LRU trên card chỉ còn phụ thuộc `keep`. Làm nóng cả `keep` cũng ra
 /// đúng trạng thái này (LRU giữ `n` khoá cuối), nhưng chép thừa phần đầu rồi đẩy ra.
-pub(crate) fn settle_decode(keep: &[ExpertKey]) -> Result<usize, GemvError> {
+///
+/// Khi sức chứa decode đủ cho cả `total` expert của model thì prefill không đẩy expert nào,
+/// nên tập trên card đã chỉ phụ thuộc đầu vào: giữ nguyên, không gỡ gì. Card nhỏ hơn đi đường cũ.
+pub(crate) fn settle_decode(keep: &[ExpertKey], total: usize) -> Result<usize, GemvError> {
     let mut slot = access();
     let Some(rt) = slot.as_mut() else {
         return Ok(keep.len());
     };
     let err = |e: GpuError| GemvError::Device(e.msg);
     rt.ensure_healthy().map_err(err)?;
+    if total > 0 && rt.decode_cap >= total && rt.cap >= total {
+        return Ok(keep.len());
+    }
     // Gỡ expert phải đợi mọi kernel và DMA đang dùng ô của nó.
     rt.dev.drain().map_err(err)?;
     if rt.decode_cap < rt.cap {
