@@ -227,7 +227,7 @@ fn has(session: &Session, name: &str) -> bool {
 /// DeltaNet hoặc attention của lớp `layer`. Nhận cả tensor gộp (`attn_qkv_gate`,
 /// `ssm_beta_alpha`) lẫn tách rời (`attn_qkv` + `attn_gate`, `ssm_beta` + `ssm_alpha`);
 /// card đọc bản tách rời như bản gộp vì runtime ghim hai tensor liền nhau.
-fn load_block(
+pub(super) fn load_block(
     session: &Session,
     cfg: &ExpConfig,
     plan: &ExecutionPlan,
@@ -305,7 +305,11 @@ fn load_block(
 }
 
 /// Router, shared expert và dtype expert trượt của lớp `layer`.
-fn load_ffn(session: &Session, plan: &ExecutionPlan, layer: usize) -> Result<FfnWeights, ExpError> {
+pub(super) fn load_ffn(
+    session: &Session,
+    plan: &ExecutionPlan,
+    layer: usize,
+) -> Result<FfnWeights, ExpError> {
     let id = |name: String| Matrix::load(session, &name);
     let name = |rest: &str| format!("blk.{layer}.{rest}");
     let types = [

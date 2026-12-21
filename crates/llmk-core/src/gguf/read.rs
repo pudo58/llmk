@@ -284,6 +284,18 @@ fn mark_mtp_blocks(index: &mut GgufIndex) {
     let Some(first) = index.spec.first_mtp() else {
         return;
     };
+    if llmk_env::MTP_PROBE.on() {
+        // Đo thử MTP: lớp MTP nạp như lớp thường, riêng `nextn.*` thành resident.
+        for tensor in &mut index.tensors {
+            let mtp = super::block_layer(&tensor.name).is_some_and(|layer| layer >= first);
+            if mtp && tensor.class == super::TensorClass::Mtp {
+                tensor.class = super::TensorClass::Resident;
+            }
+        }
+        // Catalog expert gồm cả lớp MTP.
+        index.spec.nextn = 0;
+        return;
+    }
     for tensor in &mut index.tensors {
         if super::block_layer(&tensor.name).is_some_and(|layer| layer >= first) {
             tensor.class = super::TensorClass::Mtp;

@@ -172,6 +172,7 @@ vars! {
     GPU_G3 = Int, "0";
     GPU_G4 = Int, "0";
     VERIFY = Int, "0";
+    MTP_PROBE = Off, "tắt";
     GPU_KERNEL_PROFILE = Off, "tắt";
     GPU_MEM = Off, "tắt";
     GPU_VRAM_LIMIT = Int, "tắt";

@@ -15,16 +15,16 @@ mod chunk_layer;
 mod ple_stream;
 
 pub struct ExpModel {
-    cfg: ExpConfig,
-    weights: Weights,
+    pub(super) cfg: ExpConfig,
+    pub(super) weights: Weights,
     ple_table: Option<llmk_core::GatherPlan>,
-    plan: super::plan::ExecutionPlan,
+    pub(super) plan: super::plan::ExecutionPlan,
     /// Bộ đếm đường khối thực của prefill theo lô (`LLMK_PLAN`).
     paths: super::path_stats::PathStats,
 }
 
 pub(crate) struct ExpSequence {
-    state: ExpState,
+    pub(super) state: ExpState,
     admission: super::copy_plan::Admission,
     /// Bước 1: expert (lớp, ID) router chọn trong `LLMK_PREFILL_WARM` token cuối của lô prefill
     /// gần nhất, xếp từ nguội tới nóng, cắt còn số slot card. `prefill_warm` dùng rồi xoá.
@@ -32,6 +32,8 @@ pub(crate) struct ExpSequence {
     /// Mọi expert trong cửa sổ, nguội tới nóng: làm nóng cache RAM trước (`LLMK_PREFILL_WARM_RAM`).
     warm_all: Vec<llmk_core::ExpertKey>,
     decode_cache: Option<super::copy_plan::DecodeCache>,
+    /// `LLMK_MTP_PROBE`: trạng thái đo thử lớp MTP trên CPU.
+    pub(super) mtp: Option<Box<super::mtp_probe::MtpProbe>>,
 }
 
 /// D5: điểm phục hồi trước lượt kiểm và đầu ra HC cuối của từng vị trí trong lượt.
@@ -56,7 +58,7 @@ pub fn prefill_warm_window() -> usize {
 
 impl BlockWeights {
     /// Cùng phép tính cho CPU và trường hợp GPU từ chối trước khi cập nhật trạng thái.
-    fn host_step(
+    pub(super) fn host_step(
         &self,
         session: &Session,
         cfg: &ExpConfig,
@@ -106,6 +108,7 @@ impl ExpModel {
             warm_all: Vec::new(),
             decode_cache: None,
             admission: Default::default(),
+            mtp: None,
         }
     }
 
@@ -241,6 +244,9 @@ impl ExpModel {
                 super::ffn::moe_note(),
                 session.expert_cache_mut().take_stats().note(),
             );
+        }
+        if llmk_env::MTP_PROBE.on() {
+            super::mtp_probe::observe(self, seq, session, embed, token, &head.mixed)?;
         }
         Ok(head.mixed)
     }

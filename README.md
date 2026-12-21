@@ -282,6 +282,7 @@ The defaults are the fastest measured configuration. The `LLMK_*` variables belo
 | `LLMK_GPU_G3` | `0` | [G3 khi decode](docs/DECODE_G3.md). `1` gộp convolution, SiLU, L2 của DeltaNet, `2` chạy HC bằng CUDA Graph, `3` bật cả hai. Thử nghiệm trên Windows. |
 | `LLMK_GPU_G4` | `0` | [G4 khi decode greedy](docs/DECODE_G4.md). `1` chọn top-1 trên GPU, `2` chuẩn bị thêm embedding và PLE cho một token dự đoán. Windows, tắt khi profile hoặc ghi logits. |
 | `LLMK_VERIFY` | `0` | [D5](docs/D5.md): số token đoán trước tối đa mỗi lượt khi decode greedy trên GPU (1–14). Token đoán bằng n-gram, chạy cùng token hiện tại trong một lượt theo lô và chỉ được nhận khi trùng kết quả greedy của LM head; đoán sai thì khôi phục chuỗi rồi chạy lại từng token. `0` tắt |
+| `LLMK_MTP_PROBE` | tắt | [MTP](docs/MTP.md): chỉ Qwen4, đường CPU. Nạp thêm lớp MTP `blk.40` và ở mỗi bước in dòng `mtp_probe` gồm greedy của model chính và token lớp MTP đoán theo từng cách nối, để đo tỉ lệ trùng. Không đổi đầu ra của model chính |
 | `LLMK_GPU_G2` | `2` | [Sparse attention khi decode](docs/DECODE_G2.md). `0` gom K/V như cũ, `1` đọc KV trực tiếp, `2` thêm đọc sớm indexer và chọn block song song với Q/K/V. |
 | `LLMK_GPU_G1` | tự động | [G1 khi decode](docs/DECODE_G1.md). `1` lọc expert theo lớp và chép sớm, `2` thêm dự đoán lớp kế, `0` dùng chính sách cũ. Mặc định `1` sau prefill có làm nóng cache nếu chưa đặt `LLMK_GPU_ADMIT`. |
 | `LLMK_GPU_INSERT` | `2` | Số expert miss mỗi lớp được chép lên VRAM mỗi token |
