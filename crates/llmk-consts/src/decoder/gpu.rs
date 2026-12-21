@@ -277,7 +277,17 @@ pub mod kernel {
 
     pub const K_GDN2_SILU: usize = 87;
 
-    pub const KERNEL_NAMES: [&CStr; 88] = [
+    /// GEMV đọc thẳng Q8_0 (`q8.ptx`, sinh bởi `gen_q8.py`): trùng bit với bản F16 giải khi ghim.
+    pub const K_Q8GEMV: usize = 88;
+
+    pub const K_Q8GEMV_ROWS: usize = 89;
+
+    pub const K_Q8_TILE: usize = 90;
+
+    /// Giải Q8_0 ra f16 `[rows, cols]` cho đường prefill cần f16.
+    pub const K_Q8DEQ: usize = 91;
+
+    pub const KERNEL_NAMES: [&CStr; 92] = [
         c"gemv",
         c"dequant",
         c"q4gemv",
@@ -366,6 +376,10 @@ pub mod kernel {
         c"ple_fix",
         c"rms_gate_silu",
         c"gdn2_silu",
+        c"q8gemv",
+        c"q8gemv_rows",
+        c"q8gemv_tile",
+        c"q8deq",
     ];
 }
 

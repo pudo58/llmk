@@ -202,8 +202,13 @@ pub(crate) fn delta_dense(
     let Some((qkv, beta, proj)) = delta_mats(rt, job) else {
         return Ok(false);
     };
-    // F16: tensor Q8_0 (`qwen35moe`) đã giải sẵn khi ghim, `expand_dense` chỉ chép.
-    let quant = |m: DevMat| matches!(m.kind, DevKind::Q4 | DevKind::Q6 | DevKind::F16);
+    // Q8: tensor Q8_0 (`qwen35moe`), `expand_dense` giải ra f16 như lúc ghim F16 cũ.
+    let quant = |m: DevMat| {
+        matches!(
+            m.kind,
+            DevKind::Q4 | DevKind::Q6 | DevKind::F16 | DevKind::Q8
+        )
+    };
     if (
         job.n_qk,
         job.n_v,

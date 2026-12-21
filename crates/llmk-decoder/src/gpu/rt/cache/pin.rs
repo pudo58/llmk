@@ -23,7 +23,7 @@ pub(super) fn upload_mat(
             return Err(err);
         }
         (DevKind::F32, ptr)
-    } else if matches!(mat.form, DevForm::Q4 | DevForm::Q6) {
+    } else if matches!(mat.form, DevForm::Q4 | DevForm::Q6 | DevForm::Q8) {
         let ptr = dev.alloc(bytes as usize)?;
         if let Err(err) = dev.upload(ptr, raw) {
             dev.free_ptr(ptr);
@@ -37,10 +37,10 @@ pub(super) fn upload_mat(
             );
             let _ = std::io::stderr().flush();
         }
-        let kind = if mat.form == DevForm::Q4 {
-            DevKind::Q4
-        } else {
-            DevKind::Q6
+        let kind = match mat.form {
+            DevForm::Q4 => DevKind::Q4,
+            DevForm::Q6 => DevKind::Q6,
+            _ => DevKind::Q8,
         };
         (kind, ptr)
     } else {

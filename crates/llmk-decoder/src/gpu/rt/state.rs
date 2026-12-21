@@ -244,8 +244,11 @@ impl Runtime {
             let Some(mat) = self.resident_mat(w, r, c) else {
                 return Ok(None);
             };
-            // F16: tensor Q8_0 (`qwen35moe`) đã giải khi ghim, `expand_dense` chỉ chép.
-            if !matches!(mat.kind, DevKind::Q4 | DevKind::Q6 | DevKind::F16) {
+            // Q8: tensor Q8_0 (`qwen35moe`), `expand_dense` giải ra f16.
+            if !matches!(
+                mat.kind,
+                DevKind::Q4 | DevKind::Q6 | DevKind::F16 | DevKind::Q8
+            ) {
                 return Ok(None);
             }
             mats.push(mat);

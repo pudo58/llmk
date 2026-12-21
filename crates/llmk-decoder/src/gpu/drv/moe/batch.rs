@@ -101,11 +101,19 @@ impl MoeBatchOps for Device {
         let n = rbs.len();
         let (sg, su, sd) = shared;
         let inter = sg.rows;
-        let quant = |m: &DevMat| matches!(m.kind, DevKind::Q4 | DevKind::Q6 | DevKind::F16);
+        let quant = |m: &DevMat| {
+            matches!(
+                m.kind,
+                DevKind::Q4 | DevKind::Q6 | DevKind::F16 | DevKind::Q8
+            )
+        };
         if n == 0
             || router.rows != 256
             || router.cols != hidden
-            || !matches!(router.kind, DevKind::F16 | DevKind::F32)
+            || !matches!(router.kind, DevKind::F16 | DevKind::F32 | DevKind::Q8)
+            // Shared F16/Q8 chạy GEMV nhiều hàng theo kiểu của gate; không trộn với Q4_K/Q6_K.
+            || (matches!(sg.kind, DevKind::F16 | DevKind::Q8)
+                && (su.kind as u32 != sg.kind as u32 || sd.kind as u32 != sg.kind as u32))
             || !quant(&sg)
             || !quant(&su)
             || !quant(&sd)
@@ -249,8 +257,8 @@ impl MoeBatchOps for Device {
             }
             if expanded != 0 {
                 self.dense_shared(xt, yt, expanded, m)?;
-            } else if matches!(sg.kind, DevKind::F16) {
-                // Shared FP16 (`qwen35moe`) không có GEMV lượng tử: GEMV nhiều hàng FP16.
+            } else if matches!(sg.kind, DevKind::F16 | DevKind::Q8) {
+                // Shared Q8_0 (`qwen35moe`): GEMV nhiều hàng như FP16, trùng bit.
                 self.launch_rows(sg, xt, g, hidden, m)?;
                 self.launch_rows(su, xt, u, hidden, m)?;
                 self.launch_swiglu(g, u, h, m * inter)?;
@@ -377,6 +385,11 @@ impl MoeBatchOps for Device {
                             .map_err(|_| bad("quá nhiều khối"))?;
                         let kind = u32::from(matches!(mat.kind, DevKind::Q6));
                         self.launch_dequant(mat.ptr, dst, blocks, kind)?;
+                        dst
+                    }
+                    DevKind::Q8 => {
+                        let dst = base + (i * wbytes) as u64;
+                        self.launch_q8deq(mat.ptr, dst, mat.rows * mat.cols)?;
                         dst
                     }
                     DevKind::F32 => return Err(bad("kiểu trọng số")),

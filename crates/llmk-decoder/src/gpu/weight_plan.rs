@@ -13,7 +13,9 @@ pub(crate) enum DevForm {
     Q4,
     /// Giữ byte lượng tử Q6_K.
     Q6,
-    /// Giải sang f16 khi ghim (Q8_0, BF16, Q5_0).
+    /// Giữ byte Q8_0 nguyên khối; kernel đổi sang f16 như dạng `F16`, trùng bit.
+    Q8,
+    /// Giải sang f16 khi ghim (BF16, Q5_0).
     F16,
 }
 
@@ -96,7 +98,7 @@ fn whole_blocks(ty: GgmlType, rows: usize, cols: usize) -> bool {
 
 /// Dạng trên card và số byte. F32 chép nguyên; Q4_K/Q6_K giữ byte lượng tử và phải đủ khối
 /// 256 phần tử khớp byte nguồn, nếu không thì báo lỗi ngay lúc lập kế hoạch (lúc ghim cũng
-/// không giải được); kiểu khác giải sang f16.
+/// không giải được); Q8_0 giữ nguyên khối 34 byte; kiểu khác giải sang f16.
 fn form_of(ty: GgmlType, rows: usize, cols: usize, src: u64) -> Result<(DevForm, u64), String> {
     let elems = u64::try_from(rows)
         .ok()
@@ -113,6 +115,15 @@ fn form_of(ty: GgmlType, rows: usize, cols: usize, src: u64) -> Result<(DevForm,
     };
     if ty == GgmlType::F32 {
         return Ok((DevForm::F32, times(4)?));
+    }
+    if ty == GgmlType::Q8_0 {
+        let bytes = (elems.is_multiple_of(32) && cols.is_multiple_of(32))
+            .then(|| (elems / 32).checked_mul(34))
+            .flatten();
+        return match bytes {
+            Some(bytes) if bytes == src => Ok((DevForm::Q8, bytes)),
+            _ => Err(format!("q8_0 lệch khối lượng tử: {src} byte nguồn")),
+        };
     }
     let quant = match ty {
         GgmlType::Q4K => Some(DevForm::Q4),

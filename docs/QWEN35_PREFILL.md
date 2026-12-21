@@ -84,3 +84,26 @@ Trước đây decode của Qwen3.6 tụt từ 27,5 tok/s (prompt 2.000 token) x
 Sửa: attention đầy đủ (không indexer, `full`) chọn `Dense` tới 8 × 2.048 = 16.384 vị trí, driver bỏ chặn tương ứng. Attention có indexer (Qwen4) giữ ngưỡng cũ vì quá `topk` đã đi đường sparse. KV host vẫn được ghi mỗi bước, nên quá 16.384 quay về CPU như trước.
 
 Kiểm (`v3_1213/kl36`): mốc là CPU f32, 5 prompt 2.873–4.113 token, 32 bước với ID ép sẵn. KL trung vị so với mốc 1,47e-4 (cũ) và 1,53e-4 (mới), lỗi top-1 6 và 6. Dump Qwen3.6 dưới 2.048 vị trí, dump CPU và mọi dump Qwen4 trùng byte; nghiệm thu Qwen4 0/14, m5 12/12. A/B 5 cặp, `docs_4000`, 64 token: decode Qwen3.6 20,4 → 27,8 tok/s (trung vị ×1,358, dải 1,354–1,368), prefill ×0,992; Qwen4 không đổi (×0,989 decode, ×0,996 prefill).
+
+## Decode: giữ Q8_0 trên card thay vì giải sang F16
+
+Sau khi sửa attention, đo thời gian từng kernel (`LLMK_GPU_KERNEL_PROFILE`, `docs_4000`, trung vị 40 token) cho thấy mỗi token Qwen3.6 mất 27,7 ms kernel, trong đó 19,7 ms là GEMV dense F16. Các tensor dense của bản Q4_K_M (`attn_qkv` + `attn_gate`, `ssm_out`, `attn_q/k/v/output`, shared expert, `ssm_beta/alpha`, `output.weight`) là Q8_0 và trước đây được giải sang F16 khi ghim: khoảng 3,8 GB VRAM, đọc khoảng 3,9 GB mỗi token. Expert chỉ mất 3,5 ms. `moe_wait` cao là do chờ các GEMV dense này trên cùng stream.
+
+Sửa: `DevForm::Q8` / `DevKind::Q8` giữ nguyên khối Q8_0 34 byte. Kernel mới trong `q8.ptx` (sinh bởi `gen_q8.py`):
+
+- `q8gemv`, `q8gemv_rows`, `q8gemv_tile` chép đúng thứ tự đọc cột và cộng dồn của `gemv`, `gemv_rows`, `gemv_tile2`;
+- `q8deq` giải ra f16 cho các đường prefill cần f16 (`expand_dense`, MMA của MoE theo lô).
+
+Mỗi trọng số được đổi thành `f16(f32(d) * q)` như `pack_f16`. Tích `d * q` đúng tuyệt đối trong f32 và là bội của 2^-24, nên `cvt.rn.f16.f32` cho cùng bit với `llmk_cpu::f32_to_f16` khi scale hữu hạn. Vì vậy kết quả trùng bit với đường F16 cũ.
+
+VRAM dư ra cho card thêm slot expert: 1.916 lên 2.808. Do đó, khi không đặt giới hạn slot, dump Qwen3.6 khác bản trước chỉ vì một số expert chuyển từ CPU sang card.
+
+Kiểm:
+
+- Test GPU `q8_cases.rs`: `q8deq`, `q8gemv` và `rows_impl` (tile và không tile) trùng bit với bản F16.
+- Dump logits trùng byte khi cùng số slot: Qwen3.6 `docs_4000` + 64 bước với `LLMK_GPU_EXPERT_CAP=1500`; Qwen4 với cap 2048, so với bản `7d1adb8`.
+- Nghiệm thu Qwen4 `lệch=0/14`, m5 12/12.
+- KL so với mốc CPU (`v3_1213/kl36`), khi không đặt cap: trung vị 1,43e-4 so với 1,53e-4 của bản cũ, lỗi top-1 là 4 so với 6.
+- A/B 5 cặp xen kẽ, `docs_4000`, 64 token, so với `7d1adb8`:
+  - Qwen3.6: decode 26,2 lên 34,6 tok/s (trung vị ×1,333, dải 1,316–1,587), prefill ×0,986.
+  - Qwen4: decode ×1,000, prefill ×1,063.

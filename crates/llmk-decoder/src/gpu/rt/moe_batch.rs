@@ -3,8 +3,8 @@
 use super::*;
 
 /// Bước A2: router + shared expert của cả lô prefill (`Device::moe_route_batch`). `false` khi
-/// không áp dụng được (router không ở card hoặc khác F16/F32, shared không phải Q4_K/Q6_K);
-/// caller về đường từng token.
+/// không áp dụng được (router không ở card hoặc khác F16/F32/Q8_0, shared không phải
+/// Q4_K/Q6_K/Q8_0/F16); caller về đường từng token.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn moe_route_batch(
     router: &[u8],
@@ -25,9 +25,14 @@ pub(crate) fn moe_route_batch(
     let Some(mat) = rt.resident_mat(router, 256, hidden) else {
         return Ok(false);
     };
-    // F16: shared Q8_0 (`qwen35moe`) đã giải khi ghim.
-    let quant = |m: &DevMat| matches!(m.kind, DevKind::Q4 | DevKind::Q6 | DevKind::F16);
-    if !matches!(mat.kind, DevKind::F16 | DevKind::F32)
+    // Q8: shared Q8_0 (`qwen35moe`).
+    let quant = |m: &DevMat| {
+        matches!(
+            m.kind,
+            DevKind::Q4 | DevKind::Q6 | DevKind::F16 | DevKind::Q8
+        )
+    };
+    if !matches!(mat.kind, DevKind::F16 | DevKind::F32 | DevKind::Q8)
         || !quant(&shared.0)
         || !quant(&shared.1)
         || !quant(&shared.2)

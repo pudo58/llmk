@@ -71,8 +71,9 @@ use llmk_consts::decoder::gpu::kernel::{
     K_MMA_PROJ_SPLITK, K_MMA_PROJ_SPLITK_T64, K_MMA_PROJ_T64, K_MMA_PROJ_T128, K_MMA_SPLITK_REDUCE,
     K_MOE, K_MOE_GAIN_B, K_MOE_MIX_SEG, K_MOE_ROUTE, K_MOE_ROUTE_B, K_MOE_ROUTE_N, K_PART_ROWS,
     K_PART_ROWS8, K_PART_ROWS8_FAST, K_PREP_ROWS, K_Q4, K_Q4_SK, K_Q4R, K_Q4V2, K_Q4V2B, K_Q4V2SS,
-    K_Q6, K_Q6_SK, K_Q6M, K_Q6V2, K_Q6V2B, K_Q6V2SS, K_RECUR_FAST, K_RMS, K_RMS_GATE,
-    K_RMS_GATE_SILU, K_SCALE, K_SILU, K_SWIGLU, K_TILE_F16, K_TILE_F32, KERNEL_NAMES,
+    K_Q6, K_Q6_SK, K_Q6M, K_Q6V2, K_Q6V2B, K_Q6V2SS, K_Q8_TILE, K_Q8DEQ, K_Q8GEMV, K_Q8GEMV_ROWS,
+    K_RECUR_FAST, K_RMS, K_RMS_GATE, K_RMS_GATE_SILU, K_SCALE, K_SILU, K_SWIGLU, K_TILE_F16,
+    K_TILE_F32, KERNEL_NAMES,
 };
 /// Kernel cũ chỉ còn làm chuẩn so bit trong test.
 #[cfg(test)]
@@ -89,6 +90,9 @@ pub(crate) enum DevKind {
     F32,
     Q4,
     Q6,
+    /// Byte Q8_0 nguyên khối (34 byte / 32 phần tử). Kernel đổi từng phần tử sang f16 như lúc
+    /// ghim F16 cũ, nên kết quả trùng bit với dạng F16.
+    Q8,
 }
 
 #[derive(Clone, Copy)]

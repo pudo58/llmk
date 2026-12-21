@@ -10,7 +10,7 @@ macro_rules! args {
 
 /// Workspace và GEMM của đường dense (prefill theo lô).
 pub(crate) trait DenseOps {
-    /// Giải lượng tử Q4_K/Q6_K (F16 chỉ chép) ra FP16 `[rows, cols]` ở `dst`. Không đợi.
+    /// Giải lượng tử Q4_K/Q6_K/Q8_0 (F16 chỉ chép) ra FP16 `[rows, cols]` ở `dst`. Không đợi.
     fn expand_dense(&self, mat: DevMat, dst: u64) -> Result<(), GpuError>;
 
     /// Giải lượng tử Q4_K/Q6_K và tách thành hai ma trận FP16 `(W_hi, W_lo_scaled)` với
@@ -83,6 +83,9 @@ pub(crate) trait DenseOps {
     ) -> Result<(), GpuError>;
 
     fn dense_bytes(plan: &DenseBatch) -> usize;
+
+    /// Giải `n` phần tử Q8_0 liền khối ra f16 liền hàng, trùng bit với `pack_f16`.
+    fn launch_q8deq(&self, src: u64, dst: u64, n: usize) -> Result<(), GpuError>;
 }
 
 impl DenseOps for Device {
@@ -99,9 +102,25 @@ impl DenseOps for Device {
                     (self.api.dtod_async)(dst, mat.ptr, bytes, self.stream as *mut c_void)
                 });
             }
-            _ => return Err(GpuError::msg("dense cần Q4_K/Q6_K/F16")),
+            DevKind::Q8 => return self.launch_q8deq(mat.ptr, dst, mat.rows * mat.cols),
+            _ => return Err(GpuError::msg("dense cần Q4_K/Q6_K/Q8_0/F16")),
         };
         self.launch_dequant(mat.ptr, dst, (mat.rows * mat.cols / 256) as u32, kind)
+    }
+
+    fn launch_q8deq(&self, src: u64, dst: u64, n: usize) -> Result<(), GpuError> {
+        if !n.is_multiple_of(32) {
+            return Err(GpuError::msg("Q8_0 không đủ khối 32"));
+        }
+        let mut psrc = src;
+        let mut pdst = dst;
+        let mut pn = u32::try_from(n).map_err(|_| GpuError::msg("Q8_0 quá nhiều phần tử"))?;
+        self.enqueue(
+            self.kernels[K_Q8DEQ],
+            pn.div_ceil(256),
+            256,
+            &mut args![psrc, pdst, pn],
+        )
     }
 
     fn expand_dense_split(&self, mat: DevMat, dst_hi: u64, dst_lo: u64) -> Result<(), GpuError> {

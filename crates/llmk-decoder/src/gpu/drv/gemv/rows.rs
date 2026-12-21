@@ -258,6 +258,29 @@ impl GemvRowsOps for Device {
         if self.kprof.is_some() {
             self.kshape.set((rows, cols, n, mat_bytes(&mat)));
         }
+        if matches!(mat.kind, DevKind::Q8) {
+            // Cùng chọn tile/gemv_rows như F16, kernel Q8_0 cùng thứ tự cộng nên trùng bit.
+            if !mat.cols.is_multiple_of(32) {
+                return Err(GpuError::msg("cột Q8_0 không chia hết 32"));
+            }
+            return if cols == 2048 && rows.is_multiple_of(4) && m >= 4 && tile {
+                self.enqueue_2d(
+                    self.kernels[K_Q8_TILE],
+                    rows / 4,
+                    n.div_ceil(4),
+                    BLOCK,
+                    &mut args![w, x, y, xs, rows, n],
+                )
+            } else {
+                self.enqueue_2d(
+                    self.kernels[K_Q8GEMV_ROWS],
+                    rows,
+                    n,
+                    BLOCK,
+                    &mut args![w, x, y, cols, xs, rows],
+                )
+            };
+        }
         if cols == 2048 && rows.is_multiple_of(4) && m >= 4 && tile {
             let k = if size == 2 { K_TILE_F16 } else { K_TILE_F32 };
             self.enqueue_2d(
@@ -288,7 +311,7 @@ impl GemvRowsOps for Device {
         let pad = |n: usize| (n * 4).next_multiple_of(256) as u64;
         let mut off = 0u64;
         for (mat, y) in mats.iter().zip(ys.iter()) {
-            if matches!(mat.kind, DevKind::F16 | DevKind::F32)
+            if matches!(mat.kind, DevKind::F16 | DevKind::F32 | DevKind::Q8)
                 && super::super::super::dense_stage() >= 5
                 && m <= 65535
                 && u32::try_from(stride * m).is_ok()

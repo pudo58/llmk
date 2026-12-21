@@ -37,8 +37,8 @@ fn same_type_and_width_join_into_one_matrix() {
     assert_eq!(qkv.then.as_deref(), Some("blk.0.attn_gate.weight"));
     assert_eq!((qkv.rows, qkv.cols), (8, 256));
     assert_eq!(qkv.src_bytes, 8 * 8 * 34);
-    // Q8_0 giải sang f16 trên card.
-    assert_eq!((qkv.form, qkv.bytes), (DevForm::F16, 8 * 256 * 2));
+    // Q8_0 giữ nguyên byte trên card.
+    assert_eq!((qkv.form, qkv.bytes), (DevForm::Q8, 8 * 8 * 34));
     let out = &mats[1];
     assert_eq!((out.form, out.bytes), (DevForm::Q4, 4 * 144));
 }
@@ -77,5 +77,6 @@ fn quant_with_odd_byte_count_is_refused_at_plan_time() {
     assert_eq!(form_of(GgmlType::Q6K, 1, 256, 210), Ok((DevForm::Q6, 210)));
     assert!(form_of(GgmlType::Q6K, 1, 256, 200).is_err());
     assert!(form_of(GgmlType::Q4K, 1, 128, 72).is_err());
-    assert_eq!(form_of(GgmlType::Q8_0, 1, 64, 68), Ok((DevForm::F16, 128)));
+    assert_eq!(form_of(GgmlType::Q8_0, 1, 64, 68), Ok((DevForm::Q8, 68)));
+    assert!(form_of(GgmlType::Q8_0, 1, 64, 66).is_err());
 }

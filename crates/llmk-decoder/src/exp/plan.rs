@@ -146,7 +146,7 @@ impl ExecutionPlan {
             && self.hc_batch
             && self.dense.stage > 0
             && shape == crate::gpu::DENSE_DELTA_SHAPE
-            // Q8_0 (`qwen35moe`) nằm trên card dạng FP16, `expand_dense` chỉ chép.
+            // Q8_0 (`qwen35moe`) giữ byte Q8_0 trên card, `expand_dense` giải ra FP16.
             && types.iter().all(|ty| matches!(ty, Q4K | Q6K | Q8_0))
     }
 

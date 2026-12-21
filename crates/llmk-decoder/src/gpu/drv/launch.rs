@@ -25,6 +25,7 @@ pub(super) fn mat_bytes(mat: &DevMat) -> u64 {
         DevKind::Q4 => n / 256 * 144,
         DevKind::Q6 => n / 256 * 210,
         DevKind::F16 => n * 2,
+        DevKind::Q8 => n / 32 * 34,
         DevKind::F32 => n * 4,
     }
 }

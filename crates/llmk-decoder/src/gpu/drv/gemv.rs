@@ -372,6 +372,18 @@ impl GemvOps for Device {
                 ];
                 self.enqueue(func, rows, WARP, &mut args)
             }
+            DevKind::Q8 => {
+                if !mat.cols.is_multiple_of(32) {
+                    return Err(GpuError::msg("cột Q8_0 không chia hết 32"));
+                }
+                let mut args = [
+                    std::ptr::addr_of_mut!(pw).cast::<c_void>(),
+                    std::ptr::addr_of_mut!(px).cast::<c_void>(),
+                    std::ptr::addr_of_mut!(py).cast::<c_void>(),
+                    std::ptr::addr_of_mut!(pcols).cast::<c_void>(),
+                ];
+                self.enqueue(self.kernels[K_Q8GEMV], rows, BLOCK, &mut args)
+            }
             DevKind::F16 | DevKind::F32 => {
                 let mut pesz = if matches!(mat.kind, DevKind::F16) {
                     2u32
