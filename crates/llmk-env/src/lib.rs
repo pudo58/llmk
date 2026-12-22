@@ -127,6 +127,7 @@ vars! {
     PROFILE = Present, "tắt";
     TIMING = Off, "tắt";
     PLAN = Off, "tắt";
+    DETERMINISTIC = Off, "tắt";
     LOGITS_DUMP = Text, "";
     ACT_F32 = Off, "tắt";
     FORCE_SCALAR = Off, "tắt";

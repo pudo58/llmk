@@ -1,5 +1,7 @@
 # Decode tách nhánh không tất định
 
+**Đã xác nhận nguyên nhân (22/12/2026).** Giả thuyết VRAM bên dưới đúng khi VRAM bị chiếm từ trước lúc mở model: chỉ 20 MiB là đủ đổi số ô expert và logits. Còn một nguồn thứ hai, thứ tự `HashMap` khi đóng dấu LRU trong prefill, đã sửa. `LLMK_DETERMINISTIC=1` chặn cả hai, xem [TAT_DINH.md](TAT_DINH.md). Phần dưới giữ nguyên như lúc điều tra.
+
 Cùng binary, cùng prompt và cùng biến môi trường mà chuỗi ID sinh đôi khi khác nhau. Lần đầu thấy ở A/B REF34 (cặp 2, token sinh thứ 36). Sai khác số học xuất hiện sớm và nhỏ. Nó chỉ lộ ra ở các bước có top-2 sát nhau (khoảng cách logit 0,05–0,2 ở bước 2, 36, 46 của prompt docs_4000).
 
 Tỷ lệ lệch đổi theo thời điểm chứ không theo build:

@@ -314,7 +314,9 @@ impl GreedyDecoder {
         self.reset_with_cache(true)
     }
 
+    /// `LLMK_DETERMINISTIC` luôn bỏ cache expert: kết quả không phụ thuộc các chuỗi trước.
     pub(crate) fn reset_with_cache(&mut self, keep_experts: bool) -> Result<(), DecoderError> {
+        let keep_experts = keep_experts && !llmk_env::DETERMINISTIC.on();
         if let Some(gpu) = &mut self.runtime.gpu {
             gpu.reset(keep_experts).map_err(DecoderError::Layout)?;
             gpu.install(|| crate::gpu::mem_report("reset"));

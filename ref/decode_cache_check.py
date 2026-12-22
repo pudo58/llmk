@@ -72,6 +72,8 @@ def bench(args, mode, pair, i):
         env["LLMK_PREFILL_TAIL"] = str(args.tail)
     if args.profile:
         env["LLMK_PROFILE"] = "1"
+    if args.deterministic:
+        env["LLMK_DETERMINISTIC"] = "1"
     exe = args.candidate if args.candidate and i else args.exe
     if args.out_dir:
         path = args.out_dir / f"{pair + 1}-{'AB'[i]}"
@@ -123,6 +125,8 @@ def main():
     ap.add_argument("--pin-ram", type=int, help="LLMK_GPU_PIN_RAM (GiB) cho cả hai bên")
     ap.add_argument("--tail", type=int, help="LLMK_PREFILL_TAIL cho cả hai bên")
     ap.add_argument("--profile", action="store_true")
+    ap.add_argument("--deterministic", action="store_true",
+                    help="LLMK_DETERMINISTIC=1 cho cả hai bên (docs/TAT_DINH.md)")
     ap.add_argument("--stage", choices=("G1", "G3", "G4"))
     ap.add_argument("--mode", type=int, choices=(1, 3))
     ap.add_argument("--pairs", type=int, default=1)
@@ -131,8 +135,9 @@ def main():
         ap.error("--candidate cần --ids và không đổi stage/mode")
     if args.cpu and (not args.candidate or args.cap is not None or args.profile):
         ap.error("--cpu cần --candidate và không dùng --cap hoặc --profile")
-    if args.logits and not (args.candidate and args.out_dir and (args.cpu or args.cap)):
-        ap.error("--logits cần --candidate, --out-dir và --cap khi dùng GPU")
+    if args.logits and not (args.candidate and args.out_dir
+                            and (args.cpu or args.cap or args.deterministic)):
+        ap.error("--logits cần --candidate, --out-dir và --cap hoặc --deterministic khi dùng GPU")
     if args.logs and args.out_dir:
         ap.error("--out-dir chỉ dùng khi chạy bench")
     if not args.candidate and not args.logs:

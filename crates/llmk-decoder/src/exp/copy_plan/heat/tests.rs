@@ -21,9 +21,7 @@ fn candidates_leave_one_layer_and_break_ties_like_warm() {
     ]);
     assert!(heat.candidates(6, 2).is_empty());
     assert!(heat.candidates(2, 2).is_empty());
-    let mut kept = heat.candidates(4, 2);
-    kept.sort_unstable();
-    assert_eq!(kept, [key(0, 0), key(1, 1)]);
+    assert_eq!(heat.candidates(4, 2), [key(1, 1), key(0, 0)]);
 }
 
 #[test]

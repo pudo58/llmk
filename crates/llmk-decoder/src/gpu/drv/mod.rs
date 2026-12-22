@@ -386,6 +386,9 @@ impl Device {
         dev.mem.limit = llmk_env::GPU_VRAM_LIMIT
             .parse::<usize>()
             .map_or(0, |mib| mib.saturating_mul(1 << 20));
+        if llmk_env::DETERMINISTIC.on() {
+            mem::fix_budget(&mut dev)?;
+        }
         Ok(dev)
     }
 
@@ -400,15 +403,19 @@ impl Device {
         Ok(String::from_utf8_lossy(&buf[..end]).trim().to_string())
     }
 
+    /// `(byte trống, tổng byte)` của card. Ngân sách cố định trả lời bằng sổ, không hỏi driver.
     pub(crate) fn mem_info(&self) -> Result<(u64, u64), GpuError> {
         self.bind()?;
+        if self.mem.fixed != 0 {
+            return Ok((self.mem.free_fixed(), self.mem.fixed));
+        }
         let mut free = 0usize;
         let mut total = 0usize;
         // SAFETY: hai usize là size_t trên máy 64-bit; context đang current.
         self.check(unsafe { (self.api.mem_info)(&mut free, &mut total) })?;
         if self.mem.limit != 0 {
             // Giới hạn thử nghiệm: phần còn trống không vượt hạn mức trừ phần llmk đang giữ.
-            free = free.min(self.mem.limit.saturating_sub(self.mem.bytes));
+            free = free.min(self.mem.room());
         }
         Ok((free as u64, total as u64))
     }
@@ -421,6 +428,9 @@ impl Device {
     pub(crate) fn mem_free_near(&self, need: u64) -> Result<u64, GpuError> {
         const MARGIN: u64 = 256 << 20;
         const REFRESH: u64 = 1 << 30;
+        if self.mem.fixed != 0 {
+            return Ok(self.mem.free_fixed());
+        }
         let held = self.mem.bytes as u64;
         if let Some((free, then)) = self.free_seen.get() {
             let grown = held.saturating_sub(then);

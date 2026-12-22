@@ -323,6 +323,13 @@ pub(super) fn open(session: &Session) -> Result<Runtime, GpuError> {
         layout.pinned as f64 / (1u64 << 30) as f64,
         rt.cap
     );
+    if rt.dev.mem.fixed != 0 {
+        eprintln!(
+            "llmk: LLMK_DETERMINISTIC: ngân sách VRAM {} MiB, {} slot expert khi decode",
+            rt.dev.mem.limit >> 20,
+            rt.decode_cap
+        );
+    }
     let _ = std::io::stderr().flush();
     rt.pin_ram(session)?;
     Ok(rt)

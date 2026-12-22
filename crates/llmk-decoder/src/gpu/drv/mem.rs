@@ -2,6 +2,8 @@
 
 use super::*;
 
+mod budget;
+pub(super) use budget::fix_budget;
 mod copy_profile;
 pub(super) use copy_profile::CopyProfile;
 mod copy;
@@ -27,16 +29,36 @@ impl StagePtr {
 pub(crate) struct Ledger {
     live: std::collections::HashMap<u64, usize>,
     pub(crate) bytes: usize,
+    /// Tổng `charge` của các vùng đang giữ. Bằng `bytes` khi ngân sách không cố định.
+    pub(crate) charged: usize,
     pub(crate) peak: usize,
     pub(crate) allocs: u64,
     pub(crate) frees: u64,
     /// `LLMK_GPU_VRAM_LIMIT` tính theo byte. 0 là không giới hạn.
     pub(crate) limit: usize,
+    /// Tổng VRAM của card khi `LLMK_DETERMINISTIC` giữ `limit` làm ngân sách cố định. 0 là tắt.
+    pub(crate) fixed: u64,
 }
 
 impl Ledger {
     pub(crate) fn size_of(&self, ptr: u64) -> usize {
         self.live.get(&ptr).copied().unwrap_or(0)
+    }
+
+    fn take(&mut self, ptr: u64, bytes: usize) {
+        self.live.insert(ptr, bytes);
+        self.bytes += bytes;
+        self.charged += self.charge(bytes);
+        self.peak = self.peak.max(self.bytes);
+        self.allocs += 1;
+    }
+
+    fn give(&mut self, ptr: u64) {
+        if let Some(bytes) = self.live.remove(&ptr) {
+            self.bytes -= bytes;
+            self.charged -= self.charge(bytes);
+            self.frees += 1;
+        }
     }
 
     /// Trả đỉnh từ lần gọi trước rồi đặt lại về mức đang giữ.
@@ -121,7 +143,7 @@ impl MemOps for Device {
             return Err(GpuError::msg("cấp phát 0 byte"));
         }
         let m = &self.mem;
-        if m.limit != 0 && m.bytes.saturating_add(bytes) > m.limit {
+        if m.limit != 0 && m.charge(bytes) > m.room() {
             // Cùng mã lỗi với driver để mọi đường thiếu VRAM xử lý như thật.
             return Err(GpuError::cuda(
                 CUDA_OOM,
@@ -130,12 +152,9 @@ impl MemOps for Device {
         }
         let mut ptr = 0u64;
         // SAFETY: context current, bytes > 0.
-        self.check(unsafe { (self.api.alloc)(&mut ptr, bytes) })?;
-        let m = &mut self.mem;
-        m.live.insert(ptr, bytes);
-        m.bytes += bytes;
-        m.peak = m.peak.max(m.bytes);
-        m.allocs += 1;
+        self.check(unsafe { (self.api.alloc)(&mut ptr, bytes) })
+            .map_err(|err| self.mem.alloc_error(err, bytes))?;
+        self.mem.take(ptr, bytes);
         Ok(ptr)
     }
 
@@ -143,10 +162,7 @@ impl MemOps for Device {
         if ptr == 0 {
             return;
         }
-        if let Some(bytes) = self.mem.live.remove(&ptr) {
-            self.mem.bytes -= bytes;
-            self.mem.frees += 1;
-        }
+        self.mem.give(ptr);
         let _ = self.bind();
         // SAFETY: ptr do cuMemAlloc của context này trả, hoặc 0 đã loại.
         unsafe { (self.api.free)(ptr) };
@@ -159,10 +175,7 @@ impl MemOps for Device {
         self.bind()?;
         // SAFETY: ptr do cuMemAlloc của context này trả, hoặc 0 đã loại.
         self.check(unsafe { (self.api.free)(ptr) })?;
-        if let Some(bytes) = self.mem.live.remove(&ptr) {
-            self.mem.bytes -= bytes;
-            self.mem.frees += 1;
-        }
+        self.mem.give(ptr);
         Ok(())
     }
 

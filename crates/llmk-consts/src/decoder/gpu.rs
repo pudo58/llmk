@@ -3,6 +3,20 @@ pub mod drv {
         /// Số luồng riêng chép expert chưa ghim vào vòng bộ đệm lúc prefill có mốc DMA cố định,
         /// và số luồng của pool chép trước.
         pub const STAGE_THREADS: usize = 4;
+
+        /// `LLMK_DETERMINISTIC`: VRAM chừa ngoài ngân sách mặc định cho màn hình, driver và ứng
+        /// dụng khác.
+        pub const BUDGET_HEADROOM: u64 = 5 << 28;
+
+        /// Phần ngân sách không báo là trống: cache expert dừng trước nó, để vùng tạm nhỏ và KV
+        /// cấp giữa lô không phải đẩy expert. Ở đường thường, độ dư của driver giữ vai này.
+        pub const BUDGET_SLACK: usize = 256 << 20;
+
+        /// Ngân sách mặc định làm tròn xuống bội này.
+        pub const BUDGET_STEP: u64 = 128 << 20;
+
+        /// Trang VRAM của driver: vùng lớn chiếm nguyên trang.
+        pub const BUDGET_PAGE: usize = 2 << 20;
     }
 
     pub mod attn {

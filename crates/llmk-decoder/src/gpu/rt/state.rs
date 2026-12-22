@@ -232,9 +232,19 @@ impl Runtime {
         let qn = self.pinned_vec(j.norms[0])?;
         let kn = self.pinned_vec(j.norms[1])?;
         let need = j.keys.len() / 512 + j.selected.len();
-        match self.dev.attn_kv_reserve(j.slot, need, 512, false) {
-            Err(e) if e.code == CUDA_OOM => return Ok(None),
-            r => r?,
+        // Như decode: thiếu VRAM thì đẩy expert LRU. Về đường từng token chậm hơn nhiều lần.
+        loop {
+            match self.dev.attn_kv_reserve(j.slot, need, 512, false) {
+                Ok(()) => break,
+                Err(e) if e.code == CUDA_OOM => {
+                    if !self.evict_vram()? {
+                        return Ok(None);
+                    }
+                    self.full = true;
+                    self.shrunk = true;
+                }
+                Err(e) => return Err(e),
+            }
         }
         self.dev.attn_kv_sync(j.slot, j.keys, j.values, 512)?;
         self.dev.attention_dense(plan, j, &mats, qn, kn).map(Some)
@@ -484,7 +494,20 @@ impl Runtime {
         if let Some(&ptr) = self.vecs.get(&key) {
             return Ok(ptr);
         }
-        let ptr = self.dev.alloc(bytes.len())?;
+        // Con trỏ expert chưa nằm trong lệnh nào ở đây: caller tra expert sau khi có vector.
+        let ptr = loop {
+            match self.dev.alloc(bytes.len()) {
+                Ok(ptr) => break ptr,
+                Err(err) if err.code == CUDA_OOM => {
+                    if !self.evict_vram()? {
+                        return Err(err);
+                    }
+                    self.full = true;
+                    self.shrunk = true;
+                }
+                Err(err) => return Err(err),
+            }
+        };
         if let Err(err) = self.dev.upload_vector(ptr, bytes) {
             self.dev.free_ptr(ptr);
             return Err(err);
