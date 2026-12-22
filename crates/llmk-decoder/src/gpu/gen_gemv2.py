@@ -40,6 +40,8 @@ if __name__ == "__main__":
         + q6("q6gemv2b", True)
         + q4m("q4gemm8", 8)
         + q6m("q6gemm8", 8)
+        + q4m("q4gemm2", 2)
+        + q6m("q6gemm2", 2)
         + q4r("q4gemmr")
         + gdn2()
         + end

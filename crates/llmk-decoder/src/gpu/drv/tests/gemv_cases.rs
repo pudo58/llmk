@@ -156,7 +156,7 @@ fn multi_vector_q4_q6_match_single_gemv_bits() {
             cols,
             kind,
         };
-        for m in [1usize, 3, 8, 11, 17] {
+        for m in [1usize, 2, 3, 8, 11, 17] {
             let x: Vec<f32> = (0..m * cols)
                 .map(|_| (next() % 2001) as f32 / 1000.0 - 1.0)
                 .collect();

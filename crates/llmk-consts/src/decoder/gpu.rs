@@ -314,8 +314,11 @@ pub mod kernel {
 
     /// Cổng DeltaNet và gain HC trên card (`flow.ptx`).
     pub const K_FLOW_GATE: usize = 92;
+    /// `q4gemm2`/`q6gemm2`: như `q4gemm8`/`q6gemm8` với khối 2 vector, cho lô 1–2 vector.
+    pub const K_Q4M2: usize = 93;
+    pub const K_Q6M2: usize = 94;
 
-    pub const KERNEL_NAMES: [&CStr; 93] = [
+    pub const KERNEL_NAMES: [&CStr; 95] = [
         c"gemv",
         c"dequant",
         c"q4gemv",
@@ -409,6 +412,8 @@ pub mod kernel {
         c"q8gemv_tile",
         c"q8deq",
         c"flow_gate",
+        c"q4gemm2",
+        c"q6gemm2",
     ];
 }
 

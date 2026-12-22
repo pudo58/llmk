@@ -82,7 +82,8 @@ pub(crate) trait GemvRowsOps {
     ) -> Result<(), GpuError>;
 
     /// Q4_K/Q6_K nhân `m` vector một lần (`q4gemm8`/`q6gemm8`): x `[m, cols]`, y `[m, rows]`.
-    /// Mỗi khối lượng tử đọc một lần cho 8 vector; từng vector trùng từng bit với `launch_q2`.
+    /// Mỗi khối lượng tử đọc một lần cho 8 vector (2 vector khi `m` ≤ 2); từng vector trùng từng bit
+    /// với `launch_q2`.
     fn launch_q2_multi(&self, mat: DevMat, x: u64, y: u64, m: usize) -> Result<(), GpuError>;
 
     /// Đối chứng FP32 chỉ đổi thứ tự cộng (`q4gemm_sk`/`q6gemm_sk`, `hc_reord.ptx`) cho
@@ -402,11 +403,16 @@ impl GemvRowsOps for Device {
             return Err(GpuError::msg("GEMM v2 quá lớn"));
         };
         // Mục 3: Q4_K đi `q4gemmr` (mỗi warp 4 hàng), cùng bit với `q4gemm8`.
-        let (func, rows_per_block) = match mat.kind {
-            DevKind::Q4 => (self.kernels[K_Q4R], 4 / split * GEMM_R_ROWS),
-            DevKind::Q6 => (self.kernels[K_Q6M], 4 / split),
+        // Lô 1–2 vector: khối 2 vector (`q4gemm2`/`q6gemm2`), cùng bit, ít thanh ghi hơn.
+        let small = m <= 2;
+        let (func, rows_per_block) = match (mat.kind, small) {
+            (DevKind::Q4, true) => (self.kernels[K_Q4M2], 4 / split),
+            (DevKind::Q6, true) => (self.kernels[K_Q6M2], 4 / split),
+            (DevKind::Q4, false) => (self.kernels[K_Q4R], 4 / split * GEMM_R_ROWS),
+            (DevKind::Q6, false) => (self.kernels[K_Q6M], 4 / split),
             _ => return Err(GpuError::msg("GEMM v2 chỉ nhận Q4_K/Q6_K")),
         };
+        let tile = if small { 2 } else { MULTI_TILE };
         if self.kprof.is_some() {
             // Cột thứ ba của kprof là số vector `m`; byte là trọng số đọc một lần.
             self.kshape.set((rows, cols, count, mat_bytes(&mat)));
@@ -430,7 +436,7 @@ impl GemvRowsOps for Device {
         self.enqueue_2d(
             func,
             rows.div_ceil(rows_per_block),
-            count.div_ceil(MULTI_TILE),
+            count.div_ceil(tile),
             128,
             &mut args,
         )
