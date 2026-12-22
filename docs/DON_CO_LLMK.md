@@ -110,13 +110,13 @@ Biến xoá hẳn:
 
 | Biến | Giữ lại |
 |---|---|
-| `PREFILL_WARM_RAM` | Luôn nạp trước expert vào RAM (`warm_ram`), kể cả lượt kiểm D5. |
+| `PREFILL_WARM_RAM` | Luôn nạp trước expert vào RAM (`warm_ram`) khi làm nóng cache cuối prefill. |
 | `GPU_PLE_PARTS` | Hằng `PLE_PARTS = 2` trong `llmk-consts`. |
 | `GPU_PLE_DEV` | Luôn tính PLE lớp 1 trên card. |
 | `GPU_STAGE_THREADS` | Hằng `STAGE_THREADS = 4` trong `llmk-consts`. |
 | `GPU_ATTN_SPLIT`, `GPU_PREFETCH_LATE` | Đường mặc định (bật). |
 | `GPU_G2` | Mức 2. Bỏ trường `g2`, biến thể `AttentionKernel::Direct` và mục `g2=` trong `LLMK_PLAN`. |
-| `VERIFY_REPLAY` | Lượt kiểm D5 luôn khôi phục từ checkpoint từng hàng (S2). |
+| `VERIFY_REPLAY` | Lượt kiểm D5 khôi phục từ checkpoint từng hàng (S2); chỉ nạp lại khi không lưu được mốc. |
 | `GPU_EXPERT_LRU_INDEX` | Quét LRU tuyến tính. Bỏ `gpu/rt/idle_lru.rs` (498 dòng); khi tắt, chỉ mục cũ luôn trả `Pick::Scan` nên kết quả không đổi. |
 | `GPU_DENSE_TILE` | Ô 64×64. Bỏ tham số `wide` khỏi `dense` và `DenseBatch`. |
 
@@ -136,7 +136,7 @@ Còn mở:
 - Hằng chỉnh theo RTX 4060: `GPU_PREFETCH_MAX`, `GPU_PREFETCH_RING`, `GPU_DENSE_WINDOW`, `GPU_MOE_MMA_MIN`, `GPU_PLE_READ`. Cần đo lại trên card lớn trước khi gộp thành hằng.
 - Hàng cuối nhóm C (6 công tắc prefill theo lô): chưa gom.
 
-Kiểm tra trên `D3C.exe`: accept `LLMK_GPU_HC_MMA=0` lệch 0/14, m5 lệch 0/12. fmt, Clippy, ARM, `cargo test` và `ref/limits.py` sạch; cảnh báo ARM (`F32Ptr`) giống `main`.
+Kiểm tra: accept `LLMK_GPU_HC_MMA=0` lệch 0/14, m5 lệch 0/12, chạy trên binary build đúng từ commit `b6039d9` và lại trên bản sửa sau review. Tốc độ trên docs_4000 không đổi: decode 38,4–38,9 tok/s trước và 38,3–38,9 tok/s sau, mỗi bản 4 lượt xen kẽ (một lượt sau đợt dọn lệch ID từ bước 36, xem `docs/DECODE_TACH_NHANH.md`). Các test D5 trên model thật (khôi phục trạng thái, từng bước, vắt qua 2.048 vị trí) trùng bit; G3 và G4 trùng 256/256 ID với đường thường. fmt, Clippy, ARM, `cargo test` và `ref/limits.py` sạch; cảnh báo ARM (`F32Ptr`) giống `main`.
 
 ## Cách làm khi xoá
 

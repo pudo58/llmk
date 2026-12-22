@@ -161,12 +161,10 @@ impl CopyOps for Device {
         // Chỉ chờ nhóm chép nhỏ, tránh đánh thức cả pool GEMV cho mỗi expert.
         let pool = self.fence_frozen.get().then(|| {
             self.stage_pool.get_or_init(|| {
-                Some(llmk_cpu::WorkerPool::new(
-                    llmk_consts::decoder::gpu::drv::mem::STAGE_THREADS,
-                ))
+                llmk_cpu::WorkerPool::new(llmk_consts::decoder::gpu::drv::mem::STAGE_THREADS)
             })
         });
-        if let Some(Some(pool)) = pool {
+        if let Some(pool) = pool {
             pool.install(|| llmk_cpu::parallel_for(chunks, &fill));
         } else {
             llmk_cpu::parallel_for(chunks, &fill);

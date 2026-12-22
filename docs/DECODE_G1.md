@@ -6,7 +6,7 @@
 |---|---|
 | `0` | Tắt G1. Bộ lọc cũ nhận expert khi trượt lần thứ hai trong `LLMK_GPU_ADMIT` token, mặc định 16. |
 | `1` | Cache theo lớp, xếp copy trước khi CPU tính phần trượt. Mặc định khi có danh sách làm nóng cache và người dùng không đặt `LLMK_GPU_ADMIT`. |
-| `2` | Đã bỏ ở Đợt dọn cờ 3 (21/12/2026, `docs/DON_CO_LLMK.md`). Như 1, thêm dự đoán và tải trước tối đa một expert cho lớp kế; không nhanh hơn `1`. |
+| `2` | Đã bỏ ở Đợt dọn cờ 3 (21/12/2026, `docs/DON_CO_LLMK.md`). Như 1, thêm dự đoán và tải trước tối đa một expert cho lớp kế; không nhanh hơn `1`. Đặt `2` nay tắt G1 như `0`. |
 
 Nếu đặt cả hai biến, `LLMK_GPU_G1` điều khiển riêng nhánh decode có router trên GPU. Khi không có lô prefill cuối và không gọi `prefill_warm`, đường từng token cũ vẫn hoạt động. `LLMK_GPU_INSERT=0` chặn cả chèn và tải trước khi decode.
 
@@ -16,7 +16,7 @@ Mỗi lớp lưu hai lần trượt gần nhất của từng ID. Lần thứ ba
 
 Sau khi router trả về ID và trọng số, G1 xếp DMA của các expert được nhận lên stream copy trước khi CPU nhân ma trận cho các lượt trượt. Phép tính hiện tại vẫn lấy phần trượt từ CPU. Stream copy đợi các kernel đang dùng slot cũ, router tiếp theo đợi bản copy rồi cập nhật bảng con trỏ expert.
 
-Ở mức 2, xét 16 bước trước đó. Tìm những bước mà lớp hiện tại chọn ít nhất 6/8 ID giống lần này. Nếu hai bước đó cùng chọn một ID ở lớp kế và ID đủ điều kiện nhận khi trượt thêm một lần, có thể tải trước từ RAM. Chỉ tải khi đã có trong RAM và chưa có trên card. Không đọc SSD để dự đoán. Tính vào ngân sách chèn của lớp đích. Dự đoán sai chỉ thay đổi cache. Router vẫn chọn đủ 8 expert và trọng số. Phép tính CPU và GPU làm tròn khác nhau nên ID trên prompt khác có thể thay đổi.
+Mức 2 (đã bỏ) xét 16 bước trước đó. Tìm những bước mà lớp hiện tại chọn ít nhất 6/8 ID giống lần này. Nếu hai bước đó cùng chọn một ID ở lớp kế và ID đủ điều kiện nhận khi trượt thêm một lần, có thể tải trước từ RAM. Chỉ tải khi đã có trong RAM và chưa có trên card. Không đọc SSD để dự đoán. Tính vào ngân sách chèn của lớp đích. Dự đoán sai chỉ thay đổi cache. Router vẫn chọn đủ 8 expert và trọng số. Phép tính CPU và GPU làm tròn khác nhau nên ID trên prompt khác có thể thay đổi.
 
 ## Đo lại
 
@@ -24,12 +24,11 @@ Sau khi router trả về ID và trọng số, G1 xếp DMA của các expert đ
 cargo build --release
 python ref/decode_cache_check.py --model $model --ids $ids --pairs 3
 python ref/decode_cache_check.py --model $model --ids $ids --profile --cap 2048
-python ref/decode_cache_check.py --model $model --ids $ids --profile --cap 2048 --mode 2
 ```
 
 Script chạy tuần tự, đảo thứ tự mỗi cặp, so toàn bộ ID và báo tỷ lệ tốc độ theo cặp. Mặc định dùng 256 token sinh, context 4.352, RAM 24 GiB. Tiến trình con bỏ các biến `LLMK_*` kế thừa để tránh lệch cấu hình. Có thể đọc log `bench --json` có cả stdout và stderr bằng `--logs base.txt g1.txt`.
 
-Trong profile, `moe_cpu_n` đếm expert tính trên CPU, `gpu_miss` đếm yêu cầu nạp mới vào GPU kể cả tải trước, `gpu_resident` là số slot thực tế đang dùng. `g1_mode` ghi chế độ đang bật. `g1_pf` đếm lượt tải trước thành công, `g1_hit` đếm số đó được router lớp tiếp theo dùng ngay trên GPU. Thời gian `moe_ins_ms` của G1 được đo trước phép tính CPU, nên có thể bao gồm cả thời gian lấy dữ liệu từ RAM.
+Trong profile, `moe_cpu_n` đếm expert tính trên CPU, `gpu_miss` đếm yêu cầu nạp mới vào GPU, `gpu_resident` là số slot thực tế đang dùng. `g1_mode` ghi chế độ đang bật. `g1_pf` và `g1_hit` của mức 2 không còn trong dòng profile. Thời gian `moe_ins_ms` của G1 được đo trước phép tính CPU, nên có thể bao gồm cả thời gian lấy dữ liệu từ RAM.
 
 
 ## Kết quả trên RTX 4060 8 GiB ngày 13/12/2026

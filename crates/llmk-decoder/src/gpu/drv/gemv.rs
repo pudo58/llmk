@@ -54,12 +54,7 @@ pub(crate) trait GemvOps {
         kind: u32,
     ) -> Result<(), GpuError>;
 
-    fn greedy(
-        &mut self,
-        mat: DevMat,
-        x: &[f32],
-        prepare: impl FnOnce(),
-    ) -> Result<Option<u32>, GpuError>;
+    fn greedy(&mut self, mat: DevMat, x: &[f32]) -> Result<Option<u32>, GpuError>;
 
     /// D5: argmax của `mat · x` cho `m = xs.len() / cols` vector host bằng một GEMM và `m` lượt
     /// `greedy_tile`; chỉ tải về khoá thắng của từng tile. `None`: kiểu ma trận không có GEMM,
@@ -151,12 +146,7 @@ impl GemvOps for Device {
         self.stream_sync()
     }
 
-    fn greedy(
-        &mut self,
-        mat: DevMat,
-        x: &[f32],
-        prepare: impl FnOnce(),
-    ) -> Result<Option<u32>, GpuError> {
+    fn greedy(&mut self, mat: DevMat, x: &[f32]) -> Result<Option<u32>, GpuError> {
         if x.len() != mat.cols || mat.rows == 0 || mat.rows > (u32::MAX - 1024) as usize {
             return Ok(None);
         }
@@ -176,7 +166,6 @@ impl GemvOps for Device {
             (&mut n as *mut u32).cast(),
         ];
         self.enqueue(self.kernels[K_GREEDY], tiles, 32, &mut args)?;
-        prepare();
         self.stream_sync()?;
         let mut data = vec![0u8; tiles as usize * 8];
         self.dtoh_bytes(&mut data, dst)?;

@@ -32,10 +32,10 @@ pub(crate) trait DenseOps {
     ) -> Result<(), GpuError>;
 
     /// Prefill HC tách FP16 hi+lo tích lũy FP32 (Ootomo & Yokota 2022 / Dekker-Ozaki):
-    /// - `w_lo == None`: 2 MMA `W_hi·x_hi + 2^-11·(W_hi·x_lo)`.
-    /// - `w_lo == Some` (`LLMK_GPU_HC_MMA=5`): 3 MMA `W_hi·x_hi + 2^-11·(W_hi·x_lo + W_lo·x_hi)`.
-    /// - `split_k == Some((part, splits))`: chia K thành `splits` đoạn bằng `mma_proj_splitk`
-    ///   rồi cộng tất định bằng `mma_splitk_reduce`.
+    /// 3 MMA `W_hi·x_hi + 2^-11·(W_hi·x_lo + W_lo·x_hi)` (`LLMK_GPU_HC_MMA=5`).
+    ///
+    /// `split_k == Some((part, splits))`: chia K thành `splits` đoạn bằng `mma_proj_splitk`
+    /// rồi cộng tất định bằng `mma_splitk_reduce`.
     ///
     /// Ghi `kshape = (N, K, term, bytes)` với `term` = 1 (`hi*hi`), 2 (`hi*lo`), 3 (`lo*hi`) để
     /// `kprof` tách được từng MMA.
@@ -44,7 +44,7 @@ pub(crate) trait DenseOps {
         &self,
         x: u64,
         stride: usize,
-        w_hi_w_lo: (u64, Option<u64>),
+        w_hi_w_lo: (u64, u64),
         y: u64,
         x_hi_x_lo: (u64, u64),
         rows_cols_width: (usize, usize, usize),
@@ -115,7 +115,7 @@ impl DenseOps for Device {
         &self,
         mut x: u64,
         stride: usize,
-        (w_hi, w_lo): (u64, Option<u64>),
+        (w_hi, w_lo): (u64, u64),
         y: u64,
         (mut x_hi, mut x_lo): (u64, u64),
         (rows, cols, width): (usize, usize, usize),
@@ -212,10 +212,7 @@ impl DenseOps for Device {
 
         run_pass(x_hi, w_hi, 1, 1.0, false)?;
         run_pass(x_lo, w_hi, 2, SPLIT_LO_ALPHA, true)?;
-        if let Some(w_lo_ptr) = w_lo {
-            run_pass(x_hi, w_lo_ptr, 3, SPLIT_LO_ALPHA, true)?;
-        }
-        Ok(())
+        run_pass(x_hi, w_lo, 3, SPLIT_LO_ALPHA, true)
     }
 
     #[allow(clippy::too_many_arguments)]

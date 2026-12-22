@@ -24,7 +24,7 @@
 cargo build --release
 cargo test --workspace --release
 python ref/decode_cache_check.py --stage G3 --model $model --ids $ids --pairs 3
-python ref/decode_cache_check.py --stage G3 --mode 2 --model $model --ids $ids --profile --cap 2048
+python ref/decode_cache_check.py --stage G3 --model $model --ids $ids --profile --cap 2048
 ```
 
 Test `delta_fused_matches_three_launches_and_preserves_z` so từng bit đầu ra và lịch sử qua 6 bước với đường ba kernel. Test `graph_replays_with_new_inputs_and_separate_destination` đổi đầu vào và địa chỉ đích giữa các lượt. Script A/B đối chiếu từng ID của prompt và phần sinh, đảo thứ tự mỗi cặp.

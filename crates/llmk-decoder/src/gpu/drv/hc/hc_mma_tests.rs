@@ -41,6 +41,11 @@ fn hc_mma_layout_sizes_and_rejects_bad_shapes() {
         hc_mma_layout(5, base, 256, (4, 8192, 128), (DevKind::Q4, DevKind::Q4)),
         None
     );
+    // `width` chia hết 64 nhưng không chia hết 256.
+    assert_eq!(
+        hc_mma_layout(5, base, 256, (4, 8256, 256), (DevKind::Q4, DevKind::Q4)),
+        None
+    );
     assert_eq!(
         hc_mma_layout(5, base, 256, (4, 8192, 256), (DevKind::F16, DevKind::Q4)),
         None

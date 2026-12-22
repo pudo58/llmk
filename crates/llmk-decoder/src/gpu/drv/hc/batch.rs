@@ -334,7 +334,7 @@ impl HcBatchOps for Device {
                 (Some(HcAlt::Mma(lay)), Some(inj_mat)) => {
                     // `rank` hàng đầu của down chạy FP16 MMA hi+lo; `hc` hàng `inject` giữ FP32.
                     let w_down = buf + lay.off_w_down as u64;
-                    let w_down_lo = Some(buf + lay.off_w_down_lo as u64);
+                    let w_down_lo = buf + lay.off_w_down_lo as u64;
                     let x16 = buf + lay.off_x16 as u64;
                     let x16_lo = buf + lay.off_x16_lo as u64;
                     let split_k = (lay.down_splits > 1)
@@ -390,7 +390,7 @@ impl HcBatchOps for Device {
                 Some(HcAlt::Mma(lay)) => {
                     // HC up chạy FP16 MMA tách hi+lo (3 MMA).
                     let w_up = buf + lay.off_w_up as u64;
-                    let w_up_lo = Some(buf + lay.off_w_up_lo as u64);
+                    let w_up_lo = buf + lay.off_w_up_lo as u64;
                     let x16 = buf + lay.off_x16 as u64;
                     let x16_lo = buf + lay.off_x16_lo as u64;
                     self.dense_split_shaped(

@@ -100,7 +100,7 @@ fn gpu_timing() {
                         dev.gemv_kind(mat, &x, &mut want).unwrap();
                         crate::decoder::argmax_greedy(&want)
                     } else {
-                        dev.greedy(mat, &x, || {}).unwrap().unwrap()
+                        dev.greedy(mat, &x).unwrap().unwrap()
                     };
                     if i > 0 {
                         timings[mode].push(start.elapsed().as_micros());

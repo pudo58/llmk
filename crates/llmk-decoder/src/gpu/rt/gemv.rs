@@ -3,11 +3,10 @@
 use super::*;
 
 pub(crate) fn try_greedy(
-    session: &mut Session,
+    session: &Session,
     output: llmk_core::ResidentId,
     rows: usize,
     x: &[f32],
-    prepare: impl FnOnce(&mut Session),
 ) -> Result<Option<u32>, GemvError> {
     let mut slot = access();
     let Some(rt) = slot.as_mut() else {
@@ -20,7 +19,7 @@ pub(crate) fn try_greedy(
     let started = std::time::Instant::now();
     let best = rt
         .dev
-        .greedy(mat, x, || prepare(session))
+        .greedy(mat, x)
         .map_err(|err| GemvError::Device(err.msg))?;
     GEMV_US.fetch_add(started.elapsed().as_micros() as u64, Relaxed);
     GEMV_N.fetch_add(1, Relaxed);

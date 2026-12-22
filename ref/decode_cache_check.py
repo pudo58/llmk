@@ -55,10 +55,8 @@ def parse(text, n):
 def metrics(rows):
     def mean(key):
         return statistics.mean(float(r[key]) for r in rows)
-    fetched = sum(int(r.get("g1_pf", 0)) for r in rows)
-    hits = sum(int(r.get("g1_hit", 0)) for r in rows)
     return (f"resident={mean('gpu_resident'):.0f} CPU/token={mean('moe_cpu_n'):.2f} "
-            f"copies/token={mean('gpu_miss'):.2f} prefetch_hits={hits}/{fetched}")
+            f"copies/token={mean('gpu_miss'):.2f}")
 
 
 def bench(args, mode, pair, i):

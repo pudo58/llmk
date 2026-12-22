@@ -9,7 +9,7 @@ Trong lượt kiểm, sau mỗi hàng trừ hàng cuối, trạng thái S và co
 - trạng thái của hàng `a-1` được trả về bằng hai lệnh DtoD;
 - KV, indexer, `tokens`, `ple_hist`, residual HC, cửa sổ G1 và ghost của admission được cắt hoặc trả về đúng độ dài sau `a` token.
 
-Đặt `LLMK_VERIFY_REPLAY=1`, hoặc khi thiếu mốc, thì decoder dùng lại đường nạp lại cũ. Commit này cũng bỏ hai việc thừa: sync quanh DtoH beta của DeltaNet theo lô, và GEMV/DtoH indexer khi D5 đã chọn sparse.
+Khi không lưu được mốc (hết VRAM, hoặc có lớp DeltaNet không chạy theo lô trên card), decoder dùng lại đường nạp lại cũ. Cờ `LLMK_VERIFY_REPLAY=1` ép đường này để so A/B đã bỏ ở Đợt dọn cờ 3 (`docs/DON_CO_LLMK.md`). Commit này cũng bỏ hai việc thừa: sync quanh DtoH beta của DeltaNet theo lô, và GEMV/DtoH indexer khi D5 đã chọn sparse.
 
 **Tính đúng.** Test trên card so trạng thái sau khi khôi phục với một lượt chạy thẳng các hàng đã nhận: S, conv, KV và trạng thái host trùng bit. Khi tắt verify, logits trùng byte trên Qwen3.6 (cap 1500) và Qwen4 (cap 2048).
 

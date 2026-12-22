@@ -216,9 +216,7 @@ fn greedy_tiles_match_host() {
         scores[idx] = score;
         dev.upload(ptr, f32_bytes(&scores)).unwrap();
         let expected = (!score.is_nan()).then(|| crate::decoder::argmax_greedy(&scores));
-        let mut ran = false;
-        assert_eq!(dev.greedy(mat, &[1.], || ran = true).unwrap(), expected);
-        assert!(ran);
+        assert_eq!(dev.greedy(mat, &[1.]).unwrap(), expected);
     }
     dev.free_ptr(ptr);
 }

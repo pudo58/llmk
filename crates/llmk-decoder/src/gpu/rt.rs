@@ -75,9 +75,7 @@ static INS_ALLOC_US: AtomicU64 = AtomicU64::new(0);
 /// (`reuse_slot`). Đo để quyết định R8e.
 static INS_SCAN_NS: AtomicU64 = AtomicU64::new(0);
 static INS_DETACH_NS: AtomicU64 = AtomicU64::new(0);
-/// R8e: tổng thời gian chọn nạn nhân trong `reuse_slot` (chỉ mục, hoặc quét khi chỉ mục không
-/// trả lời); số lần chỉ mục trả lời, số lần phải quét, số lần bản kiểm (`=2`) thấy chỉ mục khác
-/// quét.
+/// Tổng thời gian chọn nạn nhân trong `reuse_slot`.
 static INS_PICK_NS: AtomicU64 = AtomicU64::new(0);
 /// R8: khối arena cấp được, lần cấp khối bị OOM, khối trả driver, expert mất theo khối trả,
 /// expert không vừa ô arena.
@@ -99,7 +97,7 @@ pub(crate) fn profile_note() -> String {
     // LLMK_GPU_KERNEL_PROFILE=1: thời gian GPU từng kernel của token vừa xong (đợi card).
     let mut slot = access();
     let resident = slot.as_ref().map_or(0, |rt| rt.experts.len());
-    let idle = slot.as_mut().map_or(String::new(), |_| {
+    let pick = slot.as_ref().map_or(String::new(), |_| {
         format!(
             " ins_pick_ms={:.1}",
             INS_PICK_NS.swap(0, Relaxed) as f64 / 1e6
@@ -135,7 +133,7 @@ pub(crate) fn profile_note() -> String {
     let pad_skip_mb = PAD_SKIP_BYTES.swap(0, Relaxed) as f64 / 1e6;
     let tmp_grow = super::drv::batch_tmp_take();
     format!(
-        "gpu_hit={hits} gpu_miss={misses} pack_ms={:.1} gemv_n={gemv_n} gemv_ms={:.1} fallback={fallback} evict={evict} wait_ms={:.1} gpu_resident={resident} hc_graphs={graphs} hc_graph_launches={replays} sync_n={sync_n} sync_ms={:.1} launch_n={} launch_ms={:.1} htod_n={} htod_ms={:.1} htod_mb={up_mb:.2} htod_copy_ms={up_ms:.2} htod_full={up_full} pin_up={pin_up} pad_skip_mb={pad_skip_mb:.3} hc_tmp_grow_n={tmp_grow} hc_mma_n={hc_mma_n} hc_mma_fallback_n={hc_mma_fb} ins_room_ms={:.1} ins_info_ms={:.1} ins_alloc_ms={:.1} ins_scan_ms={:.1} ins_detach_ms={:.1} ins_up_ms={:.1} shared_mma_fallback_n={} dtod_n={} dtod_ms={:.1}{idle}{arena}{copies}{kprof}",
+        "gpu_hit={hits} gpu_miss={misses} pack_ms={:.1} gemv_n={gemv_n} gemv_ms={:.1} fallback={fallback} evict={evict} wait_ms={:.1} gpu_resident={resident} hc_graphs={graphs} hc_graph_launches={replays} sync_n={sync_n} sync_ms={:.1} launch_n={} launch_ms={:.1} htod_n={} htod_ms={:.1} htod_mb={up_mb:.2} htod_copy_ms={up_ms:.2} htod_full={up_full} pin_up={pin_up} pad_skip_mb={pad_skip_mb:.3} hc_tmp_grow_n={tmp_grow} hc_mma_n={hc_mma_n} hc_mma_fallback_n={hc_mma_fb} ins_room_ms={:.1} ins_info_ms={:.1} ins_alloc_ms={:.1} ins_scan_ms={:.1} ins_detach_ms={:.1} ins_up_ms={:.1} shared_mma_fallback_n={} dtod_n={} dtod_ms={:.1}{pick}{arena}{copies}{kprof}",
         pack_us as f64 / 1000.0,
         gemv_us as f64 / 1000.0,
         wait_us as f64 / 1000.0,
@@ -329,8 +327,6 @@ pub(super) fn open(session: &Session) -> Result<Runtime, GpuError> {
     rt.pin_ram(session)?;
     Ok(rt)
 }
-
-// The callback may read host rows only. It runs under the GPU lock.
 
 pub(crate) fn gpu_is_on() -> bool {
     access().as_ref().is_some()

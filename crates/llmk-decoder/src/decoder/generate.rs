@@ -179,13 +179,7 @@ impl GreedyDecoder {
         self.run(|model, seq| {
             let hidden = model.forward_token(seq, token)?;
             let x = model.normalize_output(&hidden)?;
-            let best = crate::gpu::try_greedy(
-                &mut model.session,
-                model.output,
-                model.output_rows,
-                &x,
-                |_| {},
-            )?;
+            let best = crate::gpu::try_greedy(&model.session, model.output, model.output_rows, &x)?;
             match best {
                 Some(best) => Ok(best),
                 None => model.select(&hidden, None),
