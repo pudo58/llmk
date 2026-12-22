@@ -32,26 +32,30 @@ type RunJob = Vec<(usize, ExpertKey, Vec<u8>)>;
 
 /// Báo hiệu giữa luồng đọc và luồng tính của `ExpertStream`.
 struct StreamSync {
-    failed: Mutex<bool>,
+    /// Lỗi đọc đầu tiên.
+    failed: Mutex<Option<String>>,
     cv: Condvar,
 }
 
 impl StreamSync {
     const fn new() -> Self {
         Self {
-            failed: Mutex::new(false),
+            failed: Mutex::new(None),
             cv: Condvar::new(),
         }
     }
 
     fn failed(&self) -> bool {
-        *self.failed.lock().unwrap_or_else(|e| e.into_inner())
+        self.failed
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some()
     }
 
-    fn notify(&self, failed: bool) {
+    fn notify(&self, failed: Option<String>) {
         let mut guard = self.failed.lock().unwrap_or_else(|e| e.into_inner());
-        if failed {
-            *guard = true;
+        if let Some(why) = failed {
+            guard.get_or_insert(why);
         }
         self.cv.notify_all();
     }
@@ -112,8 +116,10 @@ impl<'a> ExpertStream<'a> {
             if let Some(data) = cell.get() {
                 return Ok(data);
             }
-            if *failed {
-                return Err(SessionError::ExpertLayout("đọc expert lỗi".into()));
+            if let Some(why) = &*failed {
+                return Err(SessionError::Cache(crate::cache::CacheError::Io(
+                    why.clone(),
+                )));
             }
             failed = self.sync.cv.wait(failed).unwrap_or_else(|e| e.into_inner());
         }

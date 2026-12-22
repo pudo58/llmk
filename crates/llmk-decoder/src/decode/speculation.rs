@@ -37,7 +37,8 @@ impl Oracle {
 
 impl Speculation {
     pub(super) fn for_turn(turn: &Turn<'_>, vocab: usize) -> Result<Self, DecodeError> {
-        if turn.forced.is_some() || !turn.use_gpu {
+        // Dump cần đúng một hàng logits mỗi token sinh ra; lượt kiểm ghi cả hàng của token bị loại.
+        if turn.forced.is_some() || !turn.use_gpu || llmk_env::LOGITS_DUMP.is_set() {
             return Ok(Self::new(0));
         }
         let width = llmk_env::VERIFY

@@ -425,7 +425,7 @@ pub fn gdn(q: &[f32], k: &[f32], v: &[f32], g: f32, beta: f32, s: &mut [f32], o:
     debug_assert_eq!(v.len(), d);
     debug_assert_eq!(s.len(), d * d);
     debug_assert_eq!(o.len(), d);
-    let decay = g.exp();
+    let decay = super::math::exp32(g);
     for value in s.iter_mut() {
         *value *= decay;
     }

@@ -20,7 +20,7 @@ fn check_ids(line: usize, text: &str, expected: &[u32], actual: &[u32]) {
 }
 
 #[test]
-#[ignore = "cần GGUF Qwen4 và Qwen3.6"]
+#[ignore = "cần LLMK_QWEN4_GGUF và LLMK_QWEN36_GGUF"]
 fn reference_and_literal() {
     let models = models();
     let mut counts = [0; 2];
@@ -97,7 +97,7 @@ fn round_trip(tok: &Tokenizer, path: &Path) -> String {
 }
 
 #[test]
-#[ignore = "cần GGUF Qwen4 và Qwen3.6"]
+#[ignore = "cần LLMK_QWEN4_GGUF và LLMK_QWEN36_GGUF"]
 fn markdown_and_speed() {
     let (readmes, docs) = markdown_files();
     for (name, tok) in ["Qwen4", "Qwen3.6"].into_iter().zip(models()) {

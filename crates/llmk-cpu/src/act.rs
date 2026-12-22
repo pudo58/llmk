@@ -48,8 +48,9 @@ mod x86 {
     #[target_feature(enable = "avx2,fma")]
     #[inline]
     pub(super) fn exp_ps(x: __m256) -> __m256 {
-        let x = _mm256_min_ps(x, _mm256_set1_ps(88.376_26));
-        let x = _mm256_max_ps(x, _mm256_set1_ps(-88.376_26));
+        // `min_ps`/`max_ps` trả toán hạng thứ hai khi có NaN: để `x` ở đó thì NaN đi tới kết quả.
+        let x = _mm256_min_ps(_mm256_set1_ps(88.376_26), x);
+        let x = _mm256_max_ps(_mm256_set1_ps(-88.376_26), x);
         let fx = _mm256_round_ps::<{ _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC }>(
             _mm256_mul_ps(x, _mm256_set1_ps(std::f32::consts::LOG2_E)),
         );

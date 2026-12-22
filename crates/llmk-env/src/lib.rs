@@ -181,6 +181,7 @@ vars! {
     // Chỉ dùng trong test model thật
     GGUF = Text, "";
     QWEN4_GGUF = Text, "";
+    QWEN36_GGUF = Text, "";
     RAM = Text, "24 GiB";
 }
 

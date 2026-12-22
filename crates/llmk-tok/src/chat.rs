@@ -68,7 +68,7 @@ pub(super) fn identify(index: &GgufIndex) -> Option<ChatKind> {
 impl Tokenizer {
     fn chat_kind(&self) -> Result<ChatKind, TokError> {
         self.chat_kind.ok_or(TokError::Chat(
-            "thiếu template chat hoặc template chat chưa hỗ trợ",
+            "thiếu template chat hoặc template chat chưa hỗ trợ; có thể tự viết ChatML rồi dùng --special all thay cho --chat",
         ))
     }
 

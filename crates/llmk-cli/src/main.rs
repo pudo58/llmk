@@ -1,8 +1,8 @@
 use std::env;
 use std::process::ExitCode;
 
-use llmk_core::{ProbeConfig, open, plan_file, probe_with};
-use llmk_decoder::{DecodeRequest, decode_timed_with_force, vram_report};
+use llmk_core::{ProbeConfig, open, plan_file, probe_model, probe_with};
+use llmk_decoder::{DecodeRequest, Finish, Watch, decode_watched, vram_report};
 
 mod args;
 mod error;
@@ -44,6 +44,7 @@ fn run() -> Result<(), Stop> {
     let args: Vec<String> = env::args().skip(1).collect();
     match parse(&args)? {
         Cmd::Help => print_help(),
+        Cmd::Version => println!("llmk {}", env!("CARGO_PKG_VERSION")),
         Cmd::Probe { ssd_file_mib } => {
             let report = probe_with(probe_config(ssd_file_mib))
                 .map_err(|err| Stop::Data(err.to_string()))?;
@@ -60,14 +61,17 @@ fn run() -> Result<(), Stop> {
             model,
             ram,
             state,
+            ctx,
             ssd_file_mib,
             gpu,
         } => {
+            warn_ram(ram);
             let index = open(&model).map_err(|err| Stop::Data(err.to_string()))?;
-            let state = state.max(llmk_decoder::runtime_state_bytes(&index, 4096));
+            let state = state.max(llmk_decoder::runtime_state_bytes(&index, u64::from(ctx)));
             let plan = plan_file(&index, ram, state).map_err(|err| Stop::Data(err.to_string()))?;
-            let probe = probe_with(probe_config(ssd_file_mib))
+            let probe = probe_model(probe_config(ssd_file_mib), &model)
                 .map_err(|err| Stop::Data(err.to_string()))?;
+            println!("ctx: {ctx}");
             print_plan(&index, ram, state, &plan, Some(&probe));
             if gpu {
                 let report = vram_report(&index).map_err(Stop::Data)?;
@@ -106,6 +110,20 @@ fn run() -> Result<(), Stop> {
     Ok(())
 }
 
+/// `--ram` lớn hơn RAM của máy thì hệ điều hành phải đổi trang ra đĩa.
+pub(crate) fn warn_ram(ram: u64) {
+    if let Ok(status) = llmk_core::memory_status()
+        && status.total_bytes > 0
+        && ram > status.total_bytes
+    {
+        eprintln!(
+            "llmk: cảnh báo: --ram {:.1} GiB lớn hơn RAM của máy ({:.1} GiB)",
+            ram as f64 / llmk_consts::cli::print::GIB,
+            status.total_bytes as f64 / llmk_consts::cli::print::GIB
+        );
+    }
+}
+
 fn probe_config(ssd_file_mib: u64) -> ProbeConfig {
     ProbeConfig {
         ssd_file_bytes: (ssd_file_mib as usize).saturating_mul(1024 * 1024),
@@ -122,15 +140,18 @@ fn run_or_bench(job: args::Job, prompt: Prompt, bench: bool) -> Result<(), Stop>
     }
     let chat = prompt.chat.as_ref();
     let (ids, tok) = text::load(&job.model, prompt.source, prompt.special, chat)?;
-    if tok.is_some() {
-        if ids.is_empty() {
-            return Err(Stop::Data("prompt rỗng sau khi mã hoá".into()));
-        }
-        if bench {
-            eprintln!("prompt: {} token", ids.len());
-        }
+    if ids.is_empty() {
+        let why = match tok {
+            Some(_) => "prompt rỗng sau khi mã hoá",
+            None => "file ID rỗng",
+        };
+        return Err(Stop::Data(why.into()));
     }
-    let tok = tok.filter(|_| !bench && prompt.output != Output::Ids);
+    if bench && tok.is_some() {
+        eprintln!("prompt: {} token", ids.len());
+    }
+    // bench luôn sinh đủ max-new để phép đo so được với nhau.
+    let tok = tok.filter(|_| !bench);
     let forced = job.force_ids.as_deref().map(read_ids).transpose()?;
     if job.ctx == 0 || job.max_new == 0 {
         return Err(Stop::Usage("ctx và max-new phải lớn hơn 0".into()));
@@ -139,6 +160,7 @@ fn run_or_bench(job: args::Job, prompt: Prompt, bench: bool) -> Result<(), Stop>
         // Phải chạy trước khi runtime đọc cấu hình `LLMK_*`.
         tune::apply(&job);
     }
+    warn_ram(job.ram);
     let index = open(&job.model).map_err(|err| Stop::Data(err.to_string()))?;
     let state = job.state.max(llmk_decoder::runtime_state_bytes(
         &index,
@@ -149,7 +171,22 @@ fn run_or_bench(job: args::Job, prompt: Prompt, bench: bool) -> Result<(), Stop>
         print_plan(&index, job.ram, state, &plan, None);
         return Err(Stop::Data("trần RAM không chứa phần resident".into()));
     }
-    let (generated, timing) = decode_timed_with_force(
+    let mut live = match &tok {
+        Some(tok) if prompt.output == Output::Text => {
+            Some(text::Live::new(tok, prompt.display, chat)?)
+        }
+        _ => None,
+    };
+    // Prompt văn bản dừng ở EOS. File ID và chuỗi ép luôn chạy đủ.
+    let mut token = |id| {
+        let more = match (&mut live, &tok) {
+            (Some(live), _) => live.token(id),
+            (None, Some(tok)) => !tok.is_end(id),
+            (None, None) => true,
+        };
+        more || forced.is_some()
+    };
+    let (generated, timing) = decode_watched(
         DecodeRequest {
             model: &job.model,
             ids: &ids,
@@ -160,22 +197,27 @@ fn run_or_bench(job: args::Job, prompt: Prompt, bench: bool) -> Result<(), Stop>
             use_gpu: job.gpu,
         },
         forced.as_deref(),
+        Watch {
+            stop: &|| false,
+            token: &mut token,
+        },
     )
     .map_err(|err| Stop::Data(err.to_string()))?;
-    if let Some(tok) = tok {
-        text::print_generated(
-            &tok,
-            &generated,
-            ids.len(),
-            prompt.display,
-            prompt.output,
-            chat,
-        )?;
+    if let Some(live) = live {
+        live.finish(timing.finish)?;
+    } else if let Some(tok) = tok.filter(|_| prompt.output == Output::Json) {
+        let (display, finish) = (prompt.display, timing.finish);
+        text::print_json(&tok, &generated, ids.len(), display, chat, finish)?;
     } else {
         print::print_token_ids(&generated, bench);
     }
     if bench {
         print::eprint_timing(&timing);
+    } else if timing.finish == Finish::Ctx {
+        eprintln!(
+            "llmk: hết ctx sau {} token mới, chưa đủ --max-new. Tăng --ctx để sinh tiếp.",
+            timing.gen_tokens
+        );
     }
     Ok(())
 }

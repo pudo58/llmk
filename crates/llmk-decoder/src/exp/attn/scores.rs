@@ -244,7 +244,7 @@ pub(super) fn softmax(scores: &mut [f32]) {
     let max = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
     let mut sum = 0.0f32;
     for v in scores.iter_mut() {
-        *v = (*v - max).exp();
+        *v = crate::exp::math::exp32(*v - max);
         sum += *v;
     }
     if sum > 0.0 {

@@ -185,6 +185,11 @@ impl DecoderModel {
         } else {
             dump_logits(&logits)?;
         }
+        if logits.iter().any(|v| v.is_nan()) {
+            return Err(DecoderError::Layout(
+                "logits có NaN: trọng số hỏng hoặc phép tính trước đó bị tràn".into(),
+            ));
+        }
         let best = argmax_greedy(&logits);
         if profile_enabled() {
             let top = logits[best as usize];

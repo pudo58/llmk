@@ -22,6 +22,23 @@ pub fn disk_probe(dir: &Path, file_bytes: usize) -> io::Result<DiskRates> {
     Ok(DiskRates { sequential, random })
 }
 
+/// Đo tốc độ đọc trên phần đầu của file có sẵn, tối đa `max_bytes`, không ghi gì ra đĩa.
+pub fn disk_probe_file(path: &Path, max_bytes: usize) -> io::Result<DiskRates> {
+    let len = usize::try_from(fs::metadata(path)?.len()).unwrap_or(usize::MAX);
+    let nbytes = len.min(max_bytes) & !4095;
+    if nbytes == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "file nhỏ hơn 4096 byte, không đo được",
+        ));
+    }
+    let block = expert_block(nbytes);
+    Ok(DiskRates {
+        sequential: read_sequential(path, nbytes, block)?,
+        random: read_random(path, nbytes, block)?,
+    })
+}
+
 fn expert_block(nbytes: usize) -> usize {
     let raw = EXPERT_BLOCK_BYTES.min(nbytes).max(4096);
     let aligned = raw & !4095;

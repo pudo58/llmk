@@ -2,15 +2,19 @@ use std::fmt::Write;
 use std::io::{self, IsTerminal};
 use std::path::Path;
 
+use llmk_decoder::Finish;
 use llmk_tok::{
-    ChatOptions, DecodeOptions, DisplayPolicy, EncodeOptions, SpecialPolicy, Thinking,
-    ThinkingBoundary, Tokenizer, Utf8Policy,
+    ChatOptions, DecodeOptions, DisplayPolicy, EncodeOptions, SpecialPolicy, StreamDecoder,
+    Thinking, ThinkingBoundary, TokError, Tokenizer, Utf8Policy,
 };
 
-use crate::args::{ChatArgs, Output, PromptSource};
+use crate::args::{ChatArgs, PromptSource};
 use crate::error::Stop;
 use crate::ids::{format_ids, read_ids};
 
+mod answer;
+use answer::Answer;
+pub(crate) use answer::Live;
 #[cfg(test)]
 mod tests;
 
@@ -70,30 +74,30 @@ fn view(tok: &Tokenizer, chat: Option<&ChatArgs>, json: bool) -> Result<View, St
     })
 }
 
-/// Chỉ EOS trong phần mới sinh mới kết thúc văn bản. JSON vẫn giữ toàn bộ ID.
-pub(crate) fn print_generated(
+/// Vì sao chưa có câu trả lời và cách chữa. `max_new` và `ctx` là tên giới hạn ở nơi gọi.
+pub(crate) fn no_answer(n: usize, finish: Finish, max_new: &str, ctx: &str) -> String {
+    let fix = match finish {
+        Finish::Ctx => format!("hết ctx, tăng {ctx}"),
+        Finish::End => "model dừng trước thẻ đóng, thử tắt thinking".into(),
+        Finish::MaxNew | Finish::Stopped => format!("tăng {max_new}"),
+    };
+    format!("chưa hết phần thinking sau {n} token, {fix}")
+}
+
+/// `run --json`. `token_ids` giữ toàn bộ ID, `text` chỉ gồm phần mới sinh trước EOS.
+pub(crate) fn print_json(
     tok: &Tokenizer,
     all: &[u32],
     prompt_len: usize,
     display: DisplayPolicy,
-    output: Output,
     chat: Option<&ChatArgs>,
+    finish: Finish,
 ) -> Result<(), Stop> {
-    let json = output == Output::Json;
-    let (text, unfinished) = render_generated(tok, all, prompt_len, display, json, chat)?;
+    let (json, unfinished) = render_generated(tok, all, prompt_len, display, true, chat)?;
     if let Some(n) = unfinished {
-        eprintln!(
-            "llmk: chưa hết phần thinking sau {n} token, tăng --max-new hoặc dùng --show-thinking"
-        );
-        if !json {
-            return Ok(());
-        }
+        eprintln!("llmk: {}", no_answer(n, finish, "--max-new", "--ctx"));
     }
-    if json || io::stdout().is_terminal() {
-        println!("{text}");
-    } else {
-        print!("{text}");
-    }
+    println!("{json}");
     Ok(())
 }
 
@@ -120,44 +124,22 @@ fn render(
     let generated = all
         .get(prompt_len..)
         .ok_or_else(|| Stop::Data("dãy ID trả về ngắn hơn prompt".into()))?;
-    let end = generated
-        .iter()
-        .position(|&id| id == tok.eos_id())
-        .unwrap_or(generated.len());
-    let generated = &generated[..end];
-    let options = DecodeOptions {
-        display,
-        utf8: Utf8Policy::Replace,
-    };
-    let mut unfinished = None;
-    let mut thinking = String::new();
-    let text = if let View::Split(boundary) = view {
-        let (reason, answer) = match generated.iter().position(|&id| id == boundary.end_id) {
-            Some(i) => (&generated[..i], &generated[i + 1..]),
-            None => {
-                unfinished = Some(end);
-                (generated, &[][..])
-            }
-        };
-        if json {
-            thinking = tok.decode(reason, options)?;
+    let raw = matches!(view, View::Raw);
+    let mut answer = Answer::new(tok, display, view);
+    let mut text = String::new();
+    for &id in generated {
+        if !answer.push(id, &mut text)? {
+            break;
         }
-        let mut text = tok.decode(answer, options)?;
-        // Hai LF có thể nằm trong một hoặc nhiều token.
-        if text.starts_with(boundary.separator) {
-            text.drain(..boundary.separator.len());
-        }
-        text
-    } else {
-        tok.decode(generated, options)?
-    };
+    }
+    let unfinished = answer.finish(&mut text)?;
     if !json {
         return Ok((text, unfinished));
     }
-    let field = if matches!(view, View::Raw) {
+    let field = if raw {
         String::new()
     } else {
-        format!(r#","thinking":"{}""#, escape_json(&thinking))
+        format!(r#","thinking":"{}""#, escape_json(&answer.thinking))
     };
     Ok((
         format!(

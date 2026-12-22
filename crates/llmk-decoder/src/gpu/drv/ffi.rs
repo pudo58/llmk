@@ -332,14 +332,14 @@ pub(super) fn ptx_log(image: &[u8]) -> Option<String> {
     // SAFETY: func là cuModuleLoadDataEx khác null; chữ ký LoadEx khớp CUDA Driver API.
     let load_ex: LoadEx = unsafe { std::mem::transmute(func) };
     let mut log = vec![0u8; 8192];
-    let mut log_size = log.len() as u32;
     let mut options = [5u32, 6u32];
     let mut module = std::ptr::null_mut();
     let mut vals = [
         log.as_mut_ptr() as *mut c_void,
-        (&mut log_size) as *mut u32 as *mut c_void,
+        // Tuỳ chọn 6 nhận thẳng kích thước buffer, không phải con trỏ tới nó.
+        std::ptr::without_provenance_mut(log.len()),
     ];
-    // SAFETY: options/vals đủ 2 phần tử; log, log_size sống hết lời gọi; image kết thúc bằng NUL.
+    // SAFETY: options/vals đủ 2 phần tử; log sống hết lời gọi; image kết thúc bằng NUL.
     let code = unsafe {
         load_ex(
             &mut module,

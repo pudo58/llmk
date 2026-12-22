@@ -1,6 +1,7 @@
 //! Lối vào decode chạy liền (`LLMK_GPU_FLOW`), xem `rt/flow.rs`.
 
 use super::*;
+use crate::exp::math::{exp32, ln32};
 
 /// Phần nào của token chạy không đợi host.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -40,30 +41,6 @@ pub(crate) fn sigmoid_exact(x: f32) -> f32 {
 /// Cổng `g` của DeltaNet trước khi nhân `a`.
 pub(crate) fn softplus_exact(x: f32) -> f32 {
     if x > 20.0 { x } else { ln32(1.0 + exp32(x)) }
-}
-
-/// Windows: `expf` của UCRT bằng `exp` f64 làm tròn về f32 trên mọi f32 dùng tới, nên giữ
-/// `x.exp()`. Nền khác: `expf` của glibc lệch 1 ulp ở khoảng 0,7% giá trị, nên tính như
-/// `flow.ptx` (f64 rồi làm tròn) để token chạy liền trùng bit với đường đợi host.
-#[cfg(windows)]
-fn exp32(x: f32) -> f32 {
-    x.exp()
-}
-
-#[cfg(not(windows))]
-fn exp32(x: f32) -> f32 {
-    f64::from(x).exp() as f32
-}
-
-/// Như `exp32`, cho `ln`.
-#[cfg(windows)]
-fn ln32(x: f32) -> f32 {
-    x.ln()
-}
-
-#[cfg(not(windows))]
-fn ln32(x: f32) -> f32 {
-    f64::from(x).ln() as f32
 }
 
 /// 25 từ router mỗi lớp, và `(slot, K | V | khoá indexer)` của từng lớp attention.

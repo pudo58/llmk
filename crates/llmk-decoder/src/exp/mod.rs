@@ -8,7 +8,7 @@ mod deltanet;
 mod ffn;
 mod forward;
 mod hc;
-mod math;
+pub(crate) mod math;
 mod mtp_probe;
 mod path_stats;
 mod plan;

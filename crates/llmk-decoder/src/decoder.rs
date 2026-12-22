@@ -135,14 +135,23 @@ impl BlockGroupRunner {
 
 pub struct GreedyDecoder {
     // Rust drops fields in declaration order. Release CUDA before its host keys.
-    runtime: DecoderRuntime,
+    pub(crate) runtime: DecoderRuntime,
     model: DecoderModel,
     sequence: Sequence,
 }
 
-struct DecoderRuntime {
+pub(crate) struct DecoderRuntime {
     gpu: Option<crate::gpu::Owner>,
     pool: WorkerPool,
+}
+
+impl DecoderRuntime {
+    /// Runtime GPU đã hỏng sau lỗi đồng bộ: mọi lượt sau đều lỗi, kể cả `reset`.
+    pub(crate) fn needs_reopen(&mut self) -> bool {
+        self.gpu
+            .as_mut()
+            .is_some_and(|gpu| gpu.install(|| crate::gpu::healthy().is_err()))
+    }
 }
 
 struct Sequence {
@@ -183,7 +192,7 @@ impl GreedyDecoder {
         state_bytes: u64,
         use_gpu: bool,
     ) -> Result<Self, DecoderError> {
-        let mut gpu = use_gpu
+        let gpu = use_gpu
             .then(crate::gpu::Owner::reserve)
             .transpose()
             .map_err(DecoderError::Layout)?;
@@ -294,6 +303,9 @@ impl GreedyDecoder {
                 let _ = std::io::Write::flush(&mut std::io::stderr());
             }
         }
+        // Khai báo lại sau `dec`: nếu một bước dưới lỗi, runtime GPU phải huỷ trước `Session`,
+        // vì card còn ghim trang nhớ của nó.
+        let mut gpu = gpu;
         if let Some(owner) = &mut gpu {
             owner.attach(&dec.session).map_err(DecoderError::Layout)?;
             owner.install(|| crate::gpu::mem_report("open"));

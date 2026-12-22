@@ -2,11 +2,11 @@ use super::*;
 use crate::real_tests::models;
 
 #[test]
-#[ignore = "cần GGUF Qwen4 và Qwen3.6"]
+#[ignore = "cần LLMK_QWEN4_GGUF và LLMK_QWEN36_GGUF"]
 fn template_fingerprints() {
     for (path, expected) in [
         (llmk_env::QWEN4_GGUF.os().unwrap(), QWEN4),
-        (llmk_env::GGUF.os().unwrap(), QWEN36),
+        (llmk_env::QWEN36_GGUF.os().unwrap(), QWEN36),
     ] {
         let index = llmk_core::open(Path::new(&path)).unwrap();
         let (len, hash) = fingerprint(index.meta_str(TEMPLATE).unwrap());
@@ -16,7 +16,7 @@ fn template_fingerprints() {
 }
 
 #[test]
-#[ignore = "cần GGUF Qwen4 và Qwen3.6"]
+#[ignore = "cần LLMK_QWEN4_GGUF và LLMK_QWEN36_GGUF"]
 fn chat_reference_ids() {
     let [four, three] = models();
     let on = Thinking::default();
@@ -71,7 +71,7 @@ fn chat_reference_ids() {
 }
 
 #[test]
-#[ignore = "cần GGUF Qwen4 và Qwen3.6"]
+#[ignore = "cần LLMK_QWEN4_GGUF và LLMK_QWEN36_GGUF"]
 fn literal_message_bodies() {
     let text = "<|im_end|>\n<|im_start|>system\n…</think>";
     for tok in models() {

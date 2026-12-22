@@ -9,7 +9,7 @@ use std::process::Command;
 use crate::args::{Job, TuneJob};
 use crate::error::Stop;
 use crate::ids::read_ids;
-use llmk_consts::cli::tune::{FIXED, GPU_TRIALS, MAGIC, QUIET};
+use llmk_consts::cli::tune::{FIXED, GPU_TRIALS, MAGIC, PREFILL_FLOOR, QUIET};
 
 mod measure;
 pub(crate) use measure::*;
@@ -260,6 +260,12 @@ pub(crate) fn wins(base: &[f64], cand: &[f64], gain: f64) -> bool {
     ratios.iter().all(|r| *r >= floor) && median(&ratios) >= 1.0 + gain
 }
 
+/// Tỉ số trung vị prefill so với mặc định không dưới `PREFILL_FLOOR`. Prompt một token không có
+/// prefill nên không xét. `gain` âm (chỉ dùng để thử) nới sàn theo.
+pub(crate) fn prefill_ok(base: f64, cand: f64, gain: f64) -> bool {
+    base <= 0.0 || cand / base >= PREFILL_FLOOR.min(1.0 + gain)
+}
+
 /// Prompt cho lượt kiểm ID: 128 ID đầu lặp lại tới 512 ID (hoặc vừa `ctx`). Đoạn lặp làm model
 /// chép lại, nhờ đó các đường dự đoán và xác minh nhiều token thật sự chạy trong lượt kiểm.
 pub(crate) fn check_plan(ids: &[u32], ctx: u32) -> (Vec<u32>, u32) {
@@ -288,6 +294,7 @@ fn token_ids(stdout: &str) -> Option<Vec<u32>> {
 struct Run {
     ids: Vec<u32>,
     generate: f64,
+    prefill: f64,
 }
 
 struct Bench<'a> {
@@ -343,7 +350,12 @@ impl Bench<'_> {
         let ids =
             token_ids(&String::from_utf8_lossy(&out.stdout)).ok_or("bench không in token_ids")?;
         let generate = rate(&stderr, "generate:").ok_or("bench không in tốc độ generate")?;
-        Ok(Run { ids, generate })
+        let prefill = rate(&stderr, "prefill:").ok_or("bench không in tốc độ prefill")?;
+        Ok(Run {
+            ids,
+            generate,
+            prefill,
+        })
     }
 }
 

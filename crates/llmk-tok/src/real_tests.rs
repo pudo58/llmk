@@ -6,7 +6,7 @@ use std::time::Instant;
 pub(super) fn models() -> [Tokenizer; 2] {
     [
         open(llmk_env::QWEN4_GGUF.os().expect("thiếu QWEN4_GGUF")).unwrap(),
-        open(llmk_env::GGUF.os().expect("thiếu GGUF")).unwrap(),
+        open(llmk_env::QWEN36_GGUF.os().expect("thiếu LLMK_QWEN36_GGUF")).unwrap(),
     ]
 }
 
@@ -74,10 +74,13 @@ fn check_tables(tok: &Tokenizer, profile: Profile, controls: usize, users: usize
 }
 
 #[test]
-#[ignore = "cần GGUF Qwen3.6"]
+#[ignore = "cần LLMK_QWEN36_GGUF"]
 fn qwen36() {
     check_model(
-        llmk_env::GGUF.os().expect("thiếu GGUF").into(),
+        llmk_env::QWEN36_GGUF
+            .os()
+            .expect("thiếu LLMK_QWEN36_GGUF")
+            .into(),
         Profile {
             pre: Pre::MergeOnly,
             nfc: true,
@@ -88,7 +91,7 @@ fn qwen36() {
 }
 
 #[test]
-#[ignore = "cần GGUF Qwen4"]
+#[ignore = "cần LLMK_QWEN4_GGUF"]
 fn qwen4() {
     check_model(
         llmk_env::QWEN4_GGUF.os().expect("thiếu QWEN4_GGUF").into(),

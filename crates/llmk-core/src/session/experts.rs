@@ -59,9 +59,15 @@ impl Session {
         let slot = self.expert_cache.acquire_fill(key, len, |reader, buf| {
             catalog.read_expert(reader, key, buf)
         })?;
-        let bytes = self.expert_cache.bytes(slot)?;
-        let out = f(bytes)?;
-        self.expert_cache.release(slot)?;
+        let out = self
+            .expert_cache
+            .bytes(slot)
+            .map_err(SessionError::from)
+            .and_then(f);
+        // Nhả slot cả khi `f` lỗi, nếu không slot bị giữ tới hết phiên.
+        let freed = self.expert_cache.release(slot);
+        let out = out?;
+        freed?;
         Ok(out)
     }
 
@@ -247,9 +253,9 @@ impl Session {
                                     for ((m, _, _), (_, data)) in items.iter().zip(pairs) {
                                         let _ = cells[*m].set(data);
                                     }
-                                    sync.notify(false);
+                                    sync.notify(None);
                                 }
-                                Err(_) => sync.notify(true),
+                                Err(err) => sync.notify(Some(err.to_string())),
                             }
                             let ns = u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX);
                             io_ns.fetch_max(ns, Ordering::Relaxed);

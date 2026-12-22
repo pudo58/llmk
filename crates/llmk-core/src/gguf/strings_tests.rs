@@ -234,9 +234,9 @@ fn malformed_payloads_have_distinct_errors() {
 }
 
 #[test]
-#[ignore = "cần GGUF Qwen3.6 trong LLMK_GGUF"]
+#[ignore = "cần GGUF Qwen3.6 trong LLMK_QWEN36_GGUF"]
 fn qwen36_real_strings() {
-    let path = llmk_env::GGUF.os().expect("thiếu LLMK_GGUF");
+    let path = llmk_env::QWEN36_GGUF.os().expect("thiếu LLMK_QWEN36_GGUF");
     let keys = ["tokenizer.ggml.tokens", "tokenizer.ggml.merges"];
     let start = Instant::now();
     let index = open_with_strings(Path::new(&path), &keys).unwrap();

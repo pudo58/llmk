@@ -177,3 +177,14 @@ fn settings_follow_the_registry() {
     assert!(check_setting("LLMK_GPU_ROUTE", "2").is_err());
     assert!(check_setting(&ghost(), "1").is_err());
 }
+
+#[test]
+fn slow_prefill_is_rejected() {
+    assert!(prefill_ok(100.0, 95.0, 0.03));
+    assert!(!prefill_ok(100.0, 20.0, 0.03));
+    assert!(
+        prefill_ok(0.0, 0.0, 0.03),
+        "prompt một token không có prefill"
+    );
+    assert!(prefill_ok(100.0, 1.0, -1.0));
+}

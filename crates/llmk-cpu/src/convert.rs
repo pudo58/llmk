@@ -17,7 +17,9 @@ pub fn bf16_to_f32(h: u16) -> f32 {
     f32::from_bits((h as u32) << 16)
 }
 
-/// Làm tròn f32 về f16 IEEE, cùng hướng `GGML_FP32_TO_FP16`.
+/// Làm tròn f32 về f16 IEEE, cùng hướng `GGML_FP32_TO_FP16`. Riêng số dưới chuẩn (subnormal)
+/// đứng đúng giữa hai giá trị thì làm tròn lên, khác `vcvtps2ph` (về số chẵn). Giữ như vậy:
+/// thang của activation Q8_0 đi qua đây, đổi cách làm tròn là đổi logits.
 pub fn f32_to_f16(val: f32) -> u16 {
     let bits = val.to_bits();
     let sign = ((bits >> 16) & 0x8000) as u16;
@@ -59,6 +61,13 @@ pub fn f32_to_f16(val: f32) -> u16 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn subnormal_ties_round_up() {
+        assert_eq!(f32_to_f16(2f32.powi(-25)), 1);
+        assert_eq!(f32_to_f16(5.0 * 2f32.powi(-25)), 3);
+        assert_eq!(f32_to_f16(-(2f32.powi(-25))), 0x8001);
+    }
 
     #[test]
     fn f16_roundtrip_one_and_zero() {

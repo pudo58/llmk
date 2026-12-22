@@ -9,5 +9,8 @@ pub const QUIT: &str = "quit";
 pub const READY: &str = "ready";
 pub const OK: &str = "ok";
 pub const STOPPED: &str = "stopped";
+/// Hết ctx trước khi đủ MAX_NEW.
+pub const FULL: &str = "full";
 pub const OK_TEXT: &str = "ok-text";
 pub const STOPPED_TEXT: &str = "stopped-text";
+pub const FULL_TEXT: &str = "full-text";

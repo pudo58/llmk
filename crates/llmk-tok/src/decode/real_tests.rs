@@ -11,7 +11,7 @@ fn strict(tok: &Tokenizer) -> StreamDecoder<'_> {
 }
 
 #[test]
-#[ignore = "cần GGUF Qwen4 và Qwen3.6"]
+#[ignore = "cần LLMK_QWEN4_GGUF và LLMK_QWEN36_GGUF"]
 fn emoji_by_id() {
     let ids = [169171, 9008, 239, 102, 9008, 237, 121, 373, 235, 88995, 119];
     let chunks = ["🙂", "", "", "👩", "", "", "🏽", "", "\u{200d}", "", "💻"];
@@ -39,7 +39,7 @@ fn stream_ids(tok: &Tokenizer, ids: &[u32]) -> String {
 }
 
 #[test]
-#[ignore = "cần GGUF Qwen4 và Qwen3.6"]
+#[ignore = "cần LLMK_QWEN4_GGUF và LLMK_QWEN36_GGUF"]
 fn markdown_and_speed() {
     let (readmes, docs) = markdown_files();
     for (name, tok) in ["Qwen4", "Qwen3.6"].into_iter().zip(models()) {

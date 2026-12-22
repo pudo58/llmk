@@ -7,6 +7,9 @@ pub const GPU_TRIALS: &[(&llmk_env::Var, &str)] = &[
     (&llmk_env::GPU_G4, "1"),
 ];
 
+/// Cấu hình thử không được làm prefill chậm hơn mặc định quá mức này (tỉ số trung vị).
+pub const PREFILL_FLOOR: f64 = 0.9;
+
 /// Biến làm lệch phép đo hoặc ghi file của người dùng: bỏ khỏi tiến trình con.
 pub const QUIET: &[&llmk_env::Var] = &[
     &llmk_env::PROFILE,

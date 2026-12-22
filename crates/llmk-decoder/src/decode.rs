@@ -12,6 +12,8 @@ use llmk_consts::decoder::decode::{
 
 mod speculation;
 use speculation::*;
+mod watch;
+pub use watch::{Finish, Watch};
 
 pub struct DecodeRequest<'a> {
     pub model: &'a Path,
@@ -57,8 +59,7 @@ pub struct DecodeTiming {
     pub prefill_secs: f64,
     pub gen_tokens: u32,
     pub gen_secs: f64,
-    /// D7: lượt chạy dừng sớm vì bên gọi yêu cầu (`DecodeSession::run`).
-    pub stopped: bool,
+    pub finish: Finish,
 }
 
 /// Teacher-force prompt, rồi greedy `max_new` token (mốc 7).
@@ -110,14 +111,19 @@ mod prefill_batch_tests {
 
 /// Như `decode`, kèm thời gian prefill và sinh token.
 pub fn decode_timed(request: DecodeRequest<'_>) -> Result<(Vec<u32>, DecodeTiming), DecodeError> {
-    decode_timed_with_force(request, None)
+    let watch = Watch {
+        stop: &|| false,
+        token: &mut |_| true,
+    };
+    decode_watched(request, None, watch)
 }
 
 /// Với chuỗi ép, vẫn tính logits từng bước nhưng trả về prompt nối với chuỗi ép.
 /// ID ép thứ i chỉ làm đầu vào sau khi đã tính logits bước i.
-pub fn decode_timed_with_force(
+pub fn decode_watched(
     request: DecodeRequest<'_>,
     forced: Option<&[u32]>,
+    watch: Watch<'_>,
 ) -> Result<(Vec<u32>, DecodeTiming), DecodeError> {
     if let Some(ids) = forced {
         check_forced(request.ids.len(), request.ctx, request.max_new, ids)?;
@@ -145,7 +151,7 @@ pub fn decode_timed_with_force(
         max_new: request.max_new,
         use_gpu: request.use_gpu,
     };
-    run_on(&mut dec, &turn, load_secs, &|| false)
+    run_on(&mut dec, &turn, load_secs, watch)
 }
 
 fn check_vocab(ids: &[u32], vocab: usize, source: &str) -> Result<(), DecodeError> {
@@ -241,15 +247,14 @@ impl DecodeSession {
         })
     }
 
-    /// Prefill `ids` rồi sinh tối đa `max_new` token. `stop` được hỏi trước mỗi lô prefill và
-    /// trước mỗi bước sinh; trả `true` thì dừng, kết quả gồm phần đã sinh và
-    /// `timing.stopped`. Lỗi hay dừng giữa chừng không ảnh hưởng yêu cầu sau.
+    /// Prefill `ids` rồi sinh tối đa `max_new` token, `timing.finish` cho biết vì sao dừng.
+    /// Lỗi hay dừng giữa chừng không ảnh hưởng yêu cầu sau, trừ khi `needs_reopen`.
     pub fn run(
         &mut self,
         ids: &[u32],
         ctx: u32,
         max_new: u32,
-        stop: &dyn Fn() -> bool,
+        watch: Watch<'_>,
     ) -> Result<(Vec<u32>, DecodeTiming), DecodeError> {
         if ids.is_empty() {
             return Ok((Vec::new(), DecodeTiming::default()));
@@ -264,7 +269,12 @@ impl DecodeSession {
             max_new,
             use_gpu: self.use_gpu,
         };
-        run_on(&mut self.dec, &turn, 0.0, stop)
+        run_on(&mut self.dec, &turn, 0.0, watch)
+    }
+
+    /// Runtime GPU đã hỏng: mọi lượt chạy sau đều lỗi, phải mở lại model.
+    pub fn needs_reopen(&mut self) -> bool {
+        self.dec.runtime.needs_reopen()
     }
 
     fn begin(&mut self, keep_experts: bool) -> Result<(), DecodeError> {
@@ -300,7 +310,11 @@ impl DecodeSession {
                 dump: Some(file),
                 use_gpu: self.use_gpu,
             };
-            run_on(&mut self.dec, &turn, 0.0, &|| false)
+            let watch = Watch {
+                stop: &|| false,
+                token: &mut |_| true,
+            };
+            run_on(&mut self.dec, &turn, 0.0, watch)
         })
     }
 
@@ -323,8 +337,9 @@ fn run_on(
     dec: &mut GreedyDecoder,
     request: &Turn<'_>,
     load_secs: f64,
-    stop: &dyn Fn() -> bool,
+    watch: Watch<'_>,
 ) -> Result<(Vec<u32>, DecodeTiming), DecodeError> {
+    let Watch { stop, token } = watch;
     let ctx = usize::try_from(request.ctx).unwrap_or(usize::MAX);
     let mut timing = DecodeTiming::default();
     let trace = llmk_env::TIMING.on();
@@ -348,7 +363,7 @@ fn run_on(
         let mut last_batched = false;
         while at < prompt.len() {
             if stop() {
-                timing.stopped = true;
+                timing.finish = Finish::Stopped;
                 break;
             }
             if at >= batched_end {
@@ -374,7 +389,7 @@ fn run_on(
             at += 1;
             last_batched = false;
         }
-        if timing.stopped {
+        if timing.finish == Finish::Stopped {
             timing.prefill_secs = tick.elapsed().as_secs_f64();
             return Ok((out, timing));
         }
@@ -404,13 +419,14 @@ fn run_on(
     } else {
         0
     };
-    while timing.gen_tokens < request.max_new {
+    'turn: while timing.gen_tokens < request.max_new {
         let seen = dec.tokens_seen() as usize;
         if seen >= ctx {
+            timing.finish = Finish::Ctx;
             break;
         }
         if stop() {
-            timing.stopped = true;
+            timing.finish = Finish::Stopped;
             break;
         }
         // D5: một lượt nạp `1 + draft` token và sinh từng ấy token, nên phải vừa cả phần
@@ -429,6 +445,10 @@ fn run_on(
                 timing.gen_tokens += 1;
                 if trace {
                     steps.push(tick.elapsed().as_secs_f64());
+                }
+                if !token(id) {
+                    timing.finish = Finish::End;
+                    break 'turn;
                 }
             }
             continue;
@@ -457,6 +477,10 @@ fn run_on(
         timing.gen_tokens += 1;
         if trace {
             steps.push(tick.elapsed().as_secs_f64());
+        }
+        if !token(next) {
+            timing.finish = Finish::End;
+            break;
         }
     }
     timing.gen_secs = tick.elapsed().as_secs_f64();

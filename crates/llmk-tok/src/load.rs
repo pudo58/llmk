@@ -114,6 +114,7 @@ fn vocab(index: &GgufIndex) -> Result<Tokenizer, TokError> {
         profile,
         chat_kind: chat::identify(index),
         eos,
+        ends: vec![eos],
         pieces,
         offsets,
         types,
@@ -132,6 +133,7 @@ pub(super) fn build(index: &GgufIndex) -> Result<Tokenizer, TokError> {
     let mut whole = Vec::new();
     let mut max_piece_len = 0;
     let mut specials = std::array::from_fn(|_| Vec::new());
+    let mut ends = vec![tok.eos];
     whole.try_reserve_exact(tok.types.iter().filter(|&&k| k == NORMAL).count())?;
     for (i, &kind) in tok.types.iter().enumerate() {
         let id = u32::try_from(i).map_err(|_| data(TOKENS, i, "ID vượt u32"))?;
@@ -148,6 +150,9 @@ pub(super) fn build(index: &GgufIndex) -> Result<Tokenizer, TokError> {
             let group = &mut specials[first as usize];
             group.try_reserve(1)?;
             group.push(id);
+            if kind == CONTROL && id != tok.eos && END_NAMES.contains(&bytes) {
+                ends.push(id);
+            }
         }
     }
     let mut byte_id = [0; BYTE_COUNT];
@@ -159,6 +164,7 @@ pub(super) fn build(index: &GgufIndex) -> Result<Tokenizer, TokError> {
     let merges = read_merges(index, &ids)?;
     drop(ids);
     whole.sort_unstable_by(|&a, &b| tok.bytes(a).cmp(tok.bytes(b)));
+    tok.ends = ends;
     tok.byte_id = byte_id;
     tok.whole = whole;
     tok.max_piece_len = max_piece_len;

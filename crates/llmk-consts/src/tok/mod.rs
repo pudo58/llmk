@@ -13,6 +13,10 @@ pub const TOKENS: &str = "tokenizer.ggml.tokens";
 pub const TOKEN_TYPE: &str = "tokenizer.ggml.token_type";
 pub const MERGES: &str = "tokenizer.ggml.merges";
 
+/// Token control làm phần sinh dừng, cùng với EOS của GGUF. Qwen đóng một lượt bằng thẻ đầu
+/// và đặt thẻ sau giữa hai tài liệu.
+pub const END_NAMES: [&[u8]; 2] = [b"<|im_end|>", b"<|endoftext|>"];
+
 pub const NORMAL: u8 = 1;
 pub const CONTROL: u8 = 3;
 pub const USER_DEFINED: u8 = 4;

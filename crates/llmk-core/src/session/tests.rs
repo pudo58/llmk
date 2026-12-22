@@ -50,6 +50,15 @@ fn session_opens_and_loads_expert_through_cache() {
         .unwrap();
     assert_eq!(again, 2);
     assert_eq!(session.expert_cache().read_count(), 1);
+    // Lỗi trong `f` không được giữ slot lại.
+    let free = session.expert_cache().available();
+    let key = ExpertKey {
+        layer: 0,
+        expert: 1,
+    };
+    let err = session.with_expert(key, |_| Err::<(), _>(SessionError::ForwardPending));
+    assert!(matches!(err, Err(SessionError::ForwardPending)));
+    assert_eq!(session.expert_cache().available(), free);
     let keys = [3u32, 1, 0, 1].map(|expert| ExpertKey { layer: 0, expert });
     let firsts = session
         .with_experts(&keys, |blobs| {

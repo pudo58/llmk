@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, HashMap};
 
 use super::{CacheError, RandomRead};
+use llmk_consts::engine::cache::ROW_OVERHEAD_BYTES;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct RowKey {
@@ -11,6 +12,11 @@ pub struct RowKey {
 struct Entry {
     data: Vec<u8>,
     last_used: u64,
+}
+
+/// RAM thật của một hàng: byte dữ liệu cộng khối heap riêng và hai mục trong `map`, `order`.
+fn row_cost(data: &[u8]) -> u64 {
+    data.len() as u64 + ROW_OVERHEAD_BYTES
 }
 
 /// LRU theo byte cho hàng bảng gather/n-gram. Ngân sách từ `Decision::ngram_cache_bytes`.
@@ -61,7 +67,7 @@ impl RowCache {
                 break;
             };
             if let Some(entry) = self.map.remove(&key) {
-                self.used_bytes = self.used_bytes.saturating_sub(entry.data.len() as u64);
+                self.used_bytes = self.used_bytes.saturating_sub(row_cost(&entry.data));
             }
         }
     }
@@ -82,13 +88,13 @@ impl RowCache {
     }
 
     pub fn insert_row(&mut self, key: RowKey, data: Vec<u8>) -> Result<(), CacheError> {
-        let need = data.len() as u64;
+        let need = row_cost(&data);
         if need > self.budget_bytes && !self.map.contains_key(&key) {
             return Ok(());
         }
         if let Some(old) = self.map.remove(&key) {
             self.order.remove(&old.last_used);
-            self.used_bytes = self.used_bytes.saturating_sub(old.data.len() as u64);
+            self.used_bytes = self.used_bytes.saturating_sub(row_cost(&old.data));
         }
         self.evict_until(need);
         if need > self.budget_bytes {
@@ -233,7 +239,7 @@ mod tests {
     fn second_gather_reuses_cached_row_without_disk() {
         let data: Vec<u8> = (0..4u8).flat_map(|row| [row; 4]).collect();
         let mut mem = Mem { data, moved: 0 };
-        let mut cache = RowCache::new(64);
+        let mut cache = RowCache::new(1 << 10);
         let mut buf = [0u8; 4];
         let m1 = gather_rows_cached(&mut cache, &mut mem, 0, 4, &[1], &mut buf).unwrap();
         assert_eq!(m1, 4);
@@ -256,7 +262,7 @@ mod tests {
                 .flat_map(|&r| data[r as usize * ROW..(r as usize + 1) * ROW].to_vec())
                 .collect()
         };
-        for budget in [0u64, 3 * ROW as u64, 1 << 20] {
+        for budget in [0u64, 3 * (ROW as u64 + ROW_OVERHEAD_BYTES), 1 << 20] {
             let mut cache = RowCache::new(budget);
             let calls: [&[u32]; 4] = [&[9, 3, 9, 40, 3, 0], &[3, 63, 9, 63], &[], &[1, 2, 1, 2, 9]];
             for rows in calls {
@@ -285,7 +291,7 @@ mod tests {
 
     #[test]
     fn lru_evicts_least_recently_used_row() {
-        let mut cache = RowCache::new(8);
+        let mut cache = RowCache::new(2 * (4 + ROW_OVERHEAD_BYTES));
         let key = |row| RowKey { table_base: 0, row };
         cache.insert_row(key(0), vec![0; 4]).unwrap();
         cache.insert_row(key(1), vec![1; 4]).unwrap();
@@ -295,7 +301,7 @@ mod tests {
         assert!(cache.copy_row(key(0), &mut buf), "hàng vừa dùng phải còn");
         assert!(!cache.copy_row(key(1), &mut buf), "hàng cũ nhất bị đuổi");
         assert!(cache.copy_row(key(2), &mut buf));
-        assert_eq!(cache.used_bytes(), 8);
+        assert_eq!(cache.used_bytes(), cache.budget_bytes());
         assert_eq!(cache.len(), 2);
     }
 
@@ -303,7 +309,7 @@ mod tests {
     fn eviction_frees_space_for_new_rows() {
         let data: Vec<u8> = (0..8u8).flat_map(|row| [row; 4]).collect();
         let mut mem = Mem { data, moved: 0 };
-        let mut cache = RowCache::new(4);
+        let mut cache = RowCache::new(4 + ROW_OVERHEAD_BYTES);
         let mut a = [0u8; 4];
         let mut b = [0u8; 4];
         gather_rows_cached(&mut cache, &mut mem, 0, 4, &[0], &mut a).unwrap();

@@ -26,7 +26,7 @@ fn dump_key(dump: &str) -> Result<PathBuf, Stop> {
 fn entries(text: &str) -> Result<Vec<[&str; 3]>, Stop> {
     let mut rows = Vec::new();
     let mut outputs = std::collections::HashSet::new();
-    for (i, line) in text.trim_start_matches('\u{feff}').lines().enumerate() {
+    for (i, line) in text.lines().enumerate() {
         if line.trim().is_empty() {
             continue;
         }
@@ -57,12 +57,12 @@ pub(crate) fn run(job: Job, list: &Path, warm: bool) -> Result<(), Stop> {
             "--gate-list đã có đường dump, bỏ LLMK_LOGITS_DUMP".into(),
         ));
     }
-    let text = std::fs::read_to_string(list)
-        .map_err(|e| Stop::Data(format!("{}: {e}", list.display())))?;
+    let text = crate::ids::read_text(list)?;
     let rows = entries(&text)?;
     if job.tuned {
         tune::apply(&job);
     }
+    crate::warn_ram(job.ram);
     let index = llmk_core::open(&job.model).map_err(|e| Stop::Data(e.to_string()))?;
     let state = job.state.max(llmk_decoder::runtime_state_bytes(
         &index,
@@ -87,7 +87,7 @@ pub(crate) fn run(job: Job, list: &Path, warm: bool) -> Result<(), Stop> {
 #[test]
 fn gate_rows_preserve_spaces_and_reject_invalid_outputs() {
     assert_eq!(
-        entries("\u{feff}a b\tc\td\r\n\ne\tf\tg").unwrap(),
+        entries("a b\tc\td\r\n\ne\tf\tg").unwrap(),
         [["a b", "c", "d"], ["e", "f", "g"]]
     );
     for bad in ["", "a b c", "a\t\tc", "a\tb\tc\td", "a\tb\tc\nx\ty\tc"] {

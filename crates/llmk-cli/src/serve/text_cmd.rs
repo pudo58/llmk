@@ -63,18 +63,20 @@ pub(super) fn unescape(payload: &str) -> Result<String, String> {
 pub(super) fn text_reply(
     text: &str,
     unfinished: Option<usize>,
-    stopped: bool,
+    finish: Finish,
 ) -> Result<String, String> {
     if let Some(n) = unfinished {
-        return if stopped {
+        return if finish == Finish::Stopped {
             Ok(STOPPED_TEXT.into())
         } else {
-            Err(format!(
-                "chưa hết phần thinking sau {n} token, tăng MAX_NEW"
-            ))
+            Err(text::no_answer(n, finish, "MAX_NEW", "--ctx của serve"))
         };
     }
-    let mut out = String::from(if stopped { STOPPED_TEXT } else { OK_TEXT });
+    let mut out = String::from(match finish {
+        Finish::Stopped => STOPPED_TEXT,
+        Finish::Ctx => FULL_TEXT,
+        Finish::MaxNew | Finish::End => OK_TEXT,
+    });
     if !text.is_empty() {
         out.push(' ');
     }

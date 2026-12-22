@@ -94,8 +94,6 @@ impl ExpModel {
     ) -> Result<bool, ExpError> {
         let cfg = &self.cfg;
         let n = tokens.len();
-        // Nạp sẵn chỉ có ở lịch router cố định (HostToken không trả danh sách ID cho heat).
-        let fixed = self.plan.prefill == super::super::plan::Prefill::Fixed;
         let hidden = cfg.hidden;
         let hc = cfg.hc;
         let base = seq.state.tokens.len();
@@ -107,7 +105,7 @@ impl ExpModel {
                 && !super::super::ffn::MissOnCpu::active()
                 && weights.layers.first().is_some_and(|w| w.ple.is_none())
         });
-        let mut ples: Vec<Option<Vec<f32>>> = match self.ple_table {
+        let ples: Vec<Option<Vec<f32>>> = match self.ple_table {
             Some(_) if pending.is_some() => Vec::new(),
             Some(table) => {
                 super::super::ple::gather_many(session, table, cfg, &seq.state.tokens, tokens)?
@@ -251,93 +249,12 @@ impl ExpModel {
             tokens,
             prefetch: None,
         };
-        // Lớp 1 đã cộng PLE theo đoạn trong lúc gom hàng (`ple_stream`).
-        let mut ple_pre = false;
-        for layer in 0..cfg.n_layers {
-            let lw = &weights.layers[layer];
-            let before = pending
-                .filter(|_| layer == 0)
-                .map(|table| (table, seq.state.tokens.clone()));
-            let stream = before.as_ref().and_then(|_| {
-                super::ple_stream::PleStream::plan(self.plan.ple_batch, &weights.layers, packed, n)
-            });
-            let pre = std::mem::take(&mut ple_pre) && lw.ple.is_some();
-            let mut run = |session: &mut Session| {
-                let ple_done = if pre {
-                    true
-                } else {
-                    self.chunk_ple(&mut cx, seq, session, lw, &ples)?
-                };
-                let mut pass =
-                    self.chunk_pass1(&mut cx, seq, session, layer, lw, &ples, ple_done)?;
-                let mut path = if pass.block_done {
-                    BlockPath::DeltaBatch
-                } else if pass.d2.is_some() {
-                    BlockPath::DeltaTwoPass
-                } else {
-                    BlockPath::Token
-                };
-                if self.chunk_attn_batch(&mut cx, seq, session, layer, lw, ple_done)? {
-                    pass.block_done = true;
-                    path = BlockPath::AttnBatch;
-                }
-                self.chunk_block(&mut cx, seq, session, layer, lw, &ples, ple_done, pass)?;
-                if purpose != ChunkPurpose::Decode {
-                    self.paths.block(layer, path, cx.n);
-                }
-                let next = weights.layers.get(layer + 1);
-                self.chunk_ffn(&mut cx, seq, session, layer, (lw, next))
-            };
-            if let Some((table, before)) = before {
-                let tick = profile.then(std::time::Instant::now);
-                let mut body = std::time::Duration::ZERO;
-                let first = stream.as_ref().map_or(n, |s| s.first());
-                // Nạp sẵn expert các lớp sau vào ô trống của card trong lúc đợi gom hàng PLE.
-                let ffns: Vec<_> = weights.layers[1..].iter().map(|w| &w.ffn).collect();
-                let mut warm = None;
-                let mut got = super::super::ple::gather_while(
-                    session,
-                    table,
-                    cfg,
-                    &before,
-                    &tokens[..first],
-                    Some(|s: &mut Session| {
-                        let start = std::time::Instant::now();
-                        let result = run(s);
-                        body = start.elapsed();
-                        result?;
-                        if fixed && super::super::ffn::prewarm_on(n) {
-                            warm = Some(super::super::ffn::Prewarm::start(s, cfg, 1, &ffns)?);
-                        }
-                        Ok(())
-                    }),
-                )?;
-                if let Some(stream) = stream {
-                    ple_pre = stream.rest(
-                        session,
-                        cfg,
-                        table,
-                        &before,
-                        tokens,
-                        &mut seq.state,
-                        &mut got,
-                    )?;
-                    if ple_pre {
-                        // Như `chunk_ple`: residual đang dùng là của token cuối.
-                        crate::gpu::res_swap(slots[n - 1], bytes)?;
-                    }
-                }
-                if let Some(warm) = warm.take() {
-                    warm.finish(session)?;
-                }
-                ples = got.into_iter().map(Some).collect();
-                if let Some(t) = tick {
-                    cx.ple_t += t.elapsed().saturating_sub(body);
-                }
-            } else {
-                run(session)?;
-            }
+        let ran = self.chunk_layers(&mut cx, seq, session, ples, pending, purpose);
+        if let Some(run) = cx.prefetch.take() {
+            // Chỉ còn khi một lớp lỗi: thả slot RAM nguồn trước khi báo lỗi đó.
+            let _ = run.finish(session);
         }
+        ran?;
         crate::gpu::prefetch_release()?;
         if cx.verify
             && let Some(cache) = &mut seq.decode_cache
@@ -418,5 +335,115 @@ impl ExpModel {
             );
         }
         Ok(true)
+    }
+
+    /// Chạy lần lượt mọi lớp của lô. Lớp 0 chạy trong lúc gom hàng PLE khi có `pending`.
+    /// Khi lỗi, `cx.prefetch` có thể còn giữ slot RAM; caller phải kết thúc nó.
+    fn chunk_layers(
+        &self,
+        cx: &mut ChunkRun<'_>,
+        seq: &mut ExpSequence,
+        session: &mut Session,
+        mut ples: Vec<Option<Vec<f32>>>,
+        pending: Option<llmk_core::GatherPlan>,
+        purpose: ChunkPurpose,
+    ) -> Result<(), ExpError> {
+        let cfg = &self.cfg;
+        let weights = &self.weights;
+        let (n, packed, profile) = (cx.n, cx.packed, cx.profile);
+        let (tokens, slots, bytes) = (cx.tokens, cx.slots, cx.bytes);
+        // Nạp sẵn chỉ có ở lịch router cố định (HostToken không trả danh sách ID cho heat).
+        let fixed = self.plan.prefill == super::super::plan::Prefill::Fixed;
+        // Lớp 1 đã cộng PLE theo đoạn trong lúc gom hàng (`ple_stream`).
+        let mut ple_pre = false;
+        for layer in 0..cfg.n_layers {
+            let lw = &weights.layers[layer];
+            let before = pending
+                .filter(|_| layer == 0)
+                .map(|table| (table, seq.state.tokens.clone()));
+            let stream = before.as_ref().and_then(|_| {
+                super::ple_stream::PleStream::plan(self.plan.ple_batch, &weights.layers, packed, n)
+            });
+            let pre = std::mem::take(&mut ple_pre) && lw.ple.is_some();
+            let mut run = |session: &mut Session| {
+                let ple_done = if pre {
+                    true
+                } else {
+                    self.chunk_ple(cx, seq, session, lw, &ples)?
+                };
+                let mut pass = self.chunk_pass1(cx, seq, session, layer, lw, &ples, ple_done)?;
+                let mut path = if pass.block_done {
+                    BlockPath::DeltaBatch
+                } else if pass.d2.is_some() {
+                    BlockPath::DeltaTwoPass
+                } else {
+                    BlockPath::Token
+                };
+                if self.chunk_attn_batch(cx, seq, session, layer, lw, ple_done)? {
+                    pass.block_done = true;
+                    path = BlockPath::AttnBatch;
+                }
+                self.chunk_block(cx, seq, session, layer, lw, &ples, ple_done, pass)?;
+                if purpose != ChunkPurpose::Decode {
+                    self.paths.block(layer, path, cx.n);
+                }
+                let next = weights.layers.get(layer + 1);
+                self.chunk_ffn(cx, seq, session, layer, (lw, next))
+            };
+            if let Some((table, before)) = before {
+                let tick = profile.then(std::time::Instant::now);
+                let mut body = std::time::Duration::ZERO;
+                let first = stream.as_ref().map_or(n, |s| s.first());
+                // Nạp sẵn expert các lớp sau vào ô trống của card trong lúc đợi gom hàng PLE.
+                let ffns: Vec<_> = weights.layers[1..].iter().map(|w| &w.ffn).collect();
+                let mut warm = None;
+                let got = super::super::ple::gather_while(
+                    session,
+                    table,
+                    cfg,
+                    &before,
+                    &tokens[..first],
+                    Some(|s: &mut Session| {
+                        let start = std::time::Instant::now();
+                        let result = run(s);
+                        body = start.elapsed();
+                        result?;
+                        if fixed && super::super::ffn::prewarm_on(n) {
+                            warm = Some(super::super::ffn::Prewarm::start(s, cfg, 1, &ffns)?);
+                        }
+                        Ok(())
+                    }),
+                );
+                let rest = got.and_then(|mut got| {
+                    if let Some(stream) = stream {
+                        ple_pre = stream.rest(
+                            session,
+                            cfg,
+                            table,
+                            &before,
+                            tokens,
+                            &mut seq.state,
+                            &mut got,
+                        )?;
+                        if ple_pre {
+                            // Như `chunk_ple`: residual đang dùng là của token cuối.
+                            crate::gpu::res_swap(slots[n - 1], bytes)?;
+                        }
+                    }
+                    Ok(got)
+                });
+                // Lượt nạp sẵn phải xong và trả slot RAM cả khi gom hàng lỗi.
+                let warmed = warm.take().map_or(Ok(()), |warm| warm.finish(session));
+                let got = rest?;
+                warmed?;
+                ples = got.into_iter().map(Some).collect();
+                if let Some(t) = tick {
+                    cx.ple_t += t.elapsed().saturating_sub(body);
+                }
+            } else {
+                run(session)?;
+            }
+        }
+        Ok(())
     }
 }

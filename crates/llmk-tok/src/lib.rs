@@ -54,6 +54,8 @@ pub struct Tokenizer {
     profile: Profile,
     chat_kind: Option<chat::ChatKind>,
     eos: u32,
+    // EOS và các token control tên trong END_NAMES.
+    ends: Vec<u32>,
     pieces: Vec<u8>,
     // offsets có thêm phần tử cuối bằng độ dài pieces.
     offsets: Vec<u32>,
@@ -85,6 +87,11 @@ impl Tokenizer {
 
     pub fn eos_id(&self) -> u32 {
         self.eos
+    }
+
+    /// ID làm phần sinh dừng: EOS của GGUF, `<|im_end|>` hoặc `<|endoftext|>`.
+    pub fn is_end(&self, id: u32) -> bool {
+        self.ends.contains(&id)
     }
 
     pub fn vocab_len(&self) -> usize {

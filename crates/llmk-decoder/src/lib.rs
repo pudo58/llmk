@@ -29,8 +29,8 @@ pub use block_group_load::{
 };
 pub use checksum::f32_checksum;
 pub use decode::{
-    DecodeError, DecodeRequest, DecodeSession, DecodeTiming, decode, decode_timed,
-    decode_timed_with_force,
+    DecodeError, DecodeRequest, DecodeSession, DecodeTiming, Finish, Watch, decode, decode_timed,
+    decode_watched,
 };
 pub use decoder::{BlockGroupRunner, DecoderError, GreedyDecoder, argmax_greedy};
 pub use deltanet::{DeltaNetError, DeltaNetParams, DeltaNetState, deltanet_step};

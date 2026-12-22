@@ -31,24 +31,17 @@ pub struct PlanTokenEstimate {
     pub preload_rank: Option<PreloadRank>,
 }
 
-pub fn bandwidths_from_probe(
-    ram_gib_per_sec: f64,
-    direct_read: Result<f64, &str>,
-) -> Option<Bandwidths> {
-    if ram_gib_per_sec <= 0.0 {
+pub fn bandwidths_from_probe(ram_gib_per_sec: f64, ssd_bytes_per_sec: f64) -> Option<Bandwidths> {
+    if ram_gib_per_sec <= 0.0 || ssd_bytes_per_sec <= 0.0 {
         return None;
     }
     let ram = (ram_gib_per_sec * (1u64 << 30) as f64) as u64;
     if ram == 0 {
         return None;
     }
-    let ssd = match direct_read {
-        Ok(rate) if rate > 0.0 => rate as u64,
-        _ => ram,
-    };
     Some(Bandwidths {
         ram_bytes_per_sec: ram,
-        ssd_bytes_per_sec: ssd.max(1),
+        ssd_bytes_per_sec: (ssd_bytes_per_sec as u64).max(1),
     })
 }
 

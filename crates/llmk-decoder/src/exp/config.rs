@@ -91,8 +91,9 @@ impl ExpConfig {
         let ple_steps = self.ple.conv_k.saturating_sub(1) as u64 * self.ple.ngram as u64;
         let ple =
             self.ple_layers.len() as u64 * ple_steps * self.hc as u64 * self.hidden as u64 * 4;
+        // K, V và bản K xếp làn (`ExpState::k_lanes`), cùng khoá indexer.
         let kv = attn
-            * (self.n_kv as u64 * self.head_dim as u64 * 2 + self.indexer_dim as u64)
+            * (self.n_kv as u64 * self.head_dim as u64 * 3 + self.indexer_dim as u64)
             * ctx
             * 4;
         ssm + ple + kv

@@ -8,7 +8,130 @@ pub(super) struct Trial {
     pub(super) set: Vec<(String, String)>,
     /// `Err` nêu lý do loại.
     pub(super) state: Result<(), String>,
+    pub(super) runs: Samples,
+}
+
+/// Các lượt đo thật của một cấu hình, theo vòng.
+#[derive(Clone, Default)]
+pub(super) struct Samples {
     pub(super) rates: Vec<f64>,
+    prefill: Vec<f64>,
+    ids: Vec<Vec<u32>>,
+}
+
+impl Samples {
+    fn push(&mut self, run: Run) {
+        self.rates.push(run.generate);
+        self.prefill.push(run.prefill);
+        self.ids.push(run.ids);
+    }
+
+    /// Số vòng sinh ID khác lượt mặc định cùng vòng.
+    fn differs(&self, base: &Self) -> usize {
+        self.ids
+            .iter()
+            .zip(&base.ids)
+            .filter(|(a, b)| a != b)
+            .count()
+    }
+
+    /// Vì sao không nhận cấu hình này, `None` khi nó thắng `base`.
+    fn loses(&self, base: &Self, gain: f64) -> Option<String> {
+        if !wins(&base.rates, &self.rates, gain) {
+            return Some("không thắng ổn định".into());
+        }
+        let (now, then) = (median(&self.prefill), median(&base.prefill));
+        (!prefill_ok(then, now, gain))
+            .then(|| format!("prefill chậm hơn mặc định ({:.0}%)", 100.0 * now / then))
+    }
+
+    fn row(&self, name: &str, base: &Self, result: &str) {
+        let ratio = |now: f64, then: f64| if then > 0.0 { now / then } else { 0.0 };
+        let (rate, prefill) = (median(&self.rates), median(&self.prefill));
+        println!(
+            "{name:<34} {rate:>10.2} {:>8.3} {prefill:>10.2} {:>8.3}  {result}",
+            ratio(rate, median(&base.rates)),
+            ratio(prefill, median(&base.prefill)),
+        );
+    }
+}
+
+fn header() {
+    println!(
+        "{:<34} {:>10} {:>8} {:>10} {:>8}  kết quả",
+        "cấu hình", "token/s", "tỉ số", "prefill", "tỉ số"
+    );
+}
+
+/// ID của lượt đo thật có thể khác mặc định dù đã qua lượt kiểm: chính sách expert mặc định
+/// cũng đổi theo tốc độ máy. Chỉ báo, không loại.
+fn note_ids(name: &str, runs: &Samples, base: &Samples) {
+    let n = runs.differs(base);
+    if n > 0 {
+        println!(
+            "{name:<34} sinh ID khác mặc định ở {n}/{} vòng đo",
+            runs.ids.len()
+        );
+    }
+}
+
+/// File tune đang có. Chỉ thiếu file mới coi là chưa có gì; không đọc được thì dừng trước khi đo.
+fn load_file(path: &Path) -> Result<TuneFile, Stop> {
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(TuneFile::default()),
+        Err(err) => {
+            return Err(Stop::Data(format!(
+                "không đọc được {}: {err}",
+                path.display()
+            )));
+        }
+    };
+    let parsed = String::from_utf8(bytes)
+        .map_err(|_| "không phải UTF-8".to_string())
+        .and_then(|text| TuneFile::parse(&text));
+    let why = match parsed {
+        Ok(file) => return Ok(file),
+        Err(why) => why,
+    };
+    let mut bad = path.to_path_buf().into_os_string();
+    bad.push(".bad");
+    std::fs::rename(path, &bad).map_err(|err| {
+        Stop::Data(format!(
+            "{} hỏng ({why}) và không đổi tên được thành .bad: {err}",
+            path.display()
+        ))
+    })?;
+    eprintln!(
+        "llmk tune: {} hỏng ({why}), bản cũ đổi tên thành .bad",
+        path.display()
+    );
+    Ok(TuneFile::default())
+}
+
+/// Ghi qua file tạm cùng thư mục rồi đổi tên, để file cũ còn nguyên nếu ghi dở.
+fn save_file(path: &Path, text: &str) -> Result<(), Stop> {
+    let tmp = temp_path(path);
+    std::fs::write(&tmp, text)
+        .and_then(|()| std::fs::rename(&tmp, path))
+        .map_err(|err| {
+            let _ = std::fs::remove_file(&tmp);
+            Stop::Data(format!("không ghi được {}: {err}", path.display()))
+        })
+}
+
+fn temp_path(path: &Path) -> PathBuf {
+    let mut tmp = path.to_path_buf().into_os_string();
+    tmp.push(format!(".{}.tmp", std::process::id()));
+    PathBuf::from(tmp)
+}
+
+/// Thử tạo file cạnh file tune, để không đo xong mới biết không lưu được.
+fn check_writable(path: &Path) -> Result<(), Stop> {
+    let tmp = temp_path(path);
+    std::fs::write(&tmp, "")
+        .and_then(|()| std::fs::remove_file(&tmp))
+        .map_err(|err| Stop::Data(format!("không ghi được cạnh {}: {err}", path.display())))
 }
 
 pub(super) fn first_diff(a: &[u32], b: &[u32]) -> String {
@@ -80,11 +203,13 @@ pub(crate) fn tune(tune: TuneJob, input: Prompt) -> Result<(), Stop> {
         trials.push(Trial {
             set: vec![(name, value)],
             state: Ok(()),
-            rates: Vec::new(),
+            runs: Samples::default(),
         });
     }
     let key = key(job).map_err(Stop::Data)?;
     let path = tune_path(job);
+    check_writable(&path)?;
+    let mut file = load_file(&path)?;
     let exe = std::env::current_exe().map_err(|err| Stop::Data(err.to_string()))?;
     let bench = Bench {
         exe: &exe,
@@ -122,31 +247,13 @@ pub(crate) fn tune(tune: TuneJob, input: Prompt) -> Result<(), Stop> {
         )
     })();
     let _ = std::fs::remove_dir_all(&dir);
-    let (base_rates, chosen) = outcome.map_err(Stop::Data)?;
+    let (base_runs, chosen) = outcome.map_err(Stop::Data)?;
 
     // 4. Lưu.
-    let base = median(&base_rates);
+    let base = median(&base_runs.rates);
     let (set, tuned) = match chosen {
-        Some((set, rates)) => (set, median(&rates)),
+        Some((set, runs)) => (set, median(&runs.rates)),
         None => (Vec::new(), base),
-    };
-    let mut file = match std::fs::read_to_string(&path) {
-        Ok(text) => TuneFile::parse(&text).unwrap_or_else(|why| {
-            let mut bad = path.clone().into_os_string();
-            bad.push(".bad");
-            let kept = std::fs::rename(&path, &bad).is_ok();
-            eprintln!(
-                "llmk tune: {} hỏng ({why}), ghi file mới{}",
-                path.display(),
-                if kept {
-                    ", bản cũ đổi tên thành .bad"
-                } else {
-                    ""
-                }
-            );
-            TuneFile::default()
-        }),
-        Err(_) => TuneFile::default(),
     };
     let dropped = file.upsert(Entry {
         key,
@@ -156,8 +263,7 @@ pub(crate) fn tune(tune: TuneJob, input: Prompt) -> Result<(), Stop> {
         runs: tune.repeats,
         prompt: prompt.len(),
     });
-    std::fs::write(&path, file.render())
-        .map_err(|err| Stop::Data(format!("không ghi được {}: {err}", path.display())))?;
+    save_file(&path, &file.render())?;
     println!(
         "chọn: {} ({base:.2} → {tuned:.2} token/s), lưu vào {}{}",
         label(&set),
@@ -172,9 +278,9 @@ pub(crate) fn tune(tune: TuneJob, input: Prompt) -> Result<(), Stop> {
     Ok(())
 }
 
-pub(super) type Chosen = Option<(Vec<(String, String)>, Vec<f64>)>;
+pub(super) type Chosen = Option<(Vec<(String, String)>, Samples)>;
 
-/// Các bước đo của `tune`. Trả tốc độ mặc định và cấu hình được chọn (nếu có).
+/// Các bước đo của `tune`. Trả các lượt mặc định và cấu hình được chọn (nếu có).
 pub(super) fn measure(
     tune: &TuneJob,
     bench: &Bench<'_>,
@@ -182,7 +288,7 @@ pub(super) fn measure(
     ids_file: &Path,
     check_file: &Path,
     check_new: u32,
-) -> Result<(Vec<f64>, Chosen), String> {
+) -> Result<(Samples, Chosen), String> {
     let job = bench.job;
     let reference = bench
         .run(check_file, check_new, &[], true)
@@ -213,7 +319,7 @@ pub(super) fn measure(
     }
 
     // 2. Đo tốc độ theo vòng, mỗi vòng xoay thứ tự để tải nền chia đều cho các cấu hình.
-    let mut base_rates = Vec::new();
+    let mut base_runs = Samples::default();
     for round in 0..tune.repeats as usize {
         let live: Vec<usize> = (0..trials.len())
             .filter(|&i| trials[i].state.is_ok())
@@ -230,7 +336,7 @@ pub(super) fn measure(
                         round + 1,
                         run.generate
                     );
-                    base_rates.push(run.generate);
+                    base_runs.push(run);
                 }
                 pick => {
                     let trial = &mut trials[live[pick - 1]];
@@ -242,7 +348,7 @@ pub(super) fn measure(
                                 label(&trial.set),
                                 run.generate
                             );
-                            trial.rates.push(run.generate);
+                            trial.runs.push(run);
                         }
                         Err(err) => trial.state = Err(err),
                     }
@@ -250,39 +356,34 @@ pub(super) fn measure(
             }
         }
     }
-    println!(
-        "{:<34} {:>10} {:>8}  kết quả",
-        "cấu hình", "token/s", "tỉ số"
-    );
-    let base = median(&base_rates);
-    println!("{:<34} {:>10.2} {:>8.3}  chuẩn", "mặc định", base, 1.0);
+    header();
+    base_runs.row("mặc định", &base_runs, "chuẩn");
     let mut winners: Vec<usize> = Vec::new();
     for (i, trial) in trials.iter_mut().enumerate() {
-        if trial.state.is_ok() && !wins(&base_rates, &trial.rates, tune.min_gain) {
-            trial.state = Err("không thắng ổn định".into());
+        if trial.state.is_ok()
+            && let Some(why) = trial.runs.loses(&base_runs, tune.min_gain)
+        {
+            trial.state = Err(why);
         }
-        let mid = median(&trial.rates);
-        println!(
-            "{:<34} {:>10.2} {:>8.3}  {}",
-            label(&trial.set),
-            mid,
-            if base > 0.0 { mid / base } else { 0.0 },
-            trial
-                .state
-                .as_ref()
-                .map_or_else(|why| format!("loại: {why}"), |_| "nhận".into())
-        );
+        let name = label(&trial.set);
+        let result = match &trial.state {
+            Ok(()) => "nhận".to_string(),
+            Err(why) => format!("loại: {why}"),
+        };
+        trial.runs.row(&name, &base_runs, &result);
+        note_ids(&name, &trial.runs, &base_runs);
         if trial.state.is_ok() {
             winners.push(i);
         }
     }
-    winners.sort_by(|&a, &b| median(&trials[b].rates).total_cmp(&median(&trials[a].rates)));
+    winners
+        .sort_by(|&a, &b| median(&trials[b].runs.rates).total_cmp(&median(&trials[a].runs.rates)));
     let Some(&best) = winners.first() else {
-        return Ok((base_rates, None));
+        return Ok((base_runs, None));
     };
-    let single = (trials[best].set.clone(), trials[best].rates.clone());
+    let single = (trials[best].set.clone(), trials[best].runs.clone());
     if winners.len() < 2 {
-        return Ok((base_rates, Some(single)));
+        return Ok((base_runs, Some(single)));
     }
 
     // 3. Gộp các cấu hình thắng: chỉ nhận khi bản gộp qua kiểm ID, thắng mặc định và thắng
@@ -300,17 +401,18 @@ pub(super) fn measure(
                 label(&combo),
                 first_diff(&run.ids, &reference.ids)
             );
-            return Ok((base_rates, Some(single)));
+            return Ok((base_runs, Some(single)));
         }
         Err(err) => {
             println!("{:<34} loại: {err}", label(&combo));
-            return Ok((base_rates, Some(single)));
+            return Ok((base_runs, Some(single)));
         }
     }
-    let (mut base2, mut best2, mut combo2) = (Vec::new(), Vec::new(), Vec::new());
+    let (mut base2, mut best2, mut combo2) =
+        (Samples::default(), Samples::default(), Samples::default());
     for round in 0..tune.repeats as usize {
         for slot in 0..3 {
-            let (set, into): (&[(String, String)], &mut Vec<f64>) = match (slot + round) % 3 {
+            let (set, into): (&[(String, String)], &mut Samples) = match (slot + round) % 3 {
                 0 => (&[], &mut base2),
                 1 => (&single.0, &mut best2),
                 _ => (&combo, &mut combo2),
@@ -323,38 +425,32 @@ pub(super) fn measure(
                         label(set),
                         run.generate
                     );
-                    into.push(run.generate);
+                    into.push(run);
                 }
                 Err(err) => {
                     println!("{:<34} loại: {err}", label(set));
-                    return Ok((base_rates, Some(single)));
+                    return Ok((base_runs, Some(single)));
                 }
             }
         }
     }
-    let ok = wins(&base2, &combo2, tune.min_gain) && wins(&best2, &combo2, tune.min_gain);
-    println!(
-        "{:<34} {:>10.2} {:>8.3}  {}",
-        label(&combo),
-        median(&combo2),
-        if median(&base2) > 0.0 {
-            median(&combo2) / median(&base2)
-        } else {
-            0.0
-        },
-        if ok {
-            "nhận".to_string()
-        } else {
-            format!(
-                "loại: không thắng ổn định {} ({:.2} token/s cùng vòng)",
-                label(&single.0),
-                median(&best2)
-            )
-        }
-    );
+    let name = label(&combo);
+    let ok = combo2.loses(&base2, tune.min_gain).is_none()
+        && wins(&best2.rates, &combo2.rates, tune.min_gain);
+    let result = if ok {
+        "nhận".to_string()
+    } else {
+        format!(
+            "loại: không thắng ổn định {} ({:.2} token/s cùng vòng)",
+            label(&single.0),
+            median(&best2.rates)
+        )
+    };
+    combo2.row(&name, &base2, &result);
+    note_ids(&name, &combo2, &base2);
     if ok {
         Ok((base2, Some((combo, combo2))))
     } else {
-        Ok((base_rates, Some(single)))
+        Ok((base_runs, Some(single)))
     }
 }

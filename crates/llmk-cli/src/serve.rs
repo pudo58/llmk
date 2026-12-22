@@ -4,26 +4,28 @@
 //! Dòng đầu là `ready` sau khi mở model.
 //!
 //! ```text
-//! gen MAX_NEW ID ID ...        ->  ok ID ... | stopped ID ... | err LÝ DO
-//! text MAX_NEW PAYLOAD         ->  ok-text TEXT | stopped-text TEXT | err LÝ DO
-//! chat MAX_NEW on|off PAYLOAD  ->  ok-text TEXT | stopped-text TEXT | err LÝ DO
+//! gen MAX_NEW ID ID ...        ->  ok ID ... | full ID ... | stopped ID ... | err LÝ DO
+//! text MAX_NEW PAYLOAD         ->  ok-text TEXT | full-text TEXT | stopped-text TEXT | err LÝ DO
+//! chat MAX_NEW on|off PAYLOAD  ->  như text
 //! stop                         ->  dừng mọi yêu cầu trước đó chưa xong
 //! quit                         ->  thoát
 //! ```
 //!
+//! `text` và `chat` dừng ở EOS, `gen` luôn sinh đủ MAX_NEW. `full` là hết ctx trước khi đủ.
 //! Khi dừng, trả phần đã sinh hoặc rỗng nếu đang xếp hàng. Không trả lời riêng cho stop.
 //! Hết stdin thì thoát sau khi xong các yêu cầu đã nhận. Mỗi yêu cầu bắt đầu từ chuỗi rỗng
-//! (`DecodeSession::run`), nên kết quả không phụ thuộc yêu cầu trước. Xem `docs/D7.md`.
+//! (`DecodeSession::run`), nên kết quả không phụ thuộc yêu cầu trước. Runtime GPU hỏng thì trả
+//! `err` cho yêu cầu đang chạy rồi thoát với lỗi. Xem `docs/D7.md`.
 
 use std::cell::OnceCell;
-use std::io::{BufRead, Write};
+use std::io::Write;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
 
 use llmk_consts::cli::serve::*;
 use llmk_core::{open, plan_file};
-use llmk_decoder::DecodeSession;
+use llmk_decoder::{DecodeSession, DecodeTiming, Finish, Watch};
 
 use llmk_tok::{DisplayPolicy, SpecialPolicy, Thinking, TokError, Tokenizer};
 
@@ -31,6 +33,8 @@ use crate::args::{ChatArgs, Job};
 use crate::error::Stop;
 use crate::text;
 
+mod input;
+use input::*;
 mod text_cmd;
 use text_cmd::*;
 #[cfg(test)]
@@ -70,23 +74,17 @@ fn reply(head: &str, ids: &[u32]) -> String {
     out
 }
 
-/// Bỏ đúng một CR, kể cả dòng cuối không có LF.
-fn command_line(line: &str) -> &str {
-    let line = line.strip_suffix('\n').unwrap_or(line);
-    line.strip_suffix('\r').unwrap_or(line).trim_start()
-}
-
 fn answer(
     line: &str,
     job: &Job,
     session: &mut DecodeSession,
     tokenizer: &OnceCell<Result<Tokenizer, TokError>>,
     stopped: &dyn Fn() -> bool,
-) -> Result<String, Stop> {
+) -> Result<(String, Option<DecodeTiming>), Stop> {
     let (max_new, ids, output) = match parse_text(line).map_err(Stop::Data)? {
         Some(cmd) => {
             if stopped() {
-                return Ok(STOPPED_TEXT.into());
+                return Ok((STOPPED_TEXT.into(), None));
             }
             // Giữ cả lỗi mở để các yêu cầu sau không đọc lại GGUF.
             let tok = tokenizer
@@ -107,16 +105,23 @@ fn answer(
         None => {
             let (max_new, ids) = parse_gen(line).map_err(Stop::Data)?;
             if stopped() {
-                return Ok(STOPPED.into());
+                return Ok((STOPPED.into(), None));
             }
             (max_new, ids, None)
         }
     };
+    let mut token = |id| match &output {
+        Some((tok, _)) => !tok.is_end(id),
+        None => true,
+    };
+    let watch = Watch {
+        stop: stopped,
+        token: &mut token,
+    };
     let (all, timing) = session
-        .run(&ids, job.ctx, max_new, stopped)
+        .run(&ids, job.ctx, max_new, watch)
         .map_err(|err| Stop::Data(err.to_string()))?;
-    crate::print::eprint_timing(&timing);
-    if let Some((tok, chat)) = output {
+    let line = if let Some((tok, chat)) = output {
         let (text, unfinished) = text::render_generated(
             tok,
             &all,
@@ -125,11 +130,16 @@ fn answer(
             false,
             chat.as_ref(),
         )?;
-        text_reply(&text, unfinished, timing.stopped).map_err(Stop::Data)
+        text_reply(&text, unfinished, timing.finish).map_err(Stop::Data)?
     } else {
-        let head = if timing.stopped { STOPPED } else { OK };
-        Ok(reply(head, &all[ids.len().min(all.len())..]))
-    }
+        let head = match timing.finish {
+            Finish::Stopped => STOPPED,
+            Finish::Ctx => FULL,
+            Finish::MaxNew | Finish::End => OK,
+        };
+        reply(head, &all[ids.len().min(all.len())..])
+    };
+    Ok((line, Some(timing)))
 }
 
 pub(crate) fn serve(job: Job) -> Result<(), Stop> {
@@ -146,6 +156,7 @@ pub(crate) fn serve(job: Job) -> Result<(), Stop> {
         // Phải chạy trước khi runtime đọc cấu hình `LLMK_*`.
         crate::tune::apply(&job);
     }
+    crate::warn_ram(job.ram);
     let index = open(&job.model).map_err(|err| Stop::Data(err.to_string()))?;
     let state = job.state.max(llmk_decoder::runtime_state_bytes(
         &index,
@@ -162,27 +173,19 @@ pub(crate) fn serve(job: Job) -> Result<(), Stop> {
     // Số thứ tự của dòng lệnh cuối cùng đã nhận trước `stop` gần nhất. Yêu cầu có số thứ tự
     // không lớn hơn giá trị này bị dừng.
     let stop_upto = Arc::new(AtomicU64::new(0));
-    let (tx, rx) = mpsc::channel::<(u64, String)>();
+    let (tx, rx) = mpsc::channel::<(u64, Input)>();
     let mark = Arc::clone(&stop_upto);
     // Luồng đọc tách khỏi luồng tính để `stop` tới được khi một yêu cầu đang chạy.
     std::thread::spawn(move || {
         let mut seen = 0u64;
-        let mut stdin = std::io::stdin().lock();
-        loop {
-            let mut line = String::new();
-            if !matches!(stdin.read_line(&mut line), Ok(1..)) {
-                break;
-            }
-            let text = line.trim();
-            if text == STOP {
+        read_commands(&mut std::io::stdin().lock(), |input| {
+            if matches!(&input, Input::Line(line) if line.trim() == STOP) {
                 mark.store(seen, Ordering::Release);
-            } else if !text.is_empty() {
-                seen += 1;
-                if tx.send((seen, line)).is_err() {
-                    break;
-                }
+                return true;
             }
-        }
+            seen += 1;
+            tx.send((seen, input)).is_ok()
+        });
     });
     let mut stdout = std::io::stdout();
     let mut say = |text: &str| {
@@ -193,7 +196,15 @@ pub(crate) fn serve(job: Job) -> Result<(), Stop> {
     };
     say(READY);
     let tokenizer = OnceCell::new();
-    for (seq, line) in rx {
+    for (seq, input) in rx {
+        let line = match input {
+            Input::Line(line) => line,
+            Input::NotUtf8 => {
+                say("err dòng không phải UTF-8");
+                continue;
+            }
+            Input::Failed(why) => return Err(Stop::Data(format!("đọc stdin: {why}"))),
+        };
         if line.trim() == QUIT {
             break;
         }
@@ -205,10 +216,21 @@ pub(crate) fn serve(job: Job) -> Result<(), Stop> {
             &tokenizer,
             &stopped,
         ) {
-            Ok(line) => say(&line),
-            Err(Stop::Data(why) | Stop::Usage(why) | Stop::Unbuilt(why)) => {
-                say(&format!("err {why}"))
+            Ok((line, timing)) => {
+                // Trả lời trước rồi mới ghi thời gian: stderr nghẽn không giữ câu trả lời.
+                say(&line);
+                if let Some(timing) = timing {
+                    crate::print::eprint_timing(&timing);
+                }
             }
+            Err(Stop::Data(why) | Stop::Usage(why) | Stop::Unbuilt(why)) => {
+                say(&format!("err {}", why.replace(['\r', '\n'], " ")))
+            }
+        }
+        if session.needs_reopen() {
+            return Err(Stop::Data(
+                "GPU hỏng sau lỗi đồng bộ, hãy chạy lại llmk serve".into(),
+            ));
         }
     }
     Ok(())

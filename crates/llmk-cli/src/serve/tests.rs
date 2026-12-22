@@ -80,11 +80,16 @@ fn rejects_invalid_fields() {
 fn exactly_four_escapes_round_trip() {
     let text = " Hà🙂\n\r\t\\n\\\0\x08\x0c\x1f ";
     let escaped = " Hà🙂\\n\\r\\t\\\\n\\\\\0\x08\x0c\x1f ";
-    for (stopped, head) in [(false, "ok-text"), (true, "stopped-text")] {
-        let line = text_reply(text, None, stopped).unwrap();
+    for (finish, head) in [
+        (Finish::MaxNew, "ok-text"),
+        (Finish::End, "ok-text"),
+        (Finish::Ctx, "full-text"),
+        (Finish::Stopped, "stopped-text"),
+    ] {
+        let line = text_reply(text, None, finish).unwrap();
         assert_eq!(line, format!("{head} {escaped}"));
         assert_eq!(unescape(line.split_once(' ').unwrap().1).unwrap(), text);
-        assert_eq!(text_reply("", None, stopped).unwrap(), head);
+        assert_eq!(text_reply("", None, finish).unwrap(), head);
     }
     for bad in ["\\", "a\\", "\\0", "\\u1234", "\\ ", "\\🙂", "\\\t"] {
         assert!(unescape(bad).is_err(), "{bad:?}");
@@ -93,9 +98,58 @@ fn exactly_four_escapes_round_trip() {
 
 #[test]
 fn unfinished_thinking_is_never_sent() {
+    for (finish, fix) in [
+        (Finish::MaxNew, "tăng MAX_NEW"),
+        (Finish::Ctx, "hết ctx, tăng --ctx của serve"),
+        (Finish::End, "model dừng trước thẻ đóng, thử tắt thinking"),
+    ] {
+        assert_eq!(
+            text_reply("", Some(3), finish),
+            Err(format!("chưa hết phần thinking sau 3 token, {fix}"))
+        );
+    }
     assert_eq!(
-        text_reply("", Some(3), false),
-        Err("chưa hết phần thinking sau 3 token, tăng MAX_NEW".into())
+        text_reply("", Some(3), Finish::Stopped).unwrap(),
+        "stopped-text"
     );
-    assert_eq!(text_reply("", Some(3), true).unwrap(), "stopped-text");
+}
+
+#[test]
+fn a_bad_line_does_not_end_the_stream() {
+    let mut got = Vec::new();
+    let raw = b"\xef\xbb\xbfgen 1 2\r\n\n  \r\nchat 1 off ch\xe0o\nstop\nquit";
+    read_commands(&mut &raw[..], |input| {
+        got.push(input);
+        true
+    });
+    let line = |s: &str| Input::Line(s.into());
+    assert_eq!(
+        got,
+        [
+            line("gen 1 2\r\n"),
+            Input::NotUtf8,
+            line("stop\n"),
+            line("quit")
+        ]
+    );
+}
+
+#[test]
+fn a_read_error_is_reported_after_earlier_lines() {
+    struct Broken;
+    impl std::io::Read for Broken {
+        fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+            Err(std::io::Error::other("đứt"))
+        }
+    }
+    let mut source = std::io::BufReader::new(std::io::Read::chain(&b"gen 1 2\n"[..], Broken));
+    let mut got = Vec::new();
+    read_commands(&mut source, |input| {
+        got.push(input);
+        true
+    });
+    assert_eq!(
+        got,
+        [Input::Line("gen 1 2\n".into()), Input::Failed("đứt".into())]
+    );
 }

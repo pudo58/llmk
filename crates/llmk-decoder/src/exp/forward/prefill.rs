@@ -194,6 +194,12 @@ impl ExpModel {
         if embeds.iter().any(|e| e.len() != self.cfg.hidden) {
             return Err(ExpError::Layout("embedding không khớp hidden".into()));
         }
+        // MoE theo lô giữ mọi expert của một lớp trong RAM cùng lúc; đi từng token chỉ giữ k ô.
+        // `HostRows` tự xét ở từng lớp, `HostToken` đã đi từng token.
+        let unique = self.cfg.experts.min(n.saturating_mul(self.cfg.top_k));
+        if !host && unique > session.expert_cache().available() {
+            return Ok(false);
+        }
         let weights = &self.weights;
         let bytes = self.plan.bytes.residual;
         // Đầu ra MoE của cả lô: `hidden` f32 mỗi token.

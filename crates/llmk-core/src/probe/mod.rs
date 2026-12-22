@@ -7,7 +7,7 @@ mod memory;
 
 pub use bandwidth::{ram_read_bytes_per_sec, ram_read_mt};
 pub use cpu::{CpuFeatures, cpu_features};
-pub use direct::{DiskRates, disk_probe};
+pub use direct::{DiskRates, disk_probe, disk_probe_file};
 pub use memory::{MemoryStatus, memory_status};
 
 #[derive(Clone, Copy, Debug)]
@@ -38,10 +38,20 @@ pub fn probe_report() -> std::io::Result<ProbeReport> {
     probe_with(ProbeConfig::default())
 }
 
+/// Đo đĩa bằng một file thử trong thư mục tạm.
 pub fn probe_with(config: ProbeConfig) -> std::io::Result<ProbeReport> {
+    let disk = disk_probe(&std::env::temp_dir(), config.ssd_file_bytes);
+    report(config, disk)
+}
+
+/// Đo đĩa bằng cách đọc chính file `model`, nên số đo là của ổ sẽ chạy.
+pub fn probe_model(config: ProbeConfig, model: &std::path::Path) -> std::io::Result<ProbeReport> {
+    report(config, disk_probe_file(model, config.ssd_file_bytes))
+}
+
+fn report(config: ProbeConfig, disk: std::io::Result<DiskRates>) -> std::io::Result<ProbeReport> {
     let memory = memory_status()?;
-    let disk =
-        disk_probe(&std::env::temp_dir(), config.ssd_file_bytes).map_err(|err| err.to_string());
+    let disk = disk.map_err(|err| err.to_string());
     Ok(ProbeReport {
         features: cpu_features(),
         memory,

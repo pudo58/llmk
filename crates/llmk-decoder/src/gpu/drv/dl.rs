@@ -23,7 +23,7 @@ fn nvml_lib() -> &'static str {
 #[cfg(windows)]
 #[link(name = "kernel32")]
 unsafe extern "system" {
-    fn LoadLibraryW(name: *const u16) -> *mut c_void;
+    fn LoadLibraryExW(name: *const u16, file: *mut c_void, flags: u32) -> *mut c_void;
     fn GetProcAddress(module: *mut c_void, name: *const std::ffi::c_char) -> *mut c_void;
 }
 
@@ -36,9 +36,12 @@ unsafe extern "C" {
 
 #[cfg(windows)]
 fn open(name: &str) -> *mut c_void {
+    // LOAD_LIBRARY_SEARCH_SYSTEM32: driver NVIDIA nằm trong System32. Không tìm ở thư mục của
+    // exe hay thư mục đang đứng, nên một DLL trùng tên ở đó không được nạp.
+    let flags = 0x800;
     let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
-    // SAFETY: tên là UTF-16 kết thúc bằng NUL.
-    unsafe { LoadLibraryW(wide.as_ptr()) }
+    // SAFETY: tên là UTF-16 kết thúc bằng NUL; tham số thứ hai dành riêng, phải null.
+    unsafe { LoadLibraryExW(wide.as_ptr(), std::ptr::null_mut(), flags) }
 }
 
 #[cfg(target_os = "linux")]

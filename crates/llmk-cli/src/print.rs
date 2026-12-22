@@ -3,6 +3,7 @@ use llmk_core::{
     ExpertMode, ExpertUnit, FilePlan, GgufIndex, PreloadRank, ProbeReport, TensorClass,
     bandwidths_from_probe, plan_token_estimate,
 };
+use llmk_decoder::Finish;
 
 pub(crate) fn print_probe(report: &ProbeReport) {
     let features = &report.features;
@@ -125,13 +126,16 @@ fn print_plan_token_estimate(
         println!("token_time_estimate: chạy kèm probe (mặc định trên `llmk plan`)");
         return;
     };
-    let random = report
-        .disk
-        .as_ref()
-        .map(|disk| disk.random)
-        .map_err(|err| err.as_str());
+    let random = match &report.disk {
+        Ok(disk) => disk.random,
+        Err(err) => {
+            println!("disk_error: {err}");
+            println!("token_time_estimate: bỏ qua vì không đo được đĩa");
+            return;
+        }
+    };
     let Some(bw) = bandwidths_from_probe(report.ram_read_mt / GIB, random) else {
-        println!("token_time_estimate: băng thông RAM không hợp lệ");
+        println!("token_time_estimate: băng thông RAM hoặc SSD không hợp lệ");
         return;
     };
     println!(
@@ -206,6 +210,7 @@ pub(crate) fn print_vram(report: &llmk_decoder::VramReport) {
         fmt_bytes(report.expert_shortfall_bytes)
     );
     println!("vram_can_run: {}", yes(report.pinned_fits()));
+    println!("vram_note: chưa trừ KV trên card, phần này lớn dần theo số token");
 }
 
 fn yes(value: bool) -> &'static str {
@@ -215,12 +220,12 @@ fn yes(value: bool) -> &'static str {
 pub(crate) fn print_help() {
     println!(
         "\
-llmk 0.1.0
-Runtime suy luận Qwen4 MoE (GGUF). Planner, cache expert, greedy decode (mốc 7 đang hoàn thiện).
+llmk {}
+Runtime suy luận Qwen4 và Qwen3.6 MoE (GGUF): planner, cache expert, greedy decode, CPU và CUDA.
 
   llmk probe [--ssd-file-mib 1024]
   llmk tensors --model MODEL
-  llmk plan --model MODEL --ram 24GiB [--state 256MiB] [--ssd-file-mib 1024] [--gpu]
+  llmk plan --model MODEL --ram 24GiB [--ctx 4096] [--state 256MiB] [--ssd-file-mib 1024] [--gpu]
   llmk tokenize --model MODEL (--prompt TEXT | --prompt-file FILE) [--special literal|user|all | --chat] [--json]
   llmk detokenize --model MODEL --ids-file IDS [--show-special] [--strict]
   llmk run --model MODEL PROMPT --ctx 4096 --max-new 128 --ram 24GiB [--state 256MiB] [--gpu]
@@ -252,7 +257,8 @@ serve đọc từng dòng stdin sau khi mở model và in ready:
   chat MAX_NEW on|off PAYLOAD  -> ok-text TEXT | stopped-text TEXT | err LÝ DO
   stop dừng các yêu cầu trước đó chưa xong. quit thoát.
 text và chat dùng một dấu cách giữa các trường, giữ khoảng trắng trong PAYLOAD.
-PAYLOAD và TEXT dùng bốn escape \\n \\r \\t \\\\."
+PAYLOAD và TEXT dùng bốn escape \\n \\r \\t \\\\.",
+        env!("CARGO_PKG_VERSION")
     );
 }
 
@@ -273,17 +279,29 @@ pub(crate) fn print_token_ids(ids: &[u32], json: bool) {
 
 /// `llmk bench`: tốc độ prefill và sinh token, không gồm mở model và nạp expert.
 pub(crate) fn eprint_timing(timing: &llmk_decoder::DecodeTiming) {
+    use std::io::Write;
     let rate = |n: u32, secs: f64| if secs > 0.0 { f64::from(n) / secs } else { 0.0 };
-    eprintln!(
+    // stderr đã đóng thì bỏ qua, `eprintln!` sẽ panic.
+    let mut stderr = std::io::stderr().lock();
+    let _ = writeln!(
+        stderr,
         "prefill: {} token trong {:.2}s ({:.2} token/s)",
         timing.prefill_tokens,
         timing.prefill_secs,
         rate(timing.prefill_tokens, timing.prefill_secs)
     );
-    eprintln!(
+    let _ = writeln!(
+        stderr,
         "generate: {} token trong {:.2}s ({:.2} token/s)",
         timing.gen_tokens,
         timing.gen_secs,
         rate(timing.gen_tokens, timing.gen_secs)
     );
+    let finish = match timing.finish {
+        Finish::MaxNew => "max-new",
+        Finish::End => "eos",
+        Finish::Ctx => "ctx",
+        Finish::Stopped => "stop",
+    };
+    let _ = writeln!(stderr, "finish: {finish}");
 }

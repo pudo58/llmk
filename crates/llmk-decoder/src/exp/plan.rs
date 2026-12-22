@@ -183,7 +183,7 @@ impl ExecutionPlan {
     pub fn report(&self, weights: &Weights) {
         let b = &self.bytes;
         eprintln!(
-            "LLMK_PLAN gpu={} prefill_batch={} stage={} window={} hc_batch={} hc_mma={} idx_batch={} route_batch={} combine_batch={} verify=unsupported",
+            "LLMK_PLAN gpu={} prefill_batch={} stage={} window={} hc_batch={} hc_mma={} idx_batch={} route_batch={} combine_batch={} verify={}",
             self.gpu,
             self.prefill != Prefill::Off,
             self.dense.stage,
@@ -192,7 +192,8 @@ impl ExecutionPlan {
             self.hc_mma,
             self.idx_batch,
             self.route_batch,
-            self.combine_batch
+            self.combine_batch,
+            self.verify_chunk
         );
         match self.prefill {
             Prefill::HostToken => eprintln!("LLMK_PLAN prefill_schedule=host_token ffn=step_dev"),

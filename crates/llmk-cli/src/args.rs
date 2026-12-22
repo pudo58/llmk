@@ -3,13 +3,14 @@ use std::path::PathBuf;
 use llmk_core::parse_bytes;
 
 use crate::error::Stop;
-use llmk_consts::cli::args::{FLAGS, TEXT_FLAGS};
+use llmk_consts::cli::args::{COMMAND_FLAGS, FLAGS, TEXT_FLAGS};
 
 mod prompt;
 pub(crate) use prompt::*;
 
 pub(crate) enum Cmd {
     Help,
+    Version,
     Probe {
         ssd_file_mib: u64,
     },
@@ -20,6 +21,7 @@ pub(crate) enum Cmd {
         model: PathBuf,
         ram: u64,
         state: u64,
+        ctx: u32,
         ssd_file_mib: u64,
         gpu: bool,
     },
@@ -75,6 +77,9 @@ pub(crate) fn parse(args: &[String]) -> Result<Cmd, Stop> {
     };
     match cmd.as_str() {
         "-h" | "--help" | "help" => Ok(Cmd::Help),
+        "-V" | "--version" | "version" => Ok(Cmd::Version),
+        // `llmk run --help` cũng in trợ giúp.
+        _ if args[1..].iter().any(|arg| arg == "-h" || arg == "--help") => Ok(Cmd::Help),
         "probe" => {
             reject_unknown(args)?;
             Ok(Cmd::Probe {
@@ -96,6 +101,14 @@ pub(crate) fn parse(args: &[String]) -> Result<Cmd, Stop> {
                 state: match optional_raw(args, "--state")? {
                     Some(text) => parse_bytes(&text).map_err(|err| Stop::Usage(err.to_string()))?,
                     None => 0,
+                },
+                ctx: match optional_raw(args, "--ctx")? {
+                    Some(text) => text
+                        .parse()
+                        .ok()
+                        .filter(|n| *n > 0)
+                        .ok_or_else(|| Stop::Usage("ctx phải là số lớn hơn 0".into()))?,
+                    None => 4096,
                 },
                 ssd_file_mib: ssd_file_mib(args)?,
                 gpu: flag_on(args, "--gpu"),
@@ -305,68 +318,44 @@ fn ssd_file_mib(args: &[String]) -> Result<u64, Stop> {
     }
 }
 
+/// Cờ không thuộc lệnh là lỗi, không bỏ qua: người dùng sẽ tưởng nó có tác dụng.
 fn reject_unknown(args: &[String]) -> Result<(), Stop> {
-    const KNOWN: &[&str] = &[
-        "--model",
-        "--ram",
-        "--state",
-        "--ids-file",
-        "--force-ids",
-        "--gate-list",
-        "--gate-warm",
-        "--ctx",
-        "--max-new",
-        "--json",
-        "--gpu",
-        "--ssd-file-mib",
-        "--tuned",
-        "--tune-file",
-        "--repeats",
-        "--min-gain",
-        "--try",
-    ];
+    let cmd = args[0].as_str();
+    let own = COMMAND_FLAGS
+        .iter()
+        .find(|(name, _)| *name == cmd)
+        .map_or(&[][..], |(_, flags)| flags);
+    if cmd == "serve"
+        && let Some(arg) = args.iter().find(|arg| TEXT_FLAGS.contains(&arg.as_str()))
+    {
+        return Err(Stop::Usage(format!(
+            "serve không dùng {arg}, hãy gửi văn bản qua lệnh text hoặc chat trên stdin"
+        )));
+    }
     let mut i = 1;
     while i < args.len() {
-        let arg = &args[i];
+        let arg = args[i].as_str();
         if !arg.starts_with("--") {
             return Err(Stop::Usage(format!("đối số không rõ: {arg}")));
         }
-        let cmd = args[0].as_str();
-        let known = match cmd {
-            "tokenize" => {
-                matches!(arg.as_str(), "--model" | "--json")
-                    || (TEXT_FLAGS.contains(&arg.as_str())
-                        && !matches!(arg.as_str(), "--output" | "--show-special"))
-            }
-            "detokenize" => matches!(
-                arg.as_str(),
-                "--model" | "--ids-file" | "--show-special" | "--strict"
-            ),
-            "tune"
-                if matches!(
-                    arg.as_str(),
-                    "--output" | "--show-special" | "--show-thinking"
-                ) =>
-            {
-                return Err(Stop::Usage(format!("tune không dùng {arg}")));
-            }
-            "run" | "bench" | "tune" => {
-                KNOWN.contains(&arg.as_str()) || TEXT_FLAGS.contains(&arg.as_str())
-            }
-            "serve" if TEXT_FLAGS.contains(&arg.as_str()) => {
-                return Err(Stop::Usage(format!(
-                    "serve không dùng {arg}, hãy gửi văn bản qua lệnh text hoặc chat trên stdin"
-                )));
-            }
-            _ => KNOWN.contains(&arg.as_str()),
-        };
-        if !known
-            || (matches!(arg.as_str(), "--gate-list" | "--gate-warm") && args[0] != "bench")
-            || (arg == "--force-ids" && !matches!(args[0].as_str(), "run" | "bench"))
-        {
-            return Err(Stop::Usage(format!("cờ không rõ: {arg}")));
+        let text = TEXT_FLAGS.contains(&arg)
+            && match cmd {
+                "run" | "bench" => true,
+                "tune" => !matches!(arg, "--output" | "--show-special" | "--show-thinking"),
+                "tokenize" => !matches!(arg, "--output" | "--show-special"),
+                "detokenize" => arg == "--show-special",
+                _ => false,
+            };
+        if !text && !own.contains(&arg) {
+            let known = TEXT_FLAGS.contains(&arg)
+                || COMMAND_FLAGS.iter().any(|(_, flags)| flags.contains(&arg));
+            return Err(Stop::Usage(if known {
+                format!("{cmd} không dùng {arg}")
+            } else {
+                format!("cờ không rõ: {arg}")
+            }));
         }
-        if FLAGS.contains(&arg.as_str()) {
+        if FLAGS.contains(&arg) {
             i += 1;
             continue;
         }
@@ -377,6 +366,12 @@ fn reject_unknown(args: &[String]) -> Result<(), Stop> {
             return Err(Stop::Usage(format!("thiếu giá trị {arg}")));
         }
         i += 2;
+    }
+    if matches!(cmd, "run" | "bench" | "serve")
+        && flag_on(args, "--tune-file")
+        && !flag_on(args, "--tuned")
+    {
+        return Err(Stop::Usage("--tune-file cần --tuned".into()));
     }
     Ok(())
 }

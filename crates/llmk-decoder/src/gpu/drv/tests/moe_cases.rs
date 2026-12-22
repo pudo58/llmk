@@ -324,7 +324,7 @@ fn mma_expert_matches_f32_reference() {
         }
         let b = v.to_bits();
         let sign = (b >> 16) & 0x8000;
-        let exp = ((b >> 23) & 0xff) - 127 + 15;
+        let exp = ((b >> 23) & 0xff) + 15 - 127;
         let man = (b >> 13) & 0x3ff;
         (sign | (exp << 10) | man) as u16
     };

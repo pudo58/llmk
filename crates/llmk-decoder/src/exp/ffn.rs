@@ -295,7 +295,7 @@ fn softmax(logits: &mut [f32]) {
     let max = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
     let mut sum = 0.0f32;
     for v in logits.iter_mut() {
-        *v = (*v - max).exp();
+        *v = super::math::exp32(*v - max);
         sum += *v;
     }
     if sum > 0.0 {
