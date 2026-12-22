@@ -6,9 +6,7 @@ use crate::decoder::{DecoderError, GreedyDecoder};
 pub use llmk_consts::decoder::decode::{
     PREFILL_BATCH_DEFAULT, PREFILL_TAIL_DEFAULT, PREFILL_TAIL_SMALL_RAM,
 };
-use llmk_consts::decoder::decode::{
-    VERIFY_LONG_MATCH, VERIFY_LONG_STREAK, VERIFY_MAX, VERIFY_MIN_MATCH, VERIFY_MIN_STREAK,
-};
+use llmk_consts::decoder::decode::{VERIFY_AUTO, VERIFY_MAX, VERIFY_MIN_MATCH, VERIFY_MIN_STREAK};
 
 mod speculation;
 use speculation::*;
@@ -402,7 +400,12 @@ fn run_on(
     let layers = dec.config().block_count as usize;
     let _ = crate::exp::moe_layers_take(layers);
     timing.prefill_secs = tick.elapsed().as_secs_f64();
-    let mut spec = Speculation::for_turn(request, dec.config().vocab)?;
+    let auto = if dec.runtime.prefers_drafts(&dec.model) {
+        VERIFY_AUTO
+    } else {
+        0
+    };
+    let mut spec = Speculation::for_turn(request, dec.config().vocab, auto)?;
     let mut routes = crate::exp::RouteTrace::open(request.use_gpu)?;
     let tick = std::time::Instant::now();
     let mut cur = *out.last().expect("ids không rỗng");
@@ -527,7 +530,7 @@ fn run_on(
             );
         }
     }
-    if spec.width > 0 {
+    if spec.width > 0 && (trace || llmk_env::VERIFY.is_set()) {
         eprintln!(
             "LLMK_VERIFY={} passes={} drafted={} accepted={} partial_passes={}",
             spec.width, spec.passes, spec.drafted, spec.accepted, spec.rejected

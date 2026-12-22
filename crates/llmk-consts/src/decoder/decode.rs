@@ -15,18 +15,16 @@ pub const PREFILL_TAIL_SMALL_RAM: usize = 128;
 /// nên giữ lô dưới ngưỡng đó để lượt kiểm dùng đúng các kernel của decode.
 pub const VERIFY_MAX: usize = 14;
 
-/// D5: hậu tố khớp ngắn nhất được phép đoán nhiều token. Khớp 2–3 ID trong văn bản thường
-/// hay rẽ sang hướng khác ngay token kế.
-pub const VERIFY_MIN_MATCH: usize = 4;
+/// D5: số token đoán mỗi lượt khi không đặt `LLMK_VERIFY` và card không chứa hết expert. Trên
+/// RTX 4060 lượt 5 token rẻ nhất tính trên mỗi token; lượt 15 token đắt gấp đôi vì mỗi hàng
+/// thêm vào mang theo expert trượt riêng, xem docs/D5.md.
+pub const VERIFY_AUTO: usize = 4;
 
-/// D5: số token liên tiếp bộ đoán phải đúng trước khi được đoán trước. Văn bản thường có
-/// đoạn chép lại dài 8–15 token rồi rẽ hướng (tên, mã, cụm từ); ngưỡng 16 bỏ qua các đoạn đó
-/// và chỉ còn đoạn lặp thật. Ngưỡng 8 làm prompt ít lặp chậm đi 8%, xem docs/D5.md.
-pub const VERIFY_MIN_STREAK: usize = 16;
+/// D5: hậu tố khớp ngắn nhất được phép đoán. Khớp ngắn (tên, cụm từ, câu trích) hay rẽ sang hướng
+/// khác giữa lượt.
+pub const VERIFY_MIN_MATCH: usize = 16;
 
-/// D5: hậu tố khớp từ 32 token là model đang chép nguyên một đoạn của context. Khi đó chỉ cần
-/// 2 token đúng liên tiếp và đoán luôn đủ độ rộng. Trên 10 chuỗi sinh từ prompt ít lặp luật
-/// này không kích hoạt thêm lượt nào; trên prompt lặp nó bỏ được đoạn chờ đầu, xem docs/D5.md.
-pub const VERIFY_LONG_MATCH: usize = 32;
-
-pub const VERIFY_LONG_STREAK: usize = 2;
+/// D5: số token liên tiếp bộ đoán phải đúng trước khi được đoán trước. Cùng `VERIFY_MIN_MATCH`,
+/// chỉ còn các đoạn model chép nguyên từ context. Chọn bằng mô phỏng trên mười câu trả lời thật
+/// với chi phí lượt đo được, xem docs/D5.md.
+pub const VERIFY_MIN_STREAK: usize = 12;

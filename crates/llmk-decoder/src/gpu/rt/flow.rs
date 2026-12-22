@@ -163,6 +163,13 @@ pub(crate) fn flow_take() -> FlowOut {
         .map_or_else(Default::default, |rt| rt.dev.flow_take())
 }
 
+/// Card đang giữ ít nhất `total` expert.
+pub(crate) fn card_holds(total: usize) -> bool {
+    access()
+        .as_ref()
+        .is_some_and(|rt| total > 0 && rt.experts.len() >= total)
+}
+
 /// Số expert còn thiếu để card giữ đủ `total`, khi sức chứa decode đủ cho tất cả; không thì 0.
 pub(crate) fn card_missing(total: usize) -> usize {
     access()

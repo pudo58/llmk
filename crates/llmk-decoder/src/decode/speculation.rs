@@ -3,9 +3,8 @@
 use super::*;
 
 /// D5: khi nào thử đoán và đoán bao nhiêu token. Mỗi token sinh ra đều được so miễn phí với
-/// token bộ đoán n-gram đưa ra trước đó; `streak` đếm số lần đúng liên tiếp. Đoán sai tốn
-/// một lượt theo lô rồi một lượt nạp lại, nên chỉ đoán khi `streak` đạt ngưỡng, mỗi lượt
-/// tối đa nửa `streak`, và về 0 ngay khi có token sai.
+/// token bộ đoán n-gram đưa ra trước đó; `streak` đếm số lần đúng liên tiếp. Lượt đoán sai
+/// tốn hơn một bước thường, nên chỉ đoán khi `streak` đạt ngưỡng, và về 0 ngay khi có token sai.
 pub(super) struct Speculation {
     pub(super) width: usize,
     streak: usize,
@@ -36,14 +35,19 @@ impl Oracle {
 }
 
 impl Speculation {
-    pub(super) fn for_turn(turn: &Turn<'_>, vocab: usize) -> Result<Self, DecodeError> {
+    /// `auto` là độ rộng khi người dùng không đặt `LLMK_VERIFY`.
+    pub(super) fn for_turn(
+        turn: &Turn<'_>,
+        vocab: usize,
+        auto: usize,
+    ) -> Result<Self, DecodeError> {
         // Dump cần đúng một hàng logits mỗi token sinh ra; lượt kiểm ghi cả hàng của token bị loại.
         if turn.forced.is_some() || !turn.use_gpu || llmk_env::LOGITS_DUMP.is_set() {
             return Ok(Self::new(0));
         }
         let width = llmk_env::VERIFY
             .parse::<usize>()
-            .unwrap_or(0)
+            .unwrap_or(auto)
             .min(VERIFY_MAX);
         let mut spec = Self::new(width);
         if width > 0
@@ -98,17 +102,10 @@ impl Speculation {
         if let Some(oracle) = &self.oracle {
             return oracle.draft(history.len() - oracle.prompt_len, cap);
         }
-        let count = if self.streak >= VERIFY_LONG_STREAK && long_match(history) {
-            cap
-        } else if self.streak >= VERIFY_MIN_STREAK {
-            cap.min(self.streak / 2)
-        } else {
-            0
-        };
-        if count == 0 {
+        if self.streak < VERIFY_MIN_STREAK {
             return Vec::new();
         }
-        predict_many(history, count, VERIFY_MIN_MATCH)
+        predict_many(history, cap, VERIFY_MIN_MATCH)
     }
 
     /// Token `next` vừa sinh bằng một bước thường sau `history`.
@@ -159,22 +156,6 @@ pub(super) fn predict_many(history: &[u32], count: usize, min_match: usize) -> V
     out
 }
 
-/// D5: tại chỗ `predict_many` chép, hậu tố khớp có dài ít nhất `VERIFY_LONG_MATCH` token không.
-pub(super) fn long_match(history: &[u32]) -> bool {
-    let h = &history[history.len().saturating_sub(8192)..];
-    let Some((end, _)) = longest_match(h) else {
-        return false;
-    };
-    h[..end]
-        .iter()
-        .rev()
-        .zip(h.iter().rev())
-        .take(VERIFY_LONG_MATCH)
-        .take_while(|(a, b)| a == b)
-        .count()
-        >= VERIFY_LONG_MATCH
-}
-
 /// Vị trí ngay sau lần khớp và độ dài khớp (2–16 ID) của hậu tố dài nhất.
 pub(super) fn longest_match(h: &[u32]) -> Option<(usize, usize)> {
     let mut best = 1;
@@ -221,8 +202,8 @@ fn predict_many_copies_after_longest_match() {
 
 #[test]
 fn speculation_waits_for_a_streak_and_resets_on_a_miss() {
-    // Chu kỳ 6: bộ đoán đúng mọi token sau chu kỳ đầu.
-    let mut h: Vec<u32> = (0..12).map(|i| i % 6).collect();
+    // Chu kỳ 6, đủ dài để hậu tố khớp chạm `VERIFY_MIN_MATCH`: bộ đoán đúng mọi token sau đó.
+    let mut h: Vec<u32> = (0..24).map(|i| i % 6).collect();
     let mut spec = Speculation::new(14);
     assert_eq!(spec.draft(&h, 8), []);
     for _ in 0..VERIFY_MIN_STREAK {
@@ -231,16 +212,14 @@ fn speculation_waits_for_a_streak_and_resets_on_a_miss() {
         h.push(next);
     }
     assert_eq!(spec.streak, VERIFY_MIN_STREAK);
-    // Mỗi lượt đoán tối đa nửa chuỗi đúng, trong phần context và `max_new` còn lại.
+    // Đoán đủ độ rộng, trong phần context và `max_new` còn lại.
     let next: Vec<u32> = (0..14).map(|i| h[h.len() - 6 + i % 6]).collect();
-    assert_eq!(spec.draft(&h, 14), next[..VERIFY_MIN_STREAK / 2]);
+    assert_eq!(spec.draft(&h, 99), next);
     assert_eq!(spec.draft(&h, 2), next[..2]);
     assert_eq!(spec.draft(&h, 0), []);
-    spec.note(8, 8);
-    assert_eq!(spec.streak, VERIFY_MIN_STREAK + 8);
-    assert_eq!(spec.draft(&h, 14).len(), (VERIFY_MIN_STREAK + 8) / 2);
-    spec.note(12, 12);
-    assert_eq!(spec.draft(&h, 99), next);
+    spec.note(4, 4);
+    assert_eq!(spec.streak, VERIFY_MIN_STREAK + 4);
+    assert_eq!(spec.draft(&h, 14), next);
     // Sai giữa lượt hay sai ở bước thường đều đưa về 0.
     spec.note(6, 3);
     assert_eq!((spec.streak, spec.rejected), (0, 1));
@@ -252,29 +231,6 @@ fn speculation_waits_for_a_streak_and_resets_on_a_miss() {
     let mut off = Speculation::new(0);
     off.observe(&h, h[h.len() - 6]);
     assert_eq!(off.streak, 0);
-}
-
-#[test]
-fn speculation_drafts_early_on_a_long_copy() {
-    // 40 token khác nhau rồi chép lại 34 token đầu: hậu tố khớp dài 34.
-    let mut h: Vec<u32> = (0..40).collect();
-    h.extend(0..34);
-    assert!(long_match(&h));
-    assert!(!long_match(&h[..40 + 31]));
-    let mut spec = Speculation::new(14);
-    assert_eq!(
-        spec.draft(&h, 14),
-        [],
-        "chưa có token nào được bộ đoán xác nhận"
-    );
-    spec.streak = VERIFY_LONG_STREAK;
-    assert_eq!(
-        spec.draft(&h, 14),
-        (34..40).chain(0..8).collect::<Vec<u32>>()
-    );
-    assert_eq!(spec.draft(&h, 3), [34, 35, 36]);
-    // Khớp ngắn hơn ngưỡng thì vẫn phải đợi đủ `VERIFY_MIN_STREAK`.
-    assert_eq!(spec.draft(&h[..40 + 31], 14), []);
 }
 
 #[test]
@@ -304,7 +260,7 @@ fn oracle_uses_generated_position_even_after_divergence() {
     assert_eq!(spec.draft(&[7, 8, 0], 3), [3, 0, 5]);
     assert_eq!(spec.draft(&[7, 8, 0], 1), [3]);
     assert_eq!(spec.draft(&[7, 8, 0, 1], 2), [9, 6]);
-    spec.streak = VERIFY_LONG_STREAK;
+    spec.streak = VERIFY_MIN_STREAK;
     assert!(spec.draft(&[1; 6], 3).is_empty());
     assert!(spec.draft(&[1; 50], 3).is_empty());
 }

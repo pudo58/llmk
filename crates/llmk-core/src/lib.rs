@@ -6,6 +6,7 @@ mod cache;
 mod gguf;
 mod hot_pool;
 mod io;
+mod map;
 mod plan;
 mod probe;
 mod session;

@@ -95,6 +95,12 @@ pub(crate) fn flow_take() -> FlowRead {
     on_card!(rt::flow_take(), Default::default())
 }
 
+/// Card đang giữ ít nhất `total` expert.
+#[cfg_attr(not(any(windows, target_os = "linux")), allow(unused_variables))]
+pub(crate) fn card_holds(total: usize) -> bool {
+    on_card!(rt::card_holds(total), false)
+}
+
 /// Số expert nên nạp thêm để card giữ đủ `total`; 0 khi card không chứa hết.
 #[cfg_attr(not(any(windows, target_os = "linux")), allow(unused_variables))]
 pub(crate) fn card_missing(total: usize) -> usize {

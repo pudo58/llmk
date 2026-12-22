@@ -1,10 +1,12 @@
-//! Nạp một lần mọi tensor `Resident` từ GGUF vào RAM (mốc 7a, dùng sớm từ mốc 5).
+//! Tensor `Resident` của GGUF: nạp một lần vào RAM, hoặc ánh xạ thẳng từ file khi card giữ bản
+//! chính và host chỉ đọc lúc ghim và lúc lùi về CPU.
 
 use std::collections::HashMap;
 use std::ops::Range;
 
 use crate::cache::RandomRead;
 use crate::gguf::{GgufIndex, TensorClass};
+use crate::map::FileMap;
 use crate::plan::PlanError;
 
 use crate::session::SessionError;
@@ -17,9 +19,23 @@ pub struct ResidentId {
     end: usize,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Debug)]
+enum Storage {
+    Owned(Vec<u8>),
+    Mapped(FileMap),
+}
+
+impl Default for Storage {
+    fn default() -> Self {
+        Self::Owned(Vec::new())
+    }
+}
+
+/// `index` là khoảng byte trong `storage`: trong RAM thì các tensor nằm liền nhau, ánh xạ thì là
+/// vị trí trong file.
+#[derive(Debug, Default)]
 pub struct HotPool {
-    storage: Vec<u8>,
+    storage: Storage,
     index: HashMap<String, Range<usize>>,
 }
 
@@ -55,17 +71,61 @@ impl HotPool {
             at += nbytes;
         }
         Ok(Self {
-            storage,
+            storage: Storage::Owned(storage),
             index: map,
         })
     }
 
+    /// Như `load` nhưng đọc thẳng từ file đã ánh xạ, không giữ bản riêng trong RAM.
+    pub(crate) fn map(file: std::fs::File, index: &GgufIndex) -> Result<Self, SessionError> {
+        let map = FileMap::open(file)?;
+        let mut ranges = HashMap::new();
+        for tensor in &index.tensors {
+            if tensor.class != TensorClass::Resident {
+                continue;
+            }
+            let start = index
+                .data_start
+                .checked_add(tensor.offset)
+                .and_then(|at| usize::try_from(at).ok())
+                .ok_or(PlanError::Overflow)?;
+            let end = usize::try_from(tensor.nbytes)
+                .ok()
+                .and_then(|n| start.checked_add(n))
+                .filter(|&end| end <= map.bytes().len())
+                .ok_or(PlanError::Overflow)?;
+            ranges.insert(tensor.name.clone(), start..end);
+        }
+        Ok(Self {
+            storage: Storage::Mapped(map),
+            index: ranges,
+        })
+    }
+
+    /// Trả RAM của các tensor đang ánh xạ; địa chỉ giữ nguyên và vẫn đọc được. Bản trong RAM thì
+    /// không làm gì.
+    pub(crate) fn release_pages(&self) {
+        if let Storage::Mapped(map) = &self.storage {
+            for range in self.index.values() {
+                map.release(range.start, range.end);
+            }
+        }
+    }
+
+    fn bytes(&self) -> &[u8] {
+        match &self.storage {
+            Storage::Owned(bytes) => bytes,
+            Storage::Mapped(map) => map.bytes(),
+        }
+    }
+
+    /// Tổng byte của các tensor resident.
     pub fn len(&self) -> usize {
-        self.storage.len()
+        self.index.values().map(Range::len).sum()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.storage.is_empty()
+        self.len() == 0
     }
 
     pub fn tensor_names(&self) -> impl Iterator<Item = &str> {
@@ -81,13 +141,13 @@ impl HotPool {
 
     /// Byte của tensor `id`. Panic nếu `id` không phải của pool này.
     pub fn get(&self, id: ResidentId) -> &[u8] {
-        &self.storage[id.start..id.end]
+        &self.bytes()[id.start..id.end]
     }
 
     pub fn tensor(&self, name: &str) -> Option<&[u8]> {
         self.index
             .get(name)
-            .map(|range| &self.storage[range.start..range.end])
+            .map(|range| &self.bytes()[range.start..range.end])
     }
 }
 
@@ -119,6 +179,16 @@ mod tests {
         let index = crate::gguf::open(&path).unwrap();
         let mut reader = FileReader::open(&path).unwrap();
         let pool = HotPool::load(&mut reader, &index).unwrap();
+        let mapped = HotPool::map(std::fs::File::open(&path).unwrap(), &index).unwrap();
+        assert_eq!(mapped.len(), pool.len());
+        assert_eq!(mapped.tensor("output.weight"), pool.tensor("output.weight"));
+        let at = mapped.tensor("output.weight").unwrap().as_ptr();
+        mapped.release_pages();
+        let id = mapped.id("output.weight").unwrap();
+        assert_eq!(mapped.get(id), pool.tensor("output.weight").unwrap());
+        assert_eq!(mapped.get(id).as_ptr(), at);
+        assert!(mapped.tensor("blk.0.ffn_gate_exps.weight").is_none());
+        drop(mapped);
         let _ = std::fs::remove_file(&path);
         assert_eq!(pool.len(), 16);
         assert!(pool.tensor("blk.0.ffn_gate_exps.weight").is_none());

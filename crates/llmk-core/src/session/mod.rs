@@ -269,6 +269,17 @@ pub struct Session {
 
 impl Session {
     pub fn open(path: &Path, ram_bytes: u64, state_bytes: u64) -> Result<Self, SessionError> {
+        Self::open_mode(path, ram_bytes, state_bytes, false)
+    }
+
+    /// `mapped`: tensor resident đọc thẳng từ file ánh xạ thay vì giữ một bản trong RAM. Dùng khi
+    /// card giữ bản chính, xem `release_residents`.
+    pub fn open_mode(
+        path: &Path,
+        ram_bytes: u64,
+        state_bytes: u64,
+        mapped: bool,
+    ) -> Result<Self, SessionError> {
         let index = open(path)?;
         let file = plan_file(&index, ram_bytes, state_bytes)?;
         if !file.decision.can_run() {
@@ -285,7 +296,11 @@ impl Session {
         let slots = usize::try_from(file.decision.slots)
             .map_err(|_| SessionError::ExpertLayout("quá nhiều slot cache expert".into()))?;
         let mut reader = FileReader::open(path)?;
-        let hot_pool = HotPool::load(&mut reader, &index)?;
+        let hot_pool = if mapped {
+            HotPool::map(std::fs::File::open(path)?, &index)?
+        } else {
+            HotPool::load(&mut reader, &index)?
+        };
         // LRU đọc expert từ đĩa trong lúc decode: đọc không đệm để page cache của hệ điều
         // hành không giữ thêm một bản expert ngoài ngân sách `--ram`. Preload đọc một lần
         // rồi giữ trong RAM nên vẫn đọc qua page cache.
@@ -339,6 +354,11 @@ impl Session {
 
     pub fn row_cache_mut(&mut self) -> &mut RowCache {
         &mut self.row_cache
+    }
+
+    /// Trả RAM của tensor resident đang ánh xạ sau khi card đã có bản của nó.
+    pub fn release_residents(&self) {
+        self.hot_pool.release_pages();
     }
 
     pub fn hot_pool(&self) -> &HotPool {

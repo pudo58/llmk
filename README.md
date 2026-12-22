@@ -223,6 +223,7 @@ Settings: commit `6bf40dd` (2026-12-12/13), `bench --ctx 4096 --max-new 256 --gp
 
 - LRU rows use Direct I/O, except the page-cache row, measured before the switch that turned Direct I/O off was removed. It shows why LRU reads bypass the page cache. The Standby List (the Windows page cache) comes from `Win32_PerfRawData_PerfOS_Memory`.
 - 20 GiB is still in LRU mode, so it behaves almost like 16 GiB. The planner switches to Preload somewhere between 20 and 24 GiB.
+- Since 2026-12-22 Preload needs 21 GiB, and with `--gpu` the process uses about 3 GB less RAM than the budget suggests, because the host copy of the GPU weights is mapped from the file. On a 32 GB machine use `--ram 22GiB` and keep a few GB free: when Windows runs out of RAM, decode can drop below half speed ([`docs/D3.md`](docs/D3.md)).
 - Direct I/O keeps the Standby List flat. Turning it off at 20 GiB speeds prefill up a little (24.32 → 25.49 tok/s) through the page cache, but the Standby List grows to 8.03 GiB and decode drops to 39.74 tok/s.
 - The VRAM expert cache is an LRU of 2,719 slots (1.52 GiB pinned). About 20 experts per token miss VRAM and run on the CPU.
 
@@ -286,7 +287,7 @@ The defaults are the fastest measured configuration. The `LLMK_*` variables belo
 | `LLMK_VERIFY_ORACLE` | tắt | Tệp ID greedy sau prompt, chỉ để đo D5 với `LLMK_VERIFY=N` trên GPU. Ghi ID thập phân cách nhau bằng khoảng trắng. Dùng vị trí đã sinh dù chuỗi lệch, hết ID thì ngừng đoán. |
 | `LLMK_VERIFY_WRONG` | tắt | Vị trí `j` (từ 0), chỉ để đo rewind và replay với oracle. Mỗi lượt có vị trí này thì thay ID tương ứng bằng `(id+1) % vocab`. |
 | `LLMK_ROUTE_TRACE` | tắt | Tệp mới, chỉ để đo router GPU khi decode. Mỗi dòng `step layer id0 … id7 hitmask` theo hệ thập phân, bước và lớp từ 0. Bit i bằng 1 khi ô i trúng cache card. D5 chỉ ghi các bước được nhận, bỏ replay. Đọc bằng `python -X utf8 -I ref/route_union.py trace.txt`. |
-| `LLMK_VERIFY` | `0` | [D5](docs/D5.md): số token đoán trước tối đa mỗi lượt khi decode greedy trên GPU (1–14). Token đoán bằng n-gram, chạy cùng token hiện tại trong một lượt theo lô và chỉ được nhận khi trùng kết quả greedy của LM head; đoán sai thì giữ trạng thái sau hàng nhận cuối nếu đủ chỗ, nếu cần sẽ nạp lại phần đã nhận. `0` tắt |
+| `LLMK_VERIFY` | tự động | [D5](docs/D5.md): số token đoán trước tối đa mỗi lượt khi decode greedy trên GPU (1–14). Token đoán bằng n-gram, chạy cùng token hiện tại trong một lượt theo lô và chỉ được nhận khi trùng kết quả greedy của LM head; đoán sai thì giữ trạng thái sau hàng nhận cuối nếu đủ chỗ, nếu cần sẽ nạp lại phần đã nhận. Tự động: 4 khi card không chứa hết expert, 0 khi chứa hết. Chỉ đoán khi model đang chép nguyên một đoạn của context. `0` tắt |
 | `LLMK_MTP_PROBE` | tắt | [MTP](docs/MTP.md): chỉ Qwen4, đường CPU. Nạp thêm lớp MTP `blk.40` và ở mỗi bước in dòng `mtp_probe` gồm greedy của model chính và token lớp MTP đoán theo từng cách nối, để đo tỉ lệ trùng. Không đổi đầu ra của model chính |
 | `LLMK_MTP_PROBE_DEPTH` | 1 | Chỉ với `LLMK_MTP_PROBE=1`, chỉ để đo. Đoán tự hồi tiếp 1–3 bước theo A, in ID và biên logit trong `mtp_chain` cho [ref/mtp_chain.py](ref/mtp_chain.py) |
 | `LLMK_MTP_PROBE_KV0` | tắt | Chỉ với `LLMK_MTP_PROBE=1`, chỉ để đo. Đặt `1` để dựng thêm hàng KV lớp 40 từ token đầu prompt với H ban đầu bằng 0, căn nhóm nén 4 từ vị trí 0 |

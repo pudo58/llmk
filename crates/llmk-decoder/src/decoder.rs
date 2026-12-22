@@ -136,7 +136,7 @@ impl BlockGroupRunner {
 pub struct GreedyDecoder {
     // Rust drops fields in declaration order. Release CUDA before its host keys.
     pub(crate) runtime: DecoderRuntime,
-    model: DecoderModel,
+    pub(crate) model: DecoderModel,
     sequence: Sequence,
 }
 
@@ -146,6 +146,15 @@ pub(crate) struct DecoderRuntime {
 }
 
 impl DecoderRuntime {
+    /// Đoán token có lợi khi card không giữ hết expert: bước thường phải đợi host từng lớp. Card
+    /// giữ hết thì bước thường chạy liền, chưa đo thấy lượt kiểm nhanh hơn.
+    pub(crate) fn prefers_drafts(&mut self, model: &DecoderModel) -> bool {
+        match (&mut self.gpu, &model.exp) {
+            (Some(gpu), Some(exp)) => !gpu.install(|| exp.on_card()),
+            _ => false,
+        }
+    }
+
     /// Runtime GPU đã hỏng sau lỗi đồng bộ: mọi lượt sau đều lỗi, kể cả `reset`.
     pub(crate) fn needs_reopen(&mut self) -> bool {
         self.gpu
@@ -159,7 +168,7 @@ struct Sequence {
     exp: Option<ExpSequence>,
 }
 
-struct DecoderModel {
+pub(crate) struct DecoderModel {
     embed: llmk_core::GatherPlan,
     output: llmk_core::ResidentId,
     session: Session,
@@ -198,7 +207,8 @@ impl GreedyDecoder {
             .map_err(DecoderError::Layout)?;
         let peek = llmk_core::open(path).map_err(|err| DecoderError::Layout(err.to_string()))?;
         let state_bytes = state_bytes.max(runtime_state_bytes(&peek, 4096));
-        let session = Session::open(path, ram_bytes, state_bytes)?;
+        // Chạy trên card thì card giữ bản chính của trọng số resident.
+        let session = Session::open_mode(path, ram_bytes, state_bytes, use_gpu)?;
         let cfg = stack_config_from_index(session.index())?;
         let output = session
             .index()

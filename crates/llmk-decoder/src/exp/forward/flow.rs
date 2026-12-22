@@ -131,6 +131,11 @@ impl FlowLayers for ExpModel {
 }
 
 impl ExpModel {
+    /// Card đang giữ mọi expert của model (gọi trong `Owner::install`).
+    pub(crate) fn on_card(&self) -> bool {
+        crate::gpu::card_holds(self.cfg.n_layers * self.cfg.experts)
+    }
+
     /// Xem `ffn::fill_card`.
     pub(crate) fn fill_card(&self, session: &mut Session) -> Result<usize, ExpError> {
         super::super::ffn::fill_card(session, &self.cfg, &self.weights.layers)

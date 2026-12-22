@@ -205,7 +205,8 @@ impl ExpertCatalog {
         Ok(())
     }
 
-    /// Đọc từng tensor expert một mạch rồi xếp vào cache. Khóa đã có thì không đọc lại.
+    /// Đọc từng tensor expert một mạch rồi xếp vào cache. Khóa đã có thì không đọc lại. Mỗi expert
+    /// chỉ chiếm đúng số byte của lớp nó: preload không bao giờ thu hồi slot nên không cần cùng cỡ.
     pub(crate) fn preload<R: RandomRead>(
         &self,
         cache: &mut crate::cache::ExpertCache<R>,
@@ -224,6 +225,7 @@ impl ExpertCatalog {
         order.sort_by_key(|(_, slices)| slices.parts.first().map(|part| part.1).unwrap_or(0));
         let mut stored = 0u64;
         for (layer, slices) in order {
+            let len = slices.parts.iter().map(|(_, _, slice)| slice).sum();
             let mut parts = Vec::with_capacity(slices.parts.len());
             for (_, base, slice) in &slices.parts {
                 let bytes = slice.checked_mul(experts).ok_or(CacheError::Overflow)?;
@@ -233,17 +235,13 @@ impl ExpertCatalog {
             }
             for expert in 0..experts {
                 let mut data = Vec::new();
-                data.try_reserve_exact(self.per_expert_bytes)
+                data.try_reserve_exact(len)
                     .map_err(|_| CacheError::Io("hết RAM cho expert".into()))?;
                 for (slice, buf) in &parts {
                     let start = expert * slice;
                     let end = start + slice;
                     data.extend_from_slice(&buf[start..end]);
                 }
-                if data.len() > self.per_expert_bytes {
-                    return Err(CacheError::Io("expert dài hơn catalog".into()));
-                }
-                data.resize(self.per_expert_bytes, 0);
                 let key = ExpertKey {
                     layer: *layer,
                     expert: u32::try_from(expert).map_err(|_| CacheError::Overflow)?,
