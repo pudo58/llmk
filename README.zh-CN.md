@@ -20,11 +20,11 @@
 
 ## 特点
 
-- **先规划，再运行。** 在执行解码图之前，规划器根据实测的内存与 SSD 带宽，决定哪些权重放在显存、哪些留在内存、哪些从 SSD 读取。33.6 GiB 的模型可以在 32 GB 内存的机器上运行。
-- **无需 CUDA Toolkit。** GPU 后端在运行时从 `nvcuda.dll` 加载 CUDA Driver API，所有内核均为手写 PTX，嵌入在可执行文件中。
+- **先规划，再运行。** 在执行解码图之前，规划器根据张量大小、内存预算和空闲显存，决定哪些权重放在显存、哪些留在内存、哪些从 SSD 读取。`llmk plan` 还会用实测的内存与 SSD 带宽估算速度。33.6 GiB 的模型可以在 32 GB 内存的机器上运行。
+- **无需 CUDA Toolkit。** GPU 后端在运行时加载 CUDA Driver API（Windows 为 `nvcuda.dll`，Linux 为 `libcuda.so.1`），所有内核均为手写 PTX，嵌入在可执行文件中。
 - **与上一版本对比。** 在 Qwen4 上，每一项优化只有在 logits 转储与上一版本逐字节一致时才会被接受。少数有意改变舍入方式的优化（预填充中用 FP16 Tensor Core 计算 HC，`LLMK_GPU_HC_MMA`）必须先通过 KL 检验。
-- **零外部依赖。** 工作区共六个 crate，不使用 crates.io 上的任何包；GGUF 解析、量化 GEMV、线程池和 CUDA 绑定都在仓库内实现。
-- **内存不足也能运行。** 当内存预算小于模型时，专家权重经由 LRU 缓存，并以 Direct I/O 并行读取 SSD。在 8 GiB 预算下，解码仍可达 34.8 tok/s。
+- **零外部依赖。** 工作区共七个 crate，不使用 crates.io 上的任何包；GGUF 解析、量化 GEMV、线程池和 CUDA 绑定都在仓库内实现。
+- **内存不足也能运行。** 当内存预算小于模型时，专家权重经由 LRU 缓存，并以 Direct I/O 并行读取 SSD。在 8 GiB 预算下，399 token 提示词之后的解码仍可达 34.8 tok/s。
 
 ## 支持的模型
 
@@ -35,7 +35,7 @@
 | `qwen4exp` | Qwen4-35B-A3B（HC、PLE、稀疏注意力索引器） | 主要目标：CPU 路径与完整 GPU 路径，下方所有基准测试 |
 | `qwen35moe` | Qwen3.5/3.6-35B-A3B（单条残差流，Q8_0 稠密权重） | CPU 路径，GPU 上的批量预填充与解码（[`docs/QWEN35_PREFILL.md`](docs/QWEN35_PREFILL.md)） |
 
-`qwen35moe` 与 Qwen4 共用代码：单条残差流被视为只有一条流、不做混合的 HC。在 GPU 上，Q8_0 稠密权重以 FP16 存放。其 GPU logits 与其 CPU 路径并非逐位一致。加入 GPU 路径时，与 llama.cpp b13171 的强制解码 top-1 一致率：三个长提示词为 93/96（CPU 路径 92/96），三个短提示词为 95/96（CPU 路径 96/96，唯一的差异是一个接近平局的步骤）。
+`qwen35moe` 与 Qwen4 共用代码：单条残差流被视为只有一条流、不做混合的 HC。在 GPU 上，Q8_0 稠密权重保持 Q8_0 格式。其 GPU logits 与其 CPU 路径并非逐位一致。加入 GPU 路径时，与 llama.cpp b13171 的强制解码 top-1 一致率：三个长提示词为 93/96（CPU 路径 92/96），三个短提示词为 95/96（CPU 路径 96/96，唯一的差异是一个接近平局的步骤）。
 
 ## 性能
 
@@ -54,7 +54,7 @@
 
 ## 快速开始
 
-**环境要求：** Rust 1.98.1（已固定在 `rust-toolchain.toml`）。使用 `--gpu` 需要 Windows x86-64、NVIDIA 驱动，以及 Ampere 或更新架构的显卡（RTX 30xx/40xx）。
+**环境要求：** Rust 1.98.1（已固定在 `rust-toolchain.toml`）。使用 `--gpu` 需要 Windows 或 Linux x86-64、NVIDIA 驱动，以及 Ampere 或更新架构的显卡（RTX 30xx/40xx）。
 
 ```bash
 git clone https://github.com/pudo58/llmk
@@ -93,18 +93,20 @@ llmk serve --model MODEL --ctx 4096 --ram 24GiB [--state 256MiB] [--gpu]
 
 | 命令 | 作用 |
 | --- | --- |
-| `probe` | 测量单线程与多线程内存带宽，以及磁盘顺序读和随机读速度。规划器使用多线程内存带宽与随机读速度。SSD 测试文件默认 1 GiB。 |
-| `plan` | 打印放置方案，不运行模型。 |
+| `probe` | 测量单线程与多线程内存带宽，以及磁盘顺序读和随机读速度。SSD 测试会写入一个临时文件，默认 1 GiB。 |
+| `plan` | 按 `--ctx`（默认 4096）打印放置方案，不运行模型。速度估算使用多线程内存带宽和对模型文件本身的随机读。显存部分不含显卡上的 KV。 |
 | `tokenize` / `detokenize` | 将文本转换为一行 ID，或将 ID 文件解码为 UTF-8 文本。 |
-| `run` / `bench` | 输入文本时，`run` 输出新生成的文本，遇到首个生成的 EOS 即停止显示。`--output ids` 输出完整 ID 序列，`--json` 同时输出两者。`bench` 将完整 ID 序列以 JSON 写入 stdout，耗时写入 stderr。加 `--tuned` 使用已保存的配置。 |
-| `tune` | 测试部分默认关闭的 `LLMK_*` 选项（[D6](docs/D6.md)），只保留生成 id 相同且每轮都快于默认值的配置，按显卡、驱动、模型和内存预算保存到 `MODEL.llmk-tune`。你手动设置的变量始终优先。 |
+| `run` / `bench` | 输入文本时，`run` 边生成边输出新文本，遇到首个 EOS 即停止；要自己编写 ChatML 时请加 `--special all`。`--output ids` 输出完整 ID 序列，`--json` 同时输出两者。`bench` 总是生成 `--max-new` 个 token，将完整 ID 序列以 JSON 写入 stdout，耗时写入 stderr。加 `--tuned` 使用已保存的配置。 |
+| `tune` | 测试部分默认关闭的 `LLMK_*` 选项（[D6](docs/D6.md)），只保留在短校验中生成 id 相同、每轮解码都快于默认值且预填充变慢不超过 10% 的配置，按显卡、驱动、模型和内存预算保存到 `MODEL.llmk-tune`。你手动设置的变量始终优先。 |
 | `serve` | 加载一次模型后输出 `ready`。从 stdin 逐行读取请求。每个请求从空序列开始，按顺序在 stdout 输出一行结果（[D7](docs/D7.md)）。 |
 
 ```text
-gen MAX_NEW ID ID ...        -> ok ID ... | stopped ID ... | err 原因
-text MAX_NEW PAYLOAD         -> ok-text TEXT | stopped-text TEXT | err 原因
-chat MAX_NEW on|off PAYLOAD  -> ok-text TEXT | stopped-text TEXT | err 原因
+gen MAX_NEW ID ID ...        -> ok ID ... | full ID ... | stopped ID ... | err 原因
+text MAX_NEW PAYLOAD         -> ok-text TEXT | full-text TEXT | stopped-text TEXT | err 原因
+chat MAX_NEW on|off PAYLOAD  -> ok-text TEXT | full-text TEXT | stopped-text TEXT | err 原因
 ```
+
+`full` 表示在达到 `MAX_NEW` 之前上下文已满。`text` 和 `chat` 在 EOS 处停止，`gen` 总是运行到 `MAX_NEW`。耗时写入 stderr，请读取或重定向它。
 
 `text` 和 `chat` 的字段之间用一个 ASCII 空格分隔，其余空白均属于正文。输入和输出都使用 `\n`、`\r`、`\t` 和 `\\` 转义。`text` 按字面编码。`chat` 接收单轮用户消息，`on` 开启高强度思考，`off` 关闭思考。两者的显示规则与 `run` 默认设置相同。`stop` 取消此前正在运行和排队的请求，`quit` 退出。
 
@@ -115,8 +117,8 @@ chat MAX_NEW on|off PAYLOAD  -> ok-text TEXT | stopped-text TEXT | err 原因
 | 平台 | CPU | GPU（`--gpu`） |
 | --- | --- | --- |
 | Windows x86-64 | ✅ AVX2/FMA，带标量回退 | ✅ 从 `nvcuda.dll` 加载 CUDA Driver API，无需 Toolkit |
-| Linux x86-64 | ✅ | ❌ GPU 后端目前为 `#[cfg(windows)]`，`--gpu` 会报错 |
-| Linux aarch64 | ✅ 可编译（CI 运行 `cargo check`），标量路径 | ❌ |
+| Linux x86-64 | ✅ | ✅ 从 `libcuda.so.1` 加载 CUDA Driver API；已在 RTX 4090 和 L40 上运行（[`docs/DECODE_FLOW.md`](docs/DECODE_FLOW.md)） |
+| Linux aarch64 | ✅ 可编译（CI 运行 `cargo check`），标量路径 | ⚠️ 可编译，尚未运行 |
 
 PTX 目标为 `sm_80`，因此 `--gpu` 需要 Ampere 或更新的 NVIDIA 显卡。更旧的显卡（RTX 20xx、GTX 16xx）在加载模块时会失败。
 
@@ -145,7 +147,7 @@ python -X utf8 ref/limits.py   # CI 检查的代码规模限制
 
 需要真实模型或 GPU 的测试均标记为 `#[ignore]`，CI 只运行缩小配置。运行方法见[英文 README](README.md#build-and-test)。
 
-PTX 由 `crates/llmk-decoder/src/gpu/` 中同目录的 Python 脚本生成（例如 `gemv.ptx` 的一部分由 `gen_gemv2.py` 生成，`plain.ptx` 由 `gen_plain.py` 生成）。修改内核时请修改脚本并重新运行。CI 会重新生成 `gemv.ptx`、`hc_split.ptx` 和 `hc_reord.ptx`，不一致即失败。新内核使用 `llmk_consts::decoder::gpu::kernel` 中的下一个编号，并加入 `KERNEL_NAMES`。
+PTX 由 `crates/llmk-decoder/src/gpu/` 中同目录的 Python 脚本生成（例如 `gemv.ptx` 的一部分由 `gen_gemv2.py` 生成，`plain.ptx` 由 `gen_plain.py` 生成）。修改内核时请修改脚本并重新运行。CI 会重新运行所有生成脚本，`.ptx` 不一致即失败。新内核使用 `llmk_consts::decoder::gpu::kernel` 中的下一个编号，并加入 `KERNEL_NAMES`。
 
 ## 配置
 

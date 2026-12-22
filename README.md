@@ -20,11 +20,11 @@ A hybrid CPU + CUDA inference runtime for Qwen4 MoE and Qwen3.5/3.6 MoE, written
 
 ## Why LLM Kernel
 
-- **Planner first.** Before the decode graph runs, a planner uses measured RAM and SSD bandwidth to decide which weights live in VRAM, which stay in RAM and which are streamed from SSD. The 33.6 GiB model runs on a 32 GB machine.
-- **No CUDA toolkit.** The GPU backend loads the CUDA Driver API from `nvcuda.dll` at runtime. All kernels are hand-written PTX embedded in the binary.
+- **Planner first.** Before the decode graph runs, a planner decides from tensor sizes, the RAM budget and free VRAM which weights live in VRAM, which stay in RAM and which are streamed from SSD. `llmk plan` also estimates speed from measured RAM and SSD bandwidth. The 33.6 GiB model runs on a 32 GB machine.
+- **No CUDA toolkit.** The GPU backend loads the CUDA Driver API at runtime, from `nvcuda.dll` on Windows and `libcuda.so.1` on Linux. All kernels are hand-written PTX embedded in the binary.
 - **Checked against the previous build.** On Qwen4 an optimization is accepted only when the logits dumps stay byte-identical to the previous build. The few that change rounding on purpose (FP16 Tensor Core HC in prefill, `LLMK_GPU_HC_MMA`) must first pass a KL gate.
-- **Zero dependencies.** The workspace has six crates and nothing from crates.io: GGUF parsing, quantized GEMV, thread pool and CUDA bindings are all in-tree.
-- **Low-RAM mode.** With a RAM budget below the model size, experts go through an LRU cache with Direct I/O and parallel SSD reads. It still decodes at 34.8 tok/s with an 8 GiB budget.
+- **Zero dependencies.** The workspace has seven crates and nothing from crates.io: GGUF parsing, quantized GEMV, thread pool and CUDA bindings are all in-tree.
+- **Low-RAM mode.** With a RAM budget below the model size, experts go through an LRU cache with Direct I/O and parallel SSD reads. With an 8 GiB budget it still decodes at 34.8 tok/s after a 399-token prompt.
 
 ## Supported models
 
@@ -35,7 +35,7 @@ The model is chosen by `general.architecture` in the GGUF file; any other archit
 | `qwen4exp` | Qwen4-35B-A3B (HC, PLE, sparse-attention indexer) | Main target: CPU path and full GPU path, all benchmarks below |
 | `qwen35moe` | Qwen3.5/3.6-35B-A3B (single residual stream, Q8_0 dense weights) | CPU path, batched prefill and decode on the GPU ([`docs/QWEN35_PREFILL.md`](docs/QWEN35_PREFILL.md)) |
 
-`qwen35moe` runs through the same code as Qwen4: its single residual stream is treated as HC with one stream and no mixing. On the GPU its Q8_0 dense weights are kept as FP16. Its GPU logits are not bit-identical to its CPU path. When the GPU path was added, teacher-forced top-1 agreement with llama.cpp b13171 was 93/96 on three long prompts (CPU path 92/96) and 95/96 on three short ones (CPU path 96/96, the one miss a near-tie).
+`qwen35moe` runs through the same code as Qwen4: its single residual stream is treated as HC with one stream and no mixing. On the GPU its Q8_0 dense weights stay in Q8_0. Its GPU logits are not bit-identical to its CPU path. When the GPU path was added, teacher-forced top-1 agreement with llama.cpp b13171 was 93/96 on three long prompts (CPU path 92/96) and 95/96 on three short ones (CPU path 96/96, the one miss a near-tie).
 
 ## Performance
 
@@ -54,14 +54,14 @@ Measured on an i5-13400F, 32 GB DDR4, RTX 4060 8 GB (PCIe Gen4 x8) and Windows 1
 
 ## Quick start
 
-**Requirements:** Rust 1.98.1 (pinned in `rust-toolchain.toml`). For `--gpu`: Windows x86-64, an NVIDIA driver and an Ampere or newer GPU (RTX 30xx/40xx).
+**Requirements:** Rust 1.98.1 (pinned in `rust-toolchain.toml`). For `--gpu`: Windows or Linux x86-64, an NVIDIA driver and an Ampere or newer GPU (RTX 30xx/40xx).
 
 ```bash
 git clone https://github.com/pudo58/llmk
 cd llmk
 cargo build --release
 
-# Measure RAM and SSD bandwidth used by the planner
+# Measure RAM and SSD bandwidth
 target/release/llmk probe
 
 # Show where every tensor will live for a 24 GiB RAM budget
@@ -81,7 +81,9 @@ target/release/llmk bench --model "$model" --prompt-file greeting.txt --ctx 4096
 ```
 
 > [!NOTE]
-> `run`, `bench` and `tune` accept raw text via `--prompt` or `--prompt-file`, or whitespace-separated decimal IDs via `--ids-file`. The GGUF tokenizer supports `gpt2` with `pre=qwen4` or `pre=qwen35`. `tune` encodes text once and reuses the IDs for every measurement. `serve` accepts text and IDs on stdin. `--gate-list` still requires IDs.
+> `run`, `bench` and `tune` accept raw text via `--prompt` or `--prompt-file`, or whitespace-separated decimal IDs via `--ids-file`. The GGUF tokenizer supports `gpt2` with `pre=qwen4` or `pre=qwen35`. `tune` encodes text once and reuses the IDs for every measurement. `serve` accepts text and IDs on stdin. `--gate-list` still requires IDs. ID files may be UTF-8 or UTF-16 with a BOM, as PowerShell 5.1 writes them.
+>
+> Raw text is literal by default: `<|im_start|>` is encoded as plain characters. If you write ChatML yourself, add `--special all`. Text is not NFC-normalized, so decomposed accents (for example copied from macOS) produce more tokens.
 
 `run`, `bench`, `tune` and `tokenize` accept `--chat` with a text prompt for one Qwen4 or Qwen3.6 turn. `--system TEXT` adds a separate message. Chat treats both messages as literal text and rejects `--special`. Thinking defaults to `on`. Only Qwen4 can change `--effort high` to `low` or `xhigh` while thinking is on.
 
@@ -94,7 +96,7 @@ PROMPT = (--ids-file IDS | --prompt TEXT | --prompt-file FILE)
 
 llmk probe  [--ssd-file-mib 1024]
 llmk tensors --model MODEL
-llmk plan   --model MODEL --ram 24GiB [--state 256MiB] [--ssd-file-mib 1024] [--gpu]
+llmk plan   --model MODEL --ram 24GiB [--ctx 4096] [--state 256MiB] [--ssd-file-mib 1024] [--gpu]
 llmk tokenize --model MODEL (--prompt TEXT | --prompt-file FILE) [--special literal|user|all | --chat] [--json]
 llmk detokenize --model MODEL --ids-file IDS [--show-special] [--strict]
 llmk run    --model MODEL PROMPT --ctx 4096 --max-new 128 --ram 24GiB [--state 256MiB] [--gpu]
@@ -106,18 +108,20 @@ llmk serve  --model MODEL --ctx 4096 --ram 24GiB [--state 256MiB] [--gpu]
 
 | Command | What it does |
 | --- | --- |
-| `probe` | Measures single- and multi-thread RAM bandwidth plus sequential and random disk reads. The planner uses multi-thread RAM bandwidth and random-read speed. The SSD test file is 1 GiB by default. |
-| `plan` | Prints the placement plan without running the model. |
+| `probe` | Measures single- and multi-thread RAM bandwidth plus sequential and random disk reads. The SSD test writes a temporary 1 GiB file by default. |
+| `plan` | Prints the placement plan for `--ctx` (4096 by default) without running the model. Its speed estimate uses multi-thread RAM bandwidth and random reads of the model file itself. The VRAM section does not include the KV cache on the card. |
 | `tokenize` / `detokenize` | Turn text into one line of IDs, or an ID file back into UTF-8 text. |
-| `run` / `bench` | Generate greedily. With text input, `run` prints new text up to the first generated EOS; with `--ids-file` it prints every ID, one per line. Use `--output ids` for all IDs or `--json` for both. `bench` writes all IDs as JSON to stdout and timings to stderr. Add `--tuned` to use saved settings. |
-| `tune` | Benchmarks some `LLMK_*` options that are off by default ([D6](docs/D6.md)). It keeps a setting only if it produces the same ids and beats the default in every run, then saves it to `MODEL.llmk-tune` keyed by GPU, driver, model and RAM budget. Variables you set yourself always win. |
+| `run` / `bench` | Generate greedily. With text input, `run` prints new text as it is generated and stops at the first EOS; with `--ids-file` it prints every ID, one per line. Use `--output ids` for all IDs or `--json` for both. `bench` always generates `--max-new` tokens, writes all IDs as JSON to stdout and timings to stderr. Add `--tuned` to use saved settings. |
+| `tune` | Benchmarks some `LLMK_*` options that are off by default ([D6](docs/D6.md)). It keeps a setting only if it produces the same ids in a short check, decodes faster than the default in every run and does not slow prefill by more than 10%, then saves it to `MODEL.llmk-tune` keyed by GPU, driver, model and RAM budget. Variables you set yourself always win. |
 | `serve` | Loads the model once and prints `ready`. Send one request per line on stdin. Each starts from an empty sequence and gets one stdout line in order ([D7](docs/D7.md)). |
 
 ```text
-gen MAX_NEW ID ID ...        -> ok ID ... | stopped ID ... | err REASON
-text MAX_NEW PAYLOAD         -> ok-text TEXT | stopped-text TEXT | err REASON
-chat MAX_NEW on|off PAYLOAD  -> ok-text TEXT | stopped-text TEXT | err REASON
+gen MAX_NEW ID ID ...        -> ok ID ... | full ID ... | stopped ID ... | err REASON
+text MAX_NEW PAYLOAD         -> ok-text TEXT | full-text TEXT | stopped-text TEXT | err REASON
+chat MAX_NEW on|off PAYLOAD  -> ok-text TEXT | full-text TEXT | stopped-text TEXT | err REASON
 ```
+
+`full` means the context filled up before `MAX_NEW`. `text` and `chat` stop at EOS, `gen` always runs to `MAX_NEW`. Timings go to stderr: read it or redirect it.
 
 For `text` and `chat`, separate fields with one ASCII space. All remaining spaces belong to the payload. Use `\n`, `\r`, `\t` and `\\` in both directions. `text` encodes literal input. `chat` takes one user message with thinking on (high) or off. Both show only the answer as in `run`. `stop` cancels earlier running and queued requests. `quit` exits.
 
@@ -138,7 +142,7 @@ For `text` and `chat`, separate fields with one ASCII space. All remaining space
 | Platform | CPU | GPU (`--gpu`) |
 | --- | --- | --- |
 | Windows x86-64 | ✅ AVX2/FMA with scalar fallback | ✅ CUDA Driver API loaded from `nvcuda.dll`, no toolkit needed |
-| Linux x86-64 | ✅ | ⚠️ Builds; CUDA Driver API loaded from `libcuda.so.1`. Not yet run on a Linux GPU |
+| Linux x86-64 | ✅ | ✅ CUDA Driver API loaded from `libcuda.so.1`; run on RTX 4090 and L40 ([`docs/DECODE_FLOW.md`](docs/DECODE_FLOW.md)) |
 | Linux aarch64 | ✅ Builds (CI runs `cargo check`), scalar path | ⚠️ Builds, not run |
 
 On Linux in a container (Docker, RunPod), the RAM probe caps `/proc/meminfo` by the cgroup memory limit, so `--ram` budgets match the pod rather than the host. Linux has no Direct I/O yet, so expert reads go through the page cache.
@@ -201,7 +205,7 @@ LLMK_PROFILE=1 target/release/llmk bench --model /path/Qwen4-35B-A3B-Q4_K_M.gguf
   --ids-file ids.txt --ctx 4096 --max-new 256 --ram 24GiB --gpu
 ```
 
-PTX files are generated by the Python scripts next to them in `crates/llmk-decoder/src/gpu/`: for example part of `gemv.ptx` by `gen_gemv2.py`, `plain.ptx` (the silu-gated DeltaNet kernels of `qwen35moe`) by `gen_plain.py`. To change a kernel, edit its script and rerun it. CI regenerates `gemv.ptx`, `hc_split.ptx` and `hc_reord.ptx` and fails if they differ. A new kernel takes the next index in `llmk_consts::decoder::gpu::kernel` and is added to `KERNEL_NAMES`. PTX files and `gen_gemv2.py` always use LF line endings (`.gitattributes`).
+PTX files are generated by the Python scripts next to them in `crates/llmk-decoder/src/gpu/`: for example part of `gemv.ptx` by `gen_gemv2.py`, `plain.ptx` (the silu-gated DeltaNet kernels of `qwen35moe`) by `gen_plain.py`. To change a kernel, edit its script and rerun it. CI reruns every generator and fails if a `.ptx` file differs. A new kernel takes the next index in `llmk_consts::decoder::gpu::kernel` and is added to `KERNEL_NAMES`. PTX files and `gen_gemv2.py` always use LF line endings (`.gitattributes`).
 
 ## Detailed benchmarks
 
@@ -310,8 +314,9 @@ The defaults are the fastest measured configuration. The `LLMK_*` variables belo
 | `LLMK_TIMING` | tắt | `1`: in thêm thời gian nạp model, TTFT và phân vị p50/p95 mỗi token từ token thứ hai |
 | `LLMK_DETERMINISTIC` | tắt | `1`: [chế độ tất định](docs/TAT_DINH.md) cho test, A/B và gỡ lỗi. Mọi quyết định theo VRAM dùng một ngân sách cố định (tổng VRAM của card trừ 1,25 GiB, hoặc `LLMK_GPU_VRAM_LIMIT`) thay cho số trống lúc chạy, và mỗi yêu cầu bắt đầu với cache expert trống. Card không đủ ngân sách, hoặc hết VRAM thật giữa chừng, thì báo lỗi thay vì đổi đường tính |
 | `LLMK_PLAN` | tắt | `1`: in [kế hoạch thực thi](docs/D2.md) từng lớp ra stderr khi mở model, và khi đóng model in số token × lớp của prefill đi từng đường khối: lô hay từng token (`LLMK_PLAN path`) |
-| `LLMK_GGUF` | — | Đường dẫn GGUF cho các test `#[ignore]` (`gpu_matches_cpu`, `llamacpp_greedy_128`) |
-| `LLMK_QWEN4_GGUF` | — | Như `LLMK_GGUF`, được ưu tiên trong `llamacpp_greedy_128` và test cấu hình `exp` |
+| `LLMK_GGUF` | — | Đường dẫn GGUF Qwen4 cho các test `#[ignore]` của `llmk-decoder` |
+| `LLMK_QWEN4_GGUF` | — | Như `LLMK_GGUF`, được ưu tiên trong `llamacpp_greedy_128`, test cấu hình `exp` và test model thật của `llmk-tok` |
+| `LLMK_QWEN36_GGUF` | — | Đường dẫn GGUF Qwen3.6 cho test model thật của `llmk-tok` và `llmk-core` |
 | `LLMK_RAM` | 24 GiB | Ngân sách RAM (byte) cho các test model thật |
 
 </details>

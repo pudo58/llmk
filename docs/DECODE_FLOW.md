@@ -24,7 +24,7 @@ Trên L40 48 GB, mọi expert nằm trên card nên CPU không tính gì, vậy 
 
 ## Cách hoạt động
 
-- **Cổng trên card.** Kernel `flow_gate` tính cổng DeltaNet (`g`, `beta`) và gain của HC. `exp` và `ln` tính ở f64 rồi làm tròn về f32. Trên Windows, host dùng `expf` và `logf` của UCRT, vốn bằng đúng bản f64 làm tròn trên toàn miền dùng (đã so mọi giá trị f32). `expf` của glibc lệch 1 ulp ở khoảng 0,7% giá trị, nên trên nền khác host cũng tính hai cổng này ở f64 rồi làm tròn (`gpu::sigmoid_exact`, `gpu::softplus_exact`). Vì vậy decode trên Linux ra số khác bản trước `LLMK_GPU_FLOW`.
+- **Cổng trên card.** Kernel `flow_gate` tính cổng DeltaNet (`g`, `beta`) và gain của HC. `exp` và `ln` tính ở f64 rồi làm tròn về f32. Trên Windows, host dùng `expf` và `logf` của UCRT, vốn bằng đúng bản f64 làm tròn trên toàn miền dùng (đã so mọi giá trị f32). `expf` của glibc lệch 1 ulp ở khoảng 0,7% giá trị, nên trên nền khác host tính `exp`, `ln` ở f64 rồi làm tròn (`exp::math::exp32`, `ln32`), cho mọi phép của đường Qwen4 trên host. Vì vậy decode trên Linux ra số khác bản trước `LLMK_GPU_FLOW`.
 - **K/V về cuối token.** K, V và khoá indexer mới của từng lớp chép vào một buffer ghim. Host nối chúng vào bản sao KV sau lần đợi cuối. Quá 2.048 vị trí, host vẫn đợi khoá indexer ở mỗi lớp attention để chọn block.
 - **Router không về host.** Kernel `moe_route` vốn đã tự tra bảng expert trên card. Kết quả của mọi lớp ghi vào một bảng, đọc một lần ở cuối token để kiểm mọi expert đã trúng và cập nhật LRU.
 - **Nạp đủ expert.** Khi sức chứa decode đủ cho mọi expert, llmk nạp hết lên card lúc mở model ở mọi mức, kể cả `0`, và nạp bù sau prefill nếu vùng tạm của lô đã đẩy vài expert ra. Qwen4-35B-A3B Q4_K_M cần khoảng 21 GiB cho expert và trọng số cố định, cộng vùng làm việc.

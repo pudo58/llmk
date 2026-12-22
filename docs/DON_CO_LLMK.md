@@ -85,7 +85,7 @@ Kiểm tra: accept lệch 0/14, m5 trùng 12/12, `cargo test` 240 đạt / 0 l�
 
 | Cờ | Vì sao giữ |
 |---|---|
-| `PREFILL_GPU` | Lượt kiểm D5 (`MissOnCpu`) và chính sách `FIXED` của `llmk tune` dùng đường CPU. Có test (`verify.rs`, `g4_verify.rs`). |
+| `PREFILL_GPU` | Lượt kiểm D5 (`MissOnCpu`) và chính sách `FIXED` của `llmk tune` dùng đường CPU. Có test (`verify.rs`). |
 | `ACT_F32` | Chế độ tham chiếu f32 so với llama.cpp, đo KL. `gpu_matches_cpu.rs` cần nó. |
 | `FORCE_SCALAR` | Kiểm đường scalar dùng trên ARM và CPU không có AVX2. |
 | `GPU_ROUTE`, `GPU_ATTN`, `GPU_ATTN_SPARSE`, `GPU_HC_BATCH` | Đường host cần cho chế độ CPU và model khác hình dạng. Tắt đổi logits (KL đến khoảng 4e-4), nên đây là công tắc chức năng, không phải đường lùi. |

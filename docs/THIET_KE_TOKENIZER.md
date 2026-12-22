@@ -1,8 +1,10 @@
 # Thiết kế: tokenizer văn bản cho llmk
 
+**Trạng thái:** patch 1 đến 9 đã xong, dừng ở EOS và in dần cũng đã có. NFC chưa làm, nên cờ `--normalization` chưa tồn tại. Phần dưới là bản thiết kế viết trước khi có code.
+
 Thêm crate `llmk-tok` chạy trên CPU. Crate này chuyển văn bản thành token ID trước khi gọi decoder, rồi giải ID sinh ra thành văn bản. Đường ID hiện có (`--ids-file`, `serve gen`) giữ nguyên, decoder không phụ thuộc tokenizer, nên dump logits của Qwen4 không đổi một byte.
 
-Tài liệu gộp bản nháp của Claude và thiết kế của astra (GPT 6.3, `v3_1213/gpt/design-tok1.md`). Mọi kết luận về hành vi dưới đây có bằng chứng từ `llama-tokenize.exe` bản b13171, dùng như hộp đen: không đọc mã nguồn của nó. Dữ liệu thí nghiệm ở `C:/Users/ADMIN/llmk-opt/v3_1213/tok/` (`real.tsv` 498 hàng, `split.tsv` 115 mẫu ranh giới), ngoài repo. Chưa có dòng Rust nào; số thời gian và RAM của bản Rust là ước lượng.
+Tài liệu gộp bản nháp của Claude và thiết kế của astra (GPT 6.3, `v3_1213/gpt/design-tok1.md`). Mọi kết luận về hành vi dưới đây có bằng chứng từ `llama-tokenize.exe` bản b13171, dùng như hộp đen: không đọc mã nguồn của nó. Dữ liệu thí nghiệm ở `C:/Users/ADMIN/llmk-opt/v3_1213/tok/` (`real.tsv` 498 hàng, `split.tsv` 115 mẫu ranh giới), ngoài repo. Số thời gian và RAM trong bản thiết kế là ước lượng. Bản đã viết giữ 8.041.329 byte (7,67 MiB) cho mỗi model.
 
 ## Dữ liệu trong GGUF
 

@@ -1,7 +1,7 @@
 # So sánh prefill từng token, Step B và đường mới trên cùng chuỗi đầu vào.
 param(
   [string]$Exe = '',
-  [string]$Model = 'C:/Users/ADMIN/models/Qwen4-35B-A3B-Q4_K_M.gguf',
+  [string]$Model = "$HOME/models/Qwen4-35B-A3B-Q4_K_M.gguf",
   [Parameter(Mandatory=$true)][string]$Ids,
   [string]$Ram = '24GiB',
   [ValidateRange(1,65535)][int]$MaxNew = 8,

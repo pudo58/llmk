@@ -16,19 +16,20 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: 1.98.1
-          components: clippy
-      - name: Kiểm tra PTX sinh cho GEMV và HC
-        if: runner.os == 'Linux'
-        working-directory: crates/llmk-decoder/src/gpu
-        run: |
-          python3 gen_gemv2.py
-          python3 gen_hc_split.py
-          python3 gen_hc_reord.py
-          git diff --exit-code -- gemv.ptx hc_split.ptx hc_reord.ptx
+          components: clippy, rustfmt
       - uses: actions/setup-python@v5
         if: runner.os == 'Linux'
         with:
           python-version: '3.12'
+      - name: Kiểm tra định dạng
+        if: runner.os == 'Linux'
+        run: cargo fmt --all -- --check
+      - name: Kiểm tra mọi file PTX trùng với generator
+        if: runner.os == 'Linux'
+        working-directory: crates/llmk-decoder/src/gpu
+        run: |
+          for g in gen_*.py; do python -X utf8 "$g"; done
+          git diff --exit-code -- '*.ptx'
       - name: Kiểm tra bảng Unicode của tokenizer
         if: runner.os == 'Linux'
         run: |
@@ -36,7 +37,7 @@ jobs:
           git diff --exit-code -- crates/llmk-consts/src/tok/unicode.rs
       - name: Kiểm tra giới hạn file, method, hằng số và env (docs/REFACTOR_V3.md)
         if: runner.os == 'Linux'
-        run: python3 -X utf8 ref/limits.py
+        run: python -X utf8 ref/limits.py
       - name: test
         run: cargo test --workspace
       - name: clippy

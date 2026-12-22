@@ -20,11 +20,11 @@ Runtime suy luận lai CPU + CUDA cho Qwen4 MoE và Qwen3.5/3.6 MoE, viết bằ
 
 ## Điểm chính
 
-- **Lập kế hoạch trước khi chạy.** Planner dựa trên băng thông RAM và SSD đo được để quyết định trọng số nào nằm trên VRAM, nằm trong RAM hay đọc từ SSD, trước khi chạy đồ thị decode. Model 33,6 GiB chạy được trên máy 32 GB.
-- **Không cần CUDA toolkit.** Backend GPU nạp CUDA Driver API từ `nvcuda.dll` lúc chạy. Mọi kernel là PTX viết tay, nhúng trong binary.
+- **Lập kế hoạch trước khi chạy.** Trước khi chạy đồ thị decode, planner dựa trên kích thước tensor, ngân sách RAM và VRAM trống để quyết định trọng số nào nằm trên VRAM, nằm trong RAM hay đọc từ SSD. `llmk plan` còn ước lượng tốc độ từ băng thông RAM và SSD đo được. Model 33,6 GiB chạy được trên máy 32 GB.
+- **Không cần CUDA toolkit.** Backend GPU nạp CUDA Driver API lúc chạy, từ `nvcuda.dll` trên Windows và `libcuda.so.1` trên Linux. Mọi kernel là PTX viết tay, nhúng trong binary.
 - **So với bản trước.** Trên Qwen4, mỗi bước tối ưu chỉ được nhận khi dump logits trùng từng byte với bản trước. Số ít bước cố ý đổi cách làm tròn (HC bằng FP16 Tensor Core khi prefill, `LLMK_GPU_HC_MMA`) phải qua cổng KL trước.
-- **Không phụ thuộc ngoài.** Workspace gồm sáu crate, không lấy gì từ crates.io. Đọc GGUF, GEMV lượng tử, pool luồng và lớp gọi CUDA đều nằm trong repo.
-- **Chạy được khi thiếu RAM.** Khi ngân sách RAM nhỏ hơn model, expert đi qua cache LRU, đọc SSD song song bằng Direct I/O. Với ngân sách 8 GiB, decode vẫn đạt 34,8 tok/s.
+- **Không phụ thuộc ngoài.** Workspace gồm bảy crate, không lấy gì từ crates.io. Đọc GGUF, GEMV lượng tử, pool luồng và lớp gọi CUDA đều nằm trong repo.
+- **Chạy được khi thiếu RAM.** Khi ngân sách RAM nhỏ hơn model, expert đi qua cache LRU, đọc SSD song song bằng Direct I/O. Với ngân sách 8 GiB, decode sau prompt 399 token vẫn đạt 34,8 tok/s.
 
 ## Model hỗ trợ
 
@@ -35,7 +35,7 @@ Model chọn theo `general.architecture` trong tệp GGUF; architecture khác b�
 | `qwen4exp` | Qwen4-35B-A3B (HC, PLE, indexer attention thưa) | Mục tiêu chính: đường CPU và toàn bộ đường GPU, mọi số đo bên dưới |
 | `qwen35moe` | Qwen3.5/3.6-35B-A3B (một luồng residual, trọng số dense Q8_0) | Đường CPU, prefill theo lô và decode trên GPU ([`docs/QWEN35_PREFILL.md`](docs/QWEN35_PREFILL.md)) |
 
-`qwen35moe` chạy chung code với Qwen4: một luồng residual được coi là HC một luồng, không trộn. Trên GPU, trọng số dense Q8_0 nằm ở dạng FP16. Logits đường GPU không trùng bit với đường CPU của nó. Lúc thêm đường GPU, top-1 cưỡng bức so với llama.cpp b13171 là 93/96 trên ba prompt dài (đường CPU 92/96) và 95/96 trên ba prompt ngắn (đường CPU 96/96, bước lệch là một ca gần hoà).
+`qwen35moe` chạy chung code với Qwen4: một luồng residual được coi là HC một luồng, không trộn. Trên GPU, trọng số dense Q8_0 giữ nguyên dạng Q8_0. Logits đường GPU không trùng bit với đường CPU của nó. Lúc thêm đường GPU, top-1 cưỡng bức so với llama.cpp b13171 là 93/96 trên ba prompt dài (đường CPU 92/96) và 95/96 trên ba prompt ngắn (đường CPU 96/96, bước lệch là một ca gần hoà).
 
 ## Hiệu năng
 
@@ -54,7 +54,7 @@ Máy đo: i5-13400F, RAM DDR4 32 GB, RTX 4060 8 GB (PCIe Gen4 x8), Windows 11 Pr
 
 ## Bắt đầu nhanh
 
-**Cần:** Rust 1.98.1 (ghim trong `rust-toolchain.toml`). Muốn dùng `--gpu` thì cần Windows x86-64, driver NVIDIA và card kiến trúc Ampere trở lên (RTX 30xx/40xx).
+**Cần:** Rust 1.98.1 (ghim trong `rust-toolchain.toml`). Muốn dùng `--gpu` thì cần Windows hoặc Linux x86-64, driver NVIDIA và card kiến trúc Ampere trở lên (RTX 30xx/40xx).
 
 ```bash
 git clone https://github.com/pudo58/llmk
@@ -81,7 +81,9 @@ target/release/llmk bench --model "$model" --prompt-file greeting.txt --ctx 4096
 ```
 
 > [!NOTE]
-> `run`, `bench` và `tune` nhận văn bản qua `--prompt` hoặc `--prompt-file`, hoặc nhận ID thập phân cách nhau bằng khoảng trắng qua `--ids-file`. Tokenizer hỗ trợ GGUF `gpt2` với `pre=qwen4` hoặc `pre=qwen35`. `tune` mã hoá văn bản một lần rồi dùng lại ID cho mọi lượt đo. `serve` nhận văn bản và ID qua stdin. `--gate-list` vẫn chỉ nhận ID.
+> `run`, `bench` và `tune` nhận văn bản qua `--prompt` hoặc `--prompt-file`, hoặc nhận ID thập phân cách nhau bằng khoảng trắng qua `--ids-file`. Tokenizer hỗ trợ GGUF `gpt2` với `pre=qwen4` hoặc `pre=qwen35`. `tune` mã hoá văn bản một lần rồi dùng lại ID cho mọi lượt đo. `serve` nhận văn bản và ID qua stdin. `--gate-list` vẫn chỉ nhận ID. File ID có thể là UTF-8 hoặc UTF-16 có BOM, như PowerShell 5.1 ghi ra.
+>
+> Văn bản raw mặc định là literal: `<|im_start|>` được mã hoá như chữ thường. Tự viết ChatML thì thêm `--special all`. Văn bản không được chuẩn hoá NFC, nên dấu tiếng Việt dạng tổ hợp (ví dụ chép từ macOS) tốn nhiều token hơn.
 
 `run`, `bench`, `tune` và `tokenize` nhận `--chat` với prompt văn bản cho một lượt Qwen4 hoặc Qwen3.6. `--system TEXT` thêm một lượt system riêng. Chat luôn mã hoá cả hai nội dung theo literal và từ chối `--special`. Thinking mặc định bật. Chỉ Qwen4 cho đổi `--effort high` sang `low` hoặc `xhigh` khi bật thinking.
 
@@ -94,7 +96,7 @@ PROMPT = (--ids-file IDS | --prompt TEXT | --prompt-file FILE)
 
 llmk probe  [--ssd-file-mib 1024]
 llmk tensors --model MODEL
-llmk plan   --model MODEL --ram 24GiB [--state 256MiB] [--ssd-file-mib 1024] [--gpu]
+llmk plan   --model MODEL --ram 24GiB [--ctx 4096] [--state 256MiB] [--ssd-file-mib 1024] [--gpu]
 llmk tokenize --model MODEL (--prompt TEXT | --prompt-file FILE) [--special literal|user|all | --chat] [--json]
 llmk detokenize --model MODEL --ids-file IDS [--show-special] [--strict]
 llmk run    --model MODEL PROMPT --ctx 4096 --max-new 128 --ram 24GiB [--state 256MiB] [--gpu]
@@ -106,18 +108,20 @@ llmk serve  --model MODEL --ctx 4096 --ram 24GiB [--state 256MiB] [--gpu]
 
 | Lệnh | Việc làm |
 | --- | --- |
-| `probe` | Đo băng thông RAM một luồng và nhiều luồng, cùng tốc độ đọc đĩa tuần tự và ngẫu nhiên. Planner dùng băng thông RAM nhiều luồng và tốc độ đọc ngẫu nhiên. Tệp thử SSD mặc định 1 GiB. |
-| `plan` | In kế hoạch đặt tensor, không chạy model. |
+| `probe` | Đo băng thông RAM một luồng và nhiều luồng, cùng tốc độ đọc đĩa tuần tự và ngẫu nhiên. Phép đo SSD ghi một tệp tạm, mặc định 1 GiB. |
+| `plan` | In kế hoạch đặt tensor cho `--ctx` (mặc định 4096), không chạy model. Ước lượng tốc độ dùng băng thông RAM nhiều luồng và tốc độ đọc ngẫu nhiên trên chính tệp model. Phần VRAM chưa gồm KV trên card. |
 | `tokenize` / `detokenize` | Chuyển văn bản thành một dòng ID, hoặc giải tệp ID ngược ra văn bản UTF-8. |
-| `run` / `bench` | Sinh greedy. Với đầu vào văn bản, `run` in phần mới sinh đến trước EOS đầu tiên; với `--ids-file` thì in mọi ID, mỗi dòng một ID. Dùng `--output ids` để xem toàn dãy ID hoặc `--json` để xem cả hai. `bench` in JSON toàn dãy trên stdout và thời gian trên stderr. Thêm `--tuned` để dùng cấu hình đã lưu. |
-| `tune` | Đo vài tuỳ chọn `LLMK_*` đang tắt mặc định ([D6](docs/D6.md)). Chỉ giữ tuỳ chọn sinh đúng ID và nhanh hơn mặc định ở mọi lượt, rồi lưu vào `MODEL.llmk-tune` theo card, driver, model và ngân sách RAM. Biến bạn tự đặt luôn thắng. |
+| `run` / `bench` | Sinh greedy. Với đầu vào văn bản, `run` in dần phần mới sinh và dừng ở EOS đầu tiên; với `--ids-file` thì in mọi ID, mỗi dòng một ID. Dùng `--output ids` để xem toàn dãy ID hoặc `--json` để xem cả hai. `bench` luôn sinh đủ `--max-new`, in JSON toàn dãy trên stdout và thời gian trên stderr. Thêm `--tuned` để dùng cấu hình đã lưu. |
+| `tune` | Đo vài tuỳ chọn `LLMK_*` đang tắt mặc định ([D6](docs/D6.md)). Chỉ giữ tuỳ chọn sinh đúng ID trong một lượt kiểm ngắn, decode nhanh hơn mặc định ở mọi lượt và không làm prefill chậm quá 10%, rồi lưu vào `MODEL.llmk-tune` theo card, driver, model và ngân sách RAM. Biến bạn tự đặt luôn thắng. |
 | `serve` | Mở model một lần và in `ready`. Gửi từng dòng qua stdin. Mỗi yêu cầu bắt đầu từ chuỗi rỗng và nhận một dòng stdout theo thứ tự gửi ([D7](docs/D7.md)). |
 
 ```text
-gen MAX_NEW ID ID ...        -> ok ID ... | stopped ID ... | err LÝ DO
-text MAX_NEW PAYLOAD         -> ok-text TEXT | stopped-text TEXT | err LÝ DO
-chat MAX_NEW on|off PAYLOAD  -> ok-text TEXT | stopped-text TEXT | err LÝ DO
+gen MAX_NEW ID ID ...        -> ok ID ... | full ID ... | stopped ID ... | err LÝ DO
+text MAX_NEW PAYLOAD         -> ok-text TEXT | full-text TEXT | stopped-text TEXT | err LÝ DO
+chat MAX_NEW on|off PAYLOAD  -> ok-text TEXT | full-text TEXT | stopped-text TEXT | err LÝ DO
 ```
+
+`full` nghĩa là hết ctx trước khi đủ `MAX_NEW`. `text` và `chat` dừng ở EOS, `gen` luôn chạy đủ `MAX_NEW`. Thời gian in ra stderr: hãy đọc hoặc chuyển hướng nó.
 
 Với `text` và `chat`, dùng một dấu cách ASCII giữa các trường. Mọi khoảng trắng còn lại thuộc payload. Hai chiều dùng `\n`, `\r`, `\t` và `\\`. `text` mã hoá literal. `chat` nhận một lượt user với thinking bật (`on`, mức high) hoặc tắt (`off`). Cả hai hiển thị như `run` mặc định. `stop` dừng các yêu cầu đã gửi đang chạy hoặc xếp hàng. `quit` thoát.
 
@@ -128,8 +132,8 @@ Cách so logits (`--force-ids`, `--gate-list`) xem [README tiếng Anh](README.m
 | Nền tảng | CPU | GPU (`--gpu`) |
 | --- | --- | --- |
 | Windows x86-64 | ✅ AVX2/FMA, có đường scalar dự phòng | ✅ CUDA Driver API nạp từ `nvcuda.dll`, không cần toolkit |
-| Linux x86-64 | ✅ | ❌ Backend GPU đang `#[cfg(windows)]`, `--gpu` trả lỗi |
-| Linux aarch64 | ✅ Biên dịch được (CI chạy `cargo check`), đường scalar | ❌ |
+| Linux x86-64 | ✅ | ✅ CUDA Driver API nạp từ `libcuda.so.1`; đã chạy trên RTX 4090 và L40 ([`docs/DECODE_FLOW.md`](docs/DECODE_FLOW.md)) |
+| Linux aarch64 | ✅ Biên dịch được (CI chạy `cargo check`), đường scalar | ⚠️ Biên dịch được, chưa chạy |
 
 PTX khai báo `.target sm_80`, nên `--gpu` cần GPU NVIDIA từ Ampere trở lên. Card cũ hơn (RTX 20xx, GTX 16xx) sẽ lỗi khi nạp module.
 
