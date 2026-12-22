@@ -348,7 +348,7 @@ impl ExpModel {
         if let Some(cache) = seq.decode_cache.as_mut() {
             cache.begin_token();
         }
-        let mut flow = self.flow_begin()?;
+        let mut flow = self.flow_begin(&seq.state)?;
         for (layer, lw) in self.weights.layers.iter().enumerate() {
             if let Some(pw) = &lw.ple {
                 let ple = ple.ok_or_else(|| ExpError::Layout("thiếu PLE".into()))?;

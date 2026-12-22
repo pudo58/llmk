@@ -64,9 +64,10 @@ pub(crate) fn flow_begin(
     layers: usize,
     total: usize,
     kv_floats: usize,
+    kv: (usize, usize, usize),
 ) -> Result<FlowMode, GemvError> {
     on_card!(
-        rt::flow_begin(layers, total, kv_floats),
+        rt::flow_begin(layers, total, kv_floats, kv),
         Ok(FlowMode::default())
     )
 }

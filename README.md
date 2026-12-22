@@ -35,7 +35,7 @@ The model is chosen by `general.architecture` in the GGUF file; any other archit
 | `qwen4exp` | Qwen4-35B-A3B (HC, PLE, sparse-attention indexer) | Main target: CPU path and full GPU path, all benchmarks below |
 | `qwen35moe` | Qwen3.5/3.6-35B-A3B (single residual stream, Q8_0 dense weights) | CPU path, batched prefill and decode on the GPU ([`docs/QWEN35_PREFILL.md`](docs/QWEN35_PREFILL.md)) |
 
-`qwen35moe` runs through the same code as Qwen4: its single residual stream is treated as HC with one stream and no mixing. On the GPU its Q8_0 dense weights stay in Q8_0. Its GPU logits are not bit-identical to its CPU path. When the GPU path was added, teacher-forced top-1 agreement with llama.cpp b13171 was 93/96 on three long prompts (CPU path 92/96) and 95/96 on three short ones (CPU path 96/96, the one miss a near-tie).
+`qwen35moe` runs through the same code as Qwen4: its single residual stream is treated as HC with one stream and no mixing. On the GPU its Q8_0 dense weights stay in Q8_0. Its GPU logits are not bit-identical to its CPU path. When the GPU path was added, teacher-forced top-1 agreement with llama.cpp b13171 was 93/96 on three long prompts (CPU path 92/96) and 95/96 on three short ones (CPU path 96/96, the one miss a near-tie). Its full attention runs on the GPU for the first 16,384 positions only. Beyond that attention moves to the CPU, and both prefill and decode become several times slower. Qwen4 has no such limit.
 
 ## Performance
 
@@ -189,7 +189,7 @@ cargo check --workspace --target aarch64-unknown-linux-gnu
 python -X utf8 ref/limits.py   # code limits enforced by CI
 ```
 
-Tests that need the real model or a GPU are `#[ignore]`; CI runs only the scaled-down configuration.
+Tests that need the real model are `#[ignore]`; CI runs only the scaled-down configuration. The GPU kernel tests run with the normal suite and skip themselves when the machine has no CUDA device. Set `LLMK_TEST_GPU=1` to turn a skip into a failure.
 
 ```bash
 # GPU matches CPU (44/44 top-1); needs a GPU and the GGUF file
@@ -318,6 +318,7 @@ The defaults are the fastest measured configuration. The `LLMK_*` variables belo
 | `LLMK_QWEN4_GGUF` | — | Như `LLMK_GGUF`, được ưu tiên trong `llamacpp_greedy_128`, test cấu hình `exp` và test model thật của `llmk-tok` |
 | `LLMK_QWEN36_GGUF` | — | Đường dẫn GGUF Qwen3.6 cho test model thật của `llmk-tok` và `llmk-core` |
 | `LLMK_RAM` | 24 GiB | Ngân sách RAM (byte) cho các test model thật |
+| `LLMK_TEST_GPU` | tắt | `1`: test kernel GPU báo lỗi thay vì tự bỏ qua khi máy không có CUDA |
 
 </details>
 

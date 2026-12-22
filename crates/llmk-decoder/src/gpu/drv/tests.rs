@@ -77,10 +77,15 @@ fn run(
     result
 }
 
-pub(super) fn open_or_skip() -> Option<Device> {
+/// Card cho test. Máy không có CUDA thì test tự bỏ qua; `LLMK_TEST_GPU=1` biến việc bỏ qua
+/// thành lỗi, để lượt chạy cần card không báo đạt khi chưa kiểm gì.
+pub(crate) fn open_or_skip() -> Option<Device> {
     match Device::open() {
         Ok(dev) => Some(dev),
-        Err(err) if err.is_unavailable() => None,
+        Err(err) if err.is_unavailable() && !llmk_env::TEST_GPU.on() => {
+            eprintln!("BỎ QUA: {err}");
+            None
+        }
         Err(err) => panic!("{err}"),
     }
 }

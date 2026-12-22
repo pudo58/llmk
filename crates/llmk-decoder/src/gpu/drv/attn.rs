@@ -40,6 +40,10 @@ pub(crate) trait AttnOps {
         preserve: bool,
     ) -> Result<(), GpuError>;
 
+    /// KV trên card của `slot` đang theo kịp host (đủ `need - 1` vị trí) và vị trí thứ `need`
+    /// không còn vừa chỗ đã cấp.
+    fn attn_kv_full(&self, slot: usize, need: usize) -> bool;
+
     /// Kiểm bit K/V còn hiệu lực ở mọi slot.
     #[cfg(test)]
     fn kv_bits(&mut self, dim: usize) -> Vec<Vec<u32>>;
@@ -103,6 +107,12 @@ impl AttnOps for Device {
         self.free_ptr(ptr);
         self.attn_kv[slot] = (fresh, new_cap, keep);
         Ok(())
+    }
+
+    fn attn_kv_full(&self, slot: usize, need: usize) -> bool {
+        self.attn_kv
+            .get(slot)
+            .is_some_and(|&(ptr, cap, have)| ptr != 0 && have + 1 == need && need > cap)
     }
 
     #[cfg(test)]

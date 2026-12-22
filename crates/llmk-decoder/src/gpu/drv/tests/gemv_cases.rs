@@ -4,10 +4,8 @@ use super::*;
 
 #[test]
 fn gemv_matches_exact_f32_sums_when_a_device_is_present() {
-    let mut dev = match Device::open() {
-        Ok(dev) => dev,
-        Err(err) if err.is_unavailable() => return,
-        Err(err) => panic!("{err}"),
+    let Some(mut dev) = open_or_skip() else {
+        return;
     };
     let mut y = [0f32; 2];
     let w16 = [1.0f32, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 2.0].map(llmk_cpu::f32_to_f16);
@@ -42,10 +40,8 @@ fn gemv_matches_exact_f32_sums_when_a_device_is_present() {
 
 #[test]
 fn dequant_q4_and_q6_match_cpu_f16_bits() {
-    let mut dev = match Device::open() {
-        Ok(dev) => dev,
-        Err(err) if err.is_unavailable() => return,
-        Err(err) => panic!("{err}"),
+    let Some(mut dev) = open_or_skip() else {
+        return;
     };
     check_kind(&mut dev, 0, 144, |block, out| {
         llmk_cpu::dequant_block_q4_k(block, out).unwrap();

@@ -233,6 +233,25 @@ pub(super) fn etab_entry(slot: Option<(u64, [Part; 3])>) -> [u64; 4] {
     }
 }
 
+impl Runtime {
+    /// Chạy `f` với các ô bảng expert chờ ghi (địa chỉ, nội dung). `f` lỗi thì giữ lại mọi ô để
+    /// lần sau ghi lại, vì không biết ô nào đã tới card; ghi hai lần cùng thứ tự cho cùng bảng.
+    pub(super) fn with_etab_pending<T>(
+        &mut self,
+        f: impl FnOnce(&mut Device, &[(u64, [u64; 4])]) -> Result<T, GpuError>,
+    ) -> Result<T, GpuError> {
+        let base = self.etab;
+        let cells: Vec<(u64, [u64; 4])> = self
+            .etab_pending
+            .iter()
+            .map(|&(cell, entry)| (base + (cell * 32) as u64, entry))
+            .collect();
+        let out = f(&mut self.dev, &cells)?;
+        self.etab_pending.clear();
+        Ok(out)
+    }
+}
+
 /// L16: MoE chọn expert trên card (`Device::moe_gpu`). `None` khi không áp dụng được (caller
 /// dùng đường host). `Some((y, rb))`: rb = ID[8], trọng số[8] (bit f32), cờ trúng[8], số trúng.
 #[allow(clippy::too_many_arguments)]
@@ -272,30 +291,25 @@ pub(crate) fn moe_gpu_dev(
         std::slice::from_raw_parts(sgate.as_ptr().cast::<u8>(), std::mem::size_of_val(sgate))
     };
     let sg = rt.pinned_vec(sg_bytes).map_err(err)?;
-    let base = rt.etab;
-    let pending: Vec<(u64, [u64; 4])> = rt
-        .etab_pending
-        .drain(..)
-        .map(|(cell, entry)| (base + (cell * 32) as u64, entry))
-        .collect();
-    let tab_row = base + (layer * ETAB_EXPERTS * 32) as u64;
+    let tab_row = rt.etab + (layer * ETAB_EXPERTS * 32) as u64;
     let mut rb = [0u32; 25];
     let started = std::time::Instant::now();
     let y = rt
-        .dev
-        .moe_gpu(
-            mat,
-            x_dev,
-            tab_row,
-            sg,
-            [kg, kd],
-            shared,
-            shared.0.rows,
-            &pending,
-            inject,
-            mixed,
-            &mut rb,
-        )
+        .with_etab_pending(|dev, pending| {
+            dev.moe_gpu(
+                mat,
+                x_dev,
+                tab_row,
+                sg,
+                [kg, kd],
+                shared,
+                shared.0.rows,
+                pending,
+                inject,
+                mixed,
+                &mut rb,
+            )
+        })
         .map_err(err)?;
     WAIT_US.fetch_add(started.elapsed().as_micros() as u64, Relaxed);
     Ok(Some((y, rb)))
@@ -341,30 +355,25 @@ pub(crate) fn moe_gpu_many(
         std::slice::from_raw_parts(sgate.as_ptr().cast::<u8>(), std::mem::size_of_val(sgate))
     };
     let sg = rt.pinned_vec(sg_bytes).map_err(err)?;
-    let base = rt.etab;
-    let pending: Vec<(u64, [u64; 4])> = rt
-        .etab_pending
-        .drain(..)
-        .map(|(cell, entry)| (base + (cell * 32) as u64, entry))
-        .collect();
-    let tab_row = base + (layer * ETAB_EXPERTS * 32) as u64;
+    let tab_row = rt.etab + (layer * ETAB_EXPERTS * 32) as u64;
     let started = std::time::Instant::now();
-    rt.dev
-        .moe_gpu_many(
+    rt.with_etab_pending(|dev, pending| {
+        dev.moe_gpu_many(
             mat,
             xs,
             tab_row,
             sg,
             [kg, kd],
             shared,
-            &pending,
+            pending,
             rbs,
             ys,
             n,
             inj,
             early,
         )
-        .map_err(err)?;
+    })
+    .map_err(err)?;
     WAIT_US.fetch_add(started.elapsed().as_micros() as u64, Relaxed);
     Ok(true)
 }

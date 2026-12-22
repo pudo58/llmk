@@ -19,6 +19,8 @@ mod plain;
 mod ple;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+pub(crate) use tests::open_or_skip;
 
 /// `LLMK_GPU_G3=3`: decode gộp convolution, SiLU, L2 của DeltaNet và chạy HC bằng CUDA Graph.
 fn g3_on() -> bool {

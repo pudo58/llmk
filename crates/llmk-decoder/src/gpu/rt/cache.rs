@@ -153,8 +153,11 @@ impl ExpertCache for Runtime {
             GEMV_N.fetch_add(1, Relaxed);
             return Ok(true);
         }
+        // Chỉ tin địa chỉ khi expert đang được giữ: lúc giữ, `bind_hosts` vừa gắn địa chỉ này.
+        // Expert đã thả thì RAM ở đó có thể đã chứa expert khác.
         let expert = self.by_host.get(&host).copied().and_then(|loc| {
-            self.experts.get(&loc.key).map(|slot| {
+            let slot = self.experts.get(&loc.key).filter(|slot| slot.users > 0);
+            slot.map(|slot| {
                 let part = slot.parts[loc.part];
                 DevMat {
                     ptr: slot.ptr.saturating_add(part.offset as u64),

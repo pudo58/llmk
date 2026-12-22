@@ -35,7 +35,7 @@
 | `qwen4exp` | Qwen4-35B-A3B（HC、PLE、稀疏注意力索引器） | 主要目标：CPU 路径与完整 GPU 路径，下方所有基准测试 |
 | `qwen35moe` | Qwen3.5/3.6-35B-A3B（单条残差流，Q8_0 稠密权重） | CPU 路径，GPU 上的批量预填充与解码（[`docs/QWEN35_PREFILL.md`](docs/QWEN35_PREFILL.md)） |
 
-`qwen35moe` 与 Qwen4 共用代码：单条残差流被视为只有一条流、不做混合的 HC。在 GPU 上，Q8_0 稠密权重保持 Q8_0 格式。其 GPU logits 与其 CPU 路径并非逐位一致。加入 GPU 路径时，与 llama.cpp b13171 的强制解码 top-1 一致率：三个长提示词为 93/96（CPU 路径 92/96），三个短提示词为 95/96（CPU 路径 96/96，唯一的差异是一个接近平局的步骤）。
+`qwen35moe` 与 Qwen4 共用代码：单条残差流被视为只有一条流、不做混合的 HC。在 GPU 上，Q8_0 稠密权重保持 Q8_0 格式。其 GPU logits 与其 CPU 路径并非逐位一致。加入 GPU 路径时，与 llama.cpp b13171 的强制解码 top-1 一致率：三个长提示词为 93/96（CPU 路径 92/96），三个短提示词为 95/96（CPU 路径 96/96，唯一的差异是一个接近平局的步骤）。它的完整注意力只在前 16,384 个位置上使用 GPU；超过之后注意力回到 CPU，预填充和解码都会慢数倍。Qwen4 没有此限制。
 
 ## 性能
 
@@ -145,7 +145,7 @@ cargo check --workspace --target aarch64-unknown-linux-gnu
 python -X utf8 ref/limits.py   # CI 检查的代码规模限制
 ```
 
-需要真实模型或 GPU 的测试均标记为 `#[ignore]`，CI 只运行缩小配置。运行方法见[英文 README](README.md#build-and-test)。
+需要真实模型的测试均标记为 `#[ignore]`，CI 只运行缩小配置。GPU 内核测试随普通测试一起运行，机器没有 CUDA 设备时会自动跳过；设置 `LLMK_TEST_GPU=1` 可使跳过变为失败。运行方法见[英文 README](README.md#build-and-test)。
 
 PTX 由 `crates/llmk-decoder/src/gpu/` 中同目录的 Python 脚本生成（例如 `gemv.ptx` 的一部分由 `gen_gemv2.py` 生成，`plain.ptx` 由 `gen_plain.py` 生成）。修改内核时请修改脚本并重新运行。CI 会重新运行所有生成脚本，`.ptx` 不一致即失败。新内核使用 `llmk_consts::decoder::gpu::kernel` 中的下一个编号，并加入 `KERNEL_NAMES`。
 

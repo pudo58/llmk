@@ -183,6 +183,7 @@ vars! {
     QWEN4_GGUF = Text, "";
     QWEN36_GGUF = Text, "";
     RAM = Text, "24 GiB";
+    TEST_GPU = Off, "tắt";
 }
 
 pub fn find(name: &str) -> Option<&'static Var> {

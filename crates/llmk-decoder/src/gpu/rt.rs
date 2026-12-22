@@ -246,6 +246,37 @@ pub(crate) struct Runtime {
     lost: Vec<u64>,
 }
 
+impl Runtime {
+    /// Runtime chưa ghim gì, chưa có chỗ cho expert.
+    fn bare(dev: Device, name: String) -> Self {
+        Self {
+            dev,
+            name,
+            resident: HashMap::new(),
+            experts: HashMap::new(),
+            by_host: HashMap::new(),
+            cap: 0,
+            decode_cap: 0,
+            prefill_cap: 0,
+            full: false,
+            clock: 0,
+            ssm: 0,
+            ssm_bytes: 0,
+            gdn_cpu: false,
+            conv: 0,
+            conv_bytes: 0,
+            vecs: HashMap::new(),
+            etab: 0,
+            etab_pending: Vec::new(),
+            shrunk: false,
+            ckpt: Vec::new(),
+            arena: None,
+            broken: false,
+            lost: Vec::new(),
+        }
+    }
+}
+
 pub(super) fn open(session: &Session) -> Result<Runtime, GpuError> {
     let layout = vram_layout(session.index()).map_err(GpuError::msg)?;
     let dev = Device::open()?;
@@ -259,31 +290,7 @@ pub(super) fn open(session: &Session) -> Result<Runtime, GpuError> {
     }
     let name = dev.name()?;
     let mats = resident_mats(session.index()).map_err(GpuError::msg)?;
-    let mut rt = Runtime {
-        dev,
-        name,
-        resident: HashMap::with_capacity(mats.len()),
-        experts: HashMap::new(),
-        by_host: HashMap::new(),
-        cap: 0,
-        decode_cap: 0,
-        prefill_cap: 0,
-        full: false,
-        clock: 0,
-        ssm: 0,
-        ssm_bytes: 0,
-        gdn_cpu: false,
-        conv: 0,
-        conv_bytes: 0,
-        vecs: HashMap::new(),
-        etab: 0,
-        etab_pending: Vec::new(),
-        shrunk: false,
-        ckpt: Vec::new(),
-        arena: None,
-        broken: false,
-        lost: Vec::new(),
-    };
+    let mut rt = Runtime::bare(dev, name);
     rt.pin(session, &mats)?;
     let (free, _) = rt.dev.mem_info()?;
     rt.cap = usize::try_from(

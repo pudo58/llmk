@@ -4,20 +4,59 @@ use super::super::FlowMode;
 use super::super::drv::{FlowDelta, FlowOut};
 use super::*;
 
+impl Runtime {
+    /// Cấp chỗ KV cho vị trí thứ `need` của `slots` lớp attention. Thiếu VRAM thì đẩy expert
+    /// ngay ở đây, trước khi chọn chế độ token: đẩy giữa token làm MoE chạy liền trượt expert.
+    /// Không còn gì để đẩy thì để attention báo lỗi như thường.
+    fn kv_ahead(&mut self, (slots, need, kv_dim): (usize, usize, usize)) -> Result<(), GpuError> {
+        for slot in 0..slots {
+            while self.dev.attn_kv_full(slot, need) {
+                match self.dev.attn_kv_reserve(slot, need, kv_dim, true) {
+                    Ok(()) => break,
+                    Err(err) if err.code == CUDA_OOM => {
+                        if !self.evict_vram()? {
+                            return Ok(());
+                        }
+                    }
+                    Err(err) => return Err(err),
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Chế độ của token kế, sau khi KV đã đủ chỗ cho nó.
+    pub(super) fn flow_mode(
+        &mut self,
+        level: Option<u8>,
+        total: usize,
+        kv: (usize, usize, usize),
+    ) -> Result<FlowMode, GpuError> {
+        if level != Some(0) {
+            self.kv_ahead(kv)?;
+        }
+        let full = total > 0 && self.experts.len() >= total;
+        Ok(FlowMode::pick(level, full))
+    }
+}
+
 /// Đầu token. `total` là số expert của model, `kv_floats` là tổng f32 K/V mới của mọi lớp
-/// attention. MoE chỉ chạy liền khi card giữ đủ expert: khi đó không lớp nào cần host tính phần
-/// trượt. Card nhỏ hơn đi đường thường.
+/// attention, `kv` là (số lớp attention, số vị trí kể cả token này, `kv_dim`). MoE chỉ chạy
+/// liền khi card giữ đủ expert: khi đó không lớp nào cần host tính phần trượt. Card nhỏ hơn đi
+/// đường thường.
 pub(crate) fn flow_begin(
     layers: usize,
     total: usize,
     kv_floats: usize,
+    kv: (usize, usize, usize),
 ) -> Result<FlowMode, GemvError> {
     let mut slot = access();
     let Some(rt) = slot.as_mut() else {
         return Ok(FlowMode::default());
     };
-    let full = total > 0 && rt.experts.len() >= total;
-    let mode = FlowMode::pick(llmk_env::GPU_FLOW.parse(), full);
+    let mode = rt
+        .flow_mode(llmk_env::GPU_FLOW.parse(), total, kv)
+        .map_err(|err| GemvError::Device(err.msg))?;
     if !mode.block {
         return Ok(mode);
     }

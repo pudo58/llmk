@@ -35,7 +35,7 @@ Model chọn theo `general.architecture` trong tệp GGUF; architecture khác b�
 | `qwen4exp` | Qwen4-35B-A3B (HC, PLE, indexer attention thưa) | Mục tiêu chính: đường CPU và toàn bộ đường GPU, mọi số đo bên dưới |
 | `qwen35moe` | Qwen3.5/3.6-35B-A3B (một luồng residual, trọng số dense Q8_0) | Đường CPU, prefill theo lô và decode trên GPU ([`docs/QWEN35_PREFILL.md`](docs/QWEN35_PREFILL.md)) |
 
-`qwen35moe` chạy chung code với Qwen4: một luồng residual được coi là HC một luồng, không trộn. Trên GPU, trọng số dense Q8_0 giữ nguyên dạng Q8_0. Logits đường GPU không trùng bit với đường CPU của nó. Lúc thêm đường GPU, top-1 cưỡng bức so với llama.cpp b13171 là 93/96 trên ba prompt dài (đường CPU 92/96) và 95/96 trên ba prompt ngắn (đường CPU 96/96, bước lệch là một ca gần hoà).
+`qwen35moe` chạy chung code với Qwen4: một luồng residual được coi là HC một luồng, không trộn. Trên GPU, trọng số dense Q8_0 giữ nguyên dạng Q8_0. Logits đường GPU không trùng bit với đường CPU của nó. Lúc thêm đường GPU, top-1 cưỡng bức so với llama.cpp b13171 là 93/96 trên ba prompt dài (đường CPU 92/96) và 95/96 trên ba prompt ngắn (đường CPU 96/96, bước lệch là một ca gần hoà). Attention đầy đủ của nó chỉ chạy trên GPU trong 16.384 vị trí đầu. Quá mốc đó attention về CPU, prefill và decode chậm đi vài lần. Qwen4 không có giới hạn này.
 
 ## Hiệu năng
 
@@ -162,7 +162,7 @@ cargo check --workspace --target aarch64-unknown-linux-gnu
 python -X utf8 ref/limits.py   # giới hạn code, CI kiểm
 ```
 
-Test cần model thật hoặc GPU đều `#[ignore]`; CI chỉ chạy cấu hình thu nhỏ. Lệnh chạy chúng xem [README tiếng Anh](README.md#build-and-test).
+Test cần model thật đều `#[ignore]`; CI chỉ chạy cấu hình thu nhỏ. Test kernel GPU chạy cùng bộ test thường và tự bỏ qua khi máy không có CUDA; đặt `LLMK_TEST_GPU=1` để việc bỏ qua thành lỗi. Lệnh chạy chúng xem [README tiếng Anh](README.md#build-and-test).
 
 PTX do các script Python cạnh nó trong `crates/llmk-decoder/src/gpu/` sinh ra (ví dụ một phần `gemv.ptx` từ `gen_gemv2.py`, `plain.ptx` từ `gen_plain.py`). Sửa kernel thì sửa script rồi chạy lại. CI sinh lại `gemv.ptx`, `hc_split.ptx`, `hc_reord.ptx` và báo lỗi nếu khác. Kernel mới lấy chỉ số kế tiếp trong `llmk_consts::decoder::gpu::kernel` và thêm tên vào `KERNEL_NAMES`.
 
