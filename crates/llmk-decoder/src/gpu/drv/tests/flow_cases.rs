@@ -2,19 +2,11 @@
 
 use super::*;
 
-fn sigmoid(x: f32) -> f32 {
-    if x >= 0.0 {
-        1.0 / (1.0 + (-x).exp())
-    } else {
-        x.exp() / (1.0 + x.exp())
-    }
-}
+use crate::gpu::{sigmoid_exact, softplus_exact};
 
-/// `[g, beta]` như `rt::delta::{softplus_exact, sigmoid_exact}`.
+/// `[g, beta]` như đường đợi host (`rt::delta`).
 fn host(ba: f32, soft: f32, dt: f32, a: f32) -> [f32; 2] {
-    let x = soft + dt;
-    let g = if x > 20.0 { x } else { (1.0 + x.exp()).ln() };
-    [g * a, sigmoid(ba)]
+    [softplus_exact(soft + dt) * a, sigmoid_exact(ba)]
 }
 
 #[test]
@@ -63,16 +55,12 @@ fn flow_gate_matches_host_bits() {
         let mut gains = [0f32; HC];
         dev.finish_into(gain, &mut gains).unwrap();
         for (g, &x) in gains.iter().zip(&inj) {
-            let want = 2.0 * sigmoid(x);
+            // Windows: `math::sigmoid` của `gains_of` trùng bit với `sigmoid_exact`.
+            let want = 2.0 * sigmoid_exact(x);
             bad += usize::from(g.to_bits() != want.to_bits());
         }
     }
-    // `expf`/`logf` của UCRT bằng bản f64 làm tròn; glibc có thể lệch 1 ulp ở vài giá trị.
-    if cfg!(windows) {
-        assert_eq!(bad, 0);
-    } else {
-        assert!(bad * 1000 < 400 * 2 * N, "{bad} giá trị lệch");
-    }
+    assert_eq!(bad, 0);
     for ptr in [ba, dt, a, out, gain] {
         dev.free_ptr(ptr);
     }

@@ -1,6 +1,6 @@
 # Decode chạy liền (`LLMK_GPU_FLOW`)
 
-Trong một token decode, host xếp lệnh của mọi lớp rồi chỉ đợi card ở vài chỗ, thay vì đợi ở từng lớp. Kết quả trùng từng bit với đường thường trên Windows.
+Trong một token decode, host xếp lệnh của mọi lớp rồi chỉ đợi card ở vài chỗ, thay vì đợi ở từng lớp. Kết quả trùng từng bit với đường thường, trên cả Windows lẫn Linux.
 
 | Mức | DeltaNet và attention | MoE |
 |---|---|---|
@@ -24,16 +24,16 @@ Trên L40 48 GB, mọi expert nằm trên card nên CPU không tính gì, vậy 
 
 ## Cách hoạt động
 
-- **Cổng trên card.** Kernel `flow_gate` tính cổng DeltaNet (`g`, `beta`) và gain của HC. `exp` và `ln` tính ở f64 rồi làm tròn về f32. `expf` và `logf` của UCRT bằng đúng bản f64 làm tròn trên toàn miền dùng (đã so mọi giá trị f32), nên kết quả trùng bit với host. libc khác có thể lệch 1 ulp ở vài giá trị.
+- **Cổng trên card.** Kernel `flow_gate` tính cổng DeltaNet (`g`, `beta`) và gain của HC. `exp` và `ln` tính ở f64 rồi làm tròn về f32. Trên Windows, host dùng `expf` và `logf` của UCRT, vốn bằng đúng bản f64 làm tròn trên toàn miền dùng (đã so mọi giá trị f32). `expf` của glibc lệch 1 ulp ở khoảng 0,7% giá trị, nên trên nền khác host cũng tính hai cổng này ở f64 rồi làm tròn (`gpu::sigmoid_exact`, `gpu::softplus_exact`). Vì vậy decode trên Linux ra số khác bản trước `LLMK_GPU_FLOW`.
 - **K/V về cuối token.** K, V và khoá indexer mới của từng lớp chép vào một buffer ghim. Host nối chúng vào bản sao KV sau lần đợi cuối. Quá 2.048 vị trí, host vẫn đợi khoá indexer ở mỗi lớp attention để chọn block.
 - **Router không về host.** Kernel `moe_route` vốn đã tự tra bảng expert trên card. Kết quả của mọi lớp ghi vào một bảng, đọc một lần ở cuối token để kiểm mọi expert đã trúng và cập nhật LRU.
-- **Nạp đủ expert.** Khi sức chứa decode đủ cho mọi expert, llmk nạp hết lên card lúc mở model, và nạp bù sau prefill nếu vùng tạm của lô đã đẩy vài expert ra. Qwen4-35B-A3B Q4_K_M cần khoảng 21 GiB cho expert và trọng số cố định, cộng vùng làm việc.
+- **Nạp đủ expert.** Khi sức chứa decode đủ cho mọi expert, llmk nạp hết lên card lúc mở model ở mọi mức, kể cả `0`, và nạp bù sau prefill nếu vùng tạm của lô đã đẩy vài expert ra. Qwen4-35B-A3B Q4_K_M cần khoảng 21 GiB cho expert và trọng số cố định, cộng vùng làm việc.
 
 MoE chỉ chạy liền khi card giữ đủ expert, vì khi có expert trượt host phải biết router chọn gì để tính phần đó trên CPU. Card nhỏ hơn vẫn đi đường MoE cũ.
 
 ## Kiểm tra
 
-- `flow_gate_matches_host_bits`: 800.000 cặp cổng trên bốn khoảng giá trị, lệch 0 bit so với công thức host.
+- `flow_gate_matches_host_bits`: 800.000 cặp cổng trên bốn khoảng giá trị, lệch 0 bit so với công thức host, trên Windows và Linux.
 - `flow_matches_the_waiting_path` (model thật, RTX 4060): so logits của chuỗi ID cố định, sau khi mọi expert của chuỗi đã trên card. Chuỗi ngắn (attention dense) và chuỗi 2.060 vị trí (sparse) trùng bit ở mức 1 và 2. Chuỗi vắt qua mốc 2.048 trùng bit ở mức 1.
 
 ```powershell
@@ -56,6 +56,26 @@ Khi máy rảnh, decode `docs_4000` từ 39,6–40,9 lên 42,5–43,7 tok/s. Ba 
 
 Cổng nghiệm thu với mặc định mới: accept `LLMK_GPU_HC_MMA=0` lệch 0/14, m5 lệch 0/12.
 
-Trên card chứa đủ expert (như L40 48 GB), MoE cũng chạy liền. Phần này chưa đo vì cần thuê card.
+## Đo trên RTX 4090 24 GB (Linux)
+
+Card có 11.243 slot, đủ cho cả 10.240 expert, nên ở mặc định MoE cũng chạy liền và CPU không tính expert nào. So với bản `2b2ad3d` (trước `LLMK_GPU_FLOW`), 256 token sinh, 6 vòng, thứ tự cấu hình xoay vòng. Decode, tok/s, trung vị và khoảng:
+
+| Prompt | Bản cũ | `0` | `1` | không đặt |
+|---|---:|---:|---:|---:|
+| `docs_4000` | 131,8 (131,3–132,5) | 133,8 (133,4–134,4) | 139,3 (135,9–139,7) | 146,0 (141,4–146,8) |
+| `docs_400` | 137,1 (135,2–139,1) | 149,1 (148,9–149,6) | 155,1 (154,3–155,6) | 164,7 (164,2–165,4) |
+| `rep400x10` | 134,4 (131,7–135,2) | 134,9 (132,5–135,1) | 140,7 (139,8–141,0) | 147,4 (147,0–147,7) |
+
+Tỉ lệ theo cặp cùng vòng:
+
+| Prompt | `1` / `0` | không đặt / `0` | không đặt / bản cũ |
+|---|---:|---:|---:|
+| `docs_4000` | 1,041x (1,014–1,045) | 1,089x (1,053–1,099) | 1,105x (1,076–1,115) |
+| `docs_400` | 1,040x (1,036–1,044) | 1,105x (1,100–1,108) | 1,202x (1,180–1,218) |
+| `rep400x10` | 1,044x (1,041–1,062) | 1,093x (1,088–1,112) | 1,099x (1,088–1,116) |
+
+Trên cùng prompt, mọi mức cho cùng 256 ID. Với `docs_4000` và 64 token, logits của `0`, `1`, `2` và không đặt trùng byte qua hai lượt. Bản cũ ra ID khác ở `docs_4000` và `docs_400` vì cổng trên Linux đổi cách tính (mục "Cổng trên card"); `rep400x10` trùng.
+
+`0` nhanh hơn bản cũ ở `docs_400` (1,088x) vì bản mới nạp hết expert lên card lúc mở model, mất 0,8 s. Đây cũng là lý do prefill `docs_4000` tăng từ khoảng 1.930 lên 2.570 tok/s. Tính cả 0,8 s nạp, lượt prefill đầu tiên còn chậm hơn bản cũ một chút (`docs_4000`: khoảng 2,35 s so với 2,07 s).
 
 Code: `gpu/gen_flow.py`, `gpu/drv/flow.rs`, `gpu/rt/flow.rs`, `exp/forward/flow.rs`.

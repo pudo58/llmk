@@ -395,10 +395,15 @@ fn hc_dev(
     })?)
 }
 
-/// `gain[s] = 2·sigmoid(inject[s])`, đúng như `hc::combine` trên CPU.
+/// `gain[s] = 2·sigmoid(inject[s])`. Windows: đúng như `hc::combine` trên CPU. Nền khác: như cổng
+/// trên card (`flow.ptx`), không theo `expf` của libc, để token chạy liền trùng bit.
 fn gains_of(inject: &[f32], gains: &mut [f32]) {
+    #[cfg(windows)]
+    use super::math::sigmoid;
+    #[cfg(not(windows))]
+    use crate::gpu::sigmoid_exact as sigmoid;
     for (gain, inj) in gains.iter_mut().zip(inject) {
-        *gain = 2.0 * super::math::sigmoid(*inj);
+        *gain = 2.0 * sigmoid(*inj);
     }
 }
 

@@ -26,6 +26,46 @@ impl FlowMode {
     }
 }
 
+/// Cổng `beta` của DeltaNet và gain của HC: `1 / (1 + e^-x)`, tách nhánh theo dấu để không tràn.
+pub(crate) fn sigmoid_exact(x: f32) -> f32 {
+    if x >= 0.0 {
+        let z = exp32(-x);
+        1.0 / (1.0 + z)
+    } else {
+        let z = exp32(x);
+        z / (1.0 + z)
+    }
+}
+
+/// Cổng `g` của DeltaNet trước khi nhân `a`.
+pub(crate) fn softplus_exact(x: f32) -> f32 {
+    if x > 20.0 { x } else { ln32(1.0 + exp32(x)) }
+}
+
+/// Windows: `expf` của UCRT bằng `exp` f64 làm tròn về f32 trên mọi f32 dùng tới, nên giữ
+/// `x.exp()`. Nền khác: `expf` của glibc lệch 1 ulp ở khoảng 0,7% giá trị, nên tính như
+/// `flow.ptx` (f64 rồi làm tròn) để token chạy liền trùng bit với đường đợi host.
+#[cfg(windows)]
+fn exp32(x: f32) -> f32 {
+    x.exp()
+}
+
+#[cfg(not(windows))]
+fn exp32(x: f32) -> f32 {
+    f64::from(x).exp() as f32
+}
+
+/// Như `exp32`, cho `ln`.
+#[cfg(windows)]
+fn ln32(x: f32) -> f32 {
+    x.ln()
+}
+
+#[cfg(not(windows))]
+fn ln32(x: f32) -> f32 {
+    f64::from(x).ln() as f32
+}
+
 /// 25 từ router mỗi lớp, và `(slot, K | V | khoá indexer)` của từng lớp attention.
 pub(crate) type FlowRead = (Vec<[u32; 25]>, Vec<(usize, Vec<f32>)>);
 

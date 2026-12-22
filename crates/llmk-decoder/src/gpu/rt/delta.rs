@@ -153,19 +153,7 @@ pub(super) fn delta_impl(job: &mut DeltaJob<'_>) -> Result<Option<u64>, GemvErro
     Ok(Some(y_ptr))
 }
 
-pub(super) fn sigmoid_exact(x: f32) -> f32 {
-    if x >= 0.0 {
-        let z = (-x).exp();
-        1.0 / (1.0 + z)
-    } else {
-        let z = x.exp();
-        z / (1.0 + z)
-    }
-}
-
-pub(super) fn softplus_exact(x: f32) -> f32 {
-    if x > 20.0 { x } else { (1.0 + x.exp()).ln() }
-}
+use super::super::{sigmoid_exact, softplus_exact};
 
 pub(super) fn delta_mats(rt: &Runtime, job: &DeltaJob<'_>) -> Option<(DevMat, DevMat, DevMat)> {
     if job.d != 128
