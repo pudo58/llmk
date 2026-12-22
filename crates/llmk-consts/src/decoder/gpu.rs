@@ -1,4 +1,9 @@
 pub mod drv {
+    pub mod flow {
+        /// Từ `u32` mỗi hàng router của token chạy liền (25 từ dùng, căn 128 byte).
+        pub const ROUTE_ROW: usize = 32;
+    }
+
     pub mod mem {
         /// Số luồng riêng chép expert chưa ghim vào vòng bộ đệm lúc prefill có mốc DMA cố định,
         /// và số luồng của pool chép trước.
@@ -307,7 +312,10 @@ pub mod kernel {
     /// Giải Q8_0 ra f16 `[rows, cols]` cho đường prefill cần f16.
     pub const K_Q8DEQ: usize = 91;
 
-    pub const KERNEL_NAMES: [&CStr; 92] = [
+    /// Cổng DeltaNet và gain HC trên card (`flow.ptx`).
+    pub const K_FLOW_GATE: usize = 92;
+
+    pub const KERNEL_NAMES: [&CStr; 93] = [
         c"gemv",
         c"dequant",
         c"q4gemv",
@@ -400,6 +408,7 @@ pub mod kernel {
         c"q8gemv_rows",
         c"q8gemv_tile",
         c"q8deq",
+        c"flow_gate",
     ];
 }
 

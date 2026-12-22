@@ -6,6 +6,7 @@ mod attn;
 mod dense;
 mod dl;
 mod ffi;
+mod flow;
 mod gdn;
 mod gemv;
 mod graph;
@@ -33,6 +34,7 @@ use super::GpuError;
 
 pub(crate) use attn::AttnLaunch;
 pub(crate) use ffi::nvml_driver_version;
+pub(crate) use flow::{FlowDelta, FlowOut};
 pub(crate) use gdn::GdnLaunch;
 pub(crate) use hc::HcLaunch;
 pub(crate) use moe::{ColdPair, MmaJob, MoeLaunch};
@@ -44,6 +46,7 @@ pub(crate) use ple::PleLaunch;
 pub(crate) mod ops {
     pub(crate) use super::attn::AttnOps;
     pub(crate) use super::dense::{DenseAttnOps, DenseDeltaOps, DenseOps};
+    pub(crate) use super::flow::FlowOps;
     pub(crate) use super::gdn::{GdnKernelOps, GdnOps};
     pub(crate) use super::gemv::{GemvOps, GemvRowsOps};
     pub(crate) use super::hc::{HcBatchOps, HcOps};
@@ -178,6 +181,8 @@ pub(crate) struct Device {
     /// Buffer cho khối và gain do host đẩy lên trước `hc_combine`.
     comb: u64,
     comb_cap: usize,
+    /// Token đang chạy không đợi host giữa các lớp.
+    flow: flow::Flow,
     /// R8: vùng tạm dùng chung cho `hc_batch` và `hcb_combine` trong một lô prefill. Hai hàm
     /// xếp lệnh trên cùng compute stream nên lần dùng sau không đè lệnh trước còn đọc vùng này.
     batch_tmp: u64,
@@ -260,6 +265,7 @@ impl Drop for Device {
         self.free_ptr(self.res);
         self.free_ptr(self.hcb);
         self.free_ptr(self.comb);
+        self.flow_release();
         self.free_ptr(self.batch_tmp);
         self.free_ptr(self.mma);
         #[cfg(test)]

@@ -298,6 +298,8 @@ impl ExpModel {
                 session.with_experts(chunk, |_| Ok(()))?;
             }
         }
+        // Vùng tạm của lô có thể đã đẩy vài expert khỏi card chứa đủ model.
+        self.fill_card(session)?;
         let ram_note = session.expert_cache_mut().take_stats().note();
         crate::gpu::mem_report("warm");
         if profile_enabled() {
@@ -340,6 +342,7 @@ impl ExpModel {
         if let Some(cache) = seq.decode_cache.as_mut() {
             cache.begin_token();
         }
+        let mut flow = self.flow_begin()?;
         for (layer, lw) in self.weights.layers.iter().enumerate() {
             if let Some(pw) = &lw.ple {
                 let ple = ple.ok_or_else(|| ExpError::Layout("thiếu PLE".into()))?;
@@ -362,28 +365,9 @@ impl ExpModel {
                 hc_t += tick.elapsed();
             }
             let tick = profile.then(std::time::Instant::now);
-            let queued = match &lw.block {
-                BlockWeights::Delta(w) => super::super::deltanet::step_dev(
-                    session,
-                    cfg,
-                    &seq.state,
-                    layer,
-                    w,
-                    x_dev,
-                    &mut inject,
-                )?,
-                BlockWeights::Attn(w) => super::super::attn::step_dev(
-                    session,
-                    cfg,
-                    &mut seq.state,
-                    layer,
-                    w,
-                    x_dev,
-                    &mut inject,
-                )?,
-            };
-            match queued {
-                Some(y) => {
+            match self.block_dev(&flow, session, &mut seq.state, layer, x_dev, &mut inject)? {
+                Some((y, true)) => crate::gpu::flow_combine(y, hidden)?,
+                Some((y, false)) => {
                     gains_of(&inject, &mut gains);
                     crate::gpu::combine(y, None, None, &gains, hidden)?;
                 }
@@ -411,6 +395,12 @@ impl ExpModel {
                 hc_t += tick.elapsed();
             }
             let tick = profile.then(std::time::Instant::now);
+            if self.ffn_flow(&mut flow, session, layer, x_dev)? {
+                if let Some(tick) = tick {
+                    moe_t += tick.elapsed();
+                }
+                continue;
+            }
             match super::super::ffn::step_dev(
                 session,
                 cfg,
@@ -440,7 +430,13 @@ impl ExpModel {
         hc_dev(session, cfg, &weights.head, false)?
             .ok_or_else(|| ExpError::Layout("HC đầu ra rời card".into()))?;
         let mut mixed = vec![0f32; hidden];
+        if flow.mode.block {
+            crate::gpu::flow_close()?;
+        }
         crate::gpu::mix_read(&mut [], Some(&mut mixed))?;
+        if flow.mode.block {
+            self.flow_finish(&flow, &mut seq.state)?;
+        }
         if let Some(tick) = tick {
             hc_t += tick.elapsed();
             let ple_gather = super::super::ple::gather_take();

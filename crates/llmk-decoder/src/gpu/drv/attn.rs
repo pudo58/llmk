@@ -25,6 +25,8 @@ pub(crate) struct AttnLaunch<'a> {
     pub sel: &'a [u32],
     pub direct: bool,
     pub index: Option<(DevMat, super::super::PickBlocks<'a>)>,
+    /// K/V mới vào buffer của token chạy liền; `kv_new` và `inject` không được ghi, không đợi.
+    pub flow: bool,
 }
 
 /// Attention decode trên card (chuẩn bị, split-K, merge).
@@ -242,8 +244,8 @@ impl AttnOps for Device {
         let index_bytes = idx_bytes + query_len * 4;
         self.ensure_readback(2 * kv_bytes + index_bytes + inj_bytes)?;
         let stream = self.stream as *mut c_void;
-        let host = self.rb_host;
-        let idx_host = host + 2 * kv_bytes;
+        let mut host = self.rb_host;
+        let mut idx_host = host + 2 * kv_bytes;
         let inj_host = idx_host + index_bytes;
         if let Some((qi, _)) = &j.index {
             self.launch_kind(mi, xp, self.at(off_i))?;
@@ -300,6 +302,13 @@ impl AttnOps for Device {
                 &mut args,
             )?;
         }
+        if j.flow {
+            let floats = 2 * kv_dim + if pipeline { 0 } else { mi.rows };
+            host = self.flow_kv(j.slot, floats)?;
+            if !pipeline {
+                idx_host = host + 2 * kv_bytes;
+            }
+        }
         let copies = [
             (host, kc_pos, kv_bytes),
             (host + kv_bytes, vc_pos, kv_bytes),
@@ -311,7 +320,7 @@ impl AttnOps for Device {
             (
                 inj_host,
                 self.hcb + (rank.saturating_mul(4) as u64),
-                inj_bytes,
+                if j.flow { 0 } else { inj_bytes },
             ),
         ];
         for (dst, src, bytes) in copies {
@@ -339,8 +348,10 @@ impl AttnOps for Device {
             super::dense::attention_metadata(meta, have, &[selected])?;
             self.htod_bytes(self.at(off_sel), f32_bytes(meta))?;
         }
-        // SAFETY: event do ensure_readback tạo.
-        self.check(unsafe { (self.api.event_record)(self.rb_event as *mut c_void, stream) })?;
+        if !j.flow {
+            // SAFETY: event do ensure_readback tạo.
+            self.check(unsafe { (self.api.event_record)(self.rb_event as *mut c_void, stream) })?;
+        }
         if j.direct {
             self.attention_core_rows(
                 1,
@@ -447,6 +458,9 @@ impl AttnOps for Device {
         }
         self.launch_kind(j.out, self.at(off_att), self.y)?;
         self.attn_kv[j.slot].2 = n_pos;
+        if j.flow {
+            return Ok(self.y);
+        }
         // SAFETY: event vừa ghi trên stream này.
         self.event_wait(self.rb_event)?;
         let n_new = j.kv_new.len();

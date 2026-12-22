@@ -164,6 +164,7 @@ vars! {
     GPU_G1 = Int, "auto";
     GPU_G3 = Int, "0";
     GPU_G4 = Int, "0";
+    GPU_FLOW = Int, "auto";
     VERIFY = Int, "0";
     VERIFY_ORACLE = Text, "";
     VERIFY_WRONG = Int, "tắt";

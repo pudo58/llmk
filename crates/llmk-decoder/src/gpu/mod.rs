@@ -14,6 +14,8 @@ mod dev_api;
 pub use dev_api::*;
 mod ple_api;
 pub(crate) use ple_api::*;
+mod flow_api;
+pub(crate) use flow_api::*;
 mod layout;
 pub(crate) use layout::*;
 mod weight_plan;
@@ -179,6 +181,8 @@ pub(crate) struct AttnJob<'a> {
     pub sel: &'a [u32],
     pub direct: bool,
     pub index: Option<(&'a [u8], PickBlocks<'a>)>,
+    /// Token chạy liền: K/V mới và `inject` không về host ở bước này.
+    pub flow: bool,
 }
 
 pub(crate) struct DeltaJob<'a> {

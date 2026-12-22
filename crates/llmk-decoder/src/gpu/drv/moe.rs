@@ -395,12 +395,14 @@ impl MoeOps for Device {
             self.at(off_h),
             self.at(off_d),
         );
+        // Token chạy liền: kết quả router vào bảng của token, không đọc gì ở lớp này.
+        let row = self.flow_row();
         let (y, a, tg, td, rbd) = (
             self.at(off_y),
             self.at(off_a),
             self.at(off_tg),
             self.at(off_td),
-            self.at(off_rb),
+            if row != 0 { row } else { self.at(off_rb) },
         );
         // L17: shared vào ô 8 của bảng batched khi cùng kiểu và hình dạng với routed.
         let batched_shared = sg.kind as u32 == kinds[0] as u32
@@ -430,7 +432,7 @@ impl MoeOps for Device {
                 self.hcb + (rank.saturating_mul(4) as u64),
                 hc_floats.saturating_mul(4),
             )?;
-        } else {
+        } else if row == 0 {
             self.ensure_readback(128 + hc_floats.saturating_mul(4))?;
             let stream = self.stream as *mut c_void;
             // SAFETY: rb_host ghim, đủ chỗ; nguồn là bộ nhớ device của context; cùng stream.
@@ -476,7 +478,7 @@ impl MoeOps for Device {
             self.launch_kind(sd, h + (8 * inter * 4) as u64, d + (8 * hidden * 4) as u64)?;
         }
         self.launch_mix_experts(d, a, y, hidden, 9)?;
-        if defer != 0 {
+        if defer != 0 || row != 0 {
             return Ok(y);
         }
         // SAFETY: event vừa ghi trên stream này.

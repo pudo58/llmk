@@ -49,8 +49,10 @@ use cache::ExpertCache;
 mod settle;
 pub(crate) use settle::settle_decode;
 mod checkpoint;
+mod flow;
 mod state;
 pub(crate) use checkpoint::*;
+pub(crate) use flow::*;
 #[cfg(test)]
 mod tests;
 

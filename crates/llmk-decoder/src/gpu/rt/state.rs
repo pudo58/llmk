@@ -401,6 +401,7 @@ impl Runtime {
             sel: job.sel,
             direct: job.direct,
             index,
+            flow: job.flow,
         })?;
         Ok(Some(y))
     }

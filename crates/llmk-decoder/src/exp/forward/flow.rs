@@ -1,0 +1,132 @@
+//! Token decode chạy liền: chọn đường cho từng khối và đọc kết quả một lần ở cuối token.
+
+use super::*;
+use crate::gpu::FlowMode;
+
+/// Chế độ của token đang chạy và các lớp có MoE chạy liền.
+pub(super) struct FlowToken {
+    pub mode: FlowMode,
+    moe: Vec<usize>,
+}
+
+/// Các bước của token chạy liền trên `ExpModel`.
+pub(super) trait FlowLayers {
+    fn flow_begin(&self) -> Result<FlowToken, ExpError>;
+
+    /// Khối của `layer` khi `x` nằm trên card: con trỏ đầu ra, và `true` khi gain của combine
+    /// phải tính trên card (`inject` không được đọc về).
+    fn block_dev(
+        &self,
+        flow: &FlowToken,
+        session: &Session,
+        state: &mut ExpState,
+        layer: usize,
+        x_dev: u64,
+        inject: &mut [f32],
+    ) -> Result<Option<(u64, bool)>, ExpError>;
+
+    /// MoE chạy liền của `layer`, đã xếp cả combine. `false`: caller đi đường thường.
+    fn ffn_flow(
+        &self,
+        flow: &mut FlowToken,
+        session: &Session,
+        layer: usize,
+        x_dev: u64,
+    ) -> Result<bool, ExpError>;
+
+    /// Sau lần đợi cuối token: nối K/V mới vào host, kiểm mọi expert đã trúng card.
+    fn flow_finish(&self, flow: &FlowToken, state: &mut ExpState) -> Result<(), ExpError>;
+}
+
+impl FlowLayers for ExpModel {
+    fn flow_begin(&self) -> Result<FlowToken, ExpError> {
+        let cfg = &self.cfg;
+        let mode = crate::gpu::flow_begin(
+            cfg.n_layers,
+            cfg.n_layers * cfg.experts,
+            super::super::attn::new_floats(cfg),
+        )?;
+        Ok(FlowToken {
+            mode,
+            moe: Vec::new(),
+        })
+    }
+
+    fn block_dev(
+        &self,
+        flow: &FlowToken,
+        session: &Session,
+        state: &mut ExpState,
+        layer: usize,
+        x_dev: u64,
+        inject: &mut [f32],
+    ) -> Result<Option<(u64, bool)>, ExpError> {
+        let cfg = &self.cfg;
+        let block = &self.weights.layers[layer].block;
+        if flow.mode.block {
+            let y = match block {
+                BlockWeights::Delta(w) => {
+                    match super::super::deltanet::chunk_job(session, cfg, state, layer, w, x_dev) {
+                        Some(job) => crate::gpu::flow_delta(&job)?,
+                        None => None,
+                    }
+                }
+                BlockWeights::Attn(w) => {
+                    super::super::attn::step_flow(session, cfg, state, layer, w, x_dev)?
+                }
+            };
+            if let Some(y) = y {
+                return Ok(Some((y, true)));
+            }
+        }
+        let y = match block {
+            BlockWeights::Delta(w) => {
+                super::super::deltanet::step_dev(session, cfg, state, layer, w, x_dev, inject)?
+            }
+            BlockWeights::Attn(w) => {
+                super::super::attn::step_dev(session, cfg, state, layer, w, x_dev, inject)?
+            }
+        };
+        Ok(y.map(|y| (y, false)))
+    }
+
+    fn ffn_flow(
+        &self,
+        flow: &mut FlowToken,
+        session: &Session,
+        layer: usize,
+        x_dev: u64,
+    ) -> Result<bool, ExpError> {
+        if !flow.mode.moe {
+            return Ok(false);
+        }
+        let w = &self.weights.layers[layer].ffn;
+        let Some(y) = super::super::ffn::step_flow(session, &self.cfg, layer, w, x_dev)? else {
+            return Ok(false);
+        };
+        crate::gpu::flow_combine(y, self.cfg.hidden)?;
+        flow.moe.push(layer);
+        Ok(true)
+    }
+
+    fn flow_finish(&self, flow: &FlowToken, state: &mut ExpState) -> Result<(), ExpError> {
+        let (routes, rows) = crate::gpu::flow_take();
+        for (slot, row) in rows {
+            super::super::attn::push_new(&self.cfg, state, slot, &row);
+        }
+        for &layer in &flow.moe {
+            let rb = routes
+                .get(layer)
+                .ok_or_else(|| ExpError::Layout("thiếu kết quả router của token".into()))?;
+            super::super::ffn::settle_route(&self.cfg, layer, rb)?;
+        }
+        Ok(())
+    }
+}
+
+impl ExpModel {
+    /// Xem `ffn::fill_card`.
+    pub(crate) fn fill_card(&self, session: &mut Session) -> Result<usize, ExpError> {
+        super::super::ffn::fill_card(session, &self.cfg, &self.weights.layers)
+    }
+}

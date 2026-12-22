@@ -2,6 +2,7 @@ use super::*;
 
 mod bench_cases;
 mod delta_cases;
+mod flow_cases;
 mod gemv_cases;
 mod group_cases;
 mod hc_cases;

@@ -406,6 +406,7 @@ fn sparse_decode_pipeline_matches_gather_bitwise() {
                 inject: &mut inject,
                 sel: if mode == 2 { &[] } else { &positions },
                 direct: mode > 0,
+                flow: false,
                 index: if mode == 2 {
                     Some((mats[1], &mut pick))
                 } else {

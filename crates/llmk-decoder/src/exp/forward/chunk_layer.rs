@@ -435,6 +435,7 @@ impl ExpModel {
                         x_dev,
                         &mut cx.inject,
                         pre,
+                        false,
                     )?,
                 };
                 match queued {

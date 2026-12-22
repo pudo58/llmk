@@ -297,6 +297,11 @@ impl GreedyDecoder {
         if let Some(owner) = &mut gpu {
             owner.attach(&dec.session).map_err(DecoderError::Layout)?;
             owner.install(|| crate::gpu::mem_report("open"));
+            if let Some(exp) = &dec.exp {
+                owner
+                    .install(|| exp.fill_card(&mut dec.session))
+                    .map_err(|err| DecoderError::Layout(err.to_string()))?;
+            }
         }
         Ok(Self {
             runtime: DecoderRuntime {

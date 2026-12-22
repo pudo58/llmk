@@ -312,18 +312,7 @@ impl HcOps for Device {
         // comb = [gain (hc, đệm lên 4)] [host hoặc extra (hidden)]
         let off_v = hc.next_multiple_of(4);
         let need = (off_v + hidden).saturating_mul(4);
-        if need > self.comb_cap {
-            let old = self.comb;
-            if old != 0 {
-                // G3: graph đã capture có thể giữ địa chỉ `comb` cũ.
-                self.release_graphs();
-            }
-            self.comb = 0;
-            self.comb_cap = 0;
-            self.free_ptr(old);
-            self.comb = self.alloc(need)?;
-            self.comb_cap = need;
-        }
+        self.comb_reserve(need)?;
         let gain_ptr = self.comb;
         let v_ptr = self.comb + (off_v.saturating_mul(4) as u64);
         self.htod_bytes(gain_ptr, f32_bytes(gains))?;

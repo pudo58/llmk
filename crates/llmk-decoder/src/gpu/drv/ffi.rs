@@ -238,6 +238,7 @@ impl Api {
             mem: Default::default(),
             res_own: 0,
             prefetcher: None,
+            flow: Default::default(),
             api: self,
         })
     }
@@ -292,7 +293,9 @@ pub(super) fn load_module(api: &Api) -> Result<*mut c_void, GpuError> {
         "\n",
         include_str!("../plain.ptx"),
         "\n",
-        include_str!("../q8.ptx")
+        include_str!("../q8.ptx"),
+        "\n",
+        include_str!("../flow.ptx")
     )
     .as_bytes()
     .to_vec();

@@ -1,4 +1,4 @@
-"""So hai binary hoặc hai mức G1/G3/G4, kiểm từng ID. Cài psutil để ghi tải CPU/RAM."""
+"""So hai binary hoặc hai mức G1/G3/G4/FLOW, kiểm từng ID. Cài psutil để ghi tải CPU/RAM."""
 import argparse
 import hashlib
 import json
@@ -127,7 +127,7 @@ def main():
     ap.add_argument("--profile", action="store_true")
     ap.add_argument("--deterministic", action="store_true",
                     help="LLMK_DETERMINISTIC=1 cho cả hai bên (docs/TAT_DINH.md)")
-    ap.add_argument("--stage", choices=("G1", "G3", "G4"))
+    ap.add_argument("--stage", choices=("G1", "G3", "G4", "FLOW"))
     ap.add_argument("--mode", type=int, choices=(1, 3))
     ap.add_argument("--pairs", type=int, default=1)
     args = ap.parse_args()
@@ -143,9 +143,9 @@ def main():
     if not args.candidate and not args.logs:
         args.stage = args.stage or "G1"
     if args.mode is None and args.stage:
-        args.mode = {"G1": 1, "G3": 3, "G4": 1}[args.stage]
-    if args.mode != {"G1": 1, "G3": 3, "G4": 1}.get(args.stage, args.mode):
-        ap.error("G1 và G4 chỉ còn mức 1, G3 chỉ còn mức 3")
+        args.mode = {"G1": 1, "G3": 3, "G4": 1, "FLOW": 1}[args.stage]
+    if args.mode != {"G1": 1, "G3": 3, "G4": 1, "FLOW": 1}.get(args.stage, args.mode):
+        ap.error("G1, G4 và FLOW chỉ có mức 1, G3 chỉ còn mức 3")
     if args.stage == "G4" and args.profile:
         ap.error("G4 requires full-speed decode without --profile")
     if args.ids and not args.model:

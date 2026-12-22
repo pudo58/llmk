@@ -34,6 +34,8 @@ mod miss_card;
 use miss_card::*;
 mod prefetch;
 pub(crate) use prefetch::*;
+mod flow;
+pub(crate) use flow::*;
 mod prewarm;
 pub(crate) use prewarm::*;
 mod host_rows;

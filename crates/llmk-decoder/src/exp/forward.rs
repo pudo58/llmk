@@ -13,6 +13,8 @@ use chunk::{ChunkRun, Pass1};
 mod chunk_attn;
 mod chunk_ffn;
 mod chunk_layer;
+mod flow;
+use flow::FlowLayers;
 mod ple_stream;
 
 pub struct ExpModel {

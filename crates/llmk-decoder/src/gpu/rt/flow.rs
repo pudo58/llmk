@@ -1,0 +1,133 @@
+//! Decode chạy liền qua runtime: chọn chế độ, DeltaNet, MoE và combine không đợi host.
+
+use super::super::FlowMode;
+use super::super::drv::{FlowDelta, FlowOut};
+use super::*;
+
+/// Đầu token. `total` là số expert của model, `kv_floats` là tổng f32 K/V mới của mọi lớp
+/// attention. MoE chỉ chạy liền khi card giữ đủ expert: khi đó không lớp nào cần host tính phần
+/// trượt. Card nhỏ hơn đi đường thường.
+pub(crate) fn flow_begin(
+    layers: usize,
+    total: usize,
+    kv_floats: usize,
+) -> Result<FlowMode, GemvError> {
+    let mut slot = access();
+    let Some(rt) = slot.as_mut() else {
+        return Ok(FlowMode::default());
+    };
+    let full = total > 0 && rt.experts.len() >= total;
+    let mode = FlowMode::pick(llmk_env::GPU_FLOW.parse(), full);
+    if !mode.block {
+        return Ok(mode);
+    }
+    match rt.dev.flow_open(layers, kv_floats * 4) {
+        Ok(()) => Ok(mode),
+        Err(err) if err.code == CUDA_OOM => Ok(FlowMode::default()),
+        Err(err) => Err(GemvError::Device(err.msg)),
+    }
+}
+
+/// DeltaNet của một token, cổng tính trên card. `None` khi card không nhận lớp này.
+pub(crate) fn flow_delta(job: &DeltaJob<'_>) -> Result<Option<u64>, GemvError> {
+    let err = |e: GpuError| GemvError::Device(e.msg);
+    let mut slot = access();
+    let Some(rt) = slot.as_mut() else {
+        return Ok(None);
+    };
+    let Some((qkv, beta, proj)) = delta_mats(rt, job).filter(|_| job.stable) else {
+        return Ok(None);
+    };
+    rt.dev.silu_gate = job.silu;
+    if !rt.ensure_ssm(job.slots, job.n_v, job.d).map_err(err)? {
+        return Ok(None);
+    }
+    let hist = rt
+        .ensure_conv(job.slots, job.slot, job.conv_k, job.channels)
+        .map_err(err)?;
+    let stride = job.n_v * job.d * job.d * 4;
+    let off = job.slot * stride;
+    if job.slot >= job.slots || off + stride > rt.ssm_bytes {
+        return Err(GemvError::Device("state DeltaNet lệch slot".into()));
+    }
+    let state = rt.ssm + off as u64;
+    let mut pin = |v: &[f32]| rt.pinned_vec(f32_slice_bytes(v)).map_err(err);
+    let (conv, norm, dt, a) = (
+        pin(job.conv)?,
+        pin(job.norm)?,
+        pin(job.dt)?,
+        pin(job.ssm_a)?,
+    );
+    let started = std::time::Instant::now();
+    let y = rt
+        .dev
+        .flow_delta(&FlowDelta {
+            qkv,
+            beta,
+            proj,
+            x: job.x_dev,
+            hist,
+            conv,
+            state,
+            norm,
+            dt,
+            a,
+            channels: job.channels,
+            k: job.conv_k,
+            n_qk: job.n_qk,
+            n_v: job.n_v,
+            d: job.d,
+            eps: job.eps,
+        })
+        .map_err(err)?;
+    GEMV_US.fetch_add(started.elapsed().as_micros() as u64, Relaxed);
+    GEMV_N.fetch_add(3, Relaxed);
+    Ok(Some(y))
+}
+
+/// Combine của khối `src` với gain tính trên card.
+pub(crate) fn flow_combine(src: u64, hidden: usize) -> Result<(), GemvError> {
+    let mut slot = access();
+    let Some(rt) = slot.as_mut() else {
+        return Err(GemvError::Device("GPU đã tắt giữa token".into()));
+    };
+    rt.dev
+        .flow_combine(src, hidden)
+        .map_err(|err| GemvError::Device(err.msg))
+}
+
+/// Đặt hàng router của lần `moe_gpu_dev` kế; `None` trả về đường thường.
+pub(crate) fn flow_route(layer: Option<usize>) -> Result<(), GemvError> {
+    let mut slot = access();
+    let Some(rt) = slot.as_mut() else {
+        return Err(GemvError::Device("GPU đã tắt giữa token".into()));
+    };
+    rt.dev
+        .flow_route(layer)
+        .map_err(|err| GemvError::Device(err.msg))
+}
+
+pub(crate) fn flow_close() -> Result<(), GemvError> {
+    let mut slot = access();
+    let Some(rt) = slot.as_mut() else {
+        return Err(GemvError::Device("GPU đã tắt giữa token".into()));
+    };
+    rt.dev
+        .flow_close()
+        .map_err(|err| GemvError::Device(err.msg))
+}
+
+/// Sau lần đợi cuối token.
+pub(crate) fn flow_take() -> FlowOut {
+    access()
+        .as_mut()
+        .map_or_else(Default::default, |rt| rt.dev.flow_take())
+}
+
+/// Số expert còn thiếu để card giữ đủ `total`, khi sức chứa decode đủ cho tất cả; không thì 0.
+pub(crate) fn card_missing(total: usize) -> usize {
+    access()
+        .as_ref()
+        .filter(|rt| total > 0 && !rt.broken && rt.cap >= total && rt.decode_cap >= total)
+        .map_or(0, |rt| total.saturating_sub(rt.experts.len()))
+}
