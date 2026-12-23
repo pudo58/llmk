@@ -3,6 +3,7 @@
 use super::*;
 use crate::args::{Prompt, PromptSource};
 use crate::ids::format_ids;
+use llmk_consts::cli::auto::NEW_FIXED;
 
 pub(super) struct Trial {
     pub(super) set: Vec<(String, String)>,
@@ -163,18 +164,24 @@ fn write_ids(path: PathBuf, ids: &[u32]) -> Result<PathBuf, String> {
     Ok(path)
 }
 
-pub(crate) fn tune(tune: TuneJob, input: Prompt) -> Result<(), Stop> {
-    let job = &tune.job;
+pub(crate) fn tune(mut tune: TuneJob, input: Prompt) -> Result<(), Stop> {
+    let job = &mut tune.job;
     if !job.model.is_file() {
         return Err(Stop::Data(format!(
             "không thấy model {}",
             job.model.display()
         )));
     }
-    if job.ctx == 0 || job.max_new == 0 {
+    if job.ctx == 0 && !job.auto.ctx || job.max_new == 0 && !job.auto.max_new {
         return Err(Stop::Usage("ctx và max-new phải lớn hơn 0".into()));
     }
     let (prompt, original) = load_prompt(&job.model, input)?;
+    let turn = crate::auto::Turn {
+        prompt: prompt.len(),
+        new: NEW_FIXED,
+    };
+    crate::auto::settle(job, Some(turn))?;
+    let job = &tune.job;
     let mut settings: Vec<(String, String)> = Vec::new();
     if job.gpu {
         for (var, value) in GPU_TRIALS {

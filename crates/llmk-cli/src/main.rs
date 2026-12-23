@@ -5,6 +5,7 @@ use llmk_core::{ProbeConfig, open, plan_file, probe_model, probe_with};
 use llmk_decoder::{DecodeRequest, Finish, Watch, decode_watched, vram_report};
 
 mod args;
+mod auto;
 mod error;
 mod gate;
 mod ids;
@@ -16,6 +17,7 @@ mod tune;
 use args::{Cmd, Output, Prompt, parse};
 use error::Stop;
 use ids::read_ids;
+use llmk_consts::cli::auto::{NEW_CHAT, NEW_FIXED, NEW_TEXT};
 use print::{eprint_help, print_help, print_plan, print_probe, print_tensors, print_vram};
 
 fn main() -> ExitCode {
@@ -58,13 +60,18 @@ fn run() -> Result<(), Stop> {
             print_tensors(&index);
         }
         Cmd::Plan {
-            model,
-            ram,
-            state,
-            ctx,
+            mut job,
             ssd_file_mib,
-            gpu,
         } => {
+            auto::settle(&mut job, None)?;
+            let args::Job {
+                model,
+                ram,
+                ctx,
+                gpu,
+                state,
+                ..
+            } = job;
             warn_ram(ram);
             let index = open(&model).map_err(|err| Stop::Data(err.to_string()))?;
             let state = state.max(llmk_decoder::runtime_state_bytes(&index, u64::from(ctx)));
@@ -131,7 +138,7 @@ fn probe_config(ssd_file_mib: u64) -> ProbeConfig {
     }
 }
 
-fn run_or_bench(job: args::Job, prompt: Prompt, bench: bool) -> Result<(), Stop> {
+fn run_or_bench(mut job: args::Job, prompt: Prompt, bench: bool) -> Result<(), Stop> {
     if !job.model.is_file() {
         return Err(Stop::Data(format!(
             "không thấy model {}",
@@ -153,13 +160,25 @@ fn run_or_bench(job: args::Job, prompt: Prompt, bench: bool) -> Result<(), Stop>
     // bench luôn sinh đủ max-new để phép đo so được với nhau.
     let tok = tok.filter(|_| !bench);
     let forced = job.force_ids.as_deref().map(read_ids).transpose()?;
-    if job.ctx == 0 || job.max_new == 0 {
+    let new = match (&forced, &tok, chat) {
+        (Some(forced), ..) => u32::try_from(forced.len()).unwrap_or(u32::MAX),
+        (None, None, _) => NEW_FIXED,
+        (None, Some(_), None) => NEW_TEXT,
+        (None, Some(_), Some(_)) => NEW_CHAT,
+    };
+    let prompt_len = ids.len();
+    let tok_text = tok.is_some();
+    if job.ctx == 0 && !job.auto.ctx || job.max_new == 0 && !job.auto.max_new {
         return Err(Stop::Usage("ctx và max-new phải lớn hơn 0".into()));
     }
-    if job.tuned {
-        // Phải chạy trước khi runtime đọc cấu hình `LLMK_*`.
-        tune::apply(&job);
-    }
+    auto::settle(
+        &mut job,
+        Some(auto::Turn {
+            prompt: prompt_len,
+            new,
+        }),
+    )?;
+    auto::apply_tune(&job);
     warn_ram(job.ram);
     let index = open(&job.model).map_err(|err| Stop::Data(err.to_string()))?;
     let state = job.state.max(llmk_decoder::runtime_state_bytes(
@@ -218,6 +237,15 @@ fn run_or_bench(job: args::Job, prompt: Prompt, bench: bool) -> Result<(), Stop>
             "llmk: hết ctx sau {} token mới, chưa đủ --max-new. Tăng --ctx để sinh tiếp.",
             timing.gen_tokens
         );
+    }
+    if job.auto.ram && !bench {
+        // Câu trả lời không kết thúc bằng xuống dòng.
+        let gap = if prompt.output == Output::Text && tok_text {
+            "\n"
+        } else {
+            ""
+        };
+        eprintln!("{gap}llmk: {}", auto::speed_line(&timing));
     }
     Ok(())
 }

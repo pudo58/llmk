@@ -18,12 +18,8 @@ pub(crate) enum Cmd {
         model: PathBuf,
     },
     Plan {
-        model: PathBuf,
-        ram: u64,
-        state: u64,
-        ctx: u32,
+        job: Job,
         ssd_file_mib: u64,
-        gpu: bool,
     },
     Tokenize {
         model: PathBuf,
@@ -69,6 +65,17 @@ pub(crate) struct Job {
     pub tuned: bool,
     /// File cấu hình tune. Mặc định `MODEL.llmk-tune` cạnh model.
     pub tune_file: Option<PathBuf>,
+    /// Trường nào người dùng bỏ trống; `auto::settle` điền trước khi dùng `Job`.
+    pub auto: Auto,
+}
+
+/// `true` là llmk tự chọn giá trị đó. Trường tương ứng trong `Job` đang là 0 hoặc `false`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Auto {
+    pub ram: bool,
+    pub gpu: bool,
+    pub ctx: bool,
+    pub max_new: bool,
 }
 
 pub(crate) fn parse(args: &[String]) -> Result<Cmd, Stop> {
@@ -95,23 +102,16 @@ pub(crate) fn parse(args: &[String]) -> Result<Cmd, Stop> {
         "plan" => {
             reject_unknown(args)?;
             Ok(Cmd::Plan {
-                model: required(args, "--model")?,
-                ram: parse_bytes(&required_raw(args, "--ram")?)
-                    .map_err(|err| Stop::Usage(err.to_string()))?,
-                state: match optional_raw(args, "--state")? {
-                    Some(text) => parse_bytes(&text).map_err(|err| Stop::Usage(err.to_string()))?,
-                    None => 0,
-                },
-                ctx: match optional_raw(args, "--ctx")? {
-                    Some(text) => text
-                        .parse()
-                        .ok()
-                        .filter(|n| *n > 0)
-                        .ok_or_else(|| Stop::Usage("ctx phải là số lớn hơn 0".into()))?,
-                    None => 4096,
+                job: {
+                    let mut job = parse_job(args)?;
+                    if job.auto.ctx {
+                        (job.ctx, job.auto.ctx) = (4096, false);
+                    } else if job.ctx == 0 {
+                        return Err(Stop::Usage("ctx phải là số lớn hơn 0".into()));
+                    }
+                    job
                 },
                 ssd_file_mib: ssd_file_mib(args)?,
-                gpu: flag_on(args, "--gpu"),
             })
         }
         "tokenize" => {
@@ -144,8 +144,15 @@ pub(crate) fn parse(args: &[String]) -> Result<Cmd, Stop> {
                         "--gate-list thay cho --ids-file và --force-ids".into(),
                     ));
                 }
+                let job = parse_job(args)?;
+                // Các dump phải so được với nhau nên không tự chọn cấu hình.
+                if job.auto != Auto::default() {
+                    return Err(Stop::Usage(
+                        "--gate-list cần --ctx, --max-new và --ram".into(),
+                    ));
+                }
                 return Ok(Cmd::Gate {
-                    job: parse_job(args)?,
+                    job,
                     list: list.into(),
                     warm,
                 });
@@ -158,23 +165,7 @@ pub(crate) fn parse(args: &[String]) -> Result<Cmd, Stop> {
         }
         "serve" => {
             reject_unknown(args)?;
-            Ok(Cmd::Serve(Job {
-                model: required(args, "--model")?,
-                force_ids: None,
-                ctx: required_raw(args, "--ctx")?
-                    .parse()
-                    .map_err(|_| Stop::Usage("ctx không phải số".into()))?,
-                max_new: 0,
-                ram: parse_bytes(&required_raw(args, "--ram")?)
-                    .map_err(|err| Stop::Usage(err.to_string()))?,
-                state: match optional_raw(args, "--state")? {
-                    Some(text) => parse_bytes(&text).map_err(|err| Stop::Usage(err.to_string()))?,
-                    None => 0,
-                },
-                gpu: flag_on(args, "--gpu"),
-                tuned: flag_on(args, "--tuned"),
-                tune_file: optional_raw(args, "--tune-file")?.map(PathBuf::from),
-            }))
+            Ok(Cmd::Serve(parse_job(args)?))
         }
         "tune" => {
             reject_unknown(args)?;
@@ -216,25 +207,53 @@ pub(crate) fn parse(args: &[String]) -> Result<Cmd, Stop> {
     }
 }
 
+/// Trần RAM người dùng đặt; `None` khi bỏ trống hoặc `auto`.
+fn ram_flag(args: &[String]) -> Result<Option<u64>, Stop> {
+    match optional_raw(args, "--ram")?.as_deref() {
+        None | Some("auto") => Ok(None),
+        Some(text) => parse_bytes(text)
+            .map(Some)
+            .map_err(|err| Stop::Usage(err.to_string())),
+    }
+}
+
+fn number(args: &[String], flag: &str) -> Result<Option<u32>, Stop> {
+    optional_raw(args, flag)?
+        .map(|text| {
+            text.parse()
+                .map_err(|_| Stop::Usage(format!("{} không phải số", &flag[2..])))
+        })
+        .transpose()
+}
+
 fn parse_job(args: &[String]) -> Result<Job, Stop> {
+    let ram = ram_flag(args)?;
+    let ctx = number(args, "--ctx")?;
+    let max_new = number(args, "--max-new")?;
+    let (gpu, cpu) = (flag_on(args, "--gpu"), flag_on(args, "--cpu"));
+    if gpu && cpu {
+        return Err(Stop::Usage("chỉ dùng một trong --gpu và --cpu".into()));
+    }
     Ok(Job {
         model: required(args, "--model")?,
         force_ids: optional_raw(args, "--force-ids")?.map(PathBuf::from),
-        ctx: required_raw(args, "--ctx")?
-            .parse()
-            .map_err(|_| Stop::Usage("ctx không phải số".into()))?,
-        max_new: required_raw(args, "--max-new")?
-            .parse()
-            .map_err(|_| Stop::Usage("max-new không phải số".into()))?,
-        ram: parse_bytes(&required_raw(args, "--ram")?)
-            .map_err(|err| Stop::Usage(err.to_string()))?,
+        ctx: ctx.unwrap_or(0),
+        max_new: max_new.unwrap_or(0),
+        ram: ram.unwrap_or(0),
         state: match optional_raw(args, "--state")? {
             Some(text) => parse_bytes(&text).map_err(|err| Stop::Usage(err.to_string()))?,
             None => 0,
         },
-        gpu: flag_on(args, "--gpu"),
+        gpu,
         tuned: flag_on(args, "--tuned"),
         tune_file: optional_raw(args, "--tune-file")?.map(PathBuf::from),
+        auto: Auto {
+            ram: ram.is_none(),
+            // Đặt `--ram` bằng tay mà không có `--gpu` vẫn là CPU như trước.
+            gpu: ram.is_none() && !gpu && !cpu,
+            ctx: ctx.is_none(),
+            max_new: max_new.is_none() && matches!(args[0].as_str(), "run" | "bench" | "tune"),
+        },
     })
 }
 

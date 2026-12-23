@@ -1,5 +1,7 @@
 pub mod args;
 
+pub mod auto;
+
 pub mod print;
 
 pub mod serve;

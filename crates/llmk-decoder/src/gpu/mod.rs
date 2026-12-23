@@ -32,7 +32,7 @@ mod owner;
 pub(crate) use owner::Owner;
 
 pub(crate) use llmk_consts::decoder::gpu::{
-    ATTN_MAX_POS, DENSE_DELTA_SHAPE, GROUP_MAX, GROUP_ROWS, JOIN_SUFFIXES, RESERVE,
+    ATTN_MAX_POS, DENSE_DELTA_SHAPE, GROUP_MAX, GROUP_ROWS, JOIN_SUFFIXES, MIN_ARCH, RESERVE,
 };
 use llmk_core::{
     ExpertKey, ExpertMode, GgmlType, GgufIndex, MemoryNeed, TensorClass, TensorInfo, block_layer,
@@ -105,18 +105,41 @@ pub struct VramReport {
     pub expert_shortfall_bytes: u64,
     /// Bảng n-gram không lên device.
     pub ngram_cache_bytes: u64,
+    /// Kiến trúc card như `sm_XY`; `None` khi driver không báo.
+    pub arch: Option<u32>,
 }
 
 impl VramReport {
     pub fn pinned_fits(&self) -> bool {
         self.shortfall_bytes == 0
     }
+
+    /// Lý do card này không chạy được model. `None` là chạy được, kể cả khi không giữ hết expert.
+    pub fn refusal(&self) -> Option<String> {
+        let gib = |n: u64| n as f64 / (1u64 << 30) as f64;
+        if let Some(arch) = self.arch.filter(|arch| *arch < MIN_ARCH) {
+            return Some(format!(
+                "{} đời cũ (sm_{arch}), llmk cần từ RTX 30xx (sm_{MIN_ARCH})",
+                self.name
+            ));
+        }
+        (!self.pinned_fits()).then(|| {
+            format!(
+                "{} còn trống {:.2} GiB VRAM, model cần hơn {:.2} GiB",
+                self.name,
+                gib(self.free_bytes),
+                gib(self.pinned_bytes + RESERVE)
+            )
+        })
+    }
 }
 
 pub fn vram_report(index: &GgufIndex) -> Result<VramReport, String> {
-    let (name, free, total) = probe_device()?;
+    let (name, free, total, arch) = probe_device()?;
     let layout = vram_layout(index)?;
-    Ok(report_from(name, free, total, &layout))
+    let mut report = report_from(name, free, total, &layout);
+    report.arch = arch;
+    Ok(report)
 }
 
 /// D6: thông tin nhận diện card, dùng làm khoá cấu hình của `llmk tune`.
@@ -129,7 +152,7 @@ pub struct GpuIdentity {
 }
 
 pub fn gpu_identity() -> Result<GpuIdentity, String> {
-    let (name, _, total_bytes) = probe_device()?;
+    let (name, _, total_bytes, _) = probe_device()?;
     #[cfg(any(windows, target_os = "linux"))]
     let driver = drv::nvml_driver_version();
     #[cfg(not(any(windows, target_os = "linux")))]

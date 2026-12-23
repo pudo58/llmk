@@ -142,20 +142,18 @@ fn answer(
     Ok((line, Some(timing)))
 }
 
-pub(crate) fn serve(job: Job) -> Result<(), Stop> {
+pub(crate) fn serve(mut job: Job) -> Result<(), Stop> {
     if !job.model.is_file() {
         return Err(Stop::Data(format!(
             "không thấy model {}",
             job.model.display()
         )));
     }
-    if job.ctx == 0 {
+    if job.ctx == 0 && !job.auto.ctx {
         return Err(Stop::Usage("ctx phải lớn hơn 0".into()));
     }
-    if job.tuned {
-        // Phải chạy trước khi runtime đọc cấu hình `LLMK_*`.
-        crate::tune::apply(&job);
-    }
+    crate::auto::settle(&mut job, None)?;
+    crate::auto::apply_tune(&job);
     crate::warn_ram(job.ram);
     let index = open(&job.model).map_err(|err| Stop::Data(err.to_string()))?;
     let state = job.state.max(llmk_decoder::runtime_state_bytes(

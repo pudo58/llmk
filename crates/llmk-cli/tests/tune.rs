@@ -229,3 +229,24 @@ fn tune_rejects_unknown_settings_and_respects_user_variables() {
     assert!(text(&out.stderr).contains("LLMK_THREADS đã đặt trong môi trường"));
     assert!(!read(&toy.tune_file()).contains("set="));
 }
+
+/// Không đặt gì: `run` tự áp cấu hình tune của đúng máy này, và im lặng khi chưa có.
+#[test]
+fn an_automatic_run_applies_the_saved_config() {
+    let toy = Toy::new("auto");
+    let llmk = |cmd: &str, extra: &[&str]| {
+        let mut run = Command::new(env!("CARGO_BIN_EXE_llmk"));
+        run.arg(cmd).arg("--model").arg(&toy.model);
+        run.arg("--ids-file").arg(&toy.ids).args(extra);
+        llmk_env::scrub(&mut run);
+        let out = run.output().unwrap();
+        assert!(out.status.success(), "{cmd}: {}", text(&out.stderr));
+        (text(&out.stdout), text(&out.stderr))
+    };
+    let (plain, before) = llmk("run", &[]);
+    assert!(!before.contains("tune:"), "{before}");
+    llmk("tune", ACCEPT);
+    let (tuned, after) = llmk("run", &[]);
+    assert!(after.contains("áp dụng LLMK_THREADS=1"), "{after}");
+    assert_eq!(plain, tuned);
+}

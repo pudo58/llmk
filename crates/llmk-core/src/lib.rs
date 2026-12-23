@@ -24,16 +24,17 @@ pub use gguf::{
 pub use hot_pool::{HotPool, ResidentId};
 pub use io::FileReader;
 pub use plan::{
-    Bandwidths, Decision, ExpertMode, ExpertUnit, FilePlan, HierarchyTransfer, MemoryNeed,
-    PinLayout, PlanError, PlanTokenEstimate, PreloadRank, RoutedLoad, SpareSplit, TokenTraffic,
-    bandwidth_bound, bandwidths_from_probe, blocks_to_guarantee, compare_slot_to_ngram, decide,
-    expert_ram_matching_preload, feasible_misses, feasible_misses_hierarchy,
-    feasible_misses_sequential, finishes_within, gathered_bytes, guaranteed_blocks,
-    hierarchy_lower_nanos, hierarchy_overlap_gain_nanos, hierarchy_sequential_nanos,
-    hierarchy_transfer, hits_to_beat_ngram, misses_matching_preload, moe_expert_bytes,
-    one_reader_covers, optimal_spare_split, parse_bytes, pinned_traffic, plan_file,
-    plan_token_estimate, preload_rank, quant_speed_ratio, ram_bytes_to_hide, ssd_fully_hidden,
-    support_bytes, token_nanos, token_traffic, wasted_prefetch_bytes, worst_case_read_bytes,
+    AutoRam, Bandwidths, Decision, ExpertMode, ExpertUnit, FilePlan, HierarchyTransfer, Machine,
+    MemoryNeed, PinLayout, PlanError, PlanTokenEstimate, PreloadRank, RamNeed, RoutedLoad,
+    SpareSplit, TokenTraffic, bandwidth_bound, bandwidths_from_probe, blocks_to_guarantee,
+    compare_slot_to_ngram, decide, expert_ram_matching_preload, feasible_misses,
+    feasible_misses_hierarchy, feasible_misses_sequential, finishes_within, gathered_bytes,
+    guaranteed_blocks, hierarchy_lower_nanos, hierarchy_overlap_gain_nanos,
+    hierarchy_sequential_nanos, hierarchy_transfer, hits_to_beat_ngram, misses_matching_preload,
+    moe_expert_bytes, one_reader_covers, optimal_spare_split, parse_bytes, pick_ram,
+    pinned_traffic, plan_file, plan_token_estimate, preload_rank, quant_speed_ratio,
+    ram_bytes_to_hide, ssd_fully_hidden, support_bytes, token_nanos, token_traffic,
+    wasted_prefetch_bytes, worst_case_read_bytes,
 };
 pub use probe::{
     CpuFeatures, DiskRates, MemoryStatus, ProbeConfig, ProbeReport, cpu_features, disk_probe,

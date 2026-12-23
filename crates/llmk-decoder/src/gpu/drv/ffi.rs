@@ -74,12 +74,27 @@ pub(super) struct Api {
     pub(super) event_create: unsafe extern "system" fn(*mut *mut c_void, u32) -> i32,
     pub(super) event_destroy: unsafe extern "system" fn(*mut c_void) -> i32,
     pub(super) event_record: unsafe extern "system" fn(*mut c_void, *mut c_void) -> i32,
+    /// `cuDeviceGetAttribute(out, attribute, device)`; chỉ dùng để nhận đời card.
+    pub(super) device_attr: Option<unsafe extern "system" fn(*mut i32, i32, i32) -> i32>,
     pub(super) event_query: Option<EventQuery>,
     pub(super) stream_query: Option<EventQuery>,
     pub(super) event_elapsed: Option<EventElapsed>,
     pub(super) event_sync: unsafe extern "system" fn(*mut c_void) -> i32,
     pub(super) dtoh_async: unsafe extern "system" fn(*mut c_void, u64, usize, *mut c_void) -> i32,
     pub(super) stream_wait_event: unsafe extern "system" fn(*mut c_void, *mut c_void, u32) -> i32,
+}
+
+/// Kiến trúc card dạng `sm_XY` (Ampere là 80). `None` khi driver không trả lời.
+pub(crate) fn arch_of(dev: &Device) -> Option<u32> {
+    let attr = dev.api.device_attr?;
+    // 75 và 76: COMPUTE_CAPABILITY_MAJOR và _MINOR.
+    let read = |which: i32| {
+        let mut value = 0i32;
+        // SAFETY: `value` là biến cục bộ hợp lệ để ghi; `dev.device` lấy từ cuDeviceGet.
+        let code = unsafe { attr(&mut value, which, dev.device) };
+        (code == 0).then_some(value)
+    };
+    u32::try_from(read(75)? * 10 + read(76)?).ok()
 }
 
 impl Api {
@@ -118,6 +133,7 @@ impl Api {
             event_create: sym(lib, "cuEventCreate")?,
             event_destroy: sym(lib, "cuEventDestroy_v2")?,
             event_record: sym(lib, "cuEventRecord")?,
+            device_attr: sym(lib, "cuDeviceGetAttribute").ok(),
             event_query: sym(lib, "cuEventQuery").ok(),
             stream_query: sym(lib, "cuStreamQuery").ok(),
             event_elapsed: sym(lib, "cuEventElapsedTime").ok(),

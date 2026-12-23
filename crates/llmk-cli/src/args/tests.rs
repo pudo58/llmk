@@ -50,20 +50,14 @@ fn force_ids_only_for_single_turn() {
 fn parses_plan_flags() {
     let cmd = parse(&args("plan --ram 24GiB --model m.gguf")).unwrap();
     match cmd {
-        Cmd::Plan {
-            model,
-            ram,
-            state,
-            ctx,
-            ssd_file_mib,
-            gpu,
-        } => {
-            assert_eq!(model, PathBuf::from("m.gguf"));
-            assert_eq!(ram, 24 * (1 << 30));
-            assert_eq!(state, 0);
-            assert_eq!(ctx, 4096);
+        Cmd::Plan { job, ssd_file_mib } => {
+            assert_eq!(job.model, PathBuf::from("m.gguf"));
+            assert_eq!(job.ram, 24 * (1 << 30));
+            assert_eq!(job.state, 0);
+            assert_eq!(job.ctx, 4096);
             assert_eq!(ssd_file_mib, 1024);
-            assert!(!gpu);
+            assert!(!job.gpu);
+            assert_eq!(job.auto, Auto::default());
         }
         _ => panic!("không phải plan"),
     }
@@ -86,7 +80,7 @@ fn flags_of_other_commands_are_errors() {
         assert!(matches!(parse(&args(&bad)), Err(Stop::Usage(_))), "{bad}");
     }
     let plan = parse(&args("plan --model m --ram 2MiB --ctx 32768"));
-    assert!(matches!(plan, Ok(Cmd::Plan { ctx: 32768, .. })));
+    assert!(matches!(plan, Ok(Cmd::Plan { job, .. }) if job.ctx == 32768));
     let tuned = format!("run {job} --tuned --tune-file f");
     assert!(matches!(parse(&args(&tuned)), Ok(Cmd::Run(..))));
     assert!(matches!(parse(&args("run --help")), Ok(Cmd::Help)));
@@ -94,7 +88,7 @@ fn flags_of_other_commands_are_errors() {
 }
 
 #[test]
-fn run_requires_ram_like_plan() {
+fn an_empty_flag_is_chosen_by_llmk() {
     let cmd = parse(&args(
         "run --model m.gguf --ids-file p.ids --ctx 128 --max-new 4 --ram 16GiB",
     ))
@@ -103,20 +97,55 @@ fn run_requires_ram_like_plan() {
         Cmd::Run(job, _) => {
             assert_eq!(job.ram, 16 * (1 << 30));
             assert_eq!(job.state, 0);
+            // Đặt RAM bằng tay mà không có `--gpu`: vẫn chạy CPU như trước.
+            assert!(!job.gpu);
+            assert_eq!(job.auto, Auto::default());
         }
         _ => panic!("không phải run"),
     }
-    let err = parse(&args(
-        "run --model m.gguf --ids-file p.ids --ctx 128 --max-new 4",
-    ));
-    assert!(err.is_err());
+    let auto = |text: &str| match parse(&args(text)).unwrap() {
+        Cmd::Run(job, _) | Cmd::Bench(job, _) | Cmd::Serve(job) => (job.gpu, job.auto),
+        Cmd::Plan { job, .. } => (job.gpu, job.auto),
+        _ => panic!("không có job"),
+    };
+    let pick = |ram, gpu, ctx, max_new| Auto {
+        ram,
+        gpu,
+        ctx,
+        max_new,
+    };
+    let all = pick(true, true, true, true);
+    assert_eq!(auto("run --model m --prompt a"), (false, all));
+    assert_eq!(auto("bench --model m --prompt a --ram auto"), (false, all));
+    let no_card = pick(true, false, true, true);
+    assert_eq!(auto("run --model m --prompt a --cpu"), (false, no_card));
+    assert_eq!(auto("run --model m --prompt a --gpu"), (true, no_card));
+    let sizes = pick(false, false, true, true);
+    assert_eq!(auto("run --model m --prompt a --ram 8GiB"), (false, sizes));
+    assert_eq!(
+        auto("serve --model m"),
+        (false, pick(true, true, true, false))
+    );
+    assert_eq!(
+        auto("plan --model m"),
+        (false, pick(true, true, false, false))
+    );
+    for bad in [
+        "run --model m --prompt a --gpu --cpu",
+        "run --model m --prompt a --ram nhiều",
+        "bench --model m --gate-list g",
+        "bench --model m --gate-list g --ctx 32 --max-new 2",
+        "tensors --model m --cpu",
+    ] {
+        assert!(matches!(parse(&args(bad)), Err(Stop::Usage(_))), "{bad}");
+    }
 }
 
 #[test]
 fn gpu_flag_takes_no_value() {
     let cmd = parse(&args("plan --model m.gguf --ram 1MiB --gpu")).unwrap();
     match cmd {
-        Cmd::Plan { gpu, .. } => assert!(gpu),
+        Cmd::Plan { job, .. } => assert!(job.gpu),
         _ => panic!("không phải plan"),
     }
     assert!(parse(&args("plan --model m.gguf --ram 1MiB --gpu 1")).is_err());

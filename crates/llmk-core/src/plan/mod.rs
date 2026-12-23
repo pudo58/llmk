@@ -1,5 +1,6 @@
 //! Ngân sách RAM: đơn vị byte, quyết định cache, và công thức worst-case.
 
+mod auto;
 mod bytes;
 mod decide;
 mod error;
@@ -8,6 +9,7 @@ mod file;
 mod perf;
 mod theorem;
 
+pub use auto::{AutoRam, Machine, RamNeed, pick_ram};
 pub use bytes::parse_bytes;
 pub use decide::{Decision, ExpertMode, MemoryNeed, decide};
 pub use error::PlanError;

@@ -60,7 +60,7 @@ pub(crate) fn run(job: Job, list: &Path, warm: bool) -> Result<(), Stop> {
     let text = crate::ids::read_text(list)?;
     let rows = entries(&text)?;
     if job.tuned {
-        tune::apply(&job);
+        tune::apply(&job, false);
     }
     crate::warn_ram(job.ram);
     let index = llmk_core::open(&job.model).map_err(|e| Stop::Data(e.to_string()))?;

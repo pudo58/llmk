@@ -545,6 +545,9 @@ pub mod rt {
     pub const DECODE_CAP_STEP: usize = 32;
 }
 
+/// Kiến trúc thấp nhất chạy được PTX của llmk (`.target sm_80`, Ampere).
+pub const MIN_ARCH: u32 = 80;
+
 /// Chừa chỗ cho buffer kích hoạt và allocator của driver.
 pub const RESERVE: u64 = 64 * 1024 * 1024;
 

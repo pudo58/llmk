@@ -22,6 +22,8 @@ pub struct FilePlan {
     pub support_bytes_per_token: Option<u64>,
     pub pinned_bytes: u64,
     pub expert_pool_bytes: u64,
+    /// Expert lớn nhất. 0 khi model không có expert hoặc thiếu metadata.
+    pub max_expert_bytes: u64,
 }
 
 pub fn plan_file(index: &GgufIndex, ram: u64, state_bytes: u64) -> Result<FilePlan, PlanError> {
@@ -109,6 +111,7 @@ pub fn plan_file(index: &GgufIndex, ram: u64, state_bytes: u64) -> Result<FilePl
         support_bytes_per_token,
         pinned_bytes: pinned,
         expert_pool_bytes: expert_bytes,
+        max_expert_bytes,
     })
 }
 

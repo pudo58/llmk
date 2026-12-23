@@ -416,10 +416,12 @@ fn tune_path(job: &Job) -> PathBuf {
 }
 
 /// `--tuned`: áp cấu hình đã lưu. Thiếu file, file hỏng hoặc không khớp máy thì chạy mặc định.
-pub(crate) fn apply(job: &Job) {
+/// `quiet`: người dùng không yêu cầu nên không báo khi chưa có cấu hình cho máy này.
+pub(crate) fn apply(job: &Job, quiet: bool) {
     let path = tune_path(job);
     let text = match std::fs::read_to_string(&path) {
         Ok(text) => text,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound && quiet => return,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
             eprintln!(
                 "llmk: tune: chưa có {}, chạy mặc định (tạo bằng `llmk tune`)",
@@ -445,12 +447,16 @@ pub(crate) fn apply(job: &Job) {
     let found = key(job).and_then(|key| file.lookup(&key).cloned());
     let entry = match found {
         Ok(entry) => entry,
+        Err(_) if quiet => return,
         Err(why) => {
             eprintln!("llmk: tune: không có cấu hình khớp ({why}), chạy mặc định");
             return;
         }
     };
     if entry.set.is_empty() {
+        if quiet {
+            return;
+        }
         eprintln!("llmk: tune: mặc định là cấu hình nhanh nhất lúc đo, không đổi gì");
         return;
     }

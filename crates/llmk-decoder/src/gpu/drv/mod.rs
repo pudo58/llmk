@@ -48,7 +48,7 @@ use super::GpuError;
 
 pub(crate) use attn::AttnLaunch;
 pub(crate) use attn_relay::AttnRelay;
-pub(crate) use ffi::nvml_driver_version;
+pub(crate) use ffi::{arch_of, nvml_driver_version};
 pub(crate) use flow::{FlowDelta, FlowOut};
 pub(crate) use gdn::GdnLaunch;
 pub(crate) use hc::HcLaunch;

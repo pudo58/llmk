@@ -63,10 +63,16 @@ git clone https://github.com/pudo58/llmk
 cd llmk
 cargo build --release
 
+# Point it at a model. llmk picks the GPU, RAM budget and context for this machine.
+target/release/llmk run --chat --model Qwen4-35B-A3B-Q4_K_M.gguf --prompt "Xin chào"
+
+# Show what it would pick, without running the model
+target/release/llmk plan --model Qwen4-35B-A3B-Q4_K_M.gguf
+
 # Measure RAM and SSD bandwidth
 target/release/llmk probe
 
-# Show where every tensor will live for a 24 GiB RAM budget
+# Or set everything by hand
 target/release/llmk plan --model Qwen4-35B-A3B-Q4_K_M.gguf --ram 24GiB --gpu
 
 # Generate 128 tokens from a prompt given as token ids
@@ -94,19 +100,22 @@ target/release/llmk bench --model "$model" --prompt-file greeting.txt --ctx 4096
 ## Commands
 
 ```text
-PROMPT = (--ids-file IDS | --prompt TEXT | --prompt-file FILE)
+PROMPT  = (--ids-file IDS | --prompt TEXT | --prompt-file FILE)
+MACHINE = [--ram 24GiB|auto] [--gpu | --cpu]
 
 llmk probe  [--ssd-file-mib 1024]
 llmk tensors --model MODEL
-llmk plan   --model MODEL --ram 24GiB [--ctx 4096] [--state 256MiB] [--ssd-file-mib 1024] [--gpu]
+llmk plan   --model MODEL [--ctx 4096] [--state 256MiB] [--ssd-file-mib 1024] [MACHINE]
 llmk tokenize --model MODEL (--prompt TEXT | --prompt-file FILE) [--special literal|user|all | --chat] [--json]
 llmk detokenize --model MODEL --ids-file IDS [--show-special] [--strict]
-llmk run    --model MODEL PROMPT --ctx 4096 --max-new 128 --ram 24GiB [--state 256MiB] [--gpu]
-llmk bench  --model MODEL PROMPT --ctx 4096 --max-new 128 --ram 24GiB [--state 256MiB] [--json] [--gpu]
+llmk run    --model MODEL PROMPT [--ctx 4096] [--max-new 128] [--state 256MiB] [MACHINE]
+llmk bench  --model MODEL PROMPT [--ctx 4096] [--max-new 128] [--state 256MiB] [--json] [MACHINE]
 llmk bench  --model MODEL --gate-list FILE --ctx 4352 --max-new 32 --ram 24GiB [--gpu] [--gate-warm]
-llmk tune   --model MODEL PROMPT --ctx 4096 --max-new 128 --ram 24GiB [--gpu] [--repeats 3] [--min-gain 3] [--try NAME=VALUE] [--tune-file FILE]
-llmk serve  --model MODEL --ctx 4096 --ram 24GiB [--state 256MiB] [--gpu]
+llmk tune   --model MODEL PROMPT [--ctx 4096] [--max-new 128] [MACHINE] [--repeats 3] [--min-gain 3] [--try NAME=VALUE] [--tune-file FILE]
+llmk serve  --model MODEL [--ctx 8192] [--state 256MiB] [MACHINE]
 ```
+
+Anything you leave out is chosen for the machine ([details](docs/TU_CHON_CAU_HINH.md), in Vietnamese). llmk uses the GPU if it can hold the model's resident weights, takes the smallest RAM budget that preloads every expert, falls back to an LRU cache when RAM is short, and sizes the context to the prompt. It prints its choices and warns when freeing RAM would help. If you set `--ram` to a number, add `--gpu` to use the card.
 
 | Command | What it does |
 | --- | --- |
@@ -114,7 +123,7 @@ llmk serve  --model MODEL --ctx 4096 --ram 24GiB [--state 256MiB] [--gpu]
 | `plan` | Prints the placement plan for `--ctx` (4096 by default) without running the model. Its speed estimate uses multi-thread RAM bandwidth and random reads of the model file itself. The VRAM section does not include the KV cache on the card. |
 | `tokenize` / `detokenize` | Turn text into one line of IDs, or an ID file back into UTF-8 text. |
 | `run` / `bench` | Generate greedily. With text input, `run` prints new text as it is generated and stops at the first EOS; with `--ids-file` it prints every ID, one per line. Use `--output ids` for all IDs or `--json` for both. `bench` always generates `--max-new` tokens, writes all IDs as JSON to stdout and timings to stderr. Add `--tuned` to use saved settings. |
-| `tune` | Benchmarks some `LLMK_*` options that are off by default ([D6](docs/D6.md)). It keeps a setting only if it produces the same ids in a short check, decodes faster than the default in every run and does not slow prefill by more than 10%, then saves it to `MODEL.llmk-tune` keyed by GPU, driver, model and RAM budget. Variables you set yourself always win. |
+| `tune` | Benchmarks some non-default `LLMK_*` options ([D6](docs/D6.md)). It keeps a setting only if it produces the same ids in a short check, decodes faster than the default in every run and does not slow prefill by more than 10%, then saves it to `MODEL.llmk-tune` keyed by GPU, driver, model and RAM budget. Runs that let llmk pick the RAM budget apply a matching entry automatically. Variables you set yourself always win. |
 | `serve` | Loads the model once and prints `ready`. Send one request per line on stdin. Each starts from an empty sequence and gets one stdout line in order ([D7](docs/D7.md)). |
 
 ```text

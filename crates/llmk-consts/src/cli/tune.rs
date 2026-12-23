@@ -1,10 +1,10 @@
 pub const MAGIC: &str = "llmk-tune 1";
 
-/// Cấu hình thử mặc định trên GPU. Mỗi mục là một biến đang mặc định tắt.
+/// Cấu hình thử mặc định trên GPU. Mỗi mục khác mặc định đúng một biến.
 pub const GPU_TRIALS: &[(&llmk_env::Var, &str)] = &[
     (&llmk_env::VERIFY, "14"),
-    (&llmk_env::GPU_G3, "3"),
-    (&llmk_env::GPU_G4, "1"),
+    (&llmk_env::VERIFY, "0"),
+    (&llmk_env::GPU_G3, "0"),
 ];
 
 /// Cấu hình thử không được làm prefill chậm hơn mặc định quá mức này (tỉ số trung vị).

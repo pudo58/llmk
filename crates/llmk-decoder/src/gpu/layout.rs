@@ -20,13 +20,14 @@ pub(super) fn weight_on_device(
     }
 }
 
-pub(super) fn probe_device() -> Result<(String, u64, u64), String> {
+/// `(tên, byte trống, tổng byte, kiến trúc)`; kiến trúc như `sm_XY`, `None` khi driver không báo.
+pub(super) fn probe_device() -> Result<(String, u64, u64, Option<u32>), String> {
     #[cfg(any(windows, target_os = "linux"))]
     {
         let dev = drv::Device::open().map_err(|err| err.to_string())?;
         let name = dev.name().map_err(|err| err.to_string())?;
         let (free, total) = dev.mem_info().map_err(|err| err.to_string())?;
-        Ok((name, free, total))
+        Ok((name, free, total, drv::arch_of(&dev)))
     }
     #[cfg(not(any(windows, target_os = "linux")))]
     {
@@ -149,6 +150,7 @@ pub(super) fn report_from(name: String, free: u64, total: u64, layout: &VramLayo
             shortfall_bytes: decision.shortfall_bytes,
             expert_shortfall_bytes: decision.expert_shortfall_bytes,
             ngram_cache_bytes: 0,
+            arch: None,
         },
         Err(_) => VramReport {
             name,
@@ -161,6 +163,7 @@ pub(super) fn report_from(name: String, free: u64, total: u64, layout: &VramLayo
             shortfall_bytes: layout.pinned.saturating_sub(budget),
             expert_shortfall_bytes: 0,
             ngram_cache_bytes: 0,
+            arch: None,
         },
     }
 }
