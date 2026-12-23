@@ -75,10 +75,10 @@ fn kv_growth_evicts_before_the_token_picks_its_mode() {
     // Còn 1 MiB, vùng KV mới cần 2 MiB.
     rt.dev.mem.limit = rt.dev.mem.bytes + (1 << 20);
     let mode = rt.flow_mode(None, 4, (1, 256, KV)).unwrap();
-    assert!(mode.moe && !mode.relay);
+    assert!(mode.moe && mode.full);
     assert_eq!(rt.experts.len(), 4, "chưa hết chỗ thì không đẩy gì");
     let mode = rt.flow_mode(None, 4, (1, 257, KV)).unwrap();
-    assert!(mode.block && mode.relay);
+    assert!(mode.block && mode.relay && !mode.full);
     assert!(rt.experts.is_empty());
     assert!(!rt.dev.attn_kv_full(0, 257), "vị trí 257 đã có chỗ");
     let bits = |x: &[f32]| x.iter().map(|v| v.to_bits()).collect::<Vec<_>>();

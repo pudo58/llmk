@@ -4,7 +4,7 @@ Trong một token decode, host xếp lệnh của mọi lớp rồi chỉ đợi
 
 | Mức | DeltaNet và attention | MoE |
 |---|---|---|
-| không đặt | chạy liền trên mọi card | chạy liền; card thiếu expert thì [tiếp sức](#tiếp-sức-moe-chạy-liền-trên-card-nhỏ) |
+| không đặt | chạy liền trên mọi card | chạy liền, có [tiếp sức](#tiếp-sức-moe-chạy-liền-trên-card-nhỏ); không tiếp sức được thì chỉ khi card đủ expert |
 | `0` | đợi host như trước | đợi host như trước |
 | `1` | chạy liền | đợi host như trước |
 | `2` | chạy liền | chạy liền dù card thiếu expert; expert trượt thì token báo lỗi. Chỉ để kiểm |
@@ -157,6 +157,22 @@ Mỗi token còn 11 kernel chạy riêng (trước là 110) và 9 lần host đ�
 | 500 token đầu của nó (dense) | 8 | 14,53 → 14,01 (−3,6%) | 15,28 → 14,75 (−3,5%) | 15,85 → 15,56 (−1,8%) |
 
 Kiểm tra: với cache card cố định, logits trùng byte với bản trước ở prompt 30, 500, 2.010 (vượt mốc 2.048 giữa lúc sinh) và 4.000 token. Ở mặc định, dump của 12 prompt trùng byte. Accept lệch 0/14, m5 lệch 0/12 với `LLMK_GPU_FLOW=1`.
+
+## Tiếp sức và băng ghi trên RTX 4090 (Linux, 23/12/2026)
+
+Pod RTX 4090 24 GB, driver 595, Threadripper PRO 3955WX nhưng container chỉ được 5,1 nhân CPU, `--ram 24GiB`. Các cấu hình chạy xoay vòng thứ tự.
+
+**Card chứa đủ expert** (mặc định trên card này). CPU không tính expert nào, nhưng token vẫn đi đường tiếp sức: nhờ đó lệnh nằm trong graph và host không phải đợi khoá indexer. Trước đây card đủ expert đi đường riêng, không có hai thứ này. tok/s, trung vị và khoảng, 256 token:
+
+| Prompt | Vòng | Đi đường riêng (`04975c2`) | Đi đường tiếp sức | Tỷ lệ theo cặp |
+|---|---:|---:|---:|---:|
+| `docs_4000` | 4 | 151,8 (150,5–153,5) | 155,7 (152,3–157,5) | 1,023 (1,011–1,032) |
+| `docs_400` | 4 | 170,7 (170,4–170,8) | 178,7 (177,3–178,8) | 1,046 (1,041–1,048) |
+| `rep400x10` | 3 | 155,4 (152,5–155,6) | 160,9 (160,4–161,3) | 1,034 (1,032–1,058) |
+
+**Card thiếu expert**, giả lập bằng `LLMK_GPU_EXPERT_CAP=6000`, `docs_4000`, 200 token, 4 vòng: 99,8 tok/s ở bản trước tiếp sức (`e9aca53`), 111,8 tok/s ở `04975c2` (1,121 lần, 1,117–1,126). Đây chỉ là số của máy này: phần CPU bị giới hạn 5,1 nhân.
+
+Kiểm tra trên Linux: logits trùng byte giữa đường đợi, tiếp sức và tắt băng ghi (cache cố định 2.048 ô), và giữa mức `2` với mặc định khi card đủ expert. `LLMK_RELAY_STALL` phục hồi đúng. Test đạt 367, hỏng 1: `block_group_matches_golden_fixture`. Test này cũng hỏng ở bản `e9aca53`: checksum mẫu ghi trên Windows còn đường CPU trên Linux làm tròn khác.
 
 ## Đo tiếp sức trên RTX 4060 (23/12/2026)
 

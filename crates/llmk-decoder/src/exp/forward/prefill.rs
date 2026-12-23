@@ -366,7 +366,7 @@ impl ExpModel {
                 return Ok(Some(mixed));
             }
             flow.mode.relay = false;
-            flow.mode.moe = false;
+            flow.mode.moe = flow.mode.full;
         }
         for (layer, lw) in self.weights.layers.iter().enumerate() {
             if let Some(pw) = &lw.ple {

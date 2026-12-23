@@ -93,9 +93,8 @@ impl Runtime {
 }
 
 /// Đầu token. `total` là số expert của model, `kv_floats` là tổng f32 K/V mới của mọi lớp
-/// attention, `kv` là (số lớp attention, số vị trí kể cả token này, `kv_dim`). MoE chỉ chạy
-/// liền khi card giữ đủ expert: khi đó không lớp nào cần host tính phần trượt. Card nhỏ hơn đi
-/// đường thường.
+/// attention, `kv` là (số lớp attention, số vị trí kể cả token này, `kv_dim`). Xem
+/// `FlowMode::pick`.
 pub(crate) fn flow_begin(
     layers: usize,
     total: usize,

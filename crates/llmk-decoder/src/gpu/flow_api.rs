@@ -10,23 +10,30 @@ pub(crate) struct FlowMode {
     pub block: bool,
     /// MoE. Mọi expert router chọn phải đang trên card, trừ khi `relay`.
     pub moe: bool,
+    /// Card giữ đủ expert: không tiếp sức được thì MoE vẫn chạy liền.
+    pub full: bool,
     /// MoE chạy liền nhờ CPU tính expert trượt qua hộp thư (`RelayPort`) trong lúc card chạy.
     pub relay: bool,
 }
 
 impl FlowMode {
-    /// Mặc định DeltaNet và attention chạy liền trên mọi card, MoE chỉ khi card giữ đủ expert
-    /// (`full`), không đủ thì tiếp sức; caller tắt `moe` và `relay` khi model hay RAM không hợp. `1`
-    /// không bao giờ bật MoE; `2` bật MoE dù thiếu expert, chỉ để kiểm: expert trượt thì token báo
-    /// lỗi.
+    /// Mặc định mọi khối chạy liền và có tiếp sức: CPU tính expert trượt và chọn khối cho attention,
+    /// lệnh của token được phát lại bằng graph. Caller tắt `relay` khi model hay RAM không hợp; khi đó
+    /// MoE chỉ chạy liền nếu card giữ đủ expert (`full`). `1` không bao giờ bật MoE; `2` bật MoE dù
+    /// thiếu expert và không tiếp sức, chỉ để kiểm: expert trượt thì token báo lỗi.
     pub(crate) fn pick(level: Option<u8>, full: bool) -> Self {
         let (block, moe, relay) = match level {
             Some(0) => (false, false, false),
             Some(1) => (true, false, false),
             Some(2) => (true, true, false),
-            _ => (true, true, !full),
+            _ => (true, true, true),
         };
-        Self { block, moe, relay }
+        Self {
+            block,
+            moe,
+            full,
+            relay,
+        }
     }
 }
 
@@ -163,12 +170,23 @@ pub(crate) fn card_missing(total: usize) -> usize {
 }
 
 #[test]
-fn moe_relays_when_the_card_lacks_experts() {
-    let mode = |block, moe, relay| FlowMode { block, moe, relay };
-    assert_eq!(FlowMode::pick(None, false), mode(true, true, true));
-    assert_eq!(FlowMode::pick(None, true), mode(true, true, false));
-    assert_eq!(FlowMode::pick(Some(0), true), mode(false, false, false));
-    assert_eq!(FlowMode::pick(Some(1), false), mode(true, false, false));
-    assert_eq!(FlowMode::pick(Some(1), true), mode(true, false, false));
-    assert_eq!(FlowMode::pick(Some(2), false), mode(true, true, false));
+fn moe_relays_on_every_card_unless_told_otherwise() {
+    let mode = |block, moe, relay, full| FlowMode {
+        block,
+        moe,
+        full,
+        relay,
+    };
+    for full in [false, true] {
+        assert_eq!(FlowMode::pick(None, full), mode(true, true, true, full));
+        assert_eq!(
+            FlowMode::pick(Some(0), full),
+            mode(false, false, false, full)
+        );
+        assert_eq!(
+            FlowMode::pick(Some(1), full),
+            mode(true, false, false, full)
+        );
+        assert_eq!(FlowMode::pick(Some(2), full), mode(true, true, false, full));
+    }
 }
