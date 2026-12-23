@@ -197,6 +197,19 @@ pub(super) fn head(status: u16, kind: &str, origin: Option<&str>, length: Option
     out
 }
 
+/// Phần đầu của trang chat. Trang chỉ được dùng file và API của chính máy chủ này, và không trang nào
+/// khác nhúng được nó.
+pub(super) fn page_head(kind: &str, length: usize) -> String {
+    let mut out = head(200, &format!("{kind}; charset=utf-8"), None, Some(length));
+    out.truncate(out.len() - 2);
+    out.push_str(
+        "Content-Security-Policy: default-src 'none'; script-src 'self'; style-src 'self'; \
+         connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'\r\n\
+         X-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\n\r\n",
+    );
+    out
+}
+
 pub(super) fn send(stream: &TcpStream, head: &str, body: &str) -> io::Result<()> {
     let mut out = stream;
     out.write_all(head.as_bytes())?;

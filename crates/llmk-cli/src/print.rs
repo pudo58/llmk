@@ -262,7 +262,7 @@ run và bench nhận [--force-ids FILE] gồm đúng max-new ID thay cho lựa c
 --gate-list đọc TSV gồm đường dẫn prompt, ID ép, dump mới. --gate-warm giữ cache expert giữa các mục.
 run, bench, serve và api nhận thêm [--tuned] [--tune-file FILE] để dùng cấu hình đã lưu bởi tune.
 Khi llmk tự chọn RAM thì cấu hình tune đúng máy này được áp luôn.
-api mở máy chủ HTTP theo API chat của OpenAI tại http://127.0.0.1:8080/v1, chỉ nhận kết nối từ máy này.
+api mở trang chat tại http://127.0.0.1:8080 và API chat theo chuẩn OpenAI tại /v1, chỉ nhận kết nối từ máy này.
 --thinking và --effort là mặc định khi yêu cầu không nói gì.
 serve đọc từng dòng stdin sau khi mở model và in ready:
   gen MAX_NEW ID ID ...        -> ok ID ... | stopped ID ... | err LÝ DO

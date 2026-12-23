@@ -119,9 +119,10 @@ pub(super) fn error(refusal: &Refusal) -> String {
     )
 }
 
-pub(super) fn models(name: &str, created: u64) -> String {
+/// `max_model_len` là số token tối đa của một hội thoại, tên trường theo vLLM.
+pub(super) fn models(name: &str, created: u64, ctx: u32) -> String {
     format!(
-        r#"{{"object":"list","data":[{{"id":"{}","object":"model","created":{created},"owned_by":"llmk"}}]}}"#,
+        r#"{{"object":"list","data":[{{"id":"{}","object":"model","created":{created},"owned_by":"llmk","max_model_len":{ctx}}}]}}"#,
         escape_json(name)
     )
 }

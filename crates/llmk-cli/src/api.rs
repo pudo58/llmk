@@ -1,6 +1,7 @@
 //! `llmk api`: máy chủ HTTP theo API chat của OpenAI, chỉ nghe trên máy này.
 //!
 //! ```text
+//! GET  /                        trang chat (`api/page/`)
 //! GET  /v1/models
 //! POST /v1/chat/completions     cả câu một lần, hoặc gửi dần khi `"stream": true`
 //! GET  /health
@@ -56,6 +57,7 @@ struct Work {
 /// Phần các luồng kết nối dùng chung.
 struct Hub {
     model: String,
+    ctx: u32,
     created: u64,
     work: Sender<Work>,
     open: AtomicUsize,
@@ -89,6 +91,7 @@ pub(crate) fn api(mut job: Job, port: u16, thinking: Thinking) -> Result<(), Sto
             .model
             .file_stem()
             .map_or("llmk".into(), |name| name.to_string_lossy().into_owned()),
+        ctx: job.ctx,
         created: now(),
         work,
         open: AtomicUsize::new(0),
@@ -101,7 +104,10 @@ pub(crate) fn api(mut job: Job, port: u16, thinking: Thinking) -> Result<(), Sto
         std::thread::spawn(move || accept(&listener, &hub));
     }
     println!("http://127.0.0.1:{port}/v1");
-    eprintln!("llmk: API sẵn sàng, model {}, Ctrl+C để dừng", hub.model);
+    eprintln!(
+        "llmk: mở http://127.0.0.1:{port} trong trình duyệt để chat, Ctrl+C để dừng ({})",
+        hub.model
+    );
     let mut settled = false;
     while let Some(work) = serve::next_job(&jobs, &mut session, &mut settled)? {
         answer(&mut session, &tok, job.ctx, thinking, work);
@@ -262,15 +268,25 @@ fn handle(stream: &TcpStream, hub: &Hub) -> Result<(), Refusal> {
             Ok(())
         }
         ("GET", "/models") => {
-            send_json(stream, 200, origin, &reply::models(&hub.model, hub.created));
+            let list = reply::models(&hub.model, hub.created, hub.ctx);
+            send_json(stream, 200, origin, &list);
             Ok(())
         }
-        ("GET", "/health" | "/") => {
+        ("GET", "/health") => {
             send_json(stream, 200, origin, r#"{"status":"ok"}"#);
             Ok(())
         }
+        ("GET", "/" | "/page.css" | "/page.js") => {
+            let (kind, body) = match path {
+                "/" => ("text/html", include_str!("api/page/index.html")),
+                "/page.css" => ("text/css", include_str!("api/page/page.css")),
+                _ => ("text/javascript", include_str!("api/page/page.js")),
+            };
+            let _ = http::send(stream, &http::page_head(kind, body.len()), body);
+            Ok(())
+        }
         ("POST", "/chat/completions") => chat(stream, hub, &request, origin),
-        (_, "/models" | "/health" | "/" | "/chat/completions") => {
+        (_, "/models" | "/health" | "/" | "/page.css" | "/page.js" | "/chat/completions") => {
             Err(Refusal::new(405, "đường dẫn này không nhận phương thức đó"))
         }
         _ => Err(Refusal::new(404, format!("không có {}", request.path))),

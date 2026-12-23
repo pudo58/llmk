@@ -8,6 +8,15 @@ llmk api --model Qwen4-35B-A3B-Q4_K_M.gguf --thinking off
 
 Khi in ra `http://127.0.0.1:8080/v1` là dùng được. Ctrl+C để dừng.
 
+## Trang chat
+
+Mở `http://127.0.0.1:8080` trong trình duyệt để chat ngay, không cần cài gì thêm.
+
+- Chữ hiện dần, bấm Dừng để ngắt. Ô "Suy nghĩ trước khi trả lời" bật thinking cho các câu sau; phần suy nghĩ thu gọn bên trên câu trả lời.
+- Góc trên bên phải là số token của hội thoại trên giới hạn `--ctx`. Gần đầy thì bấm Chat mới.
+- Hội thoại đang mở được lưu trong trình duyệt nên tải lại trang vẫn còn. Trang chỉ giữ một hội thoại, Chat mới sẽ xoá nó.
+- Trang không gửi lại phần suy nghĩ của các câu cũ, để hội thoại đỡ tốn chỗ.
+
 | Cờ | Mặc định | Ý nghĩa |
 | --- | --- | --- |
 | `--port` | 8080 | Cổng. `0` để hệ điều hành chọn, đọc địa chỉ ở dòng in ra. |
@@ -43,7 +52,8 @@ for part in llm.chat.completions.create(
 | Đường dẫn | Việc |
 | --- | --- |
 | `POST /v1/chat/completions` | Trả lời hội thoại, cả câu một lần hoặc gửi dần (`"stream": true`). |
-| `GET /v1/models` | Tên model đang mở. |
+| `GET /v1/models` | Tên model đang mở, và `max_model_len` là giới hạn của một hội thoại. |
+| `GET /` | Trang chat. |
 | `GET /health` | `{"status":"ok"}`. |
 
 - `messages` nhận vai `system`, `developer`, `user`, `assistant`. `content` là chuỗi hoặc các phần `text`. Máy chủ không nhớ gì giữa hai yêu cầu, nên mỗi lần phải gửi lại cả hội thoại, như API của OpenAI.
@@ -65,6 +75,8 @@ Lỗi có dạng `{"error": {"message": ..., "type": ..., "code": ...}}`. Hội 
 
 Trang web mở trong trình duyệt cũng gọi được vào 127.0.0.1. Máy chủ chặn bằng ba cách: `Host` phải là tên của máy này, `Origin` nếu có cũng vậy, và `Content-Type` phải là `application/json`. Trang chạy trên `localhost` ở cổng khác thì được phép.
 
+Trang chat của llmk chỉ tải file và gọi API của chính máy chủ này (Content-Security-Policy), và chữ của model luôn được hiện như văn bản, không chạy thành HTML.
+
 ## Code
 
-`crates/llmk-cli/src/api.rs` giữ luồng chính và luồng của từng kết nối, `api/http.rs` đọc và viết HTTP, `api/json.rs` đọc JSON, `api/request.rs` và `api/reply.rs` lo định dạng của OpenAI. Phần ghép hội thoại nằm ở `Tokenizer::chat_messages`. Không thêm thư viện ngoài.
+`crates/llmk-cli/src/api.rs` giữ luồng chính và luồng của từng kết nối, `api/http.rs` đọc và viết HTTP, `api/json.rs` đọc JSON, `api/request.rs` và `api/reply.rs` lo định dạng của OpenAI. Phần ghép hội thoại nằm ở `Tokenizer::chat_messages`. Trang chat là ba file trong `api/page/`, được gộp vào `llmk` lúc build. Không thêm thư viện ngoài.

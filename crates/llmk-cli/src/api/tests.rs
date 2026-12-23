@@ -206,6 +206,7 @@ fn hub() -> (Arc<Hub>, Receiver<Work>) {
     let (work, jobs) = mpsc::channel();
     let hub = Hub {
         model: "m\"x".into(),
+        ctx: 9,
         created: 7,
         work,
         open: AtomicUsize::new(0),
@@ -239,6 +240,7 @@ fn routes_and_local_only_checks() {
     let list = Json::parse(body).unwrap();
     let first = &list.get("data").unwrap().items().unwrap()[0];
     assert_eq!(first.get("id").unwrap().str(), Some("m\"x"));
+    assert_eq!(first.get("max_model_len").unwrap().count(), Some(9));
     assert!(!models.contains("Access-Control"));
 
     assert!(get("/health", ok).starts_with("HTTP/1.1 200"));
@@ -264,6 +266,35 @@ fn routes_and_local_only_checks() {
     let raw = b"OPTIONS /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nOrigin: http://127.0.0.1:5173\r\n\r\n";
     let got = exchange(&hub, raw);
     assert!(got.starts_with("HTTP/1.1 204") && got.contains("Allow-Headers: Content-Type"));
+}
+
+#[test]
+fn the_page_is_self_contained() {
+    let (hub, _jobs) = hub();
+    for (path, kind) in [
+        ("/", "text/html"),
+        ("/page.css", "text/css"),
+        ("/page.js", "text/javascript"),
+    ] {
+        let raw = format!("GET {path} HTTP/1.1\r\nHost: localhost:8080\r\n\r\n");
+        let got = exchange(&hub, raw.as_bytes());
+        let (head, body) = got.split_once("\r\n\r\n").unwrap();
+        assert!(head.starts_with("HTTP/1.1 200"), "{path}");
+        assert!(head.contains(&format!("Content-Type: {kind}; charset=utf-8")));
+        assert!(head.contains(&format!("Content-Length: {}\r\n", body.len())));
+        assert!(head.contains("Content-Security-Policy: default-src 'none'"));
+        // Không file nào ngoài máy, và chữ của model không bao giờ thành HTML.
+        for bad in [
+            "src=\"http",
+            "href=\"http",
+            "url(",
+            "@import",
+            "innerHTML",
+            "insertAdjacent",
+        ] {
+            assert!(!body.contains(bad), "{path}: {bad}");
+        }
+    }
 }
 
 #[test]

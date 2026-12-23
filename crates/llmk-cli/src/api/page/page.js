@@ -1,0 +1,396 @@
+"use strict";
+// Trang chat của `llmk api`. Chữ của model chỉ đi vào trang qua textContent, không bao giờ qua HTML.
+
+const $ = (id) => document.getElementById(id);
+const [log, empty, form, box, send, think, room] =
+  ["log", "empty", "form", "box", "send", "think", "room"].map($);
+const SAVED = "llmk-chat";
+const count = new Intl.NumberFormat("vi-VN");
+
+/** Hội thoại đang mở: [{role, content, reasoning, foot, bad}]. */
+let turns = [];
+/** Có giá trị khi đang đợi câu trả lời. */
+let running = null;
+let limit = 0;
+
+function el(tag, text, className) {
+  const node = document.createElement(tag);
+  if (text !== undefined) node.textContent = text;
+  if (className) node.className = className;
+  return node;
+}
+
+// ---- Markdown ----
+
+// Dấu * giữa hai chữ hay hai số là phép nhân, không phải chữ nghiêng.
+const INLINE =
+  /(`+)([\s\S]*?[^`])\1(?!`)|\*\*(?=\S)([\s\S]*?\S)\*\*|(?<![\p{L}\p{N}*])\*(?=[^\s*])([^*]*[^\s*])\*(?![\p{L}\p{N}*])|\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/u;
+
+function inline(text, into) {
+  for (let hit; (hit = INLINE.exec(text)); text = text.slice(hit.index + hit[0].length)) {
+    into.append(text.slice(0, hit.index));
+    if (hit[2] !== undefined) {
+      into.append(el("code", hit[2].replace(/^ (.*) $/s, "$1")));
+    } else if (hit[3] !== undefined) {
+      into.append(inline(hit[3], el("strong")));
+    } else if (hit[4] !== undefined) {
+      into.append(inline(hit[4], el("em")));
+    } else {
+      const link = inline(hit[5], el("a"));
+      link.href = hit[6];
+      link.target = "_blank";
+      link.rel = "noopener noreferrer";
+      into.append(link);
+    }
+  }
+  into.append(text);
+  return into;
+}
+
+const FENCE = /^\s*(```+|~~~+)\s*([^`]*)$/;
+const HEADING = /^\s{0,3}(#{1,6})\s+(.*?)\s*#*$/;
+const RULE = /^\s{0,3}([-*_])(?:\s*\1){2,}\s*$/;
+const ITEM = /^(\s*)([-*+]|\d{1,9}[.)])\s+(.*)$/;
+const SPLIT = /^\s*\|?\s*:?-+:?\s*(\|\s*:?-+:?\s*)*\|?\s*$/;
+const isTable = (lines, i) =>
+  lines[i].includes("|") && i + 1 < lines.length && lines[i + 1].includes("-") && SPLIT.test(lines[i + 1]);
+const isBlock = (lines, i) =>
+  [FENCE, HEADING, RULE, ITEM, /^\s*>/].some((rule) => rule.test(lines[i])) || isTable(lines, i);
+const indent = (line) => line.length - line.trimStart().length;
+
+function cells(line) {
+  return line.trim().replace(/^\|/, "").replace(/\|$/, "").split("|").map((cell) => cell.trim());
+}
+
+function codeBlock(text) {
+  const pre = el("pre");
+  pre.append(el("code", text));
+  return pre;
+}
+
+function blocks(lines, into) {
+  for (let i = 0; i < lines.length; ) {
+    const line = lines[i];
+    let hit;
+    if (!line.trim()) {
+      i += 1;
+    } else if ((hit = FENCE.exec(line))) {
+      const body = [];
+      const cut = indent(line);
+      for (i += 1; i < lines.length && !lines[i].trim().startsWith(hit[1]); i += 1) {
+        body.push(lines[i].slice(Math.min(cut, indent(lines[i]))));
+      }
+      i += 1;
+      into.append(codeBlock(body.join("\n")));
+    } else if ((hit = HEADING.exec(line))) {
+      into.append(inline(hit[2], el("h" + Math.min(hit[1].length + 2, 5))));
+      i += 1;
+    } else if (RULE.test(line)) {
+      into.append(el("hr"));
+      i += 1;
+    } else if (/^\s*>/.test(line)) {
+      const body = [];
+      for (; i < lines.length && /^\s*>/.test(lines[i]); i += 1) {
+        body.push(lines[i].replace(/^\s*>\s?/, ""));
+      }
+      into.append(blocks(body, el("blockquote")));
+    } else if (isTable(lines, i)) {
+      const table = el("table");
+      const row = (text, tag) => {
+        const tr = el("tr");
+        for (const cell of cells(text)) tr.append(inline(cell, el(tag)));
+        return tr;
+      };
+      table.append(row(line, "th"));
+      for (i += 2; i < lines.length && lines[i].includes("|"); i += 1) table.append(row(lines[i], "td"));
+      const wide = el("div", undefined, "wide");
+      wide.append(table);
+      into.append(wide);
+    } else if ((hit = ITEM.exec(line))) {
+      i = list(lines, i, hit, into);
+    } else {
+      const body = [];
+      for (; i < lines.length && lines[i].trim() && (!body.length || !isBlock(lines, i)); i += 1) {
+        body.push(lines[i].trim());
+      }
+      const p = el("p");
+      body.forEach((text, at) => {
+        if (at) p.append(el("br"));
+        inline(text, p);
+      });
+      into.append(p);
+    }
+  }
+  return into;
+}
+
+/** Danh sách bắt đầu ở dòng `i`; dòng thụt sâu hơn dấu đầu mục thuộc về mục đó. Trả dòng kế tiếp. */
+function list(lines, i, first, into) {
+  const base = first[1].length;
+  const ordered = /\d/.test(first[2]);
+  const node = el(ordered ? "ol" : "ul");
+  if (ordered) node.start = parseInt(first[2], 10);
+  for (let hit; i < lines.length && (hit = ITEM.exec(lines[i])); ) {
+    if (hit[1].length !== base || /\d/.test(hit[2]) !== ordered || RULE.test(lines[i])) break;
+    const body = [hit[3]];
+    for (i += 1; i < lines.length; i += 1) {
+      const blank = !lines[i].trim();
+      const next = blank ? lines[i + 1] : lines[i];
+      if (next === undefined || !next.trim() || indent(next) <= base) break;
+      body.push(lines[i]);
+    }
+    // Bỏ phần thụt chung của các dòng con.
+    const cut = Math.min(...body.slice(1).filter((l) => l.trim()).map(indent), Infinity);
+    const inner = blocks(body.map((l, at) => (at ? l.slice(cut) : l)), el("li"));
+    if (inner.firstChild?.tagName === "P") inner.firstChild.replaceWith(...inner.firstChild.childNodes);
+    node.append(inner);
+    while (i + 1 < lines.length && !lines[i].trim() && ITEM.exec(lines[i + 1])?.[1].length === base) i += 1;
+  }
+  into.append(node);
+  return i;
+}
+
+const markdown = (text) => blocks(text.replace(/\r\n?/g, "\n").split("\n"), el("div", undefined, "text"));
+
+// ---- Hội thoại ----
+
+function copyButton(read) {
+  const button = el("button", "Chép");
+  button.type = "button";
+  button.addEventListener("click", async () => {
+    try {
+      await navigator.clipboard.writeText(read());
+      button.textContent = "Đã chép";
+    } catch {
+      button.textContent = "Không chép được";
+    }
+    setTimeout(() => (button.textContent = "Chép"), 1500);
+  });
+  return button;
+}
+
+/** Vẽ một lượt. `live`: câu trả lời còn đang viết. */
+function draw(turn, live) {
+  const node = el("div", undefined, "turn " + turn.role);
+  if (turn.role === "user") {
+    node.append(el("div", turn.content, "text"));
+    return node;
+  }
+  if (turn.reasoning) {
+    const more = el("details");
+    more.open = live && !turn.content;
+    more.append(el("summary", more.open ? "Đang suy nghĩ" : "Phần suy nghĩ"), el("div", turn.reasoning.trim()));
+    node.append(more);
+  }
+  if (turn.content) node.append(markdown(turn.content));
+  const foot = el("div", undefined, "foot");
+  if (!live && turn.content) foot.append(copyButton(() => turn.content));
+  if (turn.foot) foot.append(el("span", turn.foot, turn.bad ? "bad" : ""));
+  node.append(foot);
+  return node;
+}
+
+const atEnd = () => log.scrollHeight - log.scrollTop - log.clientHeight < 80;
+const toEnd = () => (log.scrollTop = log.scrollHeight);
+
+function redraw() {
+  empty.hidden = turns.length > 0;
+  for (const node of log.querySelectorAll(".turn")) node.remove();
+  for (const turn of turns) log.append(draw(turn, false));
+  toEnd();
+}
+
+function showRoom(used) {
+  room.textContent = used && limit ? `${count.format(used)} / ${count.format(limit)} token` : "";
+  room.classList.toggle("tight", used > limit * 0.85);
+}
+
+function save() {
+  try {
+    localStorage.setItem(SAVED, JSON.stringify({ turns, think: think.checked }));
+  } catch {
+    // Hết chỗ lưu thì vẫn chat được, chỉ là tải lại trang sẽ mất.
+  }
+}
+
+function restore() {
+  try {
+    const saved = JSON.parse(localStorage.getItem(SAVED));
+    turns = saved.turns.filter((t) => typeof t.content === "string");
+    think.checked = saved.think === true;
+  } catch {
+    turns = [];
+  }
+}
+
+/** Từng object JSON của luồng `text/event-stream`. */
+async function* events(body) {
+  const reader = body.pipeThrough(new TextDecoderStream()).getReader();
+  for (let held = ""; ; ) {
+    const { value, done } = await reader.read();
+    if (done) return;
+    held += value;
+    for (let at; (at = held.indexOf("\n\n")) >= 0; held = held.slice(at + 2)) {
+      const data = held.slice(0, at).replace(/^data: /, "");
+      if (data === "[DONE]") return;
+      yield JSON.parse(data);
+    }
+  }
+}
+
+function busy(on) {
+  send.textContent = on ? "Dừng" : "Gửi";
+  send.classList.toggle("stop", on);
+}
+
+const WHY = {
+  context_length_exceeded: "Hội thoại đã dài hơn giới hạn. Hãy bấm Chat mới, hoặc chạy lại llmk api với --ctx lớn hơn.",
+};
+
+async function ask(question) {
+  // "Chat mới" thay `turns` bằng mảng khác; lượt đang dở vẫn ghi vào mảng cũ rồi bỏ.
+  const chat = turns;
+  chat.push({ role: "user", content: question });
+  empty.hidden = true;
+  log.append(draw(chat.at(-1), false));
+  const turn = { role: "assistant", content: "", reasoning: "" };
+  const began = performance.now();
+  let node = draw(turn, true);
+  let wrote = 0;
+  let usage = null;
+  let finish = null;
+  let drawn = 0;
+  log.append(node);
+  toEnd();
+  running = new AbortController();
+  busy(true);
+
+  const paint = (live) => {
+    const stay = atEnd();
+    const fresh = draw(turn, live);
+    // Người dùng tự mở hay đóng phần suy nghĩ thì giữ nguyên.
+    const [before, after] = [node.querySelector("details"), fresh.querySelector("details")];
+    if (before && after && node.dataset.touched) {
+      after.open = before.open;
+      fresh.dataset.touched = "1";
+    }
+    after?.querySelector("summary").addEventListener("click", () => (fresh.dataset.touched = "1"));
+    node.replaceWith(fresh);
+    node = fresh;
+    if (stay) toEnd();
+  };
+  const clock = setInterval(() => {
+    if (!wrote) turn.foot = `Đang đọc, ${Math.round((performance.now() - began) / 1000)} giây`;
+    paint(true);
+  }, 1000);
+
+  try {
+    const reply = await fetch("/v1/chat/completions", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      signal: running.signal,
+      body: JSON.stringify({
+        messages: chat.map(({ role, content }) => ({ role, content })),
+        stream: true,
+        stream_options: { include_usage: true },
+        enable_thinking: think.checked,
+      }),
+    });
+    if (!reply.ok) {
+      const { error } = await reply.json();
+      throw new Error(WHY[error.code] ?? error.message);
+    }
+    for await (const part of events(reply.body)) {
+      if (part.error) throw new Error(part.error.message);
+      usage = part.usage ?? usage;
+      const choice = part.choices?.[0];
+      if (!choice) continue;
+      finish = choice.finish_reason ?? finish;
+      const { content = "", reasoning_content: reasoning = "" } = choice.delta;
+      if (!content && !reasoning) continue;
+      wrote ||= performance.now();
+      turn.foot = "";
+      turn.content += content;
+      turn.reasoning += reasoning;
+      if (performance.now() - drawn > 60) {
+        paint(true);
+        drawn = performance.now();
+      }
+    }
+    const secs = (performance.now() - wrote) / 1000;
+    const speed = usage && wrote && secs > 0.2 ? `, ${Math.round((usage.completion_tokens - 1) / secs)} token/s` : "";
+    turn.foot = usage ? `${count.format(usage.completion_tokens)} token${speed}` : "";
+    if (finish === "length") turn.foot += ", dừng vì hết giới hạn hội thoại";
+    if (usage) turn.used = usage.total_tokens;
+  } catch (err) {
+    turn.bad = err.name !== "AbortError";
+    turn.foot = !turn.bad
+      ? "Đã dừng"
+      : err instanceof TypeError
+        ? "Mất kết nối tới llmk. Xem cửa sổ đang chạy llmk api."
+        : err.message;
+  }
+  clearInterval(clock);
+  running = null;
+  busy(false);
+  if (chat !== turns) return;
+  if (turn.content) {
+    chat.push(turn);
+  } else {
+    // Câu chưa được trả lời quay lại ô nhập, không nằm trong hội thoại gửi đi lần sau.
+    chat.pop();
+    if (!box.value) box.value = question;
+    grow();
+  }
+  paint(false);
+  showRoom(turn.used);
+  save();
+}
+
+function grow() {
+  box.style.height = "auto";
+  box.style.height = box.scrollHeight + 2 + "px";
+}
+
+form.addEventListener("submit", (event) => {
+  event.preventDefault();
+  if (running) {
+    running.abort();
+    return;
+  }
+  const question = box.value.trim();
+  if (!question) return;
+  // Báo lỗi của lần trước không còn cần nữa.
+  if (log.querySelectorAll(".turn").length > turns.length) redraw();
+  box.value = "";
+  grow();
+  ask(question);
+});
+box.addEventListener("input", grow);
+box.addEventListener("keydown", (event) => {
+  // Đang gõ dở bằng bộ gõ thì Enter là của bộ gõ.
+  if (event.key !== "Enter" || event.shiftKey || event.isComposing) return;
+  event.preventDefault();
+  if (!running) form.requestSubmit();
+});
+think.addEventListener("change", save);
+$("fresh").addEventListener("click", () => {
+  if (turns.length && !confirm("Xoá hội thoại này và bắt đầu lại?")) return;
+  running?.abort();
+  turns = [];
+  redraw();
+  showRoom(0);
+  save();
+  box.focus();
+});
+
+restore();
+redraw();
+fetch("/v1/models")
+  .then((reply) => reply.json())
+  .then(({ data: [model] }) => {
+    $("model").textContent = model.id;
+    limit = model.max_model_len ?? 0;
+    showRoom(turns.findLast((turn) => turn.used)?.used);
+  })
+  .catch(() => ($("model").textContent = "không kết nối được"));
