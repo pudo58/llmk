@@ -214,6 +214,7 @@ fn run_or_bench(mut job: args::Job, prompt: Prompt, bench: bool) -> Result<(), S
             ram_bytes: job.ram,
             state_bytes: state,
             use_gpu: job.gpu,
+            wait_load: bench,
         },
         forced.as_deref(),
         Watch {

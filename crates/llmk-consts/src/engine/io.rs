@@ -19,5 +19,15 @@ pub const LOAD_READS: usize = 4;
 
 pub const LOAD_READS_MAX: usize = 16;
 
-/// Số lớp nạp cùng lúc, mỗi lớp dùng một phần `LOAD_READS`.
-pub const LOAD_LANES: usize = 2;
+/// Số expert kề nhau trong một việc nạp nền. Người đang đợi một expert của cụm phải đợi cả cụm, nhưng
+/// cụm nhỏ thì đọc không đệm chậm đi: cụm 32 nạp hết model trong 6,2 giây, cụm 8 mất 7,3 giây.
+pub const LOAD_GROUP: usize = 32;
+
+/// Như `LOAD_GROUP`, khi có người đang đợi expert lẻ.
+pub const LOAD_GROUP_SPARSE: usize = 8;
+
+/// Số luồng làm việc nền cùng lúc khi có người đang đợi expert lẻ.
+pub const LOAD_FAR_SPARSE: usize = 2;
+
+/// Số luồng đọc expert đang có người đợi.
+pub const LOAD_NEAR_THREADS: usize = 8;

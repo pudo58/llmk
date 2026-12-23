@@ -141,6 +141,8 @@ impl Prewarm {
         cfg: &ExpConfig,
         layers: &[&FfnWeights],
     ) -> Result<(), ExpError> {
+        let keys: Vec<ExpertKey> = self.ram.iter().map(|held| held.0).collect();
+        session.expert_cache().want(&keys);
         for group in self.ram.chunk_by(|a, b| a.0.layer == b.0.layer) {
             let layer = group[0].0.layer as usize;
             let w = layers[layer];

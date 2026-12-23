@@ -1,11 +1,10 @@
 use std::collections::BTreeMap;
 
-use crate::cache::{CacheError, ExpertKey, RandomRead};
+use crate::cache::{CacheError, ExpertKey, LayerSource, RandomRead};
 use crate::gguf::{GgufIndex, TensorClass};
 use crate::plan::{ExpertUnit, FilePlan, PlanError};
 
 use super::error::SessionError;
-use super::preload::LayerSource;
 
 #[derive(Clone, Debug)]
 struct LayerSlices {
@@ -206,14 +205,11 @@ impl ExpertCatalog {
         Ok(())
     }
 
-    /// Phần expert của các lớp cần nạp, xếp theo chỗ nằm trong file. Bỏ lớp mà `have` báo đã có đủ.
-    pub(super) fn load_order(&self, have: impl Fn(ExpertKey) -> bool) -> Vec<LayerSource> {
+    /// Phần expert của mọi lớp, xếp theo chỗ nằm trong file.
+    pub(super) fn load_order(&self) -> Vec<LayerSource> {
         let mut order: Vec<LayerSource> = self
             .by_layer
             .iter()
-            .filter(|&(&layer, _)| {
-                !(0..self.experts_per_layer).all(|expert| have(ExpertKey { layer, expert }))
-            })
             .map(|(&layer, slices)| LayerSource {
                 layer,
                 parts: slices.parts.iter().map(|part| (part.1, part.2)).collect(),

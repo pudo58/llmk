@@ -25,6 +25,7 @@ fn forward_session_matches_decode_helper() {
         ram_bytes: 128 * 1024,
         state_bytes: 0,
         use_gpu: false,
+        wait_load: false,
     })
     .unwrap();
 

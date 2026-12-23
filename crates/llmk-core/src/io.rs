@@ -7,7 +7,7 @@ pub use llmk_consts::engine::io::DIRECT_ALIGN;
 use llmk_consts::engine::io::{DIRECT_CHUNK, LOAD_CHUNK, PIECE_GAP};
 
 mod pieces;
-pub(crate) use pieces::{Piece, ReadWatch, load_reads, read_pieces};
+pub(crate) use pieces::{Piece, load_reads, read_pieces};
 
 /// Đọc theo offset, không phụ thuộc con trỏ hiện tại của file.
 ///

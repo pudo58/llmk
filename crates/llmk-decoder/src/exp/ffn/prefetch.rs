@@ -38,6 +38,7 @@ impl Prefetch {
         if keys.is_empty() {
             return Ok(None);
         }
+        session.expert_cache().want(&keys);
         let mut run = Self {
             ram: Vec::with_capacity(keys.len()),
         };

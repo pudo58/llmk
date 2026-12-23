@@ -71,6 +71,9 @@ pub(crate) fn run(job: Job, list: &Path, warm: bool) -> Result<(), Stop> {
     drop(index);
     let mut session = DecodeSession::open(&job.model, job.ram, state, job.gpu)
         .map_err(|e| Stop::Data(e.to_string()))?;
+    session
+        .finish_load()
+        .map_err(|e| Stop::Data(e.to_string()))?;
     for [prompt, force, dump] in rows {
         eprintln!("gate prompt={prompt} dump={dump} warm={warm}");
         let ids = read_ids(Path::new(prompt))?;

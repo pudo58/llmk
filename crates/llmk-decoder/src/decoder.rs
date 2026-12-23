@@ -145,6 +145,8 @@ pub struct GreedyDecoder {
 pub(crate) struct DecoderRuntime {
     gpu: Option<crate::gpu::Owner>,
     pool: WorkerPool,
+    /// Lượt nạp expert chưa ai đợi xong (`GreedyDecoder::finish_load`).
+    load: Option<ExpertLoad>,
 }
 
 impl DecoderRuntime {
@@ -155,6 +157,39 @@ impl DecoderRuntime {
             (Some(gpu), Some(exp)) => !gpu.install(|| exp.on_card()),
             _ => false,
         }
+    }
+
+    /// Expert còn đang nạp vào RAM.
+    pub(crate) fn loading(&self) -> bool {
+        self.load.as_ref().is_some_and(|load| load.left() > 0)
+    }
+
+    /// Đợi mọi expert vào RAM rồi ghim chúng. Không bắt buộc: lượt chạy tự đợi expert nó cần. Dùng
+    /// khi phép đo không được lẫn thời gian nạp.
+    pub(crate) fn finish_load(&mut self, model: &DecoderModel) -> Result<(), DecoderError> {
+        let Some(load) = self.load.take() else {
+            return Ok(());
+        };
+        let session = &model.session;
+        for count in 1..=load.layers() {
+            load.wait_layers(count)?;
+            // Lần ghim cuối nằm dưới, sau khi mọi lớp đã vào.
+            if let Some(owner) = self.gpu.as_mut().filter(|_| load.left() > 0) {
+                owner
+                    .pin_ram(session, load.left())
+                    .map_err(DecoderError::Layout)?;
+            }
+        }
+        let (bytes, secs) = load.progress();
+        eprintln!(
+            "llmk: nạp {:.2} GiB expert vào RAM trong {secs:.1}s",
+            bytes as f64 / (1u64 << 30) as f64
+        );
+        let _ = std::io::Write::flush(&mut std::io::stderr());
+        if let Some(owner) = &mut self.gpu {
+            owner.pin_ram(session, 0).map_err(DecoderError::Layout)?;
+        }
+        Ok(())
     }
 
     /// Runtime GPU đã hỏng sau lỗi đồng bộ: mọi lượt sau đều lỗi, kể cả `reset`.
@@ -301,41 +336,22 @@ impl GreedyDecoder {
                 heaps, loops, ngram, moe_geom, moe_ty,
             ));
         }
-        // Expert đọc trên luồng nền trong lúc card nhận trọng số resident.
+        // Expert đọc trên luồng nền trong lúc card nhận trọng số resident, và cả sau khi mở xong:
+        // lượt chạy nào cần expert chưa vào RAM thì đợi đúng expert đó.
         if use_gpu {
             dec.session.hot_pool().prefetch();
         }
-        let tick = std::time::Instant::now();
-        let load = ExpertLoad::begin(&dec.session)?;
+        let load = ExpertLoad::begin(&mut dec.session)?;
         // Khai báo lại sau `dec`: nếu một bước dưới lỗi, runtime GPU phải huỷ trước `Session`,
         // vì card còn ghim trang nhớ của nó.
         let mut gpu = gpu;
         if let Some(owner) = &mut gpu {
             owner.attach(&dec.session).map_err(DecoderError::Layout)?;
-        }
-        if let Some(mut load) = load {
-            while load.next(&mut dec.session)? {
-                // Lần ghim cuối nằm dưới, sau khi mọi lớp đã vào.
-                if let Some(owner) = gpu.as_mut().filter(|_| load.left() > 0) {
-                    owner
-                        .pin_ram(&dec.session, load.left())
-                        .map_err(DecoderError::Layout)?;
-                }
+            if load.is_none() {
+                owner
+                    .pin_ram(&dec.session, 0)
+                    .map_err(DecoderError::Layout)?;
             }
-            let n = load.experts();
-            let gib = dec.session.catalog().map_or(0.0, |cat| {
-                n as f64 * cat.per_expert_bytes as f64 / (1024.0 * 1024.0 * 1024.0)
-            });
-            eprintln!(
-                "llmk: nạp {n} expert vào RAM ({gib:.2} GiB) trong {:.1}s",
-                tick.elapsed().as_secs_f64()
-            );
-            let _ = std::io::Write::flush(&mut std::io::stderr());
-        }
-        if let Some(owner) = &mut gpu {
-            owner
-                .pin_ram(&dec.session, 0)
-                .map_err(DecoderError::Layout)?;
             owner.install(|| crate::gpu::mem_report("open"));
             if let Some(exp) = &dec.exp {
                 owner
@@ -347,6 +363,7 @@ impl GreedyDecoder {
             runtime: DecoderRuntime {
                 gpu,
                 pool: WorkerPool::new(decode_threads()),
+                load,
             },
             sequence: dec.sequence(),
             model: dec,

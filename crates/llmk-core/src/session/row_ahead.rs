@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 use super::*;
-use crate::cache::{CacheError, RandomRead, RowKey};
+use crate::cache::{CacheError, Hush, RandomRead, RowKey};
 use llmk_consts::engine::cache::ROW_AHEAD_CHUNK as CHUNK;
 
 struct Shared {
@@ -71,6 +71,7 @@ impl RowAhead {
         plan: GatherPlan,
         parts: &[Vec<u32>],
         threads: usize,
+        hush: Option<Hush>,
     ) -> Option<Self> {
         const MIN_ROWS: usize = 4096;
         let mut seen = std::collections::HashSet::new();
@@ -117,6 +118,8 @@ impl RowAhead {
         let head = std::thread::Builder::new()
             .name("llmk-row-ahead".into())
             .spawn(move || {
+                // Expert nhường ổ đĩa tới khi mọi hàng đã đọc.
+                let _hush = hush;
                 std::thread::scope(|scope| {
                     for _ in 1..threads {
                         let Ok(file) = first.reopen_buffered() else {
@@ -219,7 +222,7 @@ mod tests {
             (0..6000).map(|i| (i * 7) % ROWS).collect::<Vec<u32>>(),
             (0..6000).map(|i| (i * 11 + 1) % ROWS).collect(),
         ];
-        let ahead = RowAhead::start(&reader, &cache, plan, &parts, 8).unwrap();
+        let ahead = RowAhead::start(&reader, &cache, plan, &parts, 8, None).unwrap();
         assert!(ahead.find(1, plan.base + 3 * ROW as u64).is_none());
         for (k, rows) in parts.iter().enumerate() {
             let mut want: Vec<u32> = rows.clone();
@@ -240,7 +243,7 @@ mod tests {
                 );
             }
         }
-        assert!(RowAhead::start(&reader, &cache, plan, &[vec![1, 2]], 8).is_none());
+        assert!(RowAhead::start(&reader, &cache, plan, &[vec![1, 2]], 8, None).is_none());
         drop(ahead);
         drop(reader);
         let _ = std::fs::remove_file(&path);

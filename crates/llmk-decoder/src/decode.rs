@@ -21,6 +21,8 @@ pub struct DecodeRequest<'a> {
     pub ram_bytes: u64,
     pub state_bytes: u64,
     pub use_gpu: bool,
+    /// Nạp hết model rồi mới đọc prompt, để thời gian đo không lẫn thời gian nạp.
+    pub wait_load: bool,
 }
 
 #[derive(Debug)]
@@ -58,6 +60,8 @@ pub struct DecodeTiming {
     pub gen_tokens: u32,
     pub gen_secs: f64,
     pub finish: Finish,
+    /// Lúc bắt đầu đọc prompt model còn đang nạp, nên thời gian ở trên gồm cả lúc đợi expert.
+    pub loading: bool,
 }
 
 /// Teacher-force prompt, rồi greedy `max_new` token (mốc 7).
@@ -137,6 +141,9 @@ pub fn decode_watched(
         request.state_bytes,
         request.use_gpu,
     )?;
+    if request.wait_load {
+        dec.runtime.finish_load(&dec.model)?;
+    }
     let load_secs = open.elapsed().as_secs_f64();
     if let Some(ids) = forced {
         check_vocab(ids, dec.config().vocab, "ép")?;
@@ -270,6 +277,21 @@ impl DecodeSession {
         run_on(&mut self.dec, &turn, 0.0, watch)
     }
 
+    /// Đợi model nạp hết vào RAM rồi ghim. Không gọi thì mỗi yêu cầu tự đợi phần nó cần.
+    pub fn finish_load(&mut self) -> Result<(), DecodeError> {
+        Ok(self.dec.runtime.finish_load(&self.dec.model)?)
+    }
+
+    /// Gọi lúc rảnh giữa hai yêu cầu: model đã nạp xong thì ghim RAM cho các yêu cầu sau, còn đang
+    /// nạp thì không làm gì và trả `false`.
+    pub fn settle(&mut self) -> Result<bool, DecodeError> {
+        if self.dec.runtime.loading() {
+            return Ok(false);
+        }
+        self.finish_load()?;
+        Ok(true)
+    }
+
     /// Runtime GPU đã hỏng: mọi lượt chạy sau đều lỗi, phải mở lại model.
     pub fn needs_reopen(&mut self) -> bool {
         self.dec.runtime.needs_reopen()
@@ -339,7 +361,10 @@ fn run_on(
 ) -> Result<(Vec<u32>, DecodeTiming), DecodeError> {
     let Watch { stop, token } = watch;
     let ctx = usize::try_from(request.ctx).unwrap_or(usize::MAX);
-    let mut timing = DecodeTiming::default();
+    let mut timing = DecodeTiming {
+        loading: dec.runtime.loading(),
+        ..DecodeTiming::default()
+    };
     let trace = llmk_env::TIMING.on();
     let mut steps = Vec::new();
     let mut out = request.ids.to_vec();

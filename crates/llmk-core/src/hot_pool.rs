@@ -6,7 +6,7 @@ use std::ops::Range;
 
 use crate::cache::CacheError;
 use crate::gguf::{GgufIndex, TensorClass};
-use crate::io::{FileReader, Piece, ReadWatch, read_pieces};
+use crate::io::{FileReader, Piece, read_pieces};
 use crate::map::FileMap;
 use crate::plan::PlanError;
 
@@ -82,7 +82,7 @@ impl HotPool {
         let mut readers = reader
             .open_bulk(crate::io::load_reads(), total as u64)
             .map_err(|err| CacheError::Io(err.to_string()))?;
-        read_pieces(&mut readers, pieces, &ReadWatch::default())?;
+        read_pieces(&mut readers, pieces)?;
         Ok(Self {
             storage: Storage::Owned(storage),
             index: map,

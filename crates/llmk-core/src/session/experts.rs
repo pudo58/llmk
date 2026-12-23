@@ -1,14 +1,17 @@
 //! Đọc expert và hàng tensor của `Session`: một expert, nhiều expert, luồng theo lô, gom hàng.
 
 use super::*;
+use crate::cache::LazySlots;
 
 impl GatherPlan {
     /// Bắt đầu đọc trước mọi hàng của các đoạn `parts` mà cache hàng chưa có. `None` thì cứ gom như
     /// thường.
     pub fn read_ahead(self, session: &mut Session, parts: &[Vec<u32>]) -> Option<RowAhead> {
         let threads = llmk_env::GPU_PLE_READ.parse::<usize>().unwrap_or(48);
-        let reader = session.expert_cache.reader_mut();
-        RowAhead::start(reader, &session.row_cache, self, parts, threads.min(256))
+        let hush = session.expert_cache.hush();
+        let reader = session.expert_cache.reader();
+        let threads = threads.min(256);
+        RowAhead::start(reader, &session.row_cache, self, parts, threads, hush)
     }
 
     /// Đọc hàng trên luồng phụ trong lúc luồng gọi dùng expert và resident. `ahead` là lượt đọc
@@ -32,8 +35,11 @@ impl GatherPlan {
         };
         let mut cache = std::mem::replace(&mut session.row_cache, RowCache::new(0));
         let mut pool = session.row_pool.take();
+        // Có lượt đọc trước thì chính nó đã giữ chỗ.
+        let hush = session.expert_cache.hush().filter(|_| ahead.is_none());
         let result = std::thread::scope(|scope| {
             let read = std::thread::Builder::new().spawn_scoped(scope, || {
+                let _hush = hush;
                 gather_rows_cached_by(
                     &mut cache,
                     self.base,
@@ -96,6 +102,7 @@ impl Session {
             SessionError::ExpertLayout("model không có expert routed để cache".into())
         })?;
         let len = catalog.per_expert_bytes;
+        self.expert_cache.want(keys);
         let mut held = Vec::with_capacity(keys.len());
         let mut failure = None;
         // M5: expert trượt RAM của cả lô đọc song song bằng nhiều handle (cùng byte, cùng slot).
@@ -171,6 +178,7 @@ impl Session {
             SessionError::ExpertLayout("model không có expert routed để cache".into())
         })?;
         let len = catalog.per_expert_bytes;
+        self.expert_cache.want(keys);
         let mut pool = self
             .expert_cache
             .reader_mut()
@@ -226,13 +234,13 @@ impl Session {
         let io_ns = AtomicU64::new(0);
         let mut order: Vec<usize> = (0..keys.len()).filter(|&i| miss_of[i].is_none()).collect();
         order.extend(ord.iter().map(|&m| batch.miss_at[m]));
-        let direct: Vec<Option<&[u8]>> = batch
+        let direct: Vec<Option<Held<'_>>> = batch
             .slots
             .iter()
             .enumerate()
             .map(|(i, &slot)| {
                 if miss_of[i].is_none() {
-                    self.expert_cache.bytes(slot).ok()
+                    self.expert_cache.blob(slot).map(Held::Slot)
                 } else {
                     None
                 }
@@ -374,6 +382,7 @@ impl Session {
                 "hàng vượt kích thước bảng".into(),
             ));
         }
+        let _hush = self.expert_cache.hush();
         let reader = self.expert_cache.reader_mut();
         let pool = &mut self.row_pool;
         let moved = gather_rows_cached_by(

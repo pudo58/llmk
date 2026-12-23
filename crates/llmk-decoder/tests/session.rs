@@ -55,6 +55,7 @@ fn session_runs_are_isolated_and_can_be_stopped() {
             ram_bytes: ram,
             state_bytes: 0,
             use_gpu: false,
+            wait_load: false,
         })
         .unwrap()
     };

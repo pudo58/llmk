@@ -86,6 +86,7 @@ pub(crate) fn fill_card(
             })
             .filter(|&key| !crate::gpu::expert_cached(key))
             .collect();
+        session.expert_cache().want(&keys);
         for part in keys.chunks(chunk) {
             let held = session.with_experts(part, |blobs| {
                 let mut held = 0;

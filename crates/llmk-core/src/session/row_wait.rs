@@ -2,7 +2,7 @@
 
 use super::row_pool::Sent;
 use super::*;
-use crate::cache::{CacheError, RandomRead, RowWant};
+use crate::cache::{CacheError, LazySlots, RandomRead, RowWant};
 
 /// Lượt gom đang đọc. Bỏ nó giữa chừng thì chỉ mất công đọc, cache hàng không đổi.
 pub struct RowWait {
@@ -46,6 +46,10 @@ impl GatherPlan {
         let size = self.row_bytes as u64;
         let want = RowWant::look(&mut session.row_cache, self.base, size, rows, &mut dst)?;
         let mut buf = vec![0u8; want.positions.len() * self.row_bytes];
+        let hush = session
+            .expert_cache
+            .hush()
+            .filter(|_| !want.positions.is_empty());
         let reader = session.expert_cache.reader_mut();
         let n = row_reads();
         let mut sent = None;
@@ -54,7 +58,7 @@ impl GatherPlan {
                 session.row_pool = row_pool::RowPool::new(reader, n);
             }
             if let Some(pool) = session.row_pool.as_mut() {
-                match pool.send(&want.positions, self.row_bytes) {
+                match pool.send(&want.positions, self.row_bytes, hush) {
                     Ok(turn) => sent = Some(turn),
                     Err(_) => session.row_pool = None,
                 }

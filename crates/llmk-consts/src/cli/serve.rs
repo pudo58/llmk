@@ -1,5 +1,10 @@
 //! Lệnh và đầu dòng trả lời của serve.
 
+use std::time::Duration;
+
+/// Không có yêu cầu nào trong chừng này thì `serve` ghim RAM của model đã nạp xong.
+pub const SETTLE_IDLE: Duration = Duration::from_millis(500);
+
 pub const GEN: &str = "gen";
 pub const TEXT: &str = "text";
 pub const CHAT: &str = "chat";

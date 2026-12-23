@@ -1,12 +1,13 @@
+mod lazy;
 mod order;
 mod row_cache;
 
 use std::collections::{BTreeSet, HashMap};
 use std::fmt;
-use std::ops::Range;
 use std::sync::Arc;
 use std::time::Instant;
 
+pub(crate) use lazy::{Hush, LayerSource, LazyExperts, LoadJob};
 pub use order::sum_in_id_order;
 pub use row_cache::{RowCache, RowKey, gather_rows_cached};
 pub(crate) use row_cache::{RowWant, gather_rows_cached_by};
@@ -94,30 +95,31 @@ pub struct BatchReserve {
     pend: Vec<(usize, u64)>,
 }
 
-/// Byte của một expert: buffer riêng (LRU dùng lại), hoặc một đoạn của khối cả lớp (preload).
-/// Expert liền nhau trong khối thì card chép được nhiều expert bằng một lệnh.
+/// Byte của một expert: buffer riêng (LRU dùng lại), hoặc chỗ cố định của nó ở chế độ preload, có thể
+/// còn đang nạp. Expert liền nhau trong một lớp preload thì card chép được nhiều expert bằng một lệnh.
 #[derive(Debug)]
 pub(crate) enum Blob {
     Own(Vec<u8>),
-    Part {
-        block: Arc<Vec<u8>>,
-        range: Range<usize>,
+    Lazy {
+        all: Arc<LazyExperts>,
+        expert: usize,
     },
 }
 
 impl Blob {
-    fn as_slice(&self) -> &[u8] {
+    /// Byte của expert, đợi nếu còn đang nạp.
+    pub(crate) fn bytes(&self) -> Result<&[u8], CacheError> {
         match self {
-            Self::Own(data) => data,
-            Self::Part { block, range } => &block[range.clone()],
+            Self::Own(data) => Ok(data),
+            Self::Lazy { all, expert } => all.get(*expert),
         }
     }
 
-    /// Buffer dùng lại được cho expert khác; đoạn của khối thì không.
+    /// Buffer dùng lại được cho expert khác; chỗ cố định thì không.
     fn recycle(self) -> Option<Vec<u8>> {
         match self {
             Self::Own(data) => Some(data),
-            Self::Part { .. } => None,
+            Self::Lazy { .. } => None,
         }
     }
 }
@@ -144,6 +146,8 @@ pub struct ExpertCache<R> {
     reads: u64,
     stats: CacheStats,
     profile: bool,
+    /// Expert preload đang nạp dần (`fill_lazy`).
+    lazy: Option<Arc<LazyExperts>>,
 }
 
 impl<R: RandomRead> ExpertCache<R> {
@@ -158,6 +162,7 @@ impl<R: RandomRead> ExpertCache<R> {
             reads: 0,
             stats: CacheStats::default(),
             profile: llmk_env::PROFILE.on(),
+            lazy: None,
         }
     }
 
@@ -196,13 +201,18 @@ impl<R: RandomRead> ExpertCache<R> {
         self.idle.len() + self.free.len()
     }
 
-    /// Byte của mọi expert đang nằm trong cache, theo khóa tăng dần.
+    /// Byte của mọi expert đang nằm trong cache, theo khóa tăng dần. Expert preload chỉ tính khi cả
+    /// lớp của nó đã vào RAM.
     pub(crate) fn resident(&self) -> Vec<&[u8]> {
         let mut all: Vec<(ExpertKey, &[u8])> = self
             .slots
             .iter()
             .flatten()
-            .map(|slot| (slot.key, slot.data.as_slice()))
+            .filter(|slot| match &slot.data {
+                Blob::Own(_) => true,
+                Blob::Lazy { all, expert } => all.layer_full(*expert),
+            })
+            .filter_map(|slot| Some((slot.key, slot.data.bytes().ok()?)))
             .collect();
         all.sort_by_key(|(key, _)| *key);
         all.into_iter().map(|(_, data)| data).collect()
@@ -407,8 +417,23 @@ impl<R: RandomRead> ExpertCache<R> {
         self.slots
             .get(slot)
             .and_then(|s| s.as_ref())
-            .map(|s| s.data.as_slice())
-            .ok_or(CacheError::BadSlot)
+            .ok_or(CacheError::BadSlot)?
+            .data
+            .bytes()
+    }
+
+    /// Báo trước các expert sắp dùng, để expert preload chưa nạp được đọc song song.
+    pub fn want(&self, keys: &[ExpertKey]) {
+        let Some(all) = self.lazy.as_ref().filter(|all| all.left() > 0) else {
+            return;
+        };
+        all.want(
+            keys.iter()
+                .filter_map(|key| match self.blob(*self.index.get(key)?)? {
+                    Blob::Lazy { expert, .. } => Some(*expert),
+                    Blob::Own(_) => None,
+                }),
+        );
     }
 
     /// Đưa expert đã đọc xong vào slot, không giữ. Khóa đã có thì bỏ qua.
@@ -466,6 +491,40 @@ impl<R: RandomRead> ExpertCache<R> {
         let old = self.slots[victim].take().expect("victim đang có dữ liệu");
         self.index.remove(&old.key);
         Ok((victim, old.data.recycle()))
+    }
+}
+
+/// Expert preload đang nạp dần (`LazyExperts`).
+pub(crate) trait LazySlots {
+    /// Đưa mọi expert của `all` vào cache, dù byte của chúng còn đang nạp.
+    fn fill_lazy(&mut self, all: &Arc<LazyExperts>) -> Result<(), CacheError>;
+
+    /// Giữ ổ đĩa rảnh cho lần đọc khác trong lúc expert còn đang nạp.
+    fn hush(&self) -> Option<Hush>;
+
+    /// Như `ExpertCache::bytes` nhưng chưa đợi expert đang nạp.
+    fn blob(&self, slot: usize) -> Option<&Blob>;
+}
+
+impl<R: RandomRead> LazySlots for ExpertCache<R> {
+    fn fill_lazy(&mut self, all: &Arc<LazyExperts>) -> Result<(), CacheError> {
+        for (expert, key) in all.keys() {
+            let all = all.clone();
+            self.store_idle(key, Blob::Lazy { all, expert })?;
+        }
+        self.lazy = Some(all.clone());
+        Ok(())
+    }
+
+    fn hush(&self) -> Option<Hush> {
+        self.lazy
+            .as_ref()
+            .filter(|all| all.left() > 0)
+            .map(LazyExperts::hush)
+    }
+
+    fn blob(&self, slot: usize) -> Option<&Blob> {
+        self.slots.get(slot)?.as_ref().map(|s| &s.data)
     }
 }
 

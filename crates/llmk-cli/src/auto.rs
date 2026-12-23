@@ -164,6 +164,9 @@ pub(crate) fn speed_line(timing: &DecodeTiming) -> String {
         timing.gen_tokens,
         rate(timing.gen_tokens, timing.gen_secs)
     );
+    if timing.loading {
+        line.push_str(", tính cả lúc còn nạp model");
+    }
     if timing.finish == Finish::MaxNew {
         line.push_str("; dừng vì đủ số token, tăng --max-new để viết tiếp");
     }

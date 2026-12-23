@@ -1,7 +1,6 @@
 //! Đọc song song nhiều đoạn của file vào các vùng đích rời nhau.
 
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use super::*;
 use llmk_consts::engine::io::{LOAD_READS, LOAD_READS_MAX};
@@ -72,20 +71,10 @@ pub(crate) fn load_reads() -> usize {
         .map_or(LOAD_READS, |n| n.clamp(1, LOAD_READS_MAX))
 }
 
-/// Nơi khác theo dõi và dừng một lượt đọc.
-#[derive(Default)]
-pub(crate) struct ReadWatch {
-    /// Bật thì dừng sau nhóm đang đọc và trả lỗi.
-    pub stop: AtomicBool,
-    /// Số byte đã nằm ở đích, cộng dồn qua các lượt.
-    pub done: AtomicU64,
-}
-
 /// Đọc mọi đoạn, mỗi reader một luồng, luồng rảnh lấy nhóm kế theo thứ tự trong file.
 pub(crate) fn read_pieces(
     readers: &mut [FileReader],
     pieces: Vec<Piece<'_>>,
-    watch: &ReadWatch,
 ) -> Result<(), CacheError> {
     let queue = Mutex::new(groups(pieces).into_iter());
     let failed: Mutex<Option<CacheError>> = Mutex::new(None);
@@ -95,9 +84,6 @@ pub(crate) fn read_pieces(
     };
     let work = |reader: &mut FileReader| {
         loop {
-            if watch.stop.load(Ordering::Relaxed) {
-                fail("đã huỷ lượt đọc".into());
-            }
             if failed.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
                 return;
             }
@@ -105,12 +91,8 @@ pub(crate) fn read_pieces(
             let Some(mut group) = next else {
                 return;
             };
-            match reader.read_group(&mut group) {
-                Ok(()) => {
-                    let bytes: usize = group.iter().map(|piece| piece.dst.len()).sum();
-                    watch.done.fetch_add(bytes as u64, Ordering::Relaxed);
-                }
-                Err(err) => fail(err.to_string()),
+            if let Err(err) = reader.read_group(&mut group) {
+                fail(err.to_string());
             }
         }
     };
@@ -168,10 +150,7 @@ mod tests {
                         dst,
                     })
                     .collect();
-                let watch = ReadWatch::default();
-                read_pieces(&mut readers, pieces, &watch).unwrap();
-                let total: usize = spans.iter().map(|s| s.1).sum();
-                assert_eq!(watch.done.load(Ordering::Relaxed), total as u64);
+                read_pieces(&mut readers, pieces).unwrap();
                 for ((at, n), got) in spans.iter().zip(&bufs) {
                     assert!(got[..] == data[*at..at + n], "offset {at} dài {n}");
                 }
@@ -180,14 +159,7 @@ mod tests {
                     offset: len as u64 - 4,
                     dst: &mut past,
                 }];
-                assert!(read_pieces(&mut readers, over, &watch).is_err());
-                let mut one = [0u8; 1];
-                let halted = vec![Piece {
-                    offset: 0,
-                    dst: &mut one,
-                }];
-                watch.stop.store(true, Ordering::Relaxed);
-                assert!(read_pieces(&mut readers, halted, &watch).is_err());
+                assert!(read_pieces(&mut readers, over).is_err());
             }
         }
         let _ = std::fs::remove_file(&path);

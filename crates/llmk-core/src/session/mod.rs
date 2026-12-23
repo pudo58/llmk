@@ -69,9 +69,15 @@ impl StreamSync {
 
 static READY: StreamSync = StreamSync::new();
 
+/// Expert trúng của `ExpertStream`: byte đã có, hoặc ô cache có thể còn đang nạp.
+enum Held<'a> {
+    Bytes(&'a [u8]),
+    Slot(&'a crate::cache::Blob),
+}
+
 /// M6: byte của một lô expert, có thể còn đang đọc. `get` đợi tới khi expert sẵn sàng.
 pub struct ExpertStream<'a> {
-    direct: Vec<Option<&'a [u8]>>,
+    direct: Vec<Option<Held<'a>>>,
     miss: Vec<Option<usize>>,
     cells: &'a [OnceLock<Vec<u8>>],
     order: Vec<usize>,
@@ -81,7 +87,7 @@ pub struct ExpertStream<'a> {
 impl<'a> ExpertStream<'a> {
     fn ready(blobs: &[&'a [u8]]) -> Self {
         Self {
-            direct: blobs.iter().map(|b| Some(*b)).collect(),
+            direct: blobs.iter().map(|b| Some(Held::Bytes(b))).collect(),
             miss: vec![None; blobs.len()],
             cells: &[],
             order: (0..blobs.len()).collect(),
@@ -104,8 +110,10 @@ impl<'a> ExpertStream<'a> {
 
     /// Byte của expert thứ `i` (theo thứ tự khóa), đợi nếu còn đang đọc.
     pub fn get(&self, i: usize) -> Result<&'a [u8], SessionError> {
-        if let Some(bytes) = self.direct.get(i).copied().flatten() {
-            return Ok(bytes);
+        match self.direct.get(i) {
+            Some(Some(Held::Bytes(bytes))) => return Ok(bytes),
+            Some(Some(Held::Slot(blob))) => return Ok(blob.bytes()?),
+            _ => {}
         }
         let m = self
             .miss

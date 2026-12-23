@@ -194,7 +194,26 @@ pub(crate) fn serve(mut job: Job) -> Result<(), Stop> {
     };
     say(READY);
     let tokenizer = OnceCell::new();
-    for (seq, input) in rx {
+    let mut settled = false;
+    loop {
+        // Ghim RAM mất gần một giây, nên chờ lúc không ai hỏi.
+        let next = if settled {
+            rx.recv().ok()
+        } else {
+            match rx.recv_timeout(SETTLE_IDLE) {
+                Ok(next) => Some(next),
+                Err(mpsc::RecvTimeoutError::Disconnected) => None,
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    settled = session
+                        .settle()
+                        .map_err(|err| Stop::Data(err.to_string()))?;
+                    continue;
+                }
+            }
+        };
+        let Some((seq, input)) = next else {
+            break;
+        };
         let line = match input {
             Input::Line(line) => line,
             Input::NotUtf8 => {

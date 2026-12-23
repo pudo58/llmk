@@ -11,10 +11,11 @@
 //! page cache giữ thêm (khoảng 4 KiB mỗi hàng, hệ điều hành thu hồi được) nhỏ so với expert.
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::thread::JoinHandle;
 
-use crate::cache::{CacheError, RandomRead};
+use crate::cache::{CacheError, Hush, RandomRead};
 use crate::io::FileReader;
 
 /// Một đoạn liền của lời đọc: chỉ số đoạn, offset các hàng, số byte mỗi hàng.
@@ -23,6 +24,9 @@ struct Job {
     part: usize,
     positions: Vec<u64>,
     row: usize,
+    /// Expert đang nạp nhường ổ đĩa tới khi mọi đoạn đọc xong. Luồng đọc giữ nó, không phải bên gọi:
+    /// bên gọi có thể đi đợi expert trước khi lấy hàng.
+    hush: Option<Arc<Hush>>,
 }
 
 /// (lượt, đoạn, byte).
@@ -73,6 +77,7 @@ impl RowPool {
                             Ok(out)
                         }))
                         .unwrap_or_else(|_| Err(CacheError::Io("luồng đọc hàng panic".into())));
+                        drop(job.hush);
                         if done_tx.send((job.turn, job.part, got)).is_err() {
                             break;
                         }
@@ -100,7 +105,7 @@ impl RowPool {
         if positions.is_empty() {
             return Ok(());
         }
-        let sent = self.send(positions, buf.len() / positions.len())?;
+        let sent = self.send(positions, buf.len() / positions.len(), None)?;
         self.receive(&sent, buf)
     }
 
@@ -109,7 +114,9 @@ impl RowPool {
         &mut self,
         positions: &[u64],
         row: usize,
+        hush: Option<Hush>,
     ) -> Result<Sent, Option<CacheError>> {
+        let hush = hush.map(Arc::new);
         self.turns += 1;
         let turn = self.turns;
         let per = positions.len().div_ceil(self.jobs.len());
@@ -120,6 +127,7 @@ impl RowPool {
                 part,
                 positions: pos.to_vec(),
                 row,
+                hush: hush.clone(),
             };
             if tx.send(job).is_err() {
                 return Err(None);

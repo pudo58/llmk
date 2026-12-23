@@ -99,6 +99,7 @@ fn greedy_decode_appends_tokens() {
         ram_bytes: 64 * 1024,
         state_bytes: 0,
         use_gpu: false,
+        wait_load: false,
     })
     .unwrap();
     let _ = std::fs::remove_file(&path);
@@ -135,6 +136,7 @@ fn decode_respects_ram_budget_from_request() {
         ram_bytes: 1000,
         state_bytes: 0,
         use_gpu: false,
+        wait_load: false,
     })
     .unwrap_err();
     let _ = std::fs::remove_file(&path);

@@ -202,8 +202,8 @@ impl PinOps for Device {
                 let Some((at, len, _)) = self.host_pins.order.pop() else {
                     break;
                 };
-                // SAFETY: địa chỉ do `pin_hosts` đăng ký, chưa lệnh chép nào dùng: card chỉ chép
-                // expert sau khi thôi ghim.
+                // SAFETY: địa chỉ do `pin_hosts` đăng ký trong lúc card không chép expert; lệnh chép
+                // xếp trước đó đi từ buffer ghim trung gian.
                 unsafe { (self.api.host_unregister)(at as *mut c_void) };
                 self.host_pins.at.remove(&at);
                 back += len;
