@@ -11,7 +11,7 @@ mod error;
 mod load;
 mod special;
 mod split;
-pub use chat::{ChatOptions, Effort, Thinking, ThinkingBoundary};
+pub use chat::{ChatMessage, ChatOptions, Effort, Role, Thinking, ThinkingBoundary};
 pub use decode::{DecodeOptions, StreamDecoder, Utf8Policy};
 pub use encode::EncodeOptions;
 pub use error::TokError;

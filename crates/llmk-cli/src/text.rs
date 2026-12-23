@@ -74,6 +74,15 @@ fn view(tok: &Tokenizer, chat: Option<&ChatArgs>, json: bool) -> Result<View, St
     })
 }
 
+/// Dựng dần câu trả lời của một lượt chat, thinking để riêng.
+pub(crate) fn chat_answer(tok: &Tokenizer, thinking: Thinking) -> Result<Answer<'_>, TokError> {
+    let view = match thinking {
+        Thinking::Off => View::Chat,
+        Thinking::On(_) => View::Split(tok.thinking_boundary()?),
+    };
+    Ok(Answer::new(tok, DisplayPolicy::HideSpecial, view))
+}
+
 /// Vì sao chưa có câu trả lời và cách chữa. `max_new` và `ctx` là tên giới hạn ở nơi gọi.
 pub(crate) fn no_answer(n: usize, finish: Finish, max_new: &str, ctx: &str) -> String {
     let fix = match finish {
@@ -151,7 +160,7 @@ fn render(
     ))
 }
 
-fn escape_json(text: &str) -> String {
+pub(crate) fn escape_json(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for c in text.chars() {
         match c {

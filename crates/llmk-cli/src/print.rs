@@ -225,6 +225,7 @@ Runtime suy luận Qwen4 và Qwen3.6 MoE (GGUF): planner, cache expert, greedy d
 
 Chạy nhanh, llmk tự chọn card, RAM và ngữ cảnh cho máy này:
   llmk run --chat --model MODEL --prompt \"Xin chào\"
+  llmk api --model MODEL
   llmk serve --model MODEL
   llmk plan --model MODEL
 
@@ -238,6 +239,7 @@ Chạy nhanh, llmk tự chọn card, RAM và ngữ cảnh cho máy này:
   llmk bench --model MODEL --gate-list FILE --ctx 4352 --max-new 32 --ram 24GiB [--gpu] [--gate-warm]
   llmk tune --model MODEL PROMPT [--ctx 4096] [--max-new 128] [MÁY] [--repeats 3] [--min-gain 3] [--try TÊN=GIÁ_TRỊ] [--tune-file FILE]
   llmk serve --model MODEL [--ctx 8192] [--state 256MiB] [MÁY]
+  llmk api --model MODEL [--port 8080] [--ctx 8192] [--thinking on|off] [--effort xhigh|high|low] [--state 256MiB] [MÁY]
 
 MÁY là [--ram 24GiB|auto] [--gpu | --cpu]. Bỏ trống thì llmk dùng card nếu card chạy được model,
 và lấy mức RAM nhỏ nhất nạp hết model. Đặt --ram bằng số thì phải thêm --gpu mới dùng card.
@@ -258,8 +260,10 @@ tune mã hoá văn bản một lần rồi dùng lại ID cho mọi lượt đo.
 --gate-list chỉ nhận ID.
 run và bench nhận [--force-ids FILE] gồm đúng max-new ID thay cho lựa chọn greedy.
 --gate-list đọc TSV gồm đường dẫn prompt, ID ép, dump mới. --gate-warm giữ cache expert giữa các mục.
-run, bench và serve nhận thêm [--tuned] [--tune-file FILE] để dùng cấu hình đã lưu bởi tune.
+run, bench, serve và api nhận thêm [--tuned] [--tune-file FILE] để dùng cấu hình đã lưu bởi tune.
 Khi llmk tự chọn RAM thì cấu hình tune đúng máy này được áp luôn.
+api mở máy chủ HTTP theo API chat của OpenAI tại http://127.0.0.1:8080/v1, chỉ nhận kết nối từ máy này.
+--thinking và --effort là mặc định khi yêu cầu không nói gì.
 serve đọc từng dòng stdin sau khi mở model và in ready:
   gen MAX_NEW ID ID ...        -> ok ID ... | stopped ID ... | err LÝ DO
   text MAX_NEW PAYLOAD         -> ok-text TEXT | stopped-text TEXT | err LÝ DO

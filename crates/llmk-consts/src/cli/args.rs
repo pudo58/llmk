@@ -109,4 +109,20 @@ pub const COMMAND_FLAGS: &[(&str, &[&str])] = &[
             "--tune-file",
         ],
     ),
+    (
+        "api",
+        &[
+            "--model",
+            "--port",
+            "--thinking",
+            "--effort",
+            "--ctx",
+            "--ram",
+            "--state",
+            "--gpu",
+            "--cpu",
+            "--tuned",
+            "--tune-file",
+        ],
+    ),
 ];

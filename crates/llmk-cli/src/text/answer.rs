@@ -4,7 +4,7 @@ use std::io::Write as _;
 
 use super::*;
 
-pub(super) struct Answer<'a> {
+pub(crate) struct Answer<'a> {
     tok: &'a Tokenizer,
     options: DecodeOptions,
     stream: StreamDecoder<'a>,
@@ -19,7 +19,7 @@ pub(super) struct Answer<'a> {
 }
 
 impl<'a> Answer<'a> {
-    pub fn new(tok: &'a Tokenizer, display: DisplayPolicy, view: View) -> Self {
+    pub(super) fn new(tok: &'a Tokenizer, display: DisplayPolicy, view: View) -> Self {
         let options = DecodeOptions {
             display,
             utf8: Utf8Policy::Replace,

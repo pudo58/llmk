@@ -1,0 +1,202 @@
+//! Yêu cầu `POST /v1/chat/completions` theo định dạng của OpenAI.
+
+use llmk_tok::{ChatMessage, Effort, Role, Thinking};
+
+use super::http::Refusal;
+use super::json::Json;
+
+#[derive(Debug)]
+pub(super) struct ChatRequest {
+    pub messages: Vec<Message>,
+    /// `None`: theo mặc định của máy chủ.
+    pub thinking: Option<Thinking>,
+    /// `None`: tới khi hết ngữ cảnh.
+    pub max_new: Option<u32>,
+    pub stop: Vec<String>,
+    pub stream: bool,
+    /// Gửi số token ở đoạn cuối của luồng.
+    pub usage: bool,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct Message {
+    pub role: Role,
+    pub content: String,
+    pub reasoning: String,
+}
+
+impl Message {
+    pub fn view(&self) -> ChatMessage<'_> {
+        ChatMessage {
+            role: self.role,
+            content: &self.content,
+            reasoning: &self.reasoning,
+        }
+    }
+}
+
+fn bad(message: impl Into<String>) -> Refusal {
+    Refusal::new(400, message)
+}
+
+/// Trường không bắt buộc. Có mà sai kiểu là lỗi.
+fn field<T>(
+    json: &Json,
+    name: &str,
+    kind: &str,
+    read: impl FnOnce(&Json) -> Option<T>,
+) -> Result<Option<T>, Refusal> {
+    json.get(name)
+        .map(|value| read(value).ok_or_else(|| bad(format!("{name} phải là {kind}"))))
+        .transpose()
+}
+
+impl ChatRequest {
+    /// `temperature`, `top_p` và các tham số chọn token khác được bỏ qua: llmk luôn chọn token có
+    /// điểm cao nhất. Thứ làm sai nghĩa câu trả lời nếu bỏ qua (tool, ảnh, `n`) thì báo lỗi.
+    pub fn parse(body: &[u8]) -> Result<Self, Refusal> {
+        let text = std::str::from_utf8(body).map_err(|_| bad("nội dung không phải UTF-8"))?;
+        let json = Json::parse(text).map_err(bad)?;
+        if !matches!(json, Json::Obj(_)) {
+            return Err(bad("nội dung phải là một object JSON"));
+        }
+        reject_unsupported(&json)?;
+        let list = json
+            .get("messages")
+            .and_then(Json::items)
+            .filter(|list| !list.is_empty())
+            .ok_or_else(|| bad("messages phải là mảng có ít nhất một phần tử"))?;
+        let mut max_new = None;
+        for name in ["max_completion_tokens", "max_tokens"] {
+            max_new = max_new.or(field(&json, name, "số nguyên dương", |v| {
+                v.count().filter(|&n| n > 0)
+            })?);
+        }
+        let stop = field(&json, "stop", "chuỗi hoặc mảng chuỗi", |v| match v {
+            Json::Str(one) => Some(vec![one.clone()]),
+            Json::Arr(list) => list.iter().map(|s| s.str().map(String::from)).collect(),
+            _ => None,
+        })?;
+        let usage = json
+            .get("stream_options")
+            .and_then(|o| o.get("include_usage"))
+            .and_then(Json::bool);
+        Ok(Self {
+            messages: list.iter().map(message).collect::<Result<_, _>>()?,
+            thinking: thinking(&json)?,
+            max_new,
+            stop: stop
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|s| !s.is_empty())
+                .collect(),
+            stream: field(&json, "stream", "true hoặc false", Json::bool)?.unwrap_or(false),
+            usage: usage.unwrap_or(false),
+        })
+    }
+}
+
+fn reject_unsupported(json: &Json) -> Result<(), Refusal> {
+    for name in ["tools", "functions"] {
+        if json
+            .get(name)
+            .and_then(Json::items)
+            .is_some_and(|l| !l.is_empty())
+        {
+            return Err(bad(format!("chưa hỗ trợ {name}")));
+        }
+    }
+    if field(json, "n", "số nguyên dương", Json::count)?.is_some_and(|n| n != 1) {
+        return Err(bad("chỉ hỗ trợ n = 1"));
+    }
+    if json.get("logprobs").and_then(Json::bool) == Some(true) {
+        return Err(bad("chưa hỗ trợ logprobs"));
+    }
+    let format = json.get("response_format").and_then(|f| f.get("type"));
+    if format
+        .and_then(Json::str)
+        .is_some_and(|kind| kind != "text")
+    {
+        return Err(bad("chưa hỗ trợ response_format khác text"));
+    }
+    Ok(())
+}
+
+/// `reasoning_effort` của OpenAI, hoặc `enable_thinking` mà các máy chủ chạy Qwen hay dùng.
+fn thinking(json: &Json) -> Result<Option<Thinking>, Refusal> {
+    let switch = json
+        .get("chat_template_kwargs")
+        .and_then(|o| o.get("enable_thinking"))
+        .or_else(|| json.get("enable_thinking"));
+    let switch = switch
+        .map(|v| {
+            v.bool()
+                .ok_or_else(|| bad("enable_thinking phải là true hoặc false"))
+        })
+        .transpose()?;
+    if switch == Some(false) {
+        return Ok(Some(Thinking::Off));
+    }
+    let effort = field(json, "reasoning_effort", "chuỗi", |v| {
+        v.str().map(String::from)
+    })?;
+    Ok(match effort.as_deref() {
+        None => switch.map(|_| Thinking::default()),
+        Some("none" | "off") => Some(Thinking::Off),
+        Some("minimal" | "low") => Some(Thinking::On(Effort::Low)),
+        Some("medium" | "high") => Some(Thinking::On(Effort::High)),
+        Some("xhigh" | "max") => Some(Thinking::On(Effort::XHigh)),
+        Some(other) => return Err(bad(format!("reasoning_effort không rõ: {other}"))),
+    })
+}
+
+fn message(json: &Json) -> Result<Message, Refusal> {
+    let role = match json.get("role").and_then(Json::str) {
+        Some("system" | "developer") => Role::System,
+        Some("user") => Role::User,
+        Some("assistant") => Role::Assistant,
+        Some(other) => return Err(bad(format!("chưa hỗ trợ role {other}"))),
+        None => return Err(bad("mỗi message cần role")),
+    };
+    if json
+        .get("tool_calls")
+        .and_then(Json::items)
+        .is_some_and(|l| !l.is_empty())
+    {
+        return Err(bad("chưa hỗ trợ tool_calls"));
+    }
+    let content = match json.get("content") {
+        Some(content) => text(content)?,
+        None if role == Role::Assistant => String::new(),
+        None => return Err(bad("message của system và user cần content")),
+    };
+    let reasoning = json
+        .get("reasoning_content")
+        .or_else(|| json.get("reasoning"))
+        .and_then(Json::str)
+        .unwrap_or_default();
+    Ok(Message {
+        role,
+        content,
+        reasoning: reasoning.into(),
+    })
+}
+
+/// Chuỗi, hoặc các phần `{"type": "text", "text": ...}` nối liền nhau.
+fn text(content: &Json) -> Result<String, Refusal> {
+    match content {
+        Json::Str(text) => Ok(text.clone()),
+        Json::Arr(parts) => parts
+            .iter()
+            .map(|part| match part.get("type").and_then(Json::str) {
+                Some("text") => part
+                    .get("text")
+                    .map_or(Some(""), Json::str)
+                    .ok_or_else(|| bad("text phải là chuỗi")),
+                Some(other) => Err(bad(format!("chưa hỗ trợ nội dung loại {other}"))),
+                None => Err(bad("mỗi phần của content cần type")),
+            })
+            .collect(),
+        _ => Err(bad("content phải là chuỗi hoặc mảng")),
+    }
+}

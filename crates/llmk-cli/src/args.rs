@@ -40,6 +40,13 @@ pub(crate) enum Cmd {
     Tune(TuneJob, Prompt),
     /// D7: giữ model trong bộ nhớ, nhận yêu cầu qua stdin. `max_new` không dùng.
     Serve(Job),
+    /// Máy chủ HTTP. `max_new` không dùng.
+    Api {
+        job: Job,
+        port: u16,
+        /// Dùng khi yêu cầu không nói gì về thinking.
+        thinking: llmk_tok::Thinking,
+    },
 }
 
 /// D6: `llmk tune`.
@@ -166,6 +173,19 @@ pub(crate) fn parse(args: &[String]) -> Result<Cmd, Stop> {
         "serve" => {
             reject_unknown(args)?;
             Ok(Cmd::Serve(parse_job(args)?))
+        }
+        "api" => {
+            reject_unknown(args)?;
+            Ok(Cmd::Api {
+                job: parse_job(args)?,
+                port: match optional_raw(args, "--port")? {
+                    Some(text) => text
+                        .parse()
+                        .map_err(|_| Stop::Usage("--port cần số từ 0 đến 65535".into()))?,
+                    None => llmk_consts::cli::api::PORT,
+                },
+                thinking: parse_thinking(args)?,
+            })
         }
         "tune" => {
             reject_unknown(args)?;
@@ -386,7 +406,7 @@ fn reject_unknown(args: &[String]) -> Result<(), Stop> {
         }
         i += 2;
     }
-    if matches!(cmd, "run" | "bench" | "serve")
+    if matches!(cmd, "run" | "bench" | "serve" | "api")
         && flag_on(args, "--tune-file")
         && !flag_on(args, "--tuned")
     {

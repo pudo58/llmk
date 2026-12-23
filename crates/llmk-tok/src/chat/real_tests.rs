@@ -94,3 +94,92 @@ fn literal_message_bodies() {
         }
     }
 }
+
+/// Hội thoại nhiều lượt so với Jinja của llama.cpp b13171 trên đúng template trong GGUF. Qwen3.6 dựng
+/// với `preserve_thinking=false`, là mặc định của template.
+#[test]
+#[ignore = "cần LLMK_QWEN4_GGUF và LLMK_QWEN36_GGUF"]
+fn history_matches_the_reference_template() {
+    let [four, three] = models();
+    let user = |text| ChatMessage::new(Role::User, text);
+    let bot = |content, reasoning| ChatMessage {
+        role: Role::Assistant,
+        content,
+        reasoning,
+    };
+    let first = [
+        ChatMessage::new(Role::System, " Bạn là An. "),
+        user("Hà Nội?\n"),
+        bot("Thủ đô.", "Nghĩ\nkỹ"),
+        user("  Còn Huế?"),
+    ];
+    let second = [
+        user("a"),
+        bot(" b ", ""),
+        user("c"),
+        bot("d", " e "),
+        user("f\n\ng"),
+    ];
+    let all = EncodeOptions {
+        special: SpecialPolicy::All,
+        max_ids: None,
+    };
+    let on = Thinking::default();
+    let cases: [(&Tokenizer, &[ChatMessage<'_>], Thinking, &str); 8] = [
+        (
+            &four,
+            &first,
+            on,
+            "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>system\n Bạn là An. <|im_end|>\n<|im_start|>user\nHà Nội?\n<|im_end|>\n<|im_start|>assistant\n<think>Nghĩ\nkỹ</think>Thủ đô.<|im_end|>\n<|im_start|>user\n  Còn Huế?<|im_end|>\n<|im_start|>assistant\n<think>",
+        ),
+        (
+            &four,
+            &first,
+            Thinking::Off,
+            "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n<|im_start|>system\n Bạn là An. <|im_end|>\n<|im_start|>user\nHà Nội?\n<|im_end|>\n<|im_start|>assistant\n<think>Nghĩ\nkỹ</think>Thủ đô.<|im_end|>\n<|im_start|>user\n  Còn Huế?<|im_end|>\n<|im_start|>assistant\n<think></think>",
+        ),
+        (
+            &four,
+            &second,
+            on,
+            "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>user\na<|im_end|>\n<|im_start|>assistant\n<think></think>b<|im_end|>\n<|im_start|>user\nc<|im_end|>\n<|im_start|>assistant\n<think>e</think>d<|im_end|>\n<|im_start|>user\nf\n\ng<|im_end|>\n<|im_start|>assistant\n<think>",
+        ),
+        (
+            &four,
+            &second,
+            Thinking::Off,
+            "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n<|im_start|>user\na<|im_end|>\n<|im_start|>assistant\n<think></think>b<|im_end|>\n<|im_start|>user\nc<|im_end|>\n<|im_start|>assistant\n<think>e</think>d<|im_end|>\n<|im_start|>user\nf\n\ng<|im_end|>\n<|im_start|>assistant\n<think></think>",
+        ),
+        (
+            &three,
+            &first,
+            on,
+            "<|im_start|>system\nBạn là An.<|im_end|>\n<|im_start|>user\nHà Nội?<|im_end|>\n<|im_start|>assistant\nThủ đô.<|im_end|>\n<|im_start|>user\nCòn Huế?<|im_end|>\n<|im_start|>assistant\n<think>\n",
+        ),
+        (
+            &three,
+            &first,
+            Thinking::Off,
+            "<|im_start|>system\nBạn là An.<|im_end|>\n<|im_start|>user\nHà Nội?<|im_end|>\n<|im_start|>assistant\nThủ đô.<|im_end|>\n<|im_start|>user\nCòn Huế?<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n",
+        ),
+        (
+            &three,
+            &second,
+            on,
+            "<|im_start|>user\na<|im_end|>\n<|im_start|>assistant\nb<|im_end|>\n<|im_start|>user\nc<|im_end|>\n<|im_start|>assistant\nd<|im_end|>\n<|im_start|>user\nf\n\ng<|im_end|>\n<|im_start|>assistant\n<think>\n",
+        ),
+        (
+            &three,
+            &second,
+            Thinking::Off,
+            "<|im_start|>user\na<|im_end|>\n<|im_start|>assistant\nb<|im_end|>\n<|im_start|>user\nc<|im_end|>\n<|im_start|>assistant\nd<|im_end|>\n<|im_start|>user\nf\n\ng<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n",
+        ),
+    ];
+    for (tok, turns, thinking, text) in cases {
+        assert_eq!(
+            tok.chat_messages(turns, thinking).unwrap(),
+            tok.encode(text, all).unwrap(),
+            "{text}"
+        );
+    }
+}

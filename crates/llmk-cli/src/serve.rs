@@ -142,7 +142,8 @@ fn answer(
     Ok((line, Some(timing)))
 }
 
-pub(crate) fn serve(mut job: Job) -> Result<(), Stop> {
+/// Điền phần `job` còn trống rồi mở model. Dùng chung cho `serve` và `api`.
+pub(crate) fn open_session(job: &mut Job) -> Result<DecodeSession, Stop> {
     if !job.model.is_file() {
         return Err(Stop::Data(format!(
             "không thấy model {}",
@@ -152,8 +153,8 @@ pub(crate) fn serve(mut job: Job) -> Result<(), Stop> {
     if job.ctx == 0 && !job.auto.ctx {
         return Err(Stop::Usage("ctx phải lớn hơn 0".into()));
     }
-    crate::auto::settle(&mut job, None)?;
-    crate::auto::apply_tune(&job);
+    crate::auto::settle(job, None)?;
+    crate::auto::apply_tune(job);
     crate::warn_ram(job.ram);
     let index = open(&job.model).map_err(|err| Stop::Data(err.to_string()))?;
     let state = job.state.max(llmk_decoder::runtime_state_bytes(
@@ -165,8 +166,33 @@ pub(crate) fn serve(mut job: Job) -> Result<(), Stop> {
         return Err(Stop::Data("trần RAM không chứa phần resident".into()));
     }
     drop(index);
-    let mut session = DecodeSession::open(&job.model, job.ram, state, job.gpu)
-        .map_err(|err| Stop::Data(err.to_string()))?;
+    DecodeSession::open(&job.model, job.ram, state, job.gpu)
+        .map_err(|err| Stop::Data(err.to_string()))
+}
+
+/// Đợi việc kế, `None` khi không còn ai gửi. Ghim RAM mất gần một giây nên chờ lúc rảnh; `settled` bật
+/// khi đã ghim.
+pub(crate) fn next_job<T>(
+    jobs: &mpsc::Receiver<T>,
+    session: &mut DecodeSession,
+    settled: &mut bool,
+) -> Result<Option<T>, Stop> {
+    while !*settled {
+        match jobs.recv_timeout(SETTLE_IDLE) {
+            Ok(job) => return Ok(Some(job)),
+            Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(None),
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                *settled = session
+                    .settle()
+                    .map_err(|err| Stop::Data(err.to_string()))?;
+            }
+        }
+    }
+    Ok(jobs.recv().ok())
+}
+
+pub(crate) fn serve(mut job: Job) -> Result<(), Stop> {
+    let mut session = open_session(&mut job)?;
 
     // Số thứ tự của dòng lệnh cuối cùng đã nhận trước `stop` gần nhất. Yêu cầu có số thứ tự
     // không lớn hơn giá trị này bị dừng.
@@ -195,25 +221,7 @@ pub(crate) fn serve(mut job: Job) -> Result<(), Stop> {
     say(READY);
     let tokenizer = OnceCell::new();
     let mut settled = false;
-    loop {
-        // Ghim RAM mất gần một giây, nên chờ lúc không ai hỏi.
-        let next = if settled {
-            rx.recv().ok()
-        } else {
-            match rx.recv_timeout(SETTLE_IDLE) {
-                Ok(next) => Some(next),
-                Err(mpsc::RecvTimeoutError::Disconnected) => None,
-                Err(mpsc::RecvTimeoutError::Timeout) => {
-                    settled = session
-                        .settle()
-                        .map_err(|err| Stop::Data(err.to_string()))?;
-                    continue;
-                }
-            }
-        };
-        let Some((seq, input)) = next else {
-            break;
-        };
+    while let Some((seq, input)) = next_job(&rx, &mut session, &mut settled)? {
         let line = match input {
             Input::Line(line) => line,
             Input::NotUtf8 => {

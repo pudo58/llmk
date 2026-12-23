@@ -1,0 +1,225 @@
+//! Phần HTTP/1.1 vừa đủ cho API: đọc một yêu cầu, viết một câu trả lời rồi đóng kết nối.
+
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::net::{Shutdown, TcpStream};
+use std::time::Duration;
+
+use llmk_consts::cli::api::{LOCAL_NAMES, MAX_BODY, MAX_HEAD, SOCKET_TIMEOUT};
+
+pub(super) struct Request {
+    pub method: String,
+    /// Đường dẫn, đã bỏ phần sau `?`.
+    pub path: String,
+    headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
+}
+
+/// Lỗi trả cho bên gọi.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct Refusal {
+    pub status: u16,
+    pub message: String,
+    /// `error.code` của OpenAI.
+    pub code: Option<&'static str>,
+}
+
+impl Refusal {
+    pub fn new(status: u16, message: impl Into<String>) -> Self {
+        Self {
+            status,
+            message: message.into(),
+            code: None,
+        }
+    }
+}
+
+impl Request {
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.as_str())
+    }
+
+    /// `None` khi bên gọi đóng kết nối mà chưa gửi gì.
+    pub fn read(stream: &TcpStream) -> Result<Option<Self>, Refusal> {
+        let _ = stream.set_read_timeout(Some(SOCKET_TIMEOUT));
+        let _ = stream.set_write_timeout(Some(SOCKET_TIMEOUT));
+        let mut reader = BufReader::new(stream);
+        let mut request = match Self::head(&mut (&mut reader).take(MAX_HEAD as u64))? {
+            Some(request) => request,
+            None => return Ok(None),
+        };
+        if request.header("transfer-encoding").is_some() {
+            return Err(Refusal::new(411, "cần Content-Length, chưa nhận chunked"));
+        }
+        let length = match request.header("content-length") {
+            Some(text) => text
+                .parse::<usize>()
+                .map_err(|_| Refusal::new(400, "Content-Length không hợp lệ"))?,
+            None => 0,
+        };
+        if length > MAX_BODY {
+            return Err(Refusal::new(413, "yêu cầu quá lớn"));
+        }
+        if request
+            .header("expect")
+            .is_some_and(|v| v.eq_ignore_ascii_case("100-continue"))
+        {
+            let mut out = stream;
+            let _ = out.write_all(b"HTTP/1.1 100 Continue\r\n\r\n");
+        }
+        request.body.resize(length, 0);
+        reader
+            .read_exact(&mut request.body)
+            .map_err(|_| Refusal::new(400, "nội dung ngắn hơn Content-Length"))?;
+        Ok(Some(request))
+    }
+
+    fn head(reader: &mut impl BufRead) -> Result<Option<Self>, Refusal> {
+        let mut line = |first: bool| -> Result<Option<String>, Refusal> {
+            let mut raw = Vec::new();
+            reader
+                .read_until(b'\n', &mut raw)
+                .map_err(|_| Refusal::new(408, "đọc yêu cầu quá lâu hoặc bị đứt"))?;
+            if raw.is_empty() && first {
+                return Ok(None);
+            }
+            if raw.pop() != Some(b'\n') {
+                return Err(Refusal::new(431, "header thiếu hoặc quá dài"));
+            }
+            if raw.last() == Some(&b'\r') {
+                raw.pop();
+            }
+            String::from_utf8(raw)
+                .map(Some)
+                .map_err(|_| Refusal::new(400, "header không phải UTF-8"))
+        };
+        let Some(start) = line(true)? else {
+            return Ok(None);
+        };
+        let mut words = start.split(' ');
+        let (Some(method), Some(target), Some(version), None) =
+            (words.next(), words.next(), words.next(), words.next())
+        else {
+            return Err(Refusal::new(400, "dòng đầu không phải HTTP"));
+        };
+        if !version.starts_with("HTTP/1.") {
+            return Err(Refusal::new(505, "chỉ nhận HTTP/1.x"));
+        }
+        let mut request = Self {
+            method: method.into(),
+            path: target.split('?').next().unwrap_or_default().into(),
+            headers: Vec::new(),
+            body: Vec::new(),
+        };
+        while let Some(text) = line(false)?.filter(|text| !text.is_empty()) {
+            let (name, value) = text
+                .split_once(':')
+                .ok_or_else(|| Refusal::new(400, "header thiếu dấu :"))?;
+            request.headers.push((name.into(), value.trim().into()));
+        }
+        Ok(Some(request))
+    }
+
+    /// Chặn trang web lạ mở trong trình duyệt gọi vào máy: `Host` phải là tên của máy này, và
+    /// `Origin`, nếu có, cũng vậy. Trả `Origin` được phép để trả lại cho trình duyệt.
+    pub fn origin(&self) -> Result<Option<&str>, Refusal> {
+        if !self.header("host").is_some_and(is_local) {
+            return Err(Refusal::new(403, "Host không phải máy này"));
+        }
+        let Some(origin) = self.header("origin") else {
+            return Ok(None);
+        };
+        let host = origin
+            .strip_prefix("http://")
+            .or_else(|| origin.strip_prefix("https://"));
+        if host.is_some_and(is_local) {
+            Ok(Some(origin))
+        } else {
+            Err(Refusal::new(403, "chỉ nhận trang web chạy trên máy này"))
+        }
+    }
+}
+
+/// `authority` là một tên trong `LOCAL_NAMES`, có thể kèm cổng.
+fn is_local(authority: &str) -> bool {
+    LOCAL_NAMES.iter().any(|name| {
+        authority
+            .get(..name.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(name))
+            && match authority[name.len()..].strip_prefix(':') {
+                Some(port) => port.bytes().all(|b| b.is_ascii_digit()),
+                None => authority.len() == name.len(),
+            }
+    })
+}
+
+fn reason(status: u16) -> &'static str {
+    match status {
+        200 => "OK",
+        204 => "No Content",
+        400 => "Bad Request",
+        403 => "Forbidden",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        408 => "Request Timeout",
+        411 => "Length Required",
+        413 => "Content Too Large",
+        415 => "Unsupported Media Type",
+        431 => "Request Header Fields Too Large",
+        503 => "Service Unavailable",
+        505 => "HTTP Version Not Supported",
+        _ => "Internal Server Error",
+    }
+}
+
+/// Phần đầu câu trả lời. Không có `length` thì nội dung kéo dài tới khi đóng kết nối.
+pub(super) fn head(status: u16, kind: &str, origin: Option<&str>, length: Option<usize>) -> String {
+    let mut out = format!(
+        "HTTP/1.1 {status} {}\r\nConnection: close\r\nCache-Control: no-store\r\n",
+        reason(status)
+    );
+    if !kind.is_empty() {
+        out.push_str(&format!("Content-Type: {kind}\r\n"));
+    }
+    if let Some(length) = length {
+        out.push_str(&format!("Content-Length: {length}\r\n"));
+    }
+    if let Some(origin) = origin {
+        out.push_str(&format!(
+            "Access-Control-Allow-Origin: {origin}\r\nVary: Origin\r\n\
+             Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n\
+             Access-Control-Allow-Headers: Content-Type, Authorization\r\n"
+        ));
+    }
+    out.push_str("\r\n");
+    out
+}
+
+pub(super) fn send(stream: &TcpStream, head: &str, body: &str) -> io::Result<()> {
+    let mut out = stream;
+    out.write_all(head.as_bytes())?;
+    out.write_all(body.as_bytes())?;
+    out.flush()
+}
+
+/// Bên gọi đã đóng kết nối. Yêu cầu đã đọc hết, nên nó không còn gì để gửi.
+pub(super) fn is_gone(stream: &TcpStream) -> bool {
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(1)));
+    match stream.peek(&mut [0]) {
+        Ok(n) => n == 0,
+        Err(err) => !matches!(
+            err.kind(),
+            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+        ),
+    }
+}
+
+/// Đóng sau khi bên gọi nhận đủ: Windows bỏ phần chưa gửi nếu còn dữ liệu đến mà chưa đọc.
+pub(super) fn close(stream: &TcpStream) {
+    let _ = stream.shutdown(Shutdown::Write);
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
+    let mut rest = stream.take(MAX_BODY as u64);
+    let _ = io::copy(&mut rest, &mut io::sink());
+}

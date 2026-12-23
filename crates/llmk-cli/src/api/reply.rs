@@ -1,0 +1,170 @@
+//! Câu trả lời theo định dạng của OpenAI, và cắt theo chuỗi dừng.
+
+use llmk_decoder::Finish;
+
+use super::http::Refusal;
+use crate::text::escape_json;
+
+/// Phần chung của mọi đoạn trong một câu trả lời.
+pub(super) struct Reply<'a> {
+    pub id: String,
+    pub created: u64,
+    pub model: &'a str,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Usage {
+    pub prompt: usize,
+    pub generated: usize,
+}
+
+/// `stop`: model tự kết thúc hoặc gặp chuỗi dừng. `length`: hết số token hoặc hết ngữ cảnh.
+pub(super) fn finish_reason(finish: Finish) -> &'static str {
+    match finish {
+        Finish::End | Finish::Stopped => "stop",
+        Finish::MaxNew | Finish::Ctx => "length",
+    }
+}
+
+impl Usage {
+    fn json(self) -> String {
+        format!(
+            r#"{{"prompt_tokens":{},"completion_tokens":{},"total_tokens":{}}}"#,
+            self.prompt,
+            self.generated,
+            self.prompt + self.generated
+        )
+    }
+}
+
+/// `"tên":"giá trị",...` cho các chuỗi khác rỗng.
+fn fields(list: &[(&str, &str)]) -> String {
+    list.iter()
+        .filter(|(_, text)| !text.is_empty())
+        .map(|(name, text)| format!(r#""{name}":"{}""#, escape_json(text)))
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+impl Reply<'_> {
+    fn open(&self, object: &str) -> String {
+        format!(
+            r#"{{"id":"{}","object":"{object}","created":{},"model":"{}""#,
+            self.id,
+            self.created,
+            escape_json(self.model)
+        )
+    }
+
+    /// Cả câu trả lời, khi không gửi dần.
+    pub fn whole(&self, content: &str, reasoning: &str, finish: Finish, usage: Usage) -> String {
+        let mut message = format!(r#""role":"assistant","content":"{}""#, escape_json(content));
+        if !reasoning.is_empty() {
+            message.push(',');
+            message.push_str(&fields(&[("reasoning_content", reasoning)]));
+        }
+        format!(
+            r#"{},"choices":[{{"index":0,"message":{{{message}}},"logprobs":null,"finish_reason":"{}"}}],"usage":{}}}"#,
+            self.open("chat.completion"),
+            finish_reason(finish),
+            usage.json()
+        )
+    }
+
+    fn chunk(&self, delta: &str, finish: Option<Finish>) -> String {
+        let finish = finish.map_or("null".into(), |f| format!(r#""{}""#, finish_reason(f)));
+        format!(
+            "data: {},\"choices\":[{{\"index\":0,\"delta\":{{{delta}}},\"finish_reason\":{finish}}}]}}\n\n",
+            self.open("chat.completion.chunk")
+        )
+    }
+
+    /// Đoạn mở đầu luồng.
+    pub fn first(&self) -> String {
+        self.chunk(r#""role":"assistant","content":"""#, None)
+    }
+
+    pub fn delta(&self, content: &str, reasoning: &str) -> String {
+        let delta = fields(&[("reasoning_content", reasoning), ("content", content)]);
+        self.chunk(&delta, None)
+    }
+
+    /// Các đoạn kết thúc luồng.
+    pub fn last(&self, finish: Finish, usage: Option<Usage>) -> String {
+        let mut out = self.chunk("", Some(finish));
+        if let Some(usage) = usage {
+            out.push_str(&format!(
+                "data: {},\"choices\":[],\"usage\":{}}}\n\n",
+                self.open("chat.completion.chunk"),
+                usage.json()
+            ));
+        }
+        out.push_str("data: [DONE]\n\n");
+        out
+    }
+}
+
+pub(super) fn error(refusal: &Refusal) -> String {
+    let kind = if refusal.status < 500 {
+        "invalid_request_error"
+    } else {
+        "server_error"
+    };
+    let code = refusal
+        .code
+        .map_or("null".into(), |code| format!(r#""{code}""#));
+    format!(
+        r#"{{"error":{{"message":"{}","type":"{kind}","param":null,"code":{code}}}}}"#,
+        escape_json(&refusal.message)
+    )
+}
+
+pub(super) fn models(name: &str, created: u64) -> String {
+    format!(
+        r#"{{"object":"list","data":[{{"id":"{}","object":"model","created":{created},"owned_by":"llmk"}}]}}"#,
+        escape_json(name)
+    )
+}
+
+/// Giữ lại phần cuối có thể là đầu của một chuỗi dừng, tới khi biết chắc.
+pub(super) struct StopText {
+    stops: Vec<String>,
+    held: String,
+    pub hit: bool,
+}
+
+impl StopText {
+    pub fn new(stops: Vec<String>) -> Self {
+        Self {
+            stops,
+            held: String::new(),
+            hit: false,
+        }
+    }
+
+    /// Thêm chữ mới, trả phần gửi được. Gặp chuỗi dừng thì `hit` bật, phần từ chuỗi đó bị bỏ.
+    pub fn push(&mut self, text: &str) -> String {
+        if self.hit {
+            return String::new();
+        }
+        self.held.push_str(text);
+        if let Some(at) = self.stops.iter().filter_map(|s| self.held.find(s)).min() {
+            self.hit = true;
+            self.held.truncate(at);
+            return std::mem::take(&mut self.held);
+        }
+        let keep = self
+            .held
+            .char_indices()
+            .map(|(at, _)| at)
+            .find(|&at| self.stops.iter().any(|s| s.starts_with(&self.held[at..])))
+            .unwrap_or(self.held.len());
+        let rest = self.held.split_off(keep);
+        std::mem::replace(&mut self.held, rest)
+    }
+
+    /// Hết chữ mới: phần còn giữ không phải chuỗi dừng.
+    pub fn finish(&mut self) -> String {
+        std::mem::take(&mut self.held)
+    }
+}

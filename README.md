@@ -114,6 +114,7 @@ llmk bench  --model MODEL PROMPT [--ctx 4096] [--max-new 128] [--state 256MiB] [
 llmk bench  --model MODEL --gate-list FILE --ctx 4352 --max-new 32 --ram 24GiB [--gpu] [--gate-warm]
 llmk tune   --model MODEL PROMPT [--ctx 4096] [--max-new 128] [MACHINE] [--repeats 3] [--min-gain 3] [--try NAME=VALUE] [--tune-file FILE]
 llmk serve  --model MODEL [--ctx 8192] [--state 256MiB] [MACHINE]
+llmk api    --model MODEL [--port 8080] [--ctx 8192] [--thinking on|off] [--effort xhigh|high|low] [--state 256MiB] [MACHINE]
 ```
 
 Anything you leave out is chosen for the machine ([details](docs/TU_CHON_CAU_HINH.md), in Vietnamese). llmk uses the GPU if it can hold the model's resident weights, takes the smallest RAM budget that preloads every expert, falls back to an LRU cache when RAM is short, and sizes the context to the prompt. It prints its choices and warns when freeing RAM would help. If you set `--ram` to a number, add `--gpu` to use the card.
@@ -126,6 +127,7 @@ Anything you leave out is chosen for the machine ([details](docs/TU_CHON_CAU_HIN
 | `run` / `bench` | Generate greedily. With text input, `run` prints new text as it is generated and stops at the first EOS; with `--ids-file` it prints every ID, one per line. Use `--output ids` for all IDs or `--json` for both. `bench` always generates `--max-new` tokens, writes all IDs as JSON to stdout and timings to stderr. Add `--tuned` to use saved settings. |
 | `tune` | Benchmarks some non-default `LLMK_*` options ([D6](docs/D6.md)). It keeps a setting only if it produces the same ids in a short check, decodes faster than the default in every run and does not slow prefill by more than 10%, then saves it to `MODEL.llmk-tune` keyed by GPU, driver, model and RAM budget. Runs that let llmk pick the RAM budget apply a matching entry automatically. Variables you set yourself always win. |
 | `serve` | Loads the model once and prints `ready`. Send one request per line on stdin. Each starts from an empty sequence and gets one stdout line in order ([D7](docs/D7.md)). |
+| `api` | Serves an OpenAI-compatible chat API at `http://127.0.0.1:8080/v1`, streaming or whole, for this machine only. Requests run one at a time. Multi-turn chat works on Qwen4 and Qwen3.6 ([API](docs/API.md), in Vietnamese). |
 
 ```text
 gen MAX_NEW ID ID ...        -> ok ID ... | full ID ... | stopped ID ... | err REASON

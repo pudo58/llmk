@@ -48,6 +48,15 @@ fn parse_chat(args: &[String]) -> Result<Option<ChatArgs>, Stop> {
             "--show-thinking chỉ dùng với run --chat".into(),
         ));
     }
+    Ok(Some(ChatArgs {
+        thinking: parse_thinking(args)?,
+        system: optional_raw(args, "--system")?,
+        show_thinking,
+    }))
+}
+
+/// `--thinking` và `--effort`.
+pub(super) fn parse_thinking(args: &[String]) -> Result<Thinking, Stop> {
     let effort = match optional_raw(args, "--effort")?.as_deref() {
         None => None,
         Some("high") => Some(Effort::High),
@@ -55,21 +64,14 @@ fn parse_chat(args: &[String]) -> Result<Option<ChatArgs>, Stop> {
         Some("xhigh") => Some(Effort::XHigh),
         _ => return Err(Stop::Usage("--effort cần xhigh, high hoặc low".into())),
     };
-    let thinking = match optional_raw(args, "--thinking")?.as_deref() {
-        None | Some("on") => effort.map(Thinking::On).unwrap_or_default(),
-        Some("off") if effort.is_none() => Thinking::Off,
-        Some("off") => {
-            return Err(Stop::Usage(
-                "--thinking off không dùng cùng --effort".into(),
-            ));
-        }
-        _ => return Err(Stop::Usage("--thinking cần on hoặc off".into())),
-    };
-    Ok(Some(ChatArgs {
-        thinking,
-        system: optional_raw(args, "--system")?,
-        show_thinking,
-    }))
+    match optional_raw(args, "--thinking")?.as_deref() {
+        None | Some("on") => Ok(effort.map(Thinking::On).unwrap_or_default()),
+        Some("off") if effort.is_none() => Ok(Thinking::Off),
+        Some("off") => Err(Stop::Usage(
+            "--thinking off không dùng cùng --effort".into(),
+        )),
+        _ => Err(Stop::Usage("--thinking cần on hoặc off".into())),
+    }
 }
 
 pub(super) fn reject_text(args: &[String], mode: &str) -> Result<(), Stop> {

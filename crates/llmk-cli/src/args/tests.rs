@@ -222,6 +222,41 @@ fn modes_without_text_flags_reject_prompt() {
 }
 
 #[test]
+fn api_takes_a_port_and_a_default_thinking_mode() {
+    use llmk_tok::{Effort, Thinking};
+    let open = |text: &str| match parse(&args(&format!("api --model m {text}"))) {
+        Ok(Cmd::Api {
+            job,
+            port,
+            thinking,
+        }) => Ok((job.ctx, port, thinking)),
+        Ok(_) => panic!("không phải api"),
+        Err(Stop::Usage(why) | Stop::Data(why) | Stop::Unbuilt(why)) => Err(why),
+    };
+    assert_eq!(open(""), Ok((0, 8080, Thinking::default())));
+    assert_eq!(
+        open("--port 0 --ctx 4096 --thinking off"),
+        Ok((4096, 0, Thinking::Off))
+    );
+    assert_eq!(
+        open("--effort low"),
+        Ok((0, 8080, Thinking::On(Effort::Low)))
+    );
+    for bad in [
+        "--port 65536",
+        "--port x",
+        "--thinking off --effort low",
+        "--max-new 5",
+        "--prompt a",
+        "--chat",
+        "--tune-file f",
+    ] {
+        assert!(open(bad).is_err(), "{bad}");
+    }
+    assert!(parse(&args("serve --model m --port 1")).is_err());
+}
+
+#[test]
 fn serve_points_to_stdin_for_every_text_flag() {
     for flag in TEXT_FLAGS {
         let input = format!("serve --model m --ctx 32 --ram 2MiB {flag}");

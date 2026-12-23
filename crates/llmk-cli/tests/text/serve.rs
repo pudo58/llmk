@@ -144,3 +144,16 @@ fn text_errors_do_not_end_the_session() {
         ["ready", lines[1], "ok 65 65", lines[1], lines[1], "ok 9"]
     );
 }
+
+#[test]
+fn api_refuses_a_model_without_a_chat_template() {
+    let f = Fixture::new("api");
+    f.model("qwen4", &echo());
+    let args = ["--port", "0", "--ctx", "64", "--ram", "2MiB"];
+    assert!(f.data_error("api", &args).contains("template"));
+    // Cổng bận thì báo trước khi mở model.
+    let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = taken.local_addr().unwrap().port().to_string();
+    let err = f.data_error("api", &["--port", &port, "--ctx", "64", "--ram", "2MiB"]);
+    assert!(err.contains("--port"), "{err}");
+}

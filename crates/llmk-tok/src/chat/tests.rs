@@ -22,6 +22,83 @@ fn fixture(kind: ChatKind) -> Tokenizer {
     )
 }
 
+/// Một lượt, như `Tokenizer::chat`.
+fn build(
+    tok: &Tokenizer,
+    kind: ChatKind,
+    user: &str,
+    options: ChatOptions<'_>,
+) -> Result<Vec<u32>, TokError> {
+    let mut messages: Vec<_> = options
+        .system
+        .map(|s| ChatMessage::new(Role::System, s))
+        .into_iter()
+        .collect();
+    messages.push(ChatMessage::new(Role::User, user));
+    super::build(tok, kind, &messages, options.thinking)
+}
+
+#[test]
+fn history_keeps_every_turn_and_its_thinking() {
+    let tok = fixture(Qwen4);
+    let on = Thinking::default();
+    let turns = [
+        ChatMessage::new(Role::User, "A"),
+        ChatMessage {
+            role: Role::Assistant,
+            content: "\n B </think>\t",
+            reasoning: " R\n",
+        },
+        ChatMessage::new(Role::User, "C"),
+        ChatMessage::new(Role::Assistant, "D"),
+        ChatMessage::new(Role::System, "E"),
+        ChatMessage::new(Role::User, "F"),
+    ];
+    let one = build(&tok, Qwen4, "A", ChatOptions::default()).unwrap();
+    let ids = super::build(&tok, Qwen4, &turns, on).unwrap();
+    // Lượt đầu giữ nguyên tiền tố của prompt một lượt, tới thẻ mở thinking.
+    assert!(ids.starts_with(&one));
+    let mut rest = vec![u32::from(b'R'), 263];
+    rest.extend("B </think>".bytes().map(u32::from));
+    rest.extend([260, 10, 261, 257, 10, 67, 260, 10]);
+    rest.extend([261, 258, 10, 262, 263, 68, 260, 10]);
+    rest.extend([261, 256, 10, 69, 260, 10, 261, 257, 10, 70, 260, 10]);
+    rest.extend([261, 258, 10, 262]);
+    assert_eq!(ids[one.len()..], rest);
+
+    assert!(super::build(&tok, Qwen4, &[], on).is_err());
+}
+
+#[test]
+fn qwen36_drops_thinking_before_the_last_question() {
+    let tok = fixture(Qwen36);
+    let on = Thinking::default();
+    let text = |s: &str| tok.encode(s, EncodeOptions::default()).unwrap();
+    let past = ChatMessage {
+        role: Role::Assistant,
+        content: " B\n",
+        reasoning: "R",
+    };
+    let ask = |content| ChatMessage::new(Role::User, content);
+    let inline = ChatMessage::new(Role::Assistant, "<think>\nT\n</think>\n\nD");
+    let turns = [ask("A"), past, ask(" C "), inline];
+    let mut want = vec![261, 257, 10, 65, 260, 10];
+    // Lượt cũ chỉ còn câu trả lời; lượt sau câu hỏi cuối giữ thinking, kể cả khi viết liền trong
+    // nội dung.
+    want.extend([261, 258, 10, 66, 260, 10]);
+    want.extend([261, 257, 10, 67, 260, 10]);
+    want.extend([261, 258, 10, 262]);
+    want.extend(text("\nT\n"));
+    want.push(263);
+    want.extend(text("\n\nD"));
+    want.extend([260, 10, 261, 258, 10, 262, 10]);
+    assert_eq!(super::build(&tok, Qwen36, &turns, on).unwrap(), want);
+
+    let system = ChatMessage::new(Role::System, "S");
+    assert!(super::build(&tok, Qwen36, &[ask("A"), system], on).is_err());
+    assert!(super::build(&tok, Qwen36, &[system, past], on).is_err());
+}
+
 #[test]
 fn roles_and_newlines_are_vocab_ids() {
     let tok = fixture(Qwen36);

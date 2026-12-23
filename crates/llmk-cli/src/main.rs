@@ -4,6 +4,7 @@ use std::process::ExitCode;
 use llmk_core::{ProbeConfig, open, plan_file, probe_model, probe_with};
 use llmk_decoder::{DecodeRequest, Finish, Watch, decode_watched, vram_report};
 
+mod api;
 mod args;
 mod auto;
 mod error;
@@ -113,6 +114,11 @@ fn run() -> Result<(), Stop> {
         Cmd::Gate { job, list, warm } => gate::run(job, &list, warm)?,
         Cmd::Tune(job, prompt) => tune::tune(job, prompt)?,
         Cmd::Serve(job) => serve::serve(job)?,
+        Cmd::Api {
+            job,
+            port,
+            thinking,
+        } => api::api(job, port, thinking)?,
     }
     Ok(())
 }
