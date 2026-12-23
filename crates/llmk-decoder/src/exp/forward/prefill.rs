@@ -345,7 +345,7 @@ impl ExpModel {
         seq: &mut ExpSequence,
         session: &mut Session,
         token: u32,
-        ple: Option<&[f32]>,
+        ple: Option<&super::super::ple::PleToken>,
     ) -> Result<Option<Vec<f32>>, ExpError> {
         let weights = &self.weights;
         let cfg = &self.cfg;
@@ -387,7 +387,9 @@ impl ExpModel {
         }
         for (layer, lw) in self.weights.layers.iter().enumerate() {
             if let Some(pw) = &lw.ple {
-                let ple = ple.ok_or_else(|| ExpError::Layout("thiếu PLE".into()))?;
+                let ple = ple
+                    .ok_or_else(|| ExpError::Layout("thiếu PLE".into()))?
+                    .get(session, cfg)?;
                 let tick = profile.then(std::time::Instant::now);
                 crate::gpu::res_read(&mut seq.state.residual)?;
                 super::super::ple::apply(session, cfg, &mut seq.state, pw, ple)?;

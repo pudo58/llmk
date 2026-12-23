@@ -1,16 +1,16 @@
 # G4 trên Windows với CUDA
 
-`LLMK_GPU_G4` điều khiển vòng greedy trong `decode_timed` của `run` và `bench`. Từ 23/12/2026 mặc định là `1`: cùng ID với mức 0, nhanh hơn khoảng 1,5–2% (`DECODE_FLOW.md`). Khi có `LLMK_PROFILE`, `LLMK_LOGITS_DUMP` hoặc khi chạy CPU, decoder dùng đường cũ.
+`LLMK_GPU_G4` điều khiển vòng greedy trong `decode_timed` của `run` và `bench`. Từ 23/12/2026 mặc định là `2`: cùng ID với mức 1 khi số expert trên card cố định ([CHON_TOKEN_BAN_PHAC.md](CHON_TOKEN_BAN_PHAC.md)). Khi có `LLMK_PROFILE`, `LLMK_LOGITS_DUMP` hoặc khi chạy CPU, decoder dùng đường cũ.
 
 | Mức | Cách chạy |
 |---|---|
 | 0 | Tải toàn bộ logits về CPU và chọn token. |
 | 1 | Giữ nguyên GEMV của LM head. Mỗi warp lấy điểm cao nhất và ID trong 1.024 hàng. CPU chọn kết quả cuối từ các nhóm. |
-| 2 | Đã bỏ ở Đợt dọn cờ 3 (21/12/2026, `docs/DON_CO_LLMK.md`). Như mức 1, thêm chuẩn bị embedding và PLE cho một token đoán bằng n-gram. Đặt `2` nay tắt G4 như `0`. |
+| 2 | Chấm thô mọi hàng bằng bản phác 2 bit, rồi chấm thật các hàng còn cơ hội đứng đầu. |
 
 Với 248.320 hàng, dữ liệu tải về giảm từ 993.280 xuống 1.944 byte mỗi bước. Khi bằng điểm, ID lớn hơn thắng, kể cả khi so sánh hai dấu của số 0. Gặp NaN hoặc thiếu ma trận resident thì chạy lại đường lấy logits đầy đủ.
 
-Mức 2 (đã bỏ) tìm hậu tố dài nhất từ 2 đến 16 ID trong 8.192 ID gần nhất của prompt và phần đã sinh. Nếu có nhiều kết quả dài bằng nhau, lấy lần gần nhất. Trong lúc đợi GPU, CPU đọc và giải lượng tử embedding cùng các hàng PLE cho token dự đoán. Chỉ dùng lại khi token trùng với kết quả greedy. Nếu trượt, dữ liệu tạm bị bỏ, các hàng đã đọc có thể vẫn nằm trong cache RAM. Không chạy trước các lớp Transformer, không ghi trước KV hoặc trạng thái DeltaNet. Mỗi token vẫn cần một forward đầy đủ. Chưa có xác minh nhiều token trong một lượt.
+Mức 2 cũ (bỏ ở Đợt dọn cờ 3, 21/12/2026, `DON_CO_LLMK.md`; số 2 nay dùng cho bản phác) tìm hậu tố dài nhất từ 2 đến 16 ID trong 8.192 ID gần nhất của prompt và phần đã sinh. Nếu có nhiều kết quả dài bằng nhau, lấy lần gần nhất. Trong lúc đợi GPU, CPU đọc và giải lượng tử embedding cùng các hàng PLE cho token dự đoán. Chỉ dùng lại khi token trùng với kết quả greedy. Nếu trượt, dữ liệu tạm bị bỏ, các hàng đã đọc có thể vẫn nằm trong cache RAM. Không chạy trước các lớp Transformer, không ghi trước KV hoặc trạng thái DeltaNet. Mỗi token vẫn cần một forward đầy đủ. Chưa có xác minh nhiều token trong một lượt.
 
 ## Đo lại
 

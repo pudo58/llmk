@@ -86,6 +86,9 @@ pub(crate) trait FlowOps {
     fn flow_kv(&mut self, slot: usize, floats: usize) -> Result<usize, GpuError>;
 
     /// Xếp lệnh đọc bảng router. Gọi trước lần đợi cuối token.
+    /// Giao băng ghi và đẩy hàng đợi của driver xuống card, không đợi.
+    fn flow_push(&self) -> Result<(), GpuError>;
+
     fn flow_close(&mut self) -> Result<(), GpuError>;
 
     /// Lấy kết quả. Chỉ gọi khi stream đã đợi xong sau `flow_close`.
@@ -279,6 +282,12 @@ impl FlowOps for Device {
         self.flow.used = end;
         self.flow.kv.push((slot, at, floats));
         Ok(self.flow.host + at)
+    }
+
+    fn flow_push(&self) -> Result<(), GpuError> {
+        self.bind()?;
+        self.tape_flush()?;
+        self.stream_kick()
     }
 
     fn flow_close(&mut self) -> Result<(), GpuError> {

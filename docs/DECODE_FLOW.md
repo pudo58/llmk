@@ -175,6 +175,30 @@ Pod RTX 4090 24 GB, driver 595, Threadripper PRO 3955WX nhưng container chỉ �
 
 Kiểm tra trên Linux: logits trùng byte giữa đường đợi, tiếp sức và tắt băng ghi (cache cố định 2.048 ô), và giữa mức `2` với mặc định khi card đủ expert. `LLMK_RELAY_STALL` phục hồi đúng. Test đạt 367, hỏng 1: `block_group_matches_golden_fixture`. Test này cũng hỏng ở bản `e9aca53`: checksum mẫu ghi trên Windows còn đường CPU trên Linux làm tròn khác.
 
+## Lấp các khoảng card chờ CPU (23/12/2026)
+
+Sau khi có tiếp sức, card vẫn rảnh ở đầu và cuối mỗi token. Đo bằng đồng hồ host trên RTX 4060, prompt 500 token, 100 token sinh, một lượt mỗi bản:
+
+| Đoạn | Trước, ms/token | Sau, ms/token |
+|---|---:|---:|
+| Đọc hàng PLE, xếp lớp 0, tính PLE ở lớp 1 | 2,12 | 1,73 |
+| Ghi sổ cache rồi chọn token | 1,24 | 0,65 |
+
+- **Hàng PLE đọc trong lúc card tính lớp 0.** `GatherPlan::gather_begin` giao việc cho nhóm luồng đọc rồi trở về; `PleToken::get` lấy byte khi tới lớp PLE. Key và value của PLE cũng gộp còn một lần đợi card.
+- **Card chọn token trong lúc host ghi sổ.** Cuối token, `mix_and_pick` xếp luôn ba kernel của [bản phác LM head](CHON_TOKEN_BAN_PHAC.md) trên đầu ra lớp cuối còn nằm ở card. Host đợi event báo đầu ra đã về, ghi sổ, rồi mới đợi token. Khoá token về bằng `host_copy`: dùng `cuMemcpyDtoH` thì 8 byte này phải xếp hàng sau các lệnh chép expert và mất hết phần lợi.
+
+**Đo cả hai thay đổi cùng bản phác** trên RTX 4060, so với `648e823`, `--ram 22GiB --gpu`, các cặp xen kẽ, tok/s:
+
+| Prompt | Trước | Sau | Tỷ lệ từng cặp |
+|---|---|---|---|
+| 500 token, sinh 200 | 58,3 / 59,4 / 59,9 / 59,4 | 65,2 / 63,3 / 62,4 / 64,0 | 1,118 / 1,066 / 1,042 / 1,079 |
+| `docs_4000`, sinh 160 | 56,4 / 56,7 / 54,9 | 60,9 / 58,9 / 59,2 | 1,079 / 1,040 / 1,078 |
+| Văn bản lặp, sinh 256 | 116,5 / 118,1 | 121,9 / 123,4 | 1,047 / 1,045 |
+
+Ở hai prompt đầu, bản mới sinh chuỗi token khác bản cũ, vì bản phác chiếm chỗ của 64 expert nên một phần việc chuyển sang CPU và làm tròn khác. Với số expert cố định, 12 prompt × 250 token cho đúng chuỗi cũ. Không bản phác (`LLMK_GPU_G4=1`), dump logits của 12 prompt trùng byte với bản trước ở mặc định; accept lệch 0/14 và m5 lệch 0/12 với `LLMK_GPU_FLOW=1`.
+
+**Đổi chính sách giữ expert thì sao.** Mô phỏng trên vết router thật (prompt 500 token, 400 token sinh, 2.368 ô): chính sách hiện tại trượt 63,0 expert mỗi token với khoảng 7 lần chép. LRU hay tần suất giảm dần với cùng số lần chép cho 61–62, tức bớt không quá 0,1 ms. Muốn xuống 52 phải chép 45 expert (92 MB) mỗi token. Biết trước tương lai thì còn 26. Không làm.
+
 ## Đo tiếp sức trên RTX 4060 (23/12/2026)
 
 So bản này (tiếp sức, chọn token trên card) với bản trước (`e9aca53`), `--ram 22GiB`, các cặp xen kẽ, tok/s:
@@ -194,7 +218,7 @@ Mỗi token còn khoảng 12 ms card tính, 2–2,8 ms cho lớp đầu ra, và 
 **Đã thử, không giữ:**
 
 - **Đoán expert sắp cần để nạp sẵn vào cache L3.** Chạy router trên đầu vào của khối đứng trước, 16 ID đứng đầu phủ được 66% expert trượt. Tốc độ lại giảm: 39 tok/s với 12 luồng, 44–47 với 1–4 luồng, so với 47–49 khi không đoán. Các luồng nạp giành lõi với luồng xếp lệnh cho card.
-- **Tính lớp 0 trong lúc đọc hàng PLE, và ghi sổ cache trong lúc card tính LM head.** Không khác ngoài nhiễu.
+- **Tính lớp 0 trong lúc đọc hàng PLE, và ghi sổ cache trong lúc card tính LM head.** Lần thử đầu không khác ngoài nhiễu. Làm lại cùng ngày thì có lợi, xem mục "Lấp các khoảng card chờ CPU".
 - **Cache card lớn hơn.** Từ 1.664 lên 2.432 ô chỉ thêm khoảng 2%, nên không làm hai cỡ ô riêng cho Q4_K và Q6_K.
 
 Code: `gpu/gen_flow.py`, `gpu/gen_host.py`, `gpu/drv/{flow,relay,tape,attn_relay}.rs`, `exp/attn/relay.rs`, `gpu/rt/flow.rs`, `exp/forward/{flow,relay}.rs`, `exp/ffn/relay.rs`, `decoder/late.rs`.

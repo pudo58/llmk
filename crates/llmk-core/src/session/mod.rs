@@ -21,6 +21,8 @@ use crate::io::FileReader;
 use crate::plan::{ExpertMode, FilePlan, plan_file};
 
 mod experts;
+mod row_wait;
+pub use row_wait::RowWait;
 
 #[derive(Clone, Debug)]
 pub struct SessionPlan {
@@ -224,7 +226,7 @@ fn read_rows(
         if pool.is_none() {
             *pool = row_pool::RowPool::new(reader, n);
         }
-        if let Some(p) = pool.as_ref() {
+        if let Some(p) = pool.as_mut() {
             match p.read(positions, buf) {
                 Ok(()) => return Ok(()),
                 Err(Some(err)) => return Err(err),

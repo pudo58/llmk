@@ -159,6 +159,51 @@ fn session_gather_reads_many_rows_in_parallel() {
     let _ = std::fs::remove_file(&path);
 }
 
+/// Gom hai nửa cho cùng byte; lượt bỏ dở không lẫn vào lượt sau và không đổi cache hàng.
+#[test]
+fn rows_can_be_requested_early_and_abandoned() {
+    const ROWS: usize = 400;
+    let data: Vec<u8> = (0..ROWS * 4)
+        .flat_map(|i| (i as f32 * 0.25 + 3.0).to_le_bytes())
+        .collect();
+    let tensors = vec![TensorOut {
+        name: "token_embd.weight".into(),
+        dims: vec![4, ROWS as u64],
+        ty: GgmlType::F32,
+        data: data.clone(),
+    }];
+    let bytes = write_gguf(&[], &tensors).unwrap();
+    let path = std::env::temp_dir().join(format!("llmk-session-wait-{}.gguf", std::process::id()));
+    std::fs::write(&path, bytes).unwrap();
+    let mut session = Session::open(&path, 10_000_000, 0).unwrap();
+    let table = session.gather_plan("token_embd.weight").unwrap();
+    let pick =
+        |step: u32, n: u32| -> Vec<u32> { (0..n).map(|i| (i * step + 7) % ROWS as u32).collect() };
+    let lost = table.gather_begin(&mut session, &pick(31, 60)).unwrap();
+    drop(lost);
+    // Hàng của lượt bỏ dở vẫn chưa ở trong cache.
+    for (rows, read) in [
+        ([pick(31, 60), vec![7, 38]].concat(), 60),
+        (pick(31, 60), 0),
+        (vec![9], 1),
+        (Vec::new(), 0),
+    ] {
+        let mut wait = table.gather_begin(&mut session, &rows).unwrap();
+        let got = wait.rows(&session).unwrap().to_vec();
+        for (&r, got) in rows.iter().zip(got.as_chunks::<16>().0) {
+            assert_eq!(got, &data[r as usize * 16..(r as usize + 1) * 16], "{r}");
+        }
+        assert_eq!(table.gather_done(&mut session, wait).unwrap(), read * 16);
+    }
+    // Lượt sau chen vào thì lượt trước báo lỗi, không đợi mãi.
+    let mut old = table.gather_begin(&mut session, &pick(29, 90)).unwrap();
+    let mut new = table.gather_begin(&mut session, &pick(23, 90)).unwrap();
+    assert!(new.rows(&session).is_ok());
+    assert!(old.rows(&session).is_err());
+    assert!(table.gather_begin(&mut session, &[ROWS as u32]).is_err());
+    let _ = std::fs::remove_file(&path);
+}
+
 #[test]
 fn session_gather_reuses_row_cache() {
     let mut rows = vec![0u8; 64];

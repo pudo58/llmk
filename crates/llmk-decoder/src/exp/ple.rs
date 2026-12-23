@@ -13,7 +13,9 @@ use crate::embedding::dequant_row;
 use crate::norm::rms_norm;
 
 mod run;
+mod token;
 pub(crate) use run::PleRun;
+pub(crate) use token::PleToken;
 
 /// Băm n-gram u64. `before` là token đã thấy, cũ nhất trước. EOS cắt từ chỗ đó trở về trước.
 pub fn context(before: &[u32], current: u32, ngram: usize, eos: u32) -> Vec<u64> {
@@ -183,17 +185,6 @@ fn batch_rows(ple: &PleMeta, before: &[u32], tokens: &[u32]) -> Result<Vec<u32>,
     Ok(rows)
 }
 
-pub fn gather(
-    session: &mut Session,
-    table: llmk_core::GatherPlan,
-    cfg: &ExpConfig,
-    before: &[u32],
-    token: u32,
-) -> Result<Vec<f32>, ExpError> {
-    let mut out = gather_many(session, table, cfg, before, &[token])?;
-    Ok(out.pop().unwrap_or_default())
-}
-
 pub struct PleWeights {
     key: Matrix,
     value: Matrix,
@@ -221,11 +212,22 @@ pub fn apply(
     weights: &PleWeights,
     ple: &[f32],
 ) -> Result<(), ExpError> {
-    let mut key = vec![0f32; cfg.hc * cfg.hidden];
-    weights.key.gemv(session, ple, &mut key)?;
-    let mut value = vec![0f32; cfg.hidden];
-    weights.value.gemv(session, ple, &mut value)?;
+    let (key, value) = token_kv(session, cfg, weights, ple)?;
     apply_kv(cfg, state, weights, &key, &value)
+}
+
+/// Key và value PLE của một token, một lần đợi card.
+pub(crate) fn token_kv(
+    session: &Session,
+    cfg: &ExpConfig,
+    weights: &PleWeights,
+    ple: &[f32],
+) -> Result<PleKv, ExpError> {
+    let mut key = vec![0f32; cfg.hc * cfg.hidden];
+    let mut value = vec![0f32; cfg.hidden];
+    let mats = [weights.key, weights.value];
+    super::tensor::gemv_many(session, &mats, ple, &mut [&mut key, &mut value])?;
+    Ok((key, value))
 }
 
 /// Key (`[n, hc * hidden]`) và value (`[n, hidden]`) PLE của cả lô.

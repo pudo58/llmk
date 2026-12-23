@@ -226,6 +226,14 @@ pub(crate) fn flow_route(layer: Option<usize>) -> Result<(), GemvError> {
         .map_err(|err| GemvError::Device(err.msg))
 }
 
+pub(crate) fn flow_push() -> Result<(), GemvError> {
+    let slot = access();
+    let Some(rt) = slot.as_ref() else {
+        return Err(GemvError::Device("GPU đã tắt giữa token".into()));
+    };
+    rt.dev.flow_push().map_err(|err| GemvError::Device(err.msg))
+}
+
 pub(crate) fn flow_close() -> Result<(), GemvError> {
     let mut slot = access();
     let Some(rt) = slot.as_mut() else {

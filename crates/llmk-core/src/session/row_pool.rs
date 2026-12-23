@@ -19,17 +19,29 @@ use crate::io::FileReader;
 
 /// Một đoạn liền của lời đọc: chỉ số đoạn, offset các hàng, số byte mỗi hàng.
 struct Job {
+    turn: u64,
     part: usize,
     positions: Vec<u64>,
     row: usize,
 }
 
-type Done = (usize, Result<Vec<u8>, CacheError>);
+/// (lượt, đoạn, byte).
+type Done = (u64, usize, Result<Vec<u8>, CacheError>);
+
+/// Một lượt đọc đã giao cho nhóm.
+pub(super) struct Sent {
+    turn: u64,
+    parts: usize,
+    /// Byte mỗi đoạn, trừ đoạn cuối có thể ngắn hơn.
+    stride: usize,
+}
 
 pub(super) struct RowPool {
     jobs: Vec<Sender<Job>>,
     done: Receiver<Done>,
     threads: Vec<JoinHandle<()>>,
+    /// Số lượt đã giao. Lượt bị bỏ giữa chừng để lại kết quả mang số cũ, lượt sau bỏ qua chúng.
+    turns: u64,
 }
 
 impl RowPool {
@@ -41,6 +53,7 @@ impl RowPool {
             jobs: Vec::with_capacity(n),
             done,
             threads: Vec::with_capacity(n),
+            turns: 0,
         };
         for i in 0..n {
             let Ok(mut file) = reader.reopen_buffered() else {
@@ -60,7 +73,7 @@ impl RowPool {
                             Ok(out)
                         }))
                         .unwrap_or_else(|_| Err(CacheError::Io("luồng đọc hàng panic".into())));
-                        if done_tx.send((job.part, got)).is_err() {
+                        if done_tx.send((job.turn, job.part, got)).is_err() {
                             break;
                         }
                     }
@@ -79,47 +92,70 @@ impl RowPool {
     /// Đọc các hàng tại `positions` (offset tăng dần) vào `buf` theo đúng thứ tự, chia thành
     /// tối đa một đoạn liền mỗi luồng. `Err(None)`: nhóm không còn dùng được, chưa đọc gì vào
     /// `buf`; gọi đọc tuần tự.
-    pub(super) fn read(&self, positions: &[u64], buf: &mut [u8]) -> Result<(), Option<CacheError>> {
+    pub(super) fn read(
+        &mut self,
+        positions: &[u64],
+        buf: &mut [u8],
+    ) -> Result<(), Option<CacheError>> {
         if positions.is_empty() {
             return Ok(());
         }
-        let row = buf.len() / positions.len();
+        let sent = self.send(positions, buf.len() / positions.len())?;
+        self.receive(&sent, buf)
+    }
+
+    /// Giao lượt đọc rồi trở về ngay. `Err(None)` như `read`.
+    pub(super) fn send(
+        &mut self,
+        positions: &[u64],
+        row: usize,
+    ) -> Result<Sent, Option<CacheError>> {
+        self.turns += 1;
+        let turn = self.turns;
         let per = positions.len().div_ceil(self.jobs.len());
-        let mut sent = 0;
-        let mut broken = false;
+        let mut parts = 0;
         for (part, (pos, tx)) in positions.chunks(per).zip(&self.jobs).enumerate() {
             let job = Job {
+                turn,
                 part,
                 positions: pos.to_vec(),
                 row,
             };
             if tx.send(job).is_err() {
-                broken = true;
-                break;
+                return Err(None);
             }
-            sent += 1;
+            parts += 1;
         }
-        // Mỗi đoạn đã gửi trả đúng một kết quả (kể cả khi panic), nên nhận đủ `sent` lần để
-        // không để kết quả cũ lẫn vào lần đọc sau.
+        Ok(Sent {
+            turn,
+            parts,
+            stride: per * row,
+        })
+    }
+
+    /// Đợi đủ các đoạn của `sent`. Mỗi đoạn trả đúng một kết quả, kể cả khi panic.
+    /// Lượt đã bị lượt sau thay thì kết quả của nó có thể đã bỏ: báo lỗi thay vì đợi mãi.
+    pub(super) fn receive(&self, sent: &Sent, buf: &mut [u8]) -> Result<(), Option<CacheError>> {
+        if sent.turn != self.turns {
+            return Err(Some(CacheError::Io("lượt đọc hàng đã bị thay".into())));
+        }
         let mut err = None;
-        for _ in 0..sent {
-            match self.done.recv() {
-                Ok((part, Ok(data))) if !broken => {
-                    let at = part * per * row;
+        let mut left = sent.parts;
+        while left > 0 {
+            let (turn, part, got) = self.done.recv().map_err(|_| None)?;
+            if turn != sent.turn {
+                continue;
+            }
+            left -= 1;
+            match got {
+                Ok(data) => {
+                    let at = part * sent.stride;
                     buf[at..at + data.len()].copy_from_slice(&data);
                 }
-                Ok((_, Ok(_))) => {}
-                Ok((_, Err(e))) => {
+                Err(e) => {
                     err.get_or_insert(e);
                 }
-                Err(_) => {
-                    broken = true;
-                    break;
-                }
             }
-        }
-        if broken {
-            return Err(None);
         }
         err.map_or(Ok(()), |e| Err(Some(e)))
     }

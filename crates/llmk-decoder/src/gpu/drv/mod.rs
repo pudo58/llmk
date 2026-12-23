@@ -21,6 +21,7 @@ mod moe_group;
 mod plain;
 mod ple;
 mod relay;
+mod sketch;
 mod tape;
 #[cfg(test)]
 mod tests;
@@ -57,6 +58,7 @@ pub(crate) use moe::{ColdPair, MmaJob, MoeLaunch};
 pub(crate) use moe_group::GroupJob;
 pub(crate) use ple::PleLaunch;
 pub(crate) use relay::RelayPort;
+pub(crate) use sketch::Sketch;
 
 /// Method của `Device` theo nhóm, mỗi file `drv` một trait (`Device` giữ phần lõi trong
 /// `mod.rs`, `launch.rs`, `graph.rs`). Nơi gọi cần `use ...::drv::ops::*`.
@@ -75,6 +77,7 @@ pub(crate) mod ops {
     pub(crate) use super::plain::PlainOps;
     pub(crate) use super::ple::PleOps;
     pub(crate) use super::relay::RelayOps;
+    pub(crate) use super::sketch::SketchOps;
     pub(crate) use super::tape::TapeOps;
 }
 use ops::*;
@@ -99,7 +102,7 @@ use llmk_consts::decoder::gpu::kernel::{
     K_PART_ROWS8, K_PART_ROWS8_FAST, K_PREP_ROWS, K_Q4, K_Q4_SK, K_Q4M2, K_Q4R, K_Q4V2, K_Q4V2B,
     K_Q4V2SS, K_Q6, K_Q6_SK, K_Q6M, K_Q6M2, K_Q6V2, K_Q6V2B, K_Q6V2SS, K_Q8_TILE, K_Q8DEQ,
     K_Q8GEMV, K_Q8GEMV_ROWS, K_RECUR_FAST, K_RMS, K_RMS_GATE, K_RMS_GATE_SILU, K_SCALE, K_SILU,
-    K_SWIGLU, K_TILE_F16, K_TILE_F32, KERNEL_NAMES,
+    K_SKETCH_EXACT, K_SKETCH_SCAN, K_SKETCH_SEED, K_SWIGLU, K_TILE_F16, K_TILE_F32, KERNEL_NAMES,
 };
 /// Kernel cũ chỉ còn làm chuẩn so bit trong test.
 #[cfg(test)]
@@ -242,6 +245,7 @@ pub(crate) struct Device {
     res_own: u64,
     /// PF47: đang hoãn lệnh chép expert để giao cho luồng chép trước (`PrefetchOps`).
     prefetcher: Option<mem::Prefetcher>,
+    pick: sketch::PickPort,
 }
 
 fn f32_bytes(src: &[f32]) -> &[u8] {

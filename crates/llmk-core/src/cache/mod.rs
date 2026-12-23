@@ -8,8 +8,8 @@ use std::sync::Arc;
 use std::time::Instant;
 
 pub use order::sum_in_id_order;
-pub(crate) use row_cache::gather_rows_cached_by;
 pub use row_cache::{RowCache, RowKey, gather_rows_cached};
+pub(crate) use row_cache::{RowWant, gather_rows_cached_by};
 
 /// Khóa một routed expert. Cộng kết quả theo `expert` tăng dần, không theo thứ tự đĩa trả về.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]

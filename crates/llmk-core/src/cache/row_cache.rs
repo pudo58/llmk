@@ -159,36 +159,71 @@ pub(crate) fn gather_rows_cached_by<F>(
 where
     F: FnOnce(&[u64], &mut [u8]) -> Result<(), CacheError>,
 {
-    let row = usize::try_from(row_bytes).map_err(|_| CacheError::Overflow)?;
-    let need = indices.len().checked_mul(row).ok_or(CacheError::Overflow)?;
-    if dst.len() != need {
-        return Err(CacheError::Io("độ dài gather không khớp".into()));
+    let want = RowWant::look(cache, table_base, row_bytes, indices, dst)?;
+    let mut buf = vec![0u8; want.positions.len() * want.row];
+    if !want.positions.is_empty() {
+        read(&want.positions, &mut buf)?;
     }
-    if row == 0 || indices.is_empty() {
-        return Ok(0);
-    }
-    // Lần xuất hiện đầu của mỗi hàng trong `dst`; các lần sau chép lại từ đó ở cuối.
-    let mut first: HashMap<u32, usize> = HashMap::new();
-    let mut repeats: Vec<(usize, usize)> = Vec::new();
-    let mut misses: Vec<(u32, usize)> = Vec::new();
-    for (i, index) in indices.iter().copied().enumerate() {
-        let at = i * row;
-        if let Some(&src) = first.get(&index) {
-            repeats.push((at, src));
-            continue;
+    want.place(&buf, dst);
+    want.commit(&buf, cache)
+}
+
+/// Hàng của một lời gom sau khi tra cache: hàng còn thiếu và chỗ của chúng trong `dst`.
+pub(crate) struct RowWant {
+    table_base: u64,
+    row: usize,
+    /// `(hàng, chỗ xuất hiện đầu trong dst)`, tăng dần theo hàng.
+    misses: Vec<(u32, usize)>,
+    /// `(chỗ, chỗ xuất hiện đầu)` của các lần lặp.
+    repeats: Vec<(usize, usize)>,
+    /// Offset trong file của `misses`, tăng dần.
+    pub positions: Vec<u64>,
+}
+
+impl RowWant {
+    /// Chép hàng có sẵn vào `dst` và liệt kê hàng thiếu.
+    pub fn look(
+        cache: &mut RowCache,
+        table_base: u64,
+        row_bytes: u64,
+        indices: &[u32],
+        dst: &mut [u8],
+    ) -> Result<Self, CacheError> {
+        let row = usize::try_from(row_bytes).map_err(|_| CacheError::Overflow)?;
+        let need = indices.len().checked_mul(row).ok_or(CacheError::Overflow)?;
+        if dst.len() != need {
+            return Err(CacheError::Io("độ dài gather không khớp".into()));
         }
-        first.insert(index, at);
-        let key = RowKey {
+        let mut want = Self {
             table_base,
-            row: index,
+            row,
+            misses: Vec::new(),
+            repeats: Vec::new(),
+            positions: Vec::new(),
         };
-        if !cache.copy_row(key, &mut dst[at..at + row]) {
-            misses.push((index, at));
+        if row == 0 {
+            return Ok(want);
         }
-    }
-    if !misses.is_empty() {
-        misses.sort_unstable_by_key(|&(index, _)| index);
-        let positions = misses
+        // Lần xuất hiện đầu của mỗi hàng trong `dst`; các lần sau chép lại từ đó ở cuối.
+        let mut first: HashMap<u32, usize> = HashMap::new();
+        for (i, index) in indices.iter().copied().enumerate() {
+            let at = i * row;
+            if let Some(&src) = first.get(&index) {
+                want.repeats.push((at, src));
+                continue;
+            }
+            first.insert(index, at);
+            let key = RowKey {
+                table_base,
+                row: index,
+            };
+            if !cache.copy_row(key, &mut dst[at..at + row]) {
+                want.misses.push((index, at));
+            }
+        }
+        want.misses.sort_unstable_by_key(|&(index, _)| index);
+        want.positions = want
+            .misses
             .iter()
             .map(|&(index, _)| {
                 u64::from(index)
@@ -197,29 +232,37 @@ where
                     .ok_or(CacheError::Overflow)
             })
             .collect::<Result<Vec<u64>, _>>()?;
-        let mut buf = vec![0u8; misses.len() * row];
-        read(&positions, &mut buf)?;
-        // Chèn cache theo thứ tự xuất hiện đầu trong lời gọi, như đọc từng hàng, để hàng của
-        // token cuối lô là mới nhất trong LRU.
-        let mut order: Vec<usize> = (0..misses.len()).collect();
-        order.sort_unstable_by_key(|&k| misses[k].1);
-        for k in order {
-            let (index, at) = misses[k];
-            let data = &buf[k * row..(k + 1) * row];
-            dst[at..at + row].copy_from_slice(data);
-            let key = RowKey {
-                table_base,
-                row: index,
-            };
-            cache.insert_row(key, data.to_vec())?;
+        Ok(want)
+    }
+
+    /// Xếp các hàng vừa đọc (`buf`, theo thứ tự `positions`) và các lần lặp vào `dst`.
+    pub fn place(&self, buf: &[u8], dst: &mut [u8]) {
+        for (data, &(_, at)) in buf.chunks(self.row.max(1)).zip(&self.misses) {
+            dst[at..at + self.row].copy_from_slice(data);
+        }
+        for &(at, src) in &self.repeats {
+            dst.copy_within(src..src + self.row, at);
         }
     }
-    for (at, src) in repeats {
-        dst.copy_within(src..src + row, at);
+
+    /// Đưa các hàng vừa đọc vào cache; trả số byte đã đọc.
+    pub fn commit(self, buf: &[u8], cache: &mut RowCache) -> Result<u64, CacheError> {
+        let row = self.row;
+        // Chèn cache theo thứ tự xuất hiện đầu trong lời gọi, như đọc từng hàng, để hàng của
+        // token cuối lô là mới nhất trong LRU.
+        let mut order: Vec<usize> = (0..self.misses.len()).collect();
+        order.sort_unstable_by_key(|&k| self.misses[k].1);
+        for k in order {
+            let key = RowKey {
+                table_base: self.table_base,
+                row: self.misses[k].0,
+            };
+            cache.insert_row(key, buf[k * row..(k + 1) * row].to_vec())?;
+        }
+        (self.misses.len() as u64)
+            .checked_mul(row as u64)
+            .ok_or(CacheError::Overflow)
     }
-    (misses.len() as u64)
-        .checked_mul(row_bytes)
-        .ok_or(CacheError::Overflow)
 }
 
 #[cfg(test)]

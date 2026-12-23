@@ -179,6 +179,9 @@ impl GreedyDecoder {
     #[cfg(any(windows, target_os = "linux"))]
     pub(crate) fn generate_g4(&mut self, token: u32) -> Result<u32, DecoderError> {
         self.run_token(|model, seq| {
+            // Model còn norm riêng trước LM head thì đầu ra lớp cuối chưa phải đầu vào của nó.
+            let head = (model.session.resident(model.output), model.output_rows);
+            crate::gpu::lm_plan(model.norm_weight.is_none().then_some(head));
             let hidden = model.forward_token(seq, token)?;
             let x = model.normalize_output(&hidden)?;
             let best = crate::gpu::try_greedy(&model.session, model.output, model.output_rows, &x)?;

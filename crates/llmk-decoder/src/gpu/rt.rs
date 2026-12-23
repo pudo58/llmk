@@ -47,6 +47,11 @@ pub(crate) use ple::*;
 mod cache;
 use cache::ExpertCache;
 mod settle;
+mod sketch;
+use sketch::SketchRuntime;
+pub(crate) use sketch::{lm_plan, mix_ahead};
+#[cfg(test)]
+mod sketch_tests;
 pub(crate) use settle::settle_decode;
 mod checkpoint;
 mod flow;
@@ -252,6 +257,9 @@ pub(crate) struct Runtime {
     lost: Vec<u64>,
     /// Vùng tạm đã xong việc giữa lô prefill, trả ở `prefetch_release` cuối lô.
     later: Vec<u64>,
+    /// Bản phác của LM head, `None` khi không dựng.
+    sketch: Option<super::drv::Sketch>,
+    ahead: sketch::LmAhead,
 }
 
 impl Runtime {
@@ -284,6 +292,8 @@ impl Runtime {
             broken: false,
             lost: Vec::new(),
             later: Vec::new(),
+            sketch: None,
+            ahead: Default::default(),
         }
     }
 }
@@ -303,6 +313,7 @@ pub(super) fn open(session: &Session) -> Result<Runtime, GpuError> {
     let mats = resident_mats(session.index()).map_err(GpuError::msg)?;
     let mut rt = Runtime::bare(dev, name);
     rt.pin(session, &mats)?;
+    rt.open_sketch(session, (layout.slot, layout.count))?;
     let (free, _) = rt.dev.mem_info()?;
     rt.cap = usize::try_from(
         free.saturating_sub(RESERVE)

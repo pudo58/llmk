@@ -154,19 +154,6 @@ impl ExpModel {
         }
     }
 
-    pub(crate) fn gather_ple(
-        &self,
-        seq: &ExpSequence,
-        session: &mut Session,
-        token: u32,
-    ) -> Result<Option<Vec<f32>>, ExpError> {
-        if let Some(table) = self.ple_table {
-            return super::ple::gather(session, table, &self.cfg, &seq.state.tokens, token)
-                .map(Some);
-        }
-        Ok(None)
-    }
-
     pub(crate) fn step_embed(
         &self,
         seq: &mut ExpSequence,
@@ -177,15 +164,35 @@ impl ExpModel {
         if embed.len() != self.cfg.hidden {
             return Err(ExpError::Layout("embedding không khớp hidden".into()));
         }
+        let ple = self
+            .ple_table
+            .map(|table| {
+                super::ple::PleToken::begin(session, table, &self.cfg, &seq.state.tokens, token)
+            })
+            .transpose()?;
+        let out = self.step_rows(seq, session, embed, token, ple.as_ref())?;
+        if let Some(ple) = ple {
+            ple.finish(session)?;
+        }
+        Ok(out)
+    }
+
+    fn step_rows(
+        &self,
+        seq: &mut ExpSequence,
+        session: &mut Session,
+        embed: &[f32],
+        token: u32,
+        ple: Option<&super::ple::PleToken>,
+    ) -> Result<Vec<f32>, ExpError> {
         let cfg = &self.cfg;
-        let ple = self.gather_ple(seq, session, token)?;
         let hidden = cfg.hidden;
         let hc = cfg.hc;
         for s in 0..hc {
             seq.state.residual[s * hidden..(s + 1) * hidden].copy_from_slice(embed);
         }
         if crate::gpu::gpu_on()
-            && let Some(out) = self.step_dev(seq, session, token, ple.as_deref())?
+            && let Some(out) = self.step_dev(seq, session, token, ple)?
         {
             return Ok(out);
         }
@@ -199,8 +206,8 @@ impl ExpModel {
         for (layer, lw) in self.weights.layers.iter().enumerate() {
             if let Some(pw) = &lw.ple {
                 let ple = ple
-                    .as_deref()
-                    .ok_or_else(|| ExpError::Layout("thiếu PLE".into()))?;
+                    .ok_or_else(|| ExpError::Layout("thiếu PLE".into()))?
+                    .get(session, cfg)?;
                 let tick = profile.then(std::time::Instant::now);
                 super::ple::apply(session, cfg, &mut seq.state, pw, ple)?;
                 if let Some(tick) = tick {

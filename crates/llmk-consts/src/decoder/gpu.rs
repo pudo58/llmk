@@ -400,7 +400,12 @@ pub mod kernel {
     pub const K_PICK_OUT: usize = 99;
     pub const K_PICK_IN: usize = 100;
 
-    pub const KERNEL_NAMES: [&CStr; 101] = [
+    /// Chọn token qua bản phác LM head (`sketch.ptx`).
+    pub const K_SKETCH_SCAN: usize = 101;
+    pub const K_SKETCH_SEED: usize = 102;
+    pub const K_SKETCH_EXACT: usize = 103;
+
+    pub const KERNEL_NAMES: [&CStr; 104] = [
         c"gemv",
         c"dequant",
         c"q4gemv",
@@ -502,6 +507,9 @@ pub mod kernel {
         c"kv_put",
         c"pick_out",
         c"pick_in",
+        c"sketch_scan",
+        c"sketch_seed",
+        c"sketch_exact",
     ];
 }
 
@@ -547,6 +555,28 @@ pub mod rt {
 
 /// Kiến trúc thấp nhất chạy được PTX của llmk (`.target sm_80`, Ampere).
 pub const MIN_ARCH: u32 = 80;
+
+/// Bản phác 2 bit của LM head, xem `gpu/gen_sketch.py`.
+pub mod sketch {
+    /// Kernel viết cho đúng số cột này.
+    pub const COLS: usize = 2048;
+
+    /// Số hàng một khối `sketch_scan` chấm.
+    pub const BLOCK: usize = 256;
+
+    /// Trọng số nhỏ lớn dần gấp đôi quanh ngưỡng `CUT` × căn trung bình bình phương của hàng.
+    pub const CUT: f32 = 0.982;
+
+    /// Giá trị một cột là `scale * (±1 ± LOW)`.
+    pub const LOW: f32 = 0.538_461_57;
+
+    /// Cận trên của điểm thật = điểm thô cộng chừng này độ lệch chuẩn. Đo trên 18 triệu điểm:
+    /// lệch lớn nhất theo chiều này là 7,9; của token được chọn là 1,9.
+    pub const SIGMAS: f32 = 10.0;
+
+    /// Dưới số slot expert này thì VRAM để cho expert, không dựng bản phác.
+    pub const MIN_SLOTS: usize = 1024;
+}
 
 /// Chừa chỗ cho buffer kích hoạt và allocator của driver.
 pub const RESERVE: u64 = 64 * 1024 * 1024;

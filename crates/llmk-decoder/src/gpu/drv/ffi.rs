@@ -234,6 +234,7 @@ impl Api {
             module: module as usize,
             kernels,
             stream: stream as usize,
+            pick: Default::default(),
             x: 0,
             x_cap: 0,
             y: 0,
@@ -354,7 +355,9 @@ fn ptx_text() -> &'static str {
         "\n",
         include_str!("../flow.ptx"),
         "\n",
-        include_str!("../host.ptx")
+        include_str!("../host.ptx"),
+        "\n",
+        include_str!("../sketch.ptx")
     )
 }
 

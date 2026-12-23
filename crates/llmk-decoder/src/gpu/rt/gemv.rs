@@ -17,10 +17,11 @@ pub(crate) fn try_greedy(
         return Ok(None);
     };
     let started = std::time::Instant::now();
-    let best = rt
-        .dev
-        .greedy(mat, x)
-        .map_err(|err| GemvError::Device(err.msg))?;
+    let best = match rt.greedy_fast(mat, x) {
+        Ok(None) => rt.dev.greedy(mat, x),
+        done => done,
+    }
+    .map_err(|err| GemvError::Device(err.msg))?;
     GEMV_US.fetch_add(started.elapsed().as_micros() as u64, Relaxed);
     GEMV_N.fetch_add(1, Relaxed);
     Ok(best)

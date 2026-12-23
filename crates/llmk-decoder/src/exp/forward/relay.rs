@@ -1,5 +1,6 @@
 //! Token decode tiếp sức: luồng này xếp lệnh của mọi lớp, luồng phụ tính expert trượt trên CPU.
 
+use super::super::ple::PleToken;
 use super::flow::{FlowLayers, FlowToken};
 use super::*;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -37,7 +38,7 @@ pub(super) trait RelaySteps {
         flow: &mut FlowToken,
         seq: &mut ExpSequence,
         session: &Session,
-        ple: Option<&[f32]>,
+        ple: Option<&PleToken>,
     ) -> Result<Option<Vec<f32>>, ExpError>;
 
     /// Chạy `queue` (xếp lệnh cho card, rồi đợi lần cuối) trên luồng này trong lúc luồng phụ chạy
@@ -58,7 +59,7 @@ pub(super) trait RelaySteps {
         flow: &mut FlowToken,
         seq: &mut ExpSequence,
         session: &Session,
-        ple: Option<&[f32]>,
+        ple: Option<&PleToken>,
     ) -> Result<Vec<f32>, ExpError>;
 
     /// Nối K/V mới, rồi ghi sổ cache card của mọi lớp theo thứ tự.
@@ -86,7 +87,7 @@ impl RelaySteps for ExpModel {
         flow: &mut FlowToken,
         seq: &mut ExpSequence,
         session: &Session,
-        ple: Option<&[f32]>,
+        ple: Option<&PleToken>,
     ) -> Result<Option<Vec<f32>>, ExpError> {
         let cfg = &self.cfg;
         let layers = &self.weights.layers;
@@ -184,7 +185,7 @@ impl RelaySteps for ExpModel {
         flow: &mut FlowToken,
         seq: &mut ExpSequence,
         session: &Session,
-        ple: Option<&[f32]>,
+        ple: Option<&PleToken>,
     ) -> Result<Vec<f32>, ExpError> {
         let cfg = &self.cfg;
         let mut inject = vec![0f32; cfg.hc];
@@ -192,8 +193,12 @@ impl RelaySteps for ExpModel {
         for (layer, lw) in self.weights.layers.iter().enumerate() {
             if let Some(pw) = &lw.ple {
                 let ple = ple.ok_or_else(|| ExpError::Layout("thiếu PLE".into()))?;
+                // Card tính các lớp trước trong lúc hàng PLE còn đang đọc.
+                crate::gpu::flow_push()?;
+                let ple = ple.get(session, cfg)?;
+                let (key, value) = super::super::ple::token_kv(session, cfg, pw, ple)?;
                 crate::gpu::res_read(&mut seq.state.residual)?;
-                super::super::ple::apply(session, cfg, &mut seq.state, pw, ple)?;
+                super::super::ple::apply_kv(cfg, &mut seq.state, pw, &key, &value)?;
                 crate::gpu::res_write(&seq.state.residual)?;
             }
             let x = hc_dev(session, cfg, &lw.hc_attn, true)?
@@ -216,7 +221,7 @@ impl RelaySteps for ExpModel {
             .ok_or_else(|| ExpError::Layout("HC đầu ra rời card".into()))?;
         let mut mixed = vec![0f32; cfg.hidden];
         crate::gpu::flow_close()?;
-        crate::gpu::mix_read(&mut [], Some(&mut mixed))?;
+        crate::gpu::mix_ahead(&mut mixed)?;
         Ok(mixed)
     }
 

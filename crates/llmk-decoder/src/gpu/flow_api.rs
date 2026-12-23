@@ -177,6 +177,18 @@ pub(crate) fn flow_route(layer: Option<usize>) -> Result<(), GemvError> {
     on_card!(rt::flow_route(layer), Ok(()))
 }
 
+pub(crate) fn mix_ahead(mixed: &mut [f32]) -> Result<(), GemvError> {
+    on_card!(
+        rt::mix_ahead(mixed),
+        Err(GemvError::Device("GPU cần Windows hoặc Linux".into()))
+    )
+}
+
+/// Giao ngay cho card các lệnh đã xếp của token, không đợi.
+pub(crate) fn flow_push() -> Result<(), GemvError> {
+    on_card!(rt::flow_push(), Ok(()))
+}
+
 pub(crate) fn flow_close() -> Result<(), GemvError> {
     on_card!(rt::flow_close(), Ok(()))
 }
