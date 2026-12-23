@@ -2,7 +2,7 @@
 
 use std::path::Path;
 
-use llmk_core::{ExpertMode, GgmlType, Session, SessionError};
+use llmk_core::{ExpertLoad, GgmlType, Session, SessionError};
 use llmk_cpu::{GemvDType, GemvError, WorkerPool};
 
 use crate::block_group::MoeSessionBind;
@@ -207,10 +207,10 @@ impl GreedyDecoder {
             .then(crate::gpu::Owner::reserve)
             .transpose()
             .map_err(DecoderError::Layout)?;
-        let peek = llmk_core::open(path).map_err(|err| DecoderError::Layout(err.to_string()))?;
-        let state_bytes = state_bytes.max(runtime_state_bytes(&peek, 4096));
+        let index = llmk_core::open(path).map_err(|err| DecoderError::Layout(err.to_string()))?;
+        let state_bytes = state_bytes.max(runtime_state_bytes(&index, 4096));
         // Chạy trên card thì card giữ bản chính của trọng số resident.
-        let session = Session::open_mode(path, ram_bytes, state_bytes, use_gpu)?;
+        let session = Session::open_index(path, index, ram_bytes, state_bytes, use_gpu)?;
         let cfg = stack_config_from_index(session.index())?;
         let output = session
             .index()
@@ -301,25 +301,41 @@ impl GreedyDecoder {
                 heaps, loops, ngram, moe_geom, moe_ty,
             ));
         }
-        if dec.session.plan().file.decision.mode == ExpertMode::Preload {
-            let tick = std::time::Instant::now();
-            let n = dec.session.preload_routed_experts()?;
-            if n > 0 {
-                let gib = dec.session.catalog().map_or(0.0, |cat| {
-                    n as f64 * cat.per_expert_bytes as f64 / (1024.0 * 1024.0 * 1024.0)
-                });
-                eprintln!(
-                    "llmk: nạp {n} expert vào RAM ({gib:.2} GiB) trong {:.1}s",
-                    tick.elapsed().as_secs_f64()
-                );
-                let _ = std::io::Write::flush(&mut std::io::stderr());
-            }
+        // Expert đọc trên luồng nền trong lúc card nhận trọng số resident.
+        if use_gpu {
+            dec.session.hot_pool().prefetch();
         }
+        let tick = std::time::Instant::now();
+        let load = ExpertLoad::begin(&dec.session)?;
         // Khai báo lại sau `dec`: nếu một bước dưới lỗi, runtime GPU phải huỷ trước `Session`,
         // vì card còn ghim trang nhớ của nó.
         let mut gpu = gpu;
         if let Some(owner) = &mut gpu {
             owner.attach(&dec.session).map_err(DecoderError::Layout)?;
+        }
+        if let Some(mut load) = load {
+            while load.next(&mut dec.session)? {
+                // Lần ghim cuối nằm dưới, sau khi mọi lớp đã vào.
+                if let Some(owner) = gpu.as_mut().filter(|_| load.left() > 0) {
+                    owner
+                        .pin_ram(&dec.session, load.left())
+                        .map_err(DecoderError::Layout)?;
+                }
+            }
+            let n = load.experts();
+            let gib = dec.session.catalog().map_or(0.0, |cat| {
+                n as f64 * cat.per_expert_bytes as f64 / (1024.0 * 1024.0 * 1024.0)
+            });
+            eprintln!(
+                "llmk: nạp {n} expert vào RAM ({gib:.2} GiB) trong {:.1}s",
+                tick.elapsed().as_secs_f64()
+            );
+            let _ = std::io::Write::flush(&mut std::io::stderr());
+        }
+        if let Some(owner) = &mut gpu {
+            owner
+                .pin_ram(&dec.session, 0)
+                .map_err(DecoderError::Layout)?;
             owner.install(|| crate::gpu::mem_report("open"));
             if let Some(exp) = &dec.exp {
                 owner

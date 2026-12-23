@@ -4,12 +4,14 @@
 use std::collections::HashMap;
 use std::ops::Range;
 
-use crate::cache::RandomRead;
+use crate::cache::CacheError;
 use crate::gguf::{GgufIndex, TensorClass};
+use crate::io::{FileReader, Piece, ReadWatch, read_pieces};
 use crate::map::FileMap;
 use crate::plan::PlanError;
 
 use crate::session::SessionError;
+use llmk_consts::engine::io::PIECE_GAP;
 
 /// Vị trí của một tensor resident trong `HotPool`. Tra tên một lần lúc nạp model, sau đó
 /// đọc lại bằng `HotPool::get` mà không băm tên. Chỉ dùng với pool đã trả nó.
@@ -40,8 +42,8 @@ pub struct HotPool {
 }
 
 impl HotPool {
-    /// Đọc toàn bộ tensor resident theo offset file; không gồm expert/gather/n-gram.
-    pub fn load<R: RandomRead>(reader: &mut R, index: &GgufIndex) -> Result<Self, SessionError> {
+    /// Đọc song song toàn bộ tensor resident của file `reader`; không gồm expert/gather/n-gram.
+    pub fn load(reader: &FileReader, index: &GgufIndex) -> Result<Self, SessionError> {
         let mut residents: Vec<_> = index
             .tensors
             .iter()
@@ -60,16 +62,27 @@ impl HotPool {
         let mut storage = vec![0u8; total];
         let mut at = 0usize;
         let mut map = HashMap::with_capacity(residents.len());
+        let mut pieces = Vec::with_capacity(residents.len());
+        let mut rest = storage.as_mut_slice();
         for tensor in residents {
             let nbytes = tensor.nbytes as usize;
             let file_off = index
                 .data_start
                 .checked_add(tensor.offset)
                 .ok_or(PlanError::Overflow)?;
-            reader.read_at(file_off, &mut storage[at..at + nbytes])?;
+            let (dst, tail) = rest.split_at_mut(nbytes);
+            rest = tail;
+            pieces.push(Piece {
+                offset: file_off,
+                dst,
+            });
             map.insert(tensor.name.clone(), at..at + nbytes);
             at += nbytes;
         }
+        let mut readers = reader
+            .open_bulk(crate::io::load_reads(), total as u64)
+            .map_err(|err| CacheError::Io(err.to_string()))?;
+        read_pieces(&mut readers, pieces, &ReadWatch::default())?;
         Ok(Self {
             storage: Storage::Owned(storage),
             index: map,
@@ -110,6 +123,26 @@ impl HotPool {
                 map.release(range.start, range.end);
             }
         }
+    }
+
+    /// Nạp trước mọi tensor đang ánh xạ, gọi ngay trước khi chép chúng lên card. Bản trong RAM thì
+    /// không làm gì.
+    pub fn prefetch(&self) {
+        let Storage::Mapped(map) = &self.storage else {
+            return;
+        };
+        let mut all: Vec<Range<usize>> = self.index.values().cloned().collect();
+        all.sort_by_key(|range| range.start);
+        let mut runs: Vec<Range<usize>> = Vec::new();
+        for range in all {
+            match runs.last_mut() {
+                Some(last) if range.start <= last.end + PIECE_GAP as usize => {
+                    last.end = last.end.max(range.end);
+                }
+                _ => runs.push(range),
+            }
+        }
+        map.prefetch(runs);
     }
 
     fn bytes(&self) -> &[u8] {
@@ -155,7 +188,6 @@ impl HotPool {
 mod tests {
     use super::*;
     use crate::gguf::{GgmlType, TensorOut, write_gguf};
-    use crate::io::FileReader;
 
     #[test]
     fn loads_only_resident_tensors() {
@@ -177,9 +209,9 @@ mod tests {
         let path = std::env::temp_dir().join(format!("llmk-hotpool-{}.gguf", std::process::id()));
         std::fs::write(&path, bytes).unwrap();
         let index = crate::gguf::open(&path).unwrap();
-        let mut reader = FileReader::open(&path).unwrap();
-        let pool = HotPool::load(&mut reader, &index).unwrap();
+        let pool = HotPool::load(&FileReader::open(&path).unwrap(), &index).unwrap();
         let mapped = HotPool::map(std::fs::File::open(&path).unwrap(), &index).unwrap();
+        mapped.prefetch();
         assert_eq!(mapped.len(), pool.len());
         assert_eq!(mapped.tensor("output.weight"), pool.tensor("output.weight"));
         let at = mapped.tensor("output.weight").unwrap().as_ptr();

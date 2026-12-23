@@ -21,6 +21,8 @@ use crate::io::FileReader;
 use crate::plan::{ExpertMode, FilePlan, plan_file};
 
 mod experts;
+mod preload;
+pub use preload::ExpertLoad;
 mod row_wait;
 pub use row_wait::RowWait;
 
@@ -273,18 +275,18 @@ pub struct Session {
 
 impl Session {
     pub fn open(path: &Path, ram_bytes: u64, state_bytes: u64) -> Result<Self, SessionError> {
-        Self::open_mode(path, ram_bytes, state_bytes, false)
+        Self::open_index(path, open(path)?, ram_bytes, state_bytes, false)
     }
 
-    /// `mapped`: tensor resident đọc thẳng từ file ánh xạ thay vì giữ một bản trong RAM. Dùng khi
-    /// card giữ bản chính, xem `release_residents`.
-    pub fn open_mode(
+    /// `index`: mục lục đã đọc từ chính `path`. `mapped`: tensor resident đọc thẳng từ file ánh xạ
+    /// thay vì giữ một bản trong RAM. Dùng khi card giữ bản chính, xem `release_residents`.
+    pub fn open_index(
         path: &Path,
+        index: GgufIndex,
         ram_bytes: u64,
         state_bytes: u64,
         mapped: bool,
     ) -> Result<Self, SessionError> {
-        let index = open(path)?;
         let file = plan_file(&index, ram_bytes, state_bytes)?;
         if !file.decision.can_run() {
             return Err(SessionError::CannotRun {
@@ -303,7 +305,7 @@ impl Session {
         let hot_pool = if mapped {
             HotPool::map(std::fs::File::open(path)?, &index)?
         } else {
-            HotPool::load(&mut reader, &index)?
+            HotPool::load(&reader, &index)?
         };
         // LRU đọc expert từ đĩa trong lúc decode: đọc không đệm để page cache của hệ điều
         // hành không giữ thêm một bản expert ngoài ngân sách `--ram`. Preload đọc một lần
@@ -385,25 +387,6 @@ impl Session {
         self.hot_pool.tensor(name).ok_or_else(|| {
             SessionError::ExpertLayout(format!("tensor resident không có trong HotPool: {name}"))
         })
-    }
-
-    /// Khi planner chọn preload, đọc hết expert vào RAM trước token đầu.
-    /// Lần sau không đọc đĩa. Chế độ LRU trả 0.
-    pub fn preload_routed_experts(&mut self) -> Result<u64, SessionError> {
-        if self.plan.file.decision.mode != ExpertMode::Preload {
-            return Ok(0);
-        }
-        let Some(catalog) = self.catalog.clone() else {
-            return Ok(0);
-        };
-        let total = catalog.experts_per_layer as u64 * catalog.layer_count() as u64;
-        Ok(catalog.preload(&mut self.expert_cache, |done, _| {
-            if total < 1024 || done == 0 || !done.is_multiple_of(2048) {
-                return;
-            }
-            eprintln!("llmk: RAM expert {done}/{total}");
-            let _ = std::io::Write::flush(&mut std::io::stderr());
-        })?)
     }
 
     /// Byte của mọi expert đã preload, theo (lớp, expert). Rỗng ở chế độ LRU.

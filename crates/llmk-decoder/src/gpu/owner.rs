@@ -50,6 +50,23 @@ impl Owner {
         }
     }
 
+    /// Ghim RAM của các expert `session` đã nạp, còn `left` byte chưa nạp (`Runtime::pin_ram`).
+    pub(crate) fn pin_ram(
+        &mut self,
+        session: &llmk_core::Session,
+        left: u64,
+    ) -> Result<(), String> {
+        #[cfg(not(any(windows, target_os = "linux")))]
+        let _ = (session, left);
+        #[cfg(any(windows, target_os = "linux"))]
+        self.runtime
+            .as_mut()
+            .expect("attached")
+            .pin_ram(session, left)
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
     pub(crate) fn reset(&mut self, keep_experts: bool) -> Result<(), String> {
         #[cfg(not(any(windows, target_os = "linux")))]
         let _ = keep_experts;

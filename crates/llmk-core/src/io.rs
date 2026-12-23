@@ -4,7 +4,10 @@ use std::path::{Path, PathBuf};
 
 use crate::cache::{CacheError, RandomRead};
 pub use llmk_consts::engine::io::DIRECT_ALIGN;
-use llmk_consts::engine::io::DIRECT_CHUNK;
+use llmk_consts::engine::io::{DIRECT_CHUNK, LOAD_CHUNK, PIECE_GAP};
+
+mod pieces;
+pub(crate) use pieces::{Piece, ReadWatch, load_reads, read_pieces};
 
 /// Đọc theo offset, không phụ thuộc con trỏ hiện tại của file.
 ///
@@ -90,6 +93,23 @@ impl FileReader {
         Ok(reader)
     }
 
+    /// `n` reader riêng để đọc một lần `bytes` byte rồi giữ trong RAM của tiến trình. RAM trống
+    /// không chứa nổi thêm một bản trong page cache thì đọc không đệm; chứa được thì đọc qua page
+    /// cache, để lần mở sau lấy từ RAM.
+    pub(crate) fn open_bulk(&self, n: usize, bytes: u64) -> io::Result<Vec<FileReader>> {
+        let roomy =
+            crate::probe::memory_status().is_ok_and(|mem| mem.available_bytes / 5 * 2 >= bytes);
+        (0..n)
+            .map(|_| {
+                let mut reader = self.reopen_buffered()?;
+                if !roomy {
+                    reader.enable_direct(&self.path)?;
+                }
+                Ok(reader)
+            })
+            .collect()
+    }
+
     /// Bật đọc không đệm cho các lần đọc sau. `Ok(false)` khi hệ điều hành chưa hỗ trợ.
     pub fn enable_direct(&mut self, path: &Path) -> io::Result<bool> {
         let Some(file) = open_direct(path)? else {
@@ -125,46 +145,47 @@ struct DirectFile {
 }
 
 impl DirectFile {
-    /// Đọc `dst.len()` byte tại `offset`: đọc đoạn căn lề `DIRECT_ALIGN` bao quanh vào buffer
-    /// căn lề, rồi chép đúng phần cần.
+    /// Đọc `dst.len()` byte tại `offset`, mỗi lần tối đa `DIRECT_CHUNK`.
     fn read(&mut self, mut offset: u64, dst: &mut [u8]) -> io::Result<()> {
-        let align = DIRECT_ALIGN as u64;
-        let mut done = 0;
-        while done < dst.len() {
-            let want = (dst.len() - done).min(DIRECT_CHUNK);
-            let start = offset - offset % align;
-            let head = (offset - start) as usize;
-            let need = head + want;
-            let span = need.div_ceil(DIRECT_ALIGN) * DIRECT_ALIGN;
-            if self.buf.len() < span + DIRECT_ALIGN {
-                self.buf.resize(span + DIRECT_ALIGN, 0);
-            }
-            let pad = self.buf.as_ptr().align_offset(DIRECT_ALIGN);
-            if pad >= DIRECT_ALIGN {
-                return Err(io::Error::other("không căn lề được buffer đọc không đệm"));
-            }
-            let window = &mut self.buf[pad..pad + span];
-            // Đoạn cuối file có thể ngắn hơn `span`: chỉ cần đủ `need` byte.
-            let mut got = 0;
-            while got < need {
-                let n = read_some(&self.file, start + got as u64, &mut window[got..])?;
-                if n == 0 {
-                    return Err(io::Error::new(ErrorKind::UnexpectedEof, "đọc thiếu byte"));
-                }
-                got += n;
-                if got % DIRECT_ALIGN != 0 {
-                    // Lần đọc ngắn không căn lề chỉ xảy ra ở cuối file.
-                    break;
-                }
-            }
-            if got < need {
-                return Err(io::Error::new(ErrorKind::UnexpectedEof, "đọc thiếu byte"));
-            }
-            dst[done..done + want].copy_from_slice(&window[head..need]);
-            done += want;
-            offset += want as u64;
+        for part in dst.chunks_mut(DIRECT_CHUNK) {
+            part.copy_from_slice(self.window(offset, part.len())?);
+            offset += part.len() as u64;
         }
         Ok(())
+    }
+
+    /// `want` byte tại `offset`, nằm trong buffer căn lề tới lần đọc kế: đọc đoạn căn lề
+    /// `DIRECT_ALIGN` bao quanh rồi trả đúng phần cần.
+    fn window(&mut self, offset: u64, want: usize) -> io::Result<&[u8]> {
+        let start = offset - offset % DIRECT_ALIGN as u64;
+        let head = (offset - start) as usize;
+        let need = head + want;
+        let span = need.div_ceil(DIRECT_ALIGN) * DIRECT_ALIGN;
+        if self.buf.len() < span + DIRECT_ALIGN {
+            self.buf.resize(span + DIRECT_ALIGN, 0);
+        }
+        let pad = self.buf.as_ptr().align_offset(DIRECT_ALIGN);
+        if pad >= DIRECT_ALIGN {
+            return Err(io::Error::other("không căn lề được buffer đọc không đệm"));
+        }
+        let window = &mut self.buf[pad..pad + span];
+        // Đoạn cuối file có thể ngắn hơn `span`: chỉ cần đủ `need` byte.
+        let mut got = 0;
+        while got < need {
+            let n = read_some(&self.file, start + got as u64, &mut window[got..])?;
+            if n == 0 {
+                return Err(io::Error::new(ErrorKind::UnexpectedEof, "đọc thiếu byte"));
+            }
+            got += n;
+            if got % DIRECT_ALIGN != 0 {
+                // Lần đọc ngắn không căn lề chỉ xảy ra ở cuối file.
+                break;
+            }
+        }
+        if got < need {
+            return Err(io::Error::new(ErrorKind::UnexpectedEof, "đọc thiếu byte"));
+        }
+        Ok(&self.buf[pad + head..pad + need])
     }
 }
 

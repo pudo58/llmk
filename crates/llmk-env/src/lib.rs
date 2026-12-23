@@ -132,6 +132,7 @@ vars! {
     ACT_F32 = Off, "tắt";
     FORCE_SCALAR = Off, "tắt";
     // Cache expert RAM và đọc SSD
+    LOAD_READ = Int, "4";
     PAR_READ = Int, "4";
     READ_GAP = Int, "1";
     READ_RUN = Int, "16";

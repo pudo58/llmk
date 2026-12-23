@@ -1,11 +1,11 @@
 use std::collections::BTreeMap;
-use std::sync::Arc;
 
-use crate::cache::{Blob, CacheError, ExpertKey, RandomRead};
+use crate::cache::{CacheError, ExpertKey, RandomRead};
 use crate::gguf::{GgufIndex, TensorClass};
 use crate::plan::{ExpertUnit, FilePlan, PlanError};
 
 use super::error::SessionError;
+use super::preload::LayerSource;
 
 #[derive(Clone, Debug)]
 struct LayerSlices {
@@ -206,85 +206,22 @@ impl ExpertCatalog {
         Ok(())
     }
 
-    /// Đọc từng tensor expert một mạch rồi xếp vào cache. Khóa đã có thì không đọc lại. Mỗi expert
-    /// chỉ chiếm đúng số byte của lớp nó: preload không bao giờ thu hồi slot nên không cần cùng cỡ.
-    pub(crate) fn preload<R: RandomRead>(
-        &self,
-        cache: &mut crate::cache::ExpertCache<R>,
-        mut progress: impl FnMut(u64, u64),
-    ) -> Result<u64, CacheError> {
-        let experts = self.experts_per_layer as usize;
-        let layers = self.by_layer.len();
-        let total = layers.checked_mul(experts).ok_or(CacheError::Overflow)?;
-        if total > cache.capacity() {
-            return Err(CacheError::Io(format!(
-                "preload {total} expert nhưng cache chỉ có {} slot",
-                cache.capacity()
-            )));
-        }
-        let mut order: Vec<_> = self.by_layer.iter().collect();
-        order.sort_by_key(|(_, slices)| slices.parts.first().map(|part| part.1).unwrap_or(0));
-        let mut stored = 0u64;
-        for (layer, slices) in order {
-            let len = slices.parts.iter().map(|(_, _, slice)| slice).sum();
-            let mut parts = Vec::with_capacity(slices.parts.len());
-            for (_, base, slice) in &slices.parts {
-                let bytes = slice.checked_mul(experts).ok_or(CacheError::Overflow)?;
-                let mut buf = alloc_buf(bytes)?;
-                cache.reader_mut().read_at(*base, &mut buf)?;
-                parts.push((*slice, buf));
-            }
-            let (block, first) = layer_block(&parts, len, experts)?;
-            for expert in 0..experts {
-                let start = first + expert * len;
-                let data = Blob::Part {
-                    block: block.clone(),
-                    range: start..start + len,
-                };
-                let key = ExpertKey {
-                    layer: *layer,
-                    expert: u32::try_from(expert).map_err(|_| CacheError::Overflow)?,
-                };
-                if cache.store_idle(key, data)? {
-                    stored += 1;
-                }
-            }
-            progress(stored, total as u64);
-        }
-        Ok(stored)
+    /// Phần expert của các lớp cần nạp, xếp theo chỗ nằm trong file. Bỏ lớp mà `have` báo đã có đủ.
+    pub(super) fn load_order(&self, have: impl Fn(ExpertKey) -> bool) -> Vec<LayerSource> {
+        let mut order: Vec<LayerSource> = self
+            .by_layer
+            .iter()
+            .filter(|&(&layer, _)| {
+                !(0..self.experts_per_layer).all(|expert| have(ExpertKey { layer, expert }))
+            })
+            .map(|(&layer, slices)| LayerSource {
+                layer,
+                parts: slices.parts.iter().map(|part| (part.1, part.2)).collect(),
+            })
+            .collect();
+        order.sort_by_key(|source| source.parts.first().map_or(0, |part| part.0));
+        order
     }
-}
-
-/// Mọi expert của một lớp nằm liền nhau theo ID, mỗi expert là gate, up, down nối nhau. Expert
-/// đầu nằm ở đầu trang, để ghim được từng đoạn của khối (`LLMK_GPU_PIN_RAM`). Trả khối và vị trí
-/// của expert đầu.
-fn layer_block(
-    parts: &[(usize, Vec<u8>)],
-    len: usize,
-    experts: usize,
-) -> Result<(Arc<Vec<u8>>, usize), CacheError> {
-    const PAGE: usize = 4096;
-    let total = len.checked_mul(experts).ok_or(CacheError::Overflow)?;
-    let mut block: Vec<u8> = Vec::new();
-    block
-        .try_reserve_exact(total.checked_add(PAGE).ok_or(CacheError::Overflow)?)
-        .map_err(|_| CacheError::Io("hết RAM cho expert".into()))?;
-    let first = block.as_ptr().align_offset(PAGE).min(PAGE);
-    block.resize(first, 0);
-    for expert in 0..experts {
-        for (slice, buf) in parts {
-            block.extend_from_slice(&buf[expert * slice..(expert + 1) * slice]);
-        }
-    }
-    Ok((Arc::new(block), first))
-}
-
-fn alloc_buf(bytes: usize) -> Result<Vec<u8>, CacheError> {
-    let mut buf = Vec::new();
-    buf.try_reserve_exact(bytes)
-        .map_err(|_| CacheError::Io("hết RAM cho expert".into()))?;
-    buf.resize(bytes, 0);
-    Ok(buf)
 }
 
 fn expert_role(name: &str) -> u8 {

@@ -362,9 +362,8 @@ pub(super) fn open(session: &Session) -> Result<Runtime, GpuError> {
         );
     }
     let _ = std::io::stderr().flush();
-    // Card đã có mọi ma trận resident: trả RAM của bản host trước khi xét còn đủ chỗ để ghim.
+    // Card đã có mọi ma trận resident: trả RAM của bản host.
     session.release_residents();
-    rt.pin_ram(session)?;
     Ok(rt)
 }
 

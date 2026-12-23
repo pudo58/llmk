@@ -42,7 +42,8 @@ pub use probe::{
     ram_read_mt,
 };
 pub use session::{
-    ExpertCatalog, ExpertStream, GatherPlan, RowAhead, RowWait, Session, SessionError, SessionPlan,
+    ExpertCatalog, ExpertLoad, ExpertStream, GatherPlan, RowAhead, RowWait, Session, SessionError,
+    SessionPlan,
 };
 pub use spec::{Arch, ModelSpec};
 pub use transfer::gather_rows;

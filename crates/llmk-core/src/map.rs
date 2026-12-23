@@ -3,6 +3,7 @@
 
 use std::fs::File;
 use std::io;
+use std::ops::Range;
 
 /// File đang được ánh xạ. File bị cắt ngắn hoặc ổ đĩa mất trong lúc dùng thì lần đọc trang đó làm
 /// tiến trình dừng, nên chỉ dùng cho file model mở suốt phiên.
@@ -48,6 +49,15 @@ impl FileMap {
     }
 }
 
+impl FileMap {
+    /// Nhờ hệ điều hành nạp trước các đoạn vào RAM bằng lần đọc lớn. Chỉ là gợi ý: thất bại thì
+    /// trang vẫn được nạp khi chạm tới.
+    pub(crate) fn prefetch(&self, mut ranges: Vec<Range<usize>>) {
+        ranges.retain(|range| range.start < range.end && range.end <= self.len);
+        sys::prefetch(self.ptr, &ranges);
+    }
+}
+
 impl Drop for FileMap {
     fn drop(&mut self) {
         sys::unmap(self.ptr, self.len);
@@ -59,6 +69,7 @@ mod sys {
     use std::ffi::c_void;
     use std::fs::File;
     use std::io;
+    use std::ops::Range;
     use std::os::windows::io::AsRawHandle;
 
     #[link(name = "kernel32")]
@@ -81,6 +92,32 @@ mod sys {
         fn UnmapViewOfFile(base: *const c_void) -> i32;
         fn CloseHandle(handle: *mut c_void) -> i32;
         fn VirtualUnlock(address: *const c_void, bytes: usize) -> i32;
+        fn GetCurrentProcess() -> *mut c_void;
+        fn PrefetchVirtualMemory(
+            process: *mut c_void,
+            count: usize,
+            entries: *const Entry,
+            flags: u32,
+        ) -> i32;
+    }
+
+    /// `WIN32_MEMORY_RANGE_ENTRY`.
+    #[repr(C)]
+    struct Entry {
+        address: *const c_void,
+        bytes: usize,
+    }
+
+    pub(super) fn prefetch(ptr: *const u8, ranges: &[Range<usize>]) {
+        let entries: Vec<Entry> = ranges
+            .iter()
+            .map(|range| Entry {
+                address: ptr.wrapping_add(range.start).cast(),
+                bytes: range.len(),
+            })
+            .collect();
+        // SAFETY: mọi đoạn nằm trong vùng ánh xạ; hàm chỉ nạp trang, không đổi nội dung.
+        unsafe { PrefetchVirtualMemory(GetCurrentProcess(), entries.len(), entries.as_ptr(), 0) };
     }
 
     pub(super) fn map(file: &File, len: usize) -> io::Result<*const u8> {
@@ -129,6 +166,7 @@ mod sys {
     use std::ffi::c_void;
     use std::fs::File;
     use std::io;
+    use std::ops::Range;
     use std::os::fd::AsRawFd;
 
     unsafe extern "C" {
@@ -169,6 +207,23 @@ mod sys {
         unsafe { munmap(ptr as *mut c_void, len) };
     }
 
+    pub(super) fn prefetch(ptr: *const u8, ranges: &[Range<usize>]) {
+        const MADV_WILLNEED: i32 = 3;
+        // Như `release`.
+        const PAGE: usize = 64 << 10;
+        for range in ranges {
+            let start = range.start / PAGE * PAGE;
+            // SAFETY: đoạn nằm trong vùng ánh xạ; `MADV_WILLNEED` chỉ nạp trang trước.
+            unsafe {
+                madvise(
+                    ptr.add(start) as *mut c_void,
+                    range.end - start,
+                    MADV_WILLNEED,
+                )
+            };
+        }
+    }
+
     pub(super) fn release(ptr: *const u8, start: usize, end: usize) {
         const MADV_DONTNEED: i32 = 4;
         // Trang lớn nhất gặp trên các máy đang hỗ trợ; `madvise` cần địa chỉ căn trang.
@@ -185,6 +240,9 @@ mod sys {
 mod sys {
     use std::fs::File;
     use std::io;
+    use std::ops::Range;
+
+    pub(super) fn prefetch(_ptr: *const u8, _ranges: &[Range<usize>]) {}
 
     pub(super) fn map(_file: &File, _len: usize) -> io::Result<*const u8> {
         Err(io::Error::other("chưa hỗ trợ ánh xạ file trên hệ này"))
