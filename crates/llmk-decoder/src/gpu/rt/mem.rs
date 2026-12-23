@@ -1,5 +1,6 @@
 //! Bộ nhớ device qua runtime: cấp/thả, chép, lưu và phục hồi chuỗi, attention trên card.
 
+use super::share::ShareVram;
 use super::*;
 
 /// Buffer device `bytes` byte cho residual/đầu ra MoE của prefill theo lô.
@@ -30,7 +31,10 @@ pub(crate) fn dev_alloc(bytes: usize) -> Result<u64, GemvError> {
 ///
 /// Không đợi driver báo thiếu được: trên Windows, `cuMemAlloc` vẫn thành công khi VRAM đã hết rồi đẩy
 /// bớt sang RAM, và prefill chậm đi 6–30 lần. Prompt đầu không gặp vì card chưa có expert.
-pub(crate) fn prefill_reserve(bytes: u64, positions: usize) -> Result<(), GemvError> {
+///
+/// Đang nhường VRAM mà gặp lô dài (`batch` token) thì mượn lại đủ chỗ làm việc: xem `ShareVram::borrow`.
+pub(crate) fn prefill_reserve(bytes: u64, positions: usize, batch: usize) -> Result<(), GemvError> {
+    const LONG: usize = 256;
     let mut slot = access();
     let Some(rt) = slot.as_mut() else {
         return Ok(());
@@ -39,6 +43,9 @@ pub(crate) fn prefill_reserve(bytes: u64, positions: usize) -> Result<(), GemvEr
     let need = bytes
         .saturating_add(super::super::drv::kv_growth(&rt.dev, positions))
         .saturating_add(RESERVE);
+    if batch >= LONG {
+        rt.borrow(usize::try_from(need).unwrap_or(usize::MAX));
+    }
     while rt.dev.mem_info().map_err(err)?.0 < need {
         if !rt.evict_vram().map_err(err)? {
             break;

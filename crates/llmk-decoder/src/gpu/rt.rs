@@ -47,7 +47,9 @@ pub(crate) use ple::*;
 mod cache;
 use cache::ExpertCache;
 mod settle;
+mod share;
 mod sketch;
+pub(crate) use share::{card_id, give_vram, held_vram, regain_vram};
 use sketch::SketchRuntime;
 pub(crate) use sketch::{lm_plan, mix_ahead};
 #[cfg(test)]
@@ -262,6 +264,8 @@ pub(crate) struct Runtime {
     /// Bản phác của LM head, `None` khi không dựng.
     sketch: Option<super::drv::Sketch>,
     ahead: sketch::LmAhead,
+    /// Đang nhường VRAM cho ứng dụng khác (`rt/share.rs`).
+    lent: Option<share::Lent>,
 }
 
 impl Runtime {
@@ -297,6 +301,7 @@ impl Runtime {
             later: Vec::new(),
             sketch: None,
             ahead: Default::default(),
+            lent: None,
         }
     }
 }

@@ -40,6 +40,9 @@ pub(crate) struct Ledger {
     pub(crate) frees: u64,
     /// `LLMK_GPU_VRAM_LIMIT` tính theo byte. 0 là không giới hạn.
     pub(crate) limit: usize,
+    /// Đang nhường VRAM: llmk chỉ nên giữ chừng này byte. Chỉ làm `mem_info` báo hết chỗ sớm, để cache
+    /// expert không lớn lại; vùng tạm bắt buộc phải có vẫn cấp được. 0 là không nhường.
+    pub(crate) share: usize,
     /// Tổng VRAM của card khi `LLMK_DETERMINISTIC` giữ `limit` làm ngân sách cố định. 0 là tắt.
     pub(crate) fixed: u64,
 }

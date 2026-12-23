@@ -337,6 +337,14 @@ pub(crate) fn call_take() -> [(u64, f64); 3] {
     })
 }
 
+/// Mã của card theo Windows, trùng `luid_...` trong bộ đếm hiệu năng.
+pub(crate) fn luid(dev: &Device) -> Option<[u8; 8]> {
+    let (mut luid, mut mask) = ([0u8; 8], 0u32);
+    // SAFETY: hai con trỏ tới biến cục bộ đủ cỡ, device đang mở.
+    let code = unsafe { (dev.api.device_luid?)(luid.as_mut_ptr(), &mut mask, dev.device) };
+    (code == 0).then_some(luid)
+}
+
 /// Đợi card xong rồi bỏ những gì gắn với vùng tạm của lượt trước. Chuỗi giữ nguyên.
 pub(crate) fn settle_sequence(dev: &mut Device) -> Result<(), GpuError> {
     dev.drain()?;
@@ -389,6 +397,9 @@ impl Device {
             // Giới hạn thử nghiệm: phần còn trống không vượt hạn mức trừ phần llmk đang giữ.
             free = free.min(self.mem.room());
         }
+        if self.mem.share != 0 {
+            free = free.min(self.mem.share.saturating_sub(self.mem.charged));
+        }
         Ok((free as u64, total as u64))
     }
 
@@ -402,6 +413,9 @@ impl Device {
         const REFRESH: u64 = 1 << 30;
         if self.mem.fixed != 0 {
             return Ok(self.mem.free_fixed());
+        }
+        if self.mem.share != 0 {
+            return Ok(self.mem_info()?.0);
         }
         let held = self.mem.bytes as u64;
         if let Some((free, then)) = self.free_seen.get() {

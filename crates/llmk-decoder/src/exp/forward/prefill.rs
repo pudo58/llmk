@@ -233,7 +233,7 @@ impl ExpModel {
             if purpose != ChunkPurpose::Decode {
                 // Vùng tạm của các lớp lớn theo lô như residual, cộng một phần cố định.
                 let bytes = (need as u64).saturating_mul(2) + PREFILL_TEMPS;
-                crate::gpu::prefill_reserve(bytes, seq.state.tokens.len() + n)?;
+                crate::gpu::prefill_reserve(bytes, seq.state.tokens.len() + n, n)?;
             }
             let base = held.alloc(need)?;
             (

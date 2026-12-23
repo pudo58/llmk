@@ -115,6 +115,7 @@ pub(crate) fn api(mut job: Job, port: u16, thinking: Thinking) -> Result<(), Sto
         "llmk: mở http://127.0.0.1:{port} trong trình duyệt để chat, Ctrl+C để dừng ({})",
         hub.model
     );
+    session.share_machine();
     let mut settled = false;
     let mut history = History::default();
     while let Some(work) = serve::next_job(&jobs, &mut session, &mut settled)? {

@@ -33,6 +33,8 @@ pub(super) struct Api {
     pub(super) device_count: unsafe extern "system" fn(*mut i32) -> i32,
     pub(super) device_get: unsafe extern "system" fn(*mut i32, i32) -> i32,
     pub(super) device_name: unsafe extern "system" fn(*mut u8, i32, i32) -> i32,
+    /// `cuDeviceGetLuid(luid, node_mask, device)`, chỉ có trên Windows.
+    pub(super) device_luid: Option<unsafe extern "system" fn(*mut u8, *mut u32, i32) -> i32>,
     pub(super) retain: unsafe extern "system" fn(*mut *mut c_void, i32) -> i32,
     pub(super) release: unsafe extern "system" fn(i32) -> i32,
     pub(super) set_current: unsafe extern "system" fn(*mut c_void) -> i32,
@@ -106,6 +108,7 @@ impl Api {
             device_count: sym(lib, "cuDeviceGetCount")?,
             device_get: sym(lib, "cuDeviceGet")?,
             device_name: sym(lib, "cuDeviceGetName")?,
+            device_luid: sym(lib, "cuDeviceGetLuid").ok(),
             retain: sym(lib, "cuDevicePrimaryCtxRetain")?,
             release: sym(lib, "cuDevicePrimaryCtxRelease")?,
             set_current: sym(lib, "cuCtxSetCurrent")?,

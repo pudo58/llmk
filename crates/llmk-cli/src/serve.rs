@@ -171,20 +171,23 @@ pub(crate) fn open_session(job: &mut Job) -> Result<DecodeSession, Stop> {
 }
 
 /// Đợi việc kế, `None` khi không còn ai gửi. Ghim RAM mất gần một giây nên chờ lúc rảnh; `settled` bật
-/// khi đã ghim.
+/// khi đã ghim. Phiên đang nhường máy thì cứ `SHARE_IDLE` xem lại một lần.
 pub(crate) fn next_job<T>(
     jobs: &mpsc::Receiver<T>,
     session: &mut DecodeSession,
     settled: &mut bool,
 ) -> Result<Option<T>, Stop> {
-    while !*settled {
-        match jobs.recv_timeout(SETTLE_IDLE) {
+    let stop = |err: llmk_decoder::DecodeError| Stop::Data(err.to_string());
+    while !*settled || session.shares() {
+        let wait = if *settled { SHARE_IDLE } else { SETTLE_IDLE };
+        match jobs.recv_timeout(wait) {
             Ok(job) => return Ok(Some(job)),
             Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(None),
             Err(mpsc::RecvTimeoutError::Timeout) => {
-                *settled = session
-                    .settle()
-                    .map_err(|err| Stop::Data(err.to_string()))?;
+                if !*settled {
+                    *settled = session.settle().map_err(stop)?;
+                }
+                session.make_way().map_err(stop)?;
             }
         }
     }

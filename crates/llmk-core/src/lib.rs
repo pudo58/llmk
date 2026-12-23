@@ -41,6 +41,7 @@ pub use probe::{
     disk_probe_file, memory_status, probe_model, probe_report, probe_with, ram_read_bytes_per_sec,
     ram_read_mt,
 };
+pub use probe::{VramDemand, VramRivals, process_name};
 pub use session::{
     ExpertCatalog, ExpertLoad, ExpertStream, GatherPlan, RowAhead, RowWait, Session, SessionError,
     SessionPlan,

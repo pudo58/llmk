@@ -19,3 +19,6 @@ pub const FULL: &str = "full";
 pub const OK_TEXT: &str = "ok-text";
 pub const STOPPED_TEXT: &str = "stopped-text";
 pub const FULL_TEXT: &str = "full-text";
+
+/// Lúc rảnh, bao lâu xem lại ứng dụng khác có cần VRAM không.
+pub const SHARE_IDLE: Duration = Duration::from_millis(500);

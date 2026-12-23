@@ -167,3 +167,14 @@ impl ExpModel {
         super::super::ffn::fill_card(session, &self.cfg, &self.weights.layers)
     }
 }
+
+/// Chép `keys` (từ nguội tới nóng) lên card từ RAM. Trả số expert đã chép.
+pub(crate) fn warm_experts(
+    model: &ExpModel,
+    session: &mut Session,
+    keys: &[llmk_core::ExpertKey],
+) -> Result<usize, ExpError> {
+    let layers = model.weights.layers.iter();
+    let ffns: Vec<_> = layers.map(|layer| &layer.ffn).collect();
+    Ok(super::super::ffn::warm(session, &model.cfg, &ffns, keys)?.0)
+}

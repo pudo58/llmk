@@ -83,14 +83,14 @@ pub(crate) fn dev_zero(ptr: u64, bytes: usize) -> Result<(), GemvError> {
 }
 
 /// Xem `rt::prefill_reserve`.
-pub(crate) fn prefill_reserve(bytes: u64, positions: usize) -> Result<(), GemvError> {
+pub(crate) fn prefill_reserve(bytes: u64, positions: usize, batch: usize) -> Result<(), GemvError> {
     #[cfg(any(windows, target_os = "linux"))]
     {
-        rt::prefill_reserve(bytes, positions)
+        rt::prefill_reserve(bytes, positions, batch)
     }
     #[cfg(not(any(windows, target_os = "linux")))]
     {
-        let _ = (bytes, positions);
+        let _ = (bytes, positions, batch);
         Ok(())
     }
 }
@@ -110,6 +110,52 @@ pub(crate) fn card_name() -> Option<String> {
     }
     #[cfg(not(any(windows, target_os = "linux")))]
     None
+}
+
+/// Mã card theo Windows và tổng VRAM, `None` khi chạy CPU hoặc không phải Windows.
+pub(crate) fn card_id() -> Option<([u8; 8], u64)> {
+    #[cfg(any(windows, target_os = "linux"))]
+    {
+        rt::card_id()
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    None
+}
+
+/// Byte llmk đang giữ trên card.
+pub(crate) fn held_vram() -> u64 {
+    #[cfg(any(windows, target_os = "linux"))]
+    {
+        rt::held_vram()
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    0
+}
+
+/// Xem `rt::give_vram`: (byte đã nhường, các expert bị gỡ).
+pub(crate) fn give_vram(bytes: u64) -> Result<(u64, Vec<ExpertKey>), GemvError> {
+    #[cfg(any(windows, target_os = "linux"))]
+    {
+        rt::give_vram(bytes)
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        let _ = bytes;
+        Ok((0, Vec::new()))
+    }
+}
+
+/// Xem `rt::regain_vram`: `true` khi đã lấy lại đủ.
+pub(crate) fn regain_vram(bytes: u64) -> bool {
+    #[cfg(any(windows, target_os = "linux"))]
+    {
+        rt::regain_vram(bytes)
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        let _ = bytes;
+        true
+    }
 }
 
 /// D5: xem `rt::seq_save`.

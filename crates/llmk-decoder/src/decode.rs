@@ -2,7 +2,7 @@ use std::fmt;
 use std::fs::File;
 use std::path::Path;
 
-use crate::decoder::{DecoderError, Dice, Draw, GreedyDecoder, Resume, Sampling};
+use crate::decoder::{DecoderError, Dice, Draw, GreedyDecoder, MakeWay, Resume, Sampling};
 pub use llmk_consts::decoder::decode::{
     PREFILL_BATCH_DEFAULT, PREFILL_TAIL_DEFAULT, PREFILL_TAIL_SMALL_RAM,
 };
@@ -273,6 +273,7 @@ fn feed(
         if stop() {
             return Ok(false);
         }
+        dec.make_way()?;
         if at >= batched_end {
             batch = 1;
         }
@@ -378,6 +379,7 @@ fn run_on(
             timing.finish = Finish::Stopped;
             break;
         }
+        dec.make_way()?;
         // D5: một lượt nạp `1 + draft` token và sinh từng ấy token, nên phải vừa cả phần
         // context còn lại lẫn số token còn được sinh.
         let room = (ctx - seen).min((request.max_new - timing.gen_tokens) as usize);

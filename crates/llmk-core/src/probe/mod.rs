@@ -4,11 +4,13 @@ mod bandwidth;
 mod cpu;
 mod direct;
 mod memory;
+mod rivals;
 
 pub use bandwidth::{ram_read_bytes_per_sec, ram_read_mt};
 pub use cpu::{CpuFeatures, cpu_features};
 pub use direct::{DiskRates, disk_probe, disk_probe_file};
 pub use memory::{MemoryStatus, memory_status};
+pub use rivals::{VramDemand, VramRivals, process_name};
 
 #[derive(Clone, Copy, Debug)]
 pub struct ProbeConfig {

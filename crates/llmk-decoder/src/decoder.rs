@@ -24,12 +24,14 @@ mod head;
 mod late;
 mod resume;
 mod sample;
+mod share;
 pub(crate) use generate::Draw;
 pub use head::*;
 use late::LateRetry;
 pub(crate) use resume::Resume;
 pub(crate) use sample::Dice;
 pub use sample::Sampling;
+pub(crate) use share::MakeWay;
 
 #[derive(Debug)]
 pub enum DecoderError {
@@ -153,6 +155,7 @@ pub(crate) struct DecoderRuntime {
     pool: WorkerPool,
     /// Lượt nạp expert chưa ai đợi xong (`GreedyDecoder::finish_load`).
     load: Option<ExpertLoad>,
+    share: Option<share::Share>,
 }
 
 impl DecoderRuntime {
@@ -380,6 +383,7 @@ impl GreedyDecoder {
                 gpu,
                 pool: WorkerPool::new(decode_threads()),
                 load,
+                share: None,
             },
             sequence: dec.sequence(),
             model: dec,
