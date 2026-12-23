@@ -1,6 +1,7 @@
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 
+use llmk_consts::tok::script;
 use llmk_decoder::Sampling;
 use llmk_tok::{Effort, Role};
 
@@ -70,11 +71,12 @@ fn sampling_fills_what_the_caller_left_out() {
         top_p: 0.8,
         top_k: 30,
         seed: 0,
+        lock: 0,
     };
     let read = |fields: &str| {
         let hi = r#""messages":[{"role":"user","content":"x"}]"#;
         let chat = parse(&format!("{{{hi}{fields}}}")).unwrap();
-        chat.choice.sampling(model)
+        chat.choice.sampling(model, 0)
     };
     // Không nói gì, hoặc nói 0, là luôn lấy token điểm cao nhất.
     assert_eq!(read(""), None);
@@ -90,6 +92,7 @@ fn sampling_fills_what_the_caller_left_out() {
             top_p,
             top_k,
             seed,
+            lock: 0,
         })
     };
     let got = read(r#","temperature":0.5,"seed":5"#);
@@ -102,6 +105,17 @@ fn sampling_fills_what_the_caller_left_out() {
     assert_eq!(got, how(2.0, 1.0, 0, 0));
     let free = || read(r#","temperature":1"#).unwrap().seed;
     assert_ne!(free(), free());
+
+    // Khoá chữ viết: nhóm đã có trong hội thoại thì để ngỏ. Vẫn khoá khi không bật ngẫu nhiên.
+    let lock = |used| {
+        let hi = r#"{"language_lock":true,"messages":[{"role":"user","content":"x"}]}"#;
+        let got = parse(hi).unwrap().choice.sampling(model, used).unwrap();
+        assert_eq!(got.temperature, 0.0);
+        !got.lock
+    };
+    assert_eq!(lock(0), 0);
+    assert_eq!(lock(script::CYRILLIC), script::CYRILLIC);
+    assert_eq!(lock(script::KANA), script::KANA | script::HAN);
 }
 
 #[test]
@@ -146,6 +160,7 @@ fn chat_requests_follow_the_openai_format() {
         (r#""top_p":-0.1"#, "top_p"),
         (r#""top_k":1.5"#, "top_k"),
         (r#""seed":0.5"#, "seed"),
+        (r#""language_lock":1"#, "language_lock"),
         (r#""tools":[{}]"#, "tools"),
         (r#""n":2"#, "n = 1"),
         (r#""logprobs":true"#, "logprobs"),

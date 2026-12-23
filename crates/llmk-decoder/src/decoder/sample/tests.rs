@@ -6,6 +6,7 @@ fn how(temperature: f32, top_p: f32, top_k: usize) -> Sampling {
         top_p,
         top_k,
         seed: 7,
+        lock: 0,
     }
 }
 
@@ -13,7 +14,7 @@ fn how(temperature: f32, top_p: f32, top_k: usize) -> Sampling {
 fn rates(s: &Sampling, logits: &[f32], n: usize) -> Vec<f64> {
     let mut hits = vec![0u32; logits.len()];
     for at in 0..n {
-        hits[s.pick(logits, at) as usize] += 1;
+        hits[s.pick(logits, &[], at) as usize] += 1;
     }
     hits.iter().map(|&h| f64::from(h) / n as f64).collect()
 }
@@ -92,7 +93,7 @@ fn large_vocab_matches_a_full_sort() {
                 left < 0.0
             });
             let want = want.or(nucleus.last()).unwrap().1;
-            assert_eq!(s.pick(&logits, at), want, "{s:?} vị trí {at}");
+            assert_eq!(s.pick(&logits, &[], at), want, "{s:?} vị trí {at}");
         }
     }
 }
@@ -101,8 +102,47 @@ fn large_vocab_matches_a_full_sort() {
 fn seed_and_position_decide_the_draw() {
     let logits = vec![0.0f32; 1_000];
     let a = how(1.0, 1.0, 0);
-    let run = |s: &Sampling| (0..50).map(|at| s.pick(&logits, at)).collect::<Vec<_>>();
+    let run = |s: &Sampling| {
+        (0..50)
+            .map(|at| s.pick(&logits, &[], at))
+            .collect::<Vec<_>>()
+    };
     assert_eq!(run(&a), run(&a));
     assert_ne!(run(&a), run(&Sampling { seed: 8, ..a }));
     assert!(run(&a).windows(2).any(|w| w[0] != w[1]));
+}
+
+#[test]
+fn a_locked_script_needs_near_certainty() {
+    let scripts = [0u8, 1, 0, 2, 1];
+    let run = |probs: [f64; 5], s: Sampling| {
+        let logits = probs.map(|p| p.ln() as f32);
+        let mut hits = [0u32; 5];
+        for at in 0..4_000 {
+            hits[s.pick(&logits, &scripts, at) as usize] += 1;
+        }
+        hits.map(|h| f64::from(h) / 4_000.0)
+    };
+    let lock = |lock, temperature, top_k| Sampling {
+        lock,
+        ..how(temperature, 1.0, top_k)
+    };
+    let mixed = [0.3, 0.4, 0.1, 0.1, 0.1];
+    // Nhóm 1 chiếm một nửa: bỏ hai token đó, phần còn lại chia lại xác suất.
+    let close = |got: [f64; 5], want: [f64; 5]| {
+        for (g, w) in got.iter().zip(want) {
+            assert!((g - w).abs() < 0.03, "{got:?} != {want:?}");
+        }
+    };
+    close(run(mixed, lock(1, 1.0, 0)), [0.6, 0.0, 0.2, 0.2, 0.0]);
+    close(run(mixed, lock(3, 1.0, 0)), [0.75, 0.0, 0.25, 0.0, 0.0]);
+    close(run(mixed, lock(0, 1.0, 0)), mixed);
+    // `top_k` tính sau khoá, và nhiệt độ 0 lấy token đứng đầu còn lại.
+    close(run(mixed, lock(1, 1.0, 1)), [1.0, 0.0, 0.0, 0.0, 0.0]);
+    close(run(mixed, lock(1, 0.0, 20)), [1.0, 0.0, 0.0, 0.0, 0.0]);
+    close(run(mixed, lock(0, 0.0, 20)), [0.0, 1.0, 0.0, 0.0, 0.0]);
+    // Model chắc chắn thì mở, và không còn token nào khác thì cũng vậy.
+    let sure = [0.05, 0.5, 0.05, 0.0, 0.4];
+    close(run(sure, lock(1, 1.0, 0)), sure);
+    close(run(sure, lock(1, 0.0, 1)), [0.0, 1.0, 0.0, 0.0, 0.0]);
 }

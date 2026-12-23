@@ -118,7 +118,13 @@ impl DecodeSession {
             top_p: number("general.sampling.top_p").unwrap_or(0.95).min(1.0) as f32,
             top_k: index.meta_u64("general.sampling.top_k").unwrap_or(20) as usize,
             seed: 0,
+            lock: 0,
         }
+    }
+
+    /// Nhóm chữ viết của từng token, mỗi nhóm một bit. `Sampling::lock` cần bảng này.
+    pub fn set_scripts(&mut self, scripts: Vec<u8>) {
+        self.dec.model.scripts = scripts;
     }
 
     /// Tên card đang dùng, `None` khi chạy CPU.

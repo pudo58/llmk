@@ -20,7 +20,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use llmk_consts::cli::api::{ALIVE_CHECK, MAX_CONNECTIONS};
 use llmk_decoder::{DecodeSession, DecodeTiming, Finish, Watch};
-use llmk_tok::{ChatMessage, Thinking, Tokenizer};
+use llmk_tok::{ChatMessage, Role, Thinking, Tokenizer};
 
 use crate::args::Job;
 use crate::error::Stop;
@@ -90,6 +90,7 @@ pub(crate) fn api(mut job: Job, port: u16, thinking: Thinking) -> Result<(), Sto
     let tok = llmk_tok::open(&job.model)?;
     // Model không có mẫu chat thì báo lúc mở, không đợi tới yêu cầu đầu.
     tok.thinking_boundary()?;
+    session.set_scripts(tok.token_scripts());
     let (work, jobs) = mpsc::channel();
     let hub = Arc::new(Hub {
         model: job
@@ -199,7 +200,10 @@ fn generate(
         token: &mut token,
     };
     let server = |why: String| Refusal::new(500, why);
-    let sampling = chat.choice.sampling(session.sampling());
+    // Câu trả lời cũ không tính: chữ lẫn vào một lần rồi thì không được mở khoá cho lần sau.
+    let asked = chat.messages.iter().filter(|m| m.role != Role::Assistant);
+    let used = asked.fold(0, |all, m| all | llmk_tok::scripts(&m.content));
+    let sampling = chat.choice.sampling(session.sampling(), used);
     let (all, timing) = session
         .run_next(&ids, mark, ctx, max_new, sampling, watch)
         .map_err(|err| server(err.to_string()))?;

@@ -42,3 +42,18 @@ pub const GPT2_BYTE: [Option<u8>; BYTE_COUNT + 68] = {
     }
     table
 };
+
+/// Nhóm chữ viết ngoài bảng Latinh, mỗi nhóm một bit. Chữ Hy Lạp không tính vì hay dùng trong công thức.
+pub mod script {
+    /// Chữ Hán, kèm dấu câu toàn chiều rộng của tiếng Trung và tiếng Nhật.
+    pub const HAN: u8 = 1;
+    pub const KANA: u8 = 1 << 1;
+    pub const HANGUL: u8 = 1 << 2;
+    pub const CYRILLIC: u8 = 1 << 3;
+    pub const ARABIC: u8 = 1 << 4;
+    pub const HEBREW: u8 = 1 << 5;
+    /// Các chữ Ấn Độ, từ Devanagari tới Sinhala.
+    pub const INDIC: u8 = 1 << 6;
+    /// Thái và Lào.
+    pub const THAI: u8 = 1 << 7;
+}

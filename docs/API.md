@@ -60,7 +60,7 @@ for part in llm.chat.completions.create(
 - `messages` nhận vai `system`, `developer`, `user`, `assistant`. `content` là chuỗi hoặc các phần `text`. Mỗi lần phải gửi lại cả hội thoại, như API của OpenAI; phần trùng với yêu cầu trước không phải đọc lại, xem [Giữ hội thoại](#giữ-hội-thoại).
 - `max_tokens`, `max_completion_tokens`, `stop`, `stream_options.include_usage` hoạt động như của OpenAI. Không đặt số token thì viết tới khi model dừng hoặc hết ngữ cảnh.
 - Thinking: `reasoning_effort` (`none`, `low`, `medium`, `high`, `xhigh`) hoặc `enable_thinking` (đặt ngoài hay trong `chat_template_kwargs` đều được). Phần suy nghĩ nằm ở `reasoning_content`, tách khỏi `content`.
-- `temperature` (0–2), `top_p` (0–1), `top_k` và `seed`: xem [Độ ngẫu nhiên](#độ-ngẫu-nhiên). Tham số chọn token khác, như `presence_penalty`, bị bỏ qua.
+- `temperature` (0–2), `top_p` (0–1), `top_k` và `seed`: xem [Độ ngẫu nhiên](#độ-ngẫu-nhiên). `language_lock`: xem [Khoá chữ viết](#khoá-chữ-viết). Tham số chọn token khác, như `presence_penalty`, bị bỏ qua.
 - Tool, ảnh, `n` khác 1, `logprobs` và `response_format` khác `text` thì báo lỗi 400 thay vì trả lời sai ý.
 
 Lỗi có dạng `{"error": {"message": ..., "type": ..., "code": ...}}`. Hội thoại dài hơn ngữ cảnh thì `code` là `context_length_exceeded`.
@@ -80,6 +80,21 @@ Không đặt gì, hoặc `temperature` bằng 0, thì llmk luôn lấy token c�
 - **Trang chat** có ba kiểu trả lời: Ổn định (0), Cân bằng (0,6, mặc định) và Sáng tạo (1). Đổi kiểu giữa hội thoại không phải đọc lại gì.
 
 [D5](D5.md) vẫn đoán trước nhiều token khi bật ngẫu nhiên. Token đoán chỉ được nhận khi trùng token vừa bốc ở đúng vị trí đó, nên xác suất của câu trả lời không đổi.
+
+## Khoá chữ viết
+
+Qwen4 hay chen chữ Trung vào câu tiếng Việt ("mây积雨"), càng tăng `temperature` càng nhiều. `"language_lock": true` chặn việc đó. Trang chat luôn bật; bên gọi API phải tự gửi, vì đây là trường riêng của llmk.
+
+Mỗi nhóm chữ ngoài bảng Latinh (Hán, kana, Hangul, Kirin, Ả Rập, Do Thái, các chữ Ấn Độ, Thái và Lào) bị khoá nếu không có trong câu hỏi hay `system`. Trong 20 token đứng đầu, token thuộc nhóm bị khoá được bỏ đi, **trừ khi chúng chiếm từ 80% xác suất**: khi đó model gần như chắc chắn muốn viết chữ ấy, nên khoá mở cho đúng vị trí đó. Nhờ vậy "Dạy mình năm câu chào tiếng Trung" vẫn ra chữ Hán dù câu hỏi không có chữ Hán nào.
+
+Ngưỡng lấy từ đo trên Qwen4, `temperature` 1: trong 540 vị trí của ba bài tiếng Việt, chữ Hán chiếm trên 20% chỉ ở 2 vị trí, cao nhất dưới 80%; trong ba bài thật sự cần chữ Hán, 25 trên 26 vị trí mà chữ Hán chiếm từ 20% trở lên đều trên 90%.
+
+| Bốn bài viết tiếng Việt, 2.400 token mỗi ô | Không khoá | Khoá |
+| --- | ---: | ---: |
+| `temperature` 0,6 | 3 chỗ lẫn (`top_p` 0,8) | 0 |
+| `temperature` 1 | 8 chỗ lẫn | 1 |
+
+Siết `top_p` xuống 0,8 không thay được khoá: vẫn còn 3–4 chỗ. Khoá không nhận ra từ tiếng Anh chen vào, vì cùng bảng Latinh. Nhóm chữ của mỗi token tính một lần lúc mở (`Tokenizer::token_scripts`), phần lọc nằm ở `Sampling::hold`.
 
 ## Giữ hội thoại
 

@@ -2,6 +2,7 @@
 
 use std::hash::{BuildHasher, RandomState};
 
+use llmk_consts::tok::script;
 use llmk_decoder::Sampling;
 use llmk_tok::{ChatMessage, Effort, Role, Thinking};
 
@@ -29,6 +30,8 @@ pub(super) struct Choice {
     pub top_p: Option<f32>,
     pub top_k: Option<u32>,
     pub seed: Option<u64>,
+    /// Không lẫn chữ viết lạ vào câu trả lời. Trường riêng của llmk.
+    pub lock: bool,
 }
 
 impl Choice {
@@ -48,24 +51,35 @@ impl Choice {
                     .filter(|n| n.fract() == 0.0)
                     .map(|n| n as i64 as u64)
             })?,
+            lock: field(json, "language_lock", "true hoặc false", Json::bool)?.unwrap_or(false),
         })
     }
 
     /// `None`: luôn lấy token điểm cao nhất, khi `temperature` là 0 hoặc bên gọi không nói gì. Thông số
-    /// thiếu thì theo `model`; thiếu `seed` thì mỗi yêu cầu một seed.
-    pub fn sampling(&self, model: Sampling) -> Option<Sampling> {
+    /// thiếu thì theo `model`; thiếu `seed` thì mỗi yêu cầu một seed. `used` là các nhóm chữ viết có
+    /// trong hội thoại: nhóm nào đã có thì không khoá.
+    pub fn sampling(&self, model: Sampling, used: u8) -> Option<Sampling> {
+        // Tiếng Nhật viết bằng cả kana lẫn chữ Hán.
+        let used = used
+            | if used & script::KANA != 0 {
+                script::HAN
+            } else {
+                0
+            };
+        let lock = if self.lock { !used } else { 0 };
         let asked = self.top_p.is_some() || self.top_k.is_some();
         let temperature = self
             .temperature
             .or_else(|| asked.then_some(model.temperature))
-            .filter(|t| *t > 0.0)?;
-        Some(Sampling {
+            .unwrap_or(0.0);
+        (temperature > 0.0 || lock != 0).then(|| Sampling {
             temperature,
             top_p: self.top_p.unwrap_or(model.top_p),
             top_k: self.top_k.map_or(model.top_k, |k| k as usize),
             seed: self
                 .seed
                 .unwrap_or_else(|| RandomState::new().hash_one(model.seed)),
+            lock,
         })
     }
 }

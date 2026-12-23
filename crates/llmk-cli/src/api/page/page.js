@@ -319,6 +319,7 @@ async function ask(question) {
         stream_options: { include_usage: true },
         enable_thinking: think.checked,
         temperature: Number(tone.value),
+        language_lock: true,
       }),
     });
     if (!reply.ok) {

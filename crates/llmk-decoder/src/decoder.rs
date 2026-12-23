@@ -228,6 +228,8 @@ pub(crate) struct DecoderModel {
     norm_weight: Option<Vec<f32>>,
     group: Option<BlockGroupRunner>,
     exp: Option<ExpModel>,
+    /// Nhóm chữ viết của từng token, cho `Sampling::lock`. Rỗng là không khoá được.
+    pub(crate) scripts: Vec<u8>,
 }
 
 impl DecoderModel {
@@ -318,6 +320,7 @@ impl GreedyDecoder {
             norm_weight,
             group: None,
             exp,
+            scripts: Vec::new(),
         };
         if dec.exp.is_none() && block_group_enabled(dec.session.index()) {
             let heap0 = BlockGroupHeap::load(&dec.session, 0)?;

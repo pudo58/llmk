@@ -9,12 +9,14 @@ mod decode;
 mod encode;
 mod error;
 mod load;
+mod script;
 mod special;
 mod split;
 pub use chat::{ChatMessage, ChatOptions, Effort, Role, Thinking, ThinkingBoundary};
 pub use decode::{DecodeOptions, StreamDecoder, Utf8Policy};
 pub use encode::EncodeOptions;
 pub use error::TokError;
+pub use script::scripts;
 pub use special::SpecialPolicy;
 
 #[cfg(test)]
