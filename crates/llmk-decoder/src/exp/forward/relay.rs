@@ -22,6 +22,9 @@ pub(crate) fn relay_late(exp: &ExpModel) -> bool {
     exp.relay.late.swap(false, Ordering::Relaxed)
 }
 
+/// Byte của expert đang nằm trong RAM.
+pub(crate) type RamView<'a> = &'a (dyn Fn(llmk_core::ExpertKey) -> Option<&'a [u8]> + Sync);
+
 /// Các bước của token tiếp sức trên `ExpModel`.
 pub(super) trait RelaySteps {
     /// Model và RAM cho phép tiếp sức: mọi lớp chọn expert trên card, mọi expert nằm yên trong RAM.
@@ -36,6 +39,18 @@ pub(super) trait RelaySteps {
         session: &Session,
         ple: Option<&[f32]>,
     ) -> Result<Option<Vec<f32>>, ExpError>;
+
+    /// Chạy `queue` (xếp lệnh cho card, rồi đợi lần cuối) trên luồng này trong lúc luồng phụ chạy
+    /// `serve` trong pool GEMV với `slots` hộp thư. Hộp thư còn mở khi trả `Some`; caller gọi
+    /// `relay_end` sau khi ghi sổ. `None`: chưa xếp gì.
+    fn relay_run<T>(
+        &self,
+        session: &Session,
+        slots: usize,
+        serve: impl FnMut(RamView<'_>, crate::gpu::RelayPort, &AtomicBool) -> Result<(), ExpError>
+        + Send,
+        queue: impl FnOnce() -> Result<T, ExpError>,
+    ) -> Result<Option<T>, ExpError>;
 
     /// Xếp lệnh của mọi lớp rồi đợi `mixed` đầu ra, là lần đợi cuối của token.
     fn relay_layers(
@@ -74,6 +89,39 @@ impl RelaySteps for ExpModel {
         ple: Option<&[f32]>,
     ) -> Result<Option<Vec<f32>>, ExpError> {
         let cfg = &self.cfg;
+        let layers = &self.weights.layers;
+        let sparse: Vec<usize> = (0..cfg.n_layers)
+            .filter(|&layer| {
+                matches!(&layers[layer].block, BlockWeights::Attn(w)
+                    if super::super::attn::relay_kind(cfg, &seq.state, layer, w, 0) == Some(true))
+            })
+            .collect();
+        let mut picks = super::super::attn::Picks::take(&mut seq.state, sparse.into_iter());
+        let ran = self.relay_run(
+            session,
+            cfg.n_layers,
+            |ram, port, stop| {
+                super::super::ffn::relay_serve(ram, cfg, layers, port, &mut picks, stop)
+            },
+            || self.relay_layers(flow, seq, session, ple),
+        );
+        picks.put_back(&mut seq.state);
+        let Some(mixed) = ran? else {
+            return Ok(None);
+        };
+        let done = self.relay_finish(flow, seq, session);
+        crate::gpu::relay_end();
+        done.map(|()| Some(mixed))
+    }
+
+    fn relay_run<T>(
+        &self,
+        session: &Session,
+        slots: usize,
+        mut serve: impl FnMut(RamView<'_>, crate::gpu::RelayPort, &AtomicBool) -> Result<(), ExpError>
+        + Send,
+        queue: impl FnOnce() -> Result<T, ExpError>,
+    ) -> Result<Option<T>, ExpError> {
         let mut thread = self.relay.side.lock().unwrap_or_else(|e| e.into_inner());
         let side = match thread.as_mut() {
             Some(side) => side,
@@ -82,30 +130,17 @@ impl RelaySteps for ExpModel {
                 Err(_) => return Ok(None),
             },
         };
-        let Some(port) = crate::gpu::relay_begin(cfg.n_layers) else {
+        let Some(port) = crate::gpu::relay_begin(slots) else {
             return Ok(None);
         };
         let stop = AtomicBool::new(false);
         let mut served = Ok(());
-        let sparse = self
-            .weights
-            .layers
-            .iter()
-            .enumerate()
-            .filter(|(layer, lw)| {
-                matches!(&lw.block, BlockWeights::Attn(w)
-                if super::super::attn::relay_kind(cfg, &seq.state, *layer, w) == Some(true))
-            });
-        let sparse: Vec<usize> = sparse.map(|(layer, _)| layer).collect();
-        let mut picks = super::super::attn::Picks::take(&mut seq.state, sparse.into_iter());
-        let layers = &self.weights.layers;
         let cache = session.expert_cache();
         let queued = llmk_cpu::WorkerPool::with_current(|pool| {
             let ram = |key| cache.peek(key);
             let stall = llmk_env::RELAY_STALL.parse::<u64>()
                 == Some(self.relay.count.fetch_add(1, Ordering::Relaxed) + 1);
-            let mut serve =
-                || super::super::ffn::relay_serve(ram, cfg, layers, port, &mut picks, &stop);
+            let mut serve = || serve(&ram, port, &stop);
             side.scope(
                 || {
                     if stall {
@@ -117,7 +152,7 @@ impl RelaySteps for ExpModel {
                     }
                 },
                 || {
-                    let run = self.relay_layers(flow, seq, session, ple);
+                    let run = queue();
                     if run.is_err() {
                         // Card có thể không bao giờ ghi các hộp thư còn lại.
                         stop.store(true, Ordering::Relaxed);
@@ -126,8 +161,7 @@ impl RelaySteps for ExpModel {
                 },
             )
         });
-        picks.put_back(&mut seq.state);
-        let out = queued.and_then(|mixed| {
+        let out = queued.and_then(|out| {
             served?;
             if port.late() {
                 self.relay.off.store(true, Ordering::Relaxed);
@@ -137,11 +171,12 @@ impl RelaySteps for ExpModel {
                         .into(),
                 ));
             }
-            self.relay_finish(flow, seq, session)?;
-            Ok(mixed)
+            Ok(Some(out))
         });
-        crate::gpu::relay_end();
-        out.map(Some)
+        if out.is_err() {
+            crate::gpu::relay_end();
+        }
+        out
     }
 
     fn relay_layers(

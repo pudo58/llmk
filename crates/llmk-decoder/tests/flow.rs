@@ -132,3 +132,59 @@ fn relay_matches_the_waiting_path() {
         eprintln!("{name}: tiếp sức trùng {} logits", want.len());
     }
 }
+
+/// Lượt kiểm theo lô có tiếp sức phải để lại đúng trạng thái của các bước một token: token trả về và
+/// logits của bước kế trùng bit, khi đoán đúng hết, sai ngay, và sai ở giữa.
+#[test]
+#[ignore = "LLMK_GGUF, CUDA, LLMK_GPU_INSERT=0 LLMK_GPU_EXPERT_CAP=1024 (see docs/DECODE_FLOW.md)"]
+fn lot_matches_single_steps() {
+    let model = PathBuf::from(llmk_env::GGUF.os().unwrap());
+    let mut dec = GreedyDecoder::open_mode(&model, 24 << 30, 0, true).unwrap();
+    let vocab = dec.config().vocab as u32;
+    flow("3");
+    // Độ rộng và vị trí sai của từng lượt.
+    let passes: [(usize, Option<usize>); 7] = [
+        (1, None),
+        (1, Some(0)),
+        (6, None),
+        (6, Some(3)),
+        (4, Some(0)),
+        (6, Some(5)),
+        (14, Some(9)),
+    ];
+    // Attention nhìn mọi vị trí; vắt qua mốc 2.048 giữa các lượt; sparse từ đầu.
+    for len in [300u32, 2030, 2100] {
+        let prompt: Vec<u32> = (0..len).map(|i| 1000 + (i * 37) % 9000).collect();
+        let start = |dec: &mut GreedyDecoder| {
+            dec.reset().unwrap();
+            assert!(dec.prefill_batch(&prompt).unwrap());
+            dec.prefill_warm().unwrap();
+        };
+        start(&mut dec);
+        let bits = |row: Vec<f32>| row.into_iter().map(f32::to_bits).collect::<Vec<_>>();
+        let mut ids = vec![500u32];
+        let mut want = Vec::new();
+        for step in 0..60 {
+            let row = dec.next_logits(ids[step]).unwrap();
+            ids.push(llmk_decoder::argmax_greedy(&row));
+            want.push(bits(row));
+        }
+        start(&mut dec);
+        let mut step = 0;
+        for (width, wrong) in passes {
+            let mut draft = ids[step + 1..=step + width].to_vec();
+            if let Some(at) = wrong {
+                draft[at] = (draft[at] + 1) % vocab;
+            }
+            let keep = wrong.unwrap_or(width) + 1;
+            let out = dec.generate_verified(ids[step], &draft).unwrap();
+            let tag = format!("prompt {len}, bước {step}, đoán {width}, sai {wrong:?}");
+            assert_eq!(out, ids[step + 1..=step + keep], "{tag}");
+            step += keep;
+            let row = bits(dec.next_logits(ids[step]).unwrap());
+            assert!(row == want[step], "{tag}: logits bước kế lệch");
+            step += 1;
+        }
+        eprintln!("prompt {len}: {step} bước trùng");
+    }
+}

@@ -208,29 +208,66 @@ fn routed_batched(
     x: &[f32],
     out: &mut [f32],
 ) -> Result<(), GemvError> {
-    let k = blobs.len();
-    if k != picked.len() {
+    if blobs.len() != picked.len() {
         return Err(GemvError::Shape);
     }
-    let ews = blobs
+    let jobs: Vec<RowMiss<'_>> = blobs
         .iter()
-        .map(|blob| expert_weights_from_packed(blob, part_lens, hidden, inter))
+        .zip(picked)
+        .map(|(&blob, &id)| RowMiss {
+            row: 0,
+            blob,
+            scale: scales[id as usize],
+        })
+        .collect();
+    routed_rows(&jobs, part_lens, types, (hidden, inter), &[x], out)
+}
+
+/// Một expert trượt của token `row`.
+pub(crate) struct RowMiss<'a> {
+    pub row: usize,
+    pub blob: &'a [u8],
+    pub scale: f32,
+}
+
+/// SwiGLU của từng expert trong `jobs` trên `xs[row]`, nhân `scale` rồi cộng vào hàng `row` của `out`
+/// theo thứ tự `jobs`. Mỗi pha chạy một lượt trên pool cho mọi token, kết quả trùng bit với tính
+/// riêng từng expert.
+fn routed_rows(
+    jobs: &[RowMiss<'_>],
+    part_lens: &[usize],
+    types: [GemvDType; 3],
+    (hidden, inter): (usize, usize),
+    xs: &[&[f32]],
+    out: &mut [f32],
+) -> Result<(), GemvError> {
+    let k = jobs.len();
+    if out.len() != xs.len() * hidden || jobs.iter().any(|job| job.row >= xs.len()) {
+        return Err(GemvError::Shape);
+    }
+    let ews = jobs
+        .iter()
+        .map(|job| expert_weights_from_packed(job.blob, part_lens, hidden, inter))
         .collect::<Result<Vec<_>, _>>()
         .map_err(|_| GemvError::Shape)?;
     let [gate_ty, up_ty, down_ty] = types;
-    // Cả pha gate + up của mọi expert đọc cùng một hàng x.
-    let shared;
-    let input = if k != 0 && uses_q8k(gate_ty) && uses_q8k(up_ty) {
-        shared = Q8kAct::new(x)?;
-        MatInput::Q8k(&shared)
-    } else {
-        MatInput::F32(x)
+    // Pha gate + up của mọi expert của một token đọc cùng một hàng x.
+    let quantized = uses_q8k(gate_ty) && uses_q8k(up_ty);
+    let mut shared = Vec::with_capacity(xs.len());
+    for (row, x) in xs.iter().enumerate() {
+        let used = quantized && jobs.iter().any(|job| job.row == row);
+        shared.push(if used { Some(Q8kAct::new(x)?) } else { None });
+    }
+    let input = |row: usize| match &shared[row] {
+        Some(act) => MatInput::Q8k(act),
+        None => MatInput::F32(xs[row]),
     };
     let mut gu = vec![0f32; 2 * k * inter];
     let mats: Vec<Mat<'_>> = ews
         .iter()
         .enumerate()
         .flat_map(|(e, ew)| {
+            let input = input(jobs[e].row);
             [
                 Mat {
                     ty: gate_ty,
@@ -284,10 +321,10 @@ fn routed_batched(
         })
         .collect();
     run_mats(&mats, &mut down)?;
-    for (i, &eid) in picked.iter().enumerate() {
-        let scale = scales[eid as usize];
-        for (slot, value) in out.iter_mut().zip(&down[i * hidden..(i + 1) * hidden]) {
-            *slot += scale * value;
+    for (job, down) in jobs.iter().zip(down.chunks_exact(hidden)) {
+        let row = &mut out[job.row * hidden..(job.row + 1) * hidden];
+        for (slot, value) in row.iter_mut().zip(down) {
+            *slot += job.scale * value;
         }
     }
     Ok(())

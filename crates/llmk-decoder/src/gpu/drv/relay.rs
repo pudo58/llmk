@@ -11,8 +11,8 @@ use super::dense::attention_metadata;
 use super::ops::*;
 use super::{AttnRelay, Cell, Device, GpuError, f32_bytes};
 use llmk_consts::decoder::gpu::drv::relay::{
-    IN, IN_LATE, IN_Y, OUT_ROW, OUT_X, PICK_IN, PICK_IN_META, PICK_META, PICK_OUT, PICK_STRIDE,
-    PICK_WORDS, RELAY_HIDDEN, RELAY_SPINS, STRIDE, TOKEN_CELL,
+    CELL_HEAD, CELL_ROW, CELL_ROWS, IN, IN_LATE, IN_Y, OUT_ROW, OUT_X, PICK_IN, PICK_IN_META,
+    PICK_META, PICK_OUT, PICK_STRIDE, PICK_WORDS, RELAY_HIDDEN, RELAY_SPINS, STRIDE,
 };
 use llmk_consts::decoder::gpu::kernel::{K_RELAY_IN, K_RELAY_OUT};
 
@@ -26,8 +26,8 @@ pub(crate) struct Relay {
     /// `[seq, lần trễ gần nhất]`, rồi phần của `relay_token`, trên card. Kernel đọc `seq` ở đây thay vì qua tham số, để lệnh của
     /// mọi token giống nhau (xem `tape.rs`).
     cell: u64,
-    /// Vị trí mà `relay_token` đã ghi cho token này.
-    pos: Cell<Option<usize>>,
+    /// Vị trí mà `relay_token` đã ghi cho từng token của lượt này.
+    pos: Cell<[Option<usize>; CELL_ROWS]>,
     /// Token đang chạy có tiếp sức.
     on: Cell<bool>,
 }
@@ -167,8 +167,9 @@ pub(crate) trait RelayOps {
     /// Sau khi trộn: đợi phần CPU của lớp (nếu có expert trượt) rồi cộng vào `y`.
     fn relay_in(&self, row: u64, y: u64) -> Result<(), GpuError>;
 
-    /// Ghi vị trí và bảng RoPE của token lên card, một lần mỗi token. `have`: số vị trí đã có.
-    fn relay_token(&self, have: usize, table: &[f32]) -> Result<TokenCell, GpuError>;
+    /// Ghi vị trí và bảng RoPE của token thứ `t` trong lượt lên card, một lần mỗi lượt. `have`: số
+    /// vị trí đứng trước token đó.
+    fn relay_token(&self, t: usize, have: usize, table: &[f32]) -> Result<TokenCell, GpuError>;
 
     /// Ô chọn khối của slot K/V: chiều card ghi (`out`) hoặc chiều host ghi.
     fn relay_pick(&self, slot: usize, out: bool) -> Result<u64, GpuError>;
@@ -193,7 +194,7 @@ impl RelayOps for Device {
             self.bind()?;
             self.stream_sync()?;
             self.relay_free();
-            self.relay.cell = self.alloc(TOKEN_CELL)?;
+            self.relay.cell = self.alloc(CELL_HEAD + CELL_ROWS * CELL_ROW)?;
             let bytes = layers * (STRIDE + PICK_STRIDE);
             let mut ptr: *mut c_void = std::ptr::null_mut();
             // SAFETY: context current; cỡ khác 0.
@@ -209,7 +210,7 @@ impl RelayOps for Device {
         self.bind()?;
         self.htod_bytes(self.relay.cell, &cell)?;
         self.relay.on.set(true);
-        self.relay.pos.set(None);
+        self.relay.pos.set([None; CELL_ROWS]);
         self.tape_run(true)?;
         Ok(RelayPort {
             host: self.relay.host,
@@ -255,24 +256,26 @@ impl RelayOps for Device {
         self.submit()
     }
 
-    fn relay_token(&self, have: usize, table: &[f32]) -> Result<TokenCell, GpuError> {
-        let at = self.relay.cell;
+    fn relay_token(&self, t: usize, have: usize, table: &[f32]) -> Result<TokenCell, GpuError> {
+        let at = self.relay.cell + (CELL_HEAD + t * CELL_ROW) as u64;
         let cell = TokenCell {
-            seq: at,
-            pos: at + 16,
-            head: at + 32,
-            table: at + 48,
+            seq: self.relay.cell,
+            pos: at,
+            head: at + 16,
+            table: at + 32,
         };
-        if at == 0 || !self.relay_on() || table.len() > 256 {
+        if self.relay.cell == 0 || !self.relay_on() || table.len() > 256 || t >= CELL_ROWS {
             return Err(GpuError::msg("chưa bật tiếp sức"));
         }
-        if self.relay.pos.get() != Some(have) {
-            let mut bytes = [0u8; TOKEN_CELL - 16];
+        let mut written = self.relay.pos.get();
+        if written[t] != Some(have) {
+            let mut bytes = [0u8; CELL_ROW];
             bytes[..4].copy_from_slice(&(have as u32).to_le_bytes());
             bytes[16..32].copy_from_slice(&AttnRelay::head(have)?);
             bytes[32..32 + table.len() * 4].copy_from_slice(f32_bytes(table));
             self.htod_bytes(cell.pos, &bytes)?;
-            self.relay.pos.set(Some(have));
+            written[t] = Some(have);
+            self.relay.pos.set(written);
         }
         Ok(cell)
     }

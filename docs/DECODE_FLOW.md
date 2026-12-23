@@ -48,7 +48,7 @@ Trước đây mỗi lớp phải qua hai lượt driver: card báo xong cho hos
 
 **Khi CPU bị nghẽn.** Windows dừng driver nếu card không nhường được trong 2 giây, nên `relay_in` bỏ cuộc sau khoảng 1–1,5 giây (ví dụ lúc máy tráo RAM ra đĩa). Token đó hỏng; decoder nạp lại cả chuỗi, tắt tiếp sức tới hết phiên và sinh tiếp. `LLMK_RELAY_STALL=N` mô phỏng việc này.
 
-**Điều kiện.** Mọi expert nằm trong RAM (preload), router 256 chọn 8 chạy trên card, `hidden` 2.048. Lượt kiểm nhiều token (`LLMK_VERIFY`) không dùng tiếp sức.
+**Điều kiện.** Mọi expert nằm trong RAM (preload), router 256 chọn 8 chạy trên card, `hidden` 2.048. Lượt kiểm nhiều token (`LLMK_VERIFY`) có đường tiếp sức riêng, xem [D5](D5.md#lô-tiếp-sức-23122026).
 
 ## Kiểm tra
 
@@ -60,6 +60,7 @@ $env:LLMK_GGUF = 'model.gguf'; $env:LLMK_GPU_INSERT = '8'; $env:LLMK_GPU_ADMIT =
 cargo test --release -p llmk-decoder --test flow flow_ -- --ignored --nocapture
 ```
 
+- `lot_matches_single_steps` (model thật): xem [D5](D5.md#lô-tiếp-sức-23122026), cùng biến môi trường với test dưới, lọc tên `lot`.
 - `relay_matches_the_waiting_path` (model thật): cache card cố định 1.024 ô và không nhận expert mới, nên mỗi token có hơn trăm expert trượt. Chuỗi 300 và 2.100 vị trí, 24 token, ba lượt tiếp sức đều trùng bit với mức 0.
 
 ```powershell

@@ -254,6 +254,7 @@ impl Api {
             bulk: mem::Bulk::default(),
             kv_back: dense::KvBack::default(),
             relay: relay::Relay::default(),
+            lot: lot::Lot::default(),
             res: 0,
             res_cap: 0,
             hcb: 0,

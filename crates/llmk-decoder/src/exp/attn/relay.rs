@@ -4,18 +4,19 @@ use super::*;
 use crate::gpu::RelayPort;
 use std::sync::atomic::AtomicBool;
 
-/// Lớp chạy được không đợi host: `Some(true)` khi CPU phải chọn khối giữa token, `Some(false)` khi
+/// Lớp chạy được không đợi host cho token đứng sau `ahead` token đang chờ: `Some(true)` khi CPU phải chọn khối giữa token, `Some(false)` khi
 /// nhìn mọi vị trí. `None`: đi `step_flow`. Dưới `ATTN_SPLIT_POS` vị trí đường cũ dùng kernel khác.
 pub(crate) fn relay_kind(
     cfg: &ExpConfig,
     state: &ExpState,
     layer: usize,
     w: &AttnWeights,
+    ahead: usize,
 ) -> Option<bool> {
     use super::super::plan::AttentionKernel::{Dense, Pipeline};
     use llmk_consts::decoder::gpu::drv::attn::ATTN_SPLIT_POS;
     let slot = state.attn_slot[layer]?;
-    let n_pos = state.k_cache[slot].len() / 512 + 1;
+    let n_pos = state.k_cache[slot].len() / 512 + ahead + 1;
     let shape = (cfg.n_q, cfg.n_kv, cfg.head_dim, cfg.hidden) == (16, 2, 256, 2048);
     if !shape || n_pos <= ATTN_SPLIT_POS || cfg.rope_dim > 256 {
         return None;
@@ -37,20 +38,50 @@ pub(crate) fn step_relay(
     x_dev: u64,
     pick: bool,
 ) -> Result<Option<u64>, ExpError> {
+    let table = rope_row(cfg, state.tokens.len());
+    let job = relay_job(session, cfg, state, layer, w, x_dev, pick, &table)?;
+    Ok(crate::gpu::attn_relay(&job)?)
+}
+
+/// Bảng RoPE phẳng `[sin, cos, ..]` của vị trí `pos`.
+pub(crate) fn rope_row(cfg: &ExpConfig, pos: usize) -> Vec<f32> {
+    let (dim, base) = (cfg.rope_dim, cfg.rope_base);
+    imrope_table(cfg.head_dim, pos as u32, dim, base, cfg.rope_sections)
+        .into_iter()
+        .flat_map(|(s, c)| [s, c])
+        .collect()
+}
+
+/// Xếp attention của cả lô tiếp sức; `tables[t]` là bảng RoPE của token `t`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn lot_step(
+    session: &Session,
+    cfg: &ExpConfig,
+    state: &ExpState,
+    layer: usize,
+    w: &AttnWeights,
+    x_dev: u64,
+    pick: bool,
+    tables: &[Vec<f32>],
+) -> Result<(), ExpError> {
+    let job = relay_job(session, cfg, state, layer, w, x_dev, pick, &tables[0])?;
+    Ok(crate::gpu::lot_attn(&job, tables, state.k_cache.len())?)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn relay_job<'a>(
+    session: &'a Session,
+    cfg: &ExpConfig,
+    state: &'a ExpState,
+    layer: usize,
+    w: &'a AttnWeights,
+    x_dev: u64,
+    pick: bool,
+    table: &'a [f32],
+) -> Result<crate::gpu::AttnRelayJob<'a>, ExpError> {
     let slot = state.attn_slot[layer]
         .ok_or_else(|| ExpError::Layout(format!("lớp {layer} không phải attention")))?;
-    let pos = state.tokens.len() as u32;
-    let table: Vec<f32> = imrope_table(
-        cfg.head_dim,
-        pos,
-        cfg.rope_dim,
-        cfg.rope_base,
-        cfg.rope_sections,
-    )
-    .into_iter()
-    .flat_map(|(s, c)| [s, c])
-    .collect();
-    Ok(crate::gpu::attn_relay(&crate::gpu::AttnRelayJob {
+    Ok(crate::gpu::AttnRelayJob {
         proj: proj_rows(session, cfg, w),
         out: w.out.bytes(session),
         pick: pick
@@ -60,12 +91,12 @@ pub(crate) fn step_relay(
         x_dev,
         q_norm: session.resident(w.q_norm),
         k_norm: session.resident(w.k_norm),
-        table: &table,
+        table,
         slot,
         eps: cfg.eps,
         k_cache: &state.k_cache[slot],
         v_cache: &state.v_cache[slot],
-    })?)
+    })
 }
 
 /// Khoá indexer của một lớp, tách khỏi `ExpState` trong lúc luồng CPU cập nhật.
@@ -75,6 +106,8 @@ struct PickState {
     raw: Vec<f32>,
     blocks: Vec<f32>,
     lanes: Vec<f32>,
+    /// Sau mỗi token của lượt: độ dài `blocks`, `lanes`, và nhóm 8 cuối của `lanes`.
+    marks: Vec<(usize, usize, Vec<f32>)>,
 }
 
 /// Các lớp mà CPU phải chọn khối trong token này.
@@ -96,6 +129,7 @@ impl Picks {
                     raw: std::mem::take(&mut state.idx_k[slot]),
                     blocks: std::mem::take(&mut state.idx_blk[slot]),
                     lanes: std::mem::take(&mut state.idx_lanes[slot]),
+                    marks: Vec::new(),
                 })
             })
             .collect();
@@ -113,7 +147,13 @@ impl Picks {
         }
     }
 
-    /// Phần CPU của attention ở `layer`: đợi khoá và query của card, trả các vị trí được chọn.
+    /// Khoá khối của slot sau token thứ `t` của lượt: `(độ dài blocks, độ dài lanes, nhóm 8 cuối)`.
+    pub(crate) fn mark(&self, slot: usize, t: usize) -> Option<&(usize, usize, Vec<f32>)> {
+        self.layers.iter().find(|p| p.slot == slot)?.marks.get(t)
+    }
+
+    /// Phần CPU của attention ở `layer` cho token thứ `t` của lượt, hộp thư `t * slots + slot`: đợi
+    /// khoá và query của card, trả các vị trí được chọn.
     /// `false`: `stop` đã đặt. Không làm gì khi lớp không cần chọn khối.
     pub(crate) fn serve(
         &mut self,
@@ -121,13 +161,15 @@ impl Picks {
         layer: usize,
         w: &AttnWeights,
         port: RelayPort,
+        (t, slots): (usize, usize),
         stop: &AtomicBool,
     ) -> Result<bool, ExpError> {
-        let have = self.have;
+        let have = self.have + t;
         let Some(p) = self.layers.iter_mut().find(|p| p.layer == layer) else {
             return Ok(true);
         };
-        let Some(sent) = port.wait_pick(p.slot, stop) else {
+        let mailbox = t * slots + p.slot;
+        let Some(sent) = port.wait_pick(mailbox, stop) else {
             return Ok(false);
         };
         let tick = std::time::Instant::now();
@@ -139,7 +181,10 @@ impl Picks {
             Ok(list) => (list, None),
             Err(err) => (Vec::new(), Some(err)),
         };
-        let sent = port.reply_pick(p.slot, have, list);
+        let sent = port.reply_pick(mailbox, have, list);
+        let tail = p.lanes.len().saturating_sub(128 * DOT_LANES);
+        p.marks
+            .push((p.blocks.len(), p.lanes.len(), p.lanes[tail..].to_vec()));
         ATTN_US[4].fetch_add(
             tick.elapsed().as_micros() as u64,
             std::sync::atomic::Ordering::Relaxed,

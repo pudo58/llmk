@@ -50,9 +50,11 @@ mod settle;
 pub(crate) use settle::settle_decode;
 mod checkpoint;
 mod flow;
+mod lot;
 mod state;
 pub(crate) use checkpoint::*;
 pub(crate) use flow::*;
+pub(crate) use lot::*;
 #[cfg(test)]
 mod tests;
 

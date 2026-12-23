@@ -529,3 +529,15 @@ Tốc độ sinh không đổi (41,6 và 42,2 tok/s).
 3. **MoE tile `TILE35`**: dùng lại khi DMA đã chồng kín dưới kernel; hiện MoE đợi DMA nên tile không lợi.
 4. Để vượt 1.200 cần cả hai: kernel dưới khoảng 2,6 s **và** DMA chồng gần trọn dưới kernel. Nếu DMA vẫn là trần, hướng còn lại là giảm byte phải chép (ví dụ giữ lại expert dùng nhiều nhất giữa các lô), cần đo trước khi làm.
 5. **Sau PF48** (khoảng 863 tok/s, cần 3,33 s cho 3.999 token): tổng kernel khoảng 2,64 s, nên trần khi card không nghỉ là khoảng 1.400–1.500 tok/s. Thứ tự làm tiếp: cho kernel expert nguội đợi theo từng nhóm thay vì cả lớp (429 ms), chồng phần host của attention lên kernel (khoảng 360 ms), rồi đầu prefill (khoảng 420 ms).
+
+## Khoá nốt RAM của expert (23/12/2026, không merge)
+
+`cuMemHostRegister` chỉ nhận khoảng 14 trong 19,5 GiB expert trên máy 32 GB. Đã thử khoá 4,25 GiB còn lại bằng `VirtualLock` để Windows không đẩy chúng ra đĩa. Decode `docs_4000`, tok/s, với một tiến trình chiếm 2 GiB (hai lượt đầu) hoặc 3,5 GiB (hai lượt sau) RAM trong lúc sinh:
+
+| | Lượt |
+|---|---|
+| Không ghim | 49,9 / 49,3 / 50,4 / 36,9 |
+| Ghim qua driver, như mặc định | 41,0 / 51,4 / 48,4 / 47,5 |
+| Ghim và khoá hết | 47,7 / 46,4 / 45,0 / 46,1 |
+
+Khi máy yên (300 token, 5 cặp), khoá hết cũng không hơn: trung vị 48,7 so với 50,8. Máy vẫn đọc 2.500–9.000 trang mỗi giây ở mọi cách, chỉ khác là trang của ai. Vì vậy không thêm vào.

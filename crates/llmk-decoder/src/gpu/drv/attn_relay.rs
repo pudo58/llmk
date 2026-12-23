@@ -64,7 +64,7 @@ impl AttnRelayOps for Device {
         let sel = part + 16 * ATTN_SPLIT_MAX * 260;
         self.grow_scratch((sel + PICK_META) * 4)?;
         self.grow_y(j.out.rows * 4)?;
-        let cell = self.relay_token(have, j.table)?;
+        let cell = self.relay_token(0, have, j.table)?;
         if mi.rows > 0 {
             self.launch_kind(mi, j.x, self.at(idx))?;
         }
@@ -79,7 +79,15 @@ impl AttnRelayOps for Device {
         self.launch_kind(mk, j.x, self.at(k))?;
         self.launch_kind(mv, j.x, self.at(v))?;
         let (kc, vc) = (kv, kv + cap as u64 * 2048);
-        self.attn_relay_store(j, [qg, k, v, qn, kn, idx], [kc, vc], cell.pos, cell.table)?;
+        let at = StorePtrs {
+            qg: self.at(qg),
+            k: self.at(k),
+            v: self.at(v),
+            qn: self.at(qn),
+            new: self.at(kn),
+            key: self.at(idx),
+        };
+        self.attn_relay_store(j, at, [kc, vc], cell.pos, cell.table)?;
         let sel = if j.pick.is_some() {
             let mut slot = self.relay_pick(j.slot, false)?;
             let mut dst = self.at(sel);
@@ -123,12 +131,24 @@ impl AttnRelay<'_> {
     }
 }
 
+/// Địa chỉ trên card của một token: q kèm cổng, k, v thô, rồi q, `[K | V]` đã chuẩn hoá và khoá
+/// indexer.
+#[derive(Clone, Copy)]
+pub(crate) struct StorePtrs {
+    pub qg: u64,
+    pub k: u64,
+    pub v: u64,
+    pub qn: u64,
+    pub new: u64,
+    pub key: u64,
+}
+
 pub(crate) trait AttnStoreOps {
     /// RMS, RoPE cho query và K, rồi ghi K/V mới vào hàng của token và về buffer ghim.
     fn attn_relay_store(
         &mut self,
         j: &AttnRelay<'_>,
-        at: [usize; 6],
+        at: StorePtrs,
         kv: [u64; 2],
         pos: u64,
         table: u64,
@@ -139,15 +159,15 @@ impl AttnStoreOps for Device {
     fn attn_relay_store(
         &mut self,
         j: &AttnRelay<'_>,
-        [qg, k, v, qn, kn, idx]: [usize; 6],
+        at: StorePtrs,
         [mut kc, mut vc]: [u64; 2],
         mut pos: u64,
         mut table: u64,
     ) -> Result<(), GpuError> {
-        let (mut qg, mut k, mut v) = (self.at(qg), self.at(k), self.at(v));
+        let (mut qg, mut k, mut v) = (at.qg, at.k, at.v);
         let (mut qw, mut kw) = (j.q_norm, j.k_norm);
         let mut half = (j.table.len() / 2) as u32;
-        let (mut qn, mut new_k, mut new_v) = (self.at(qn), self.at(kn), self.at(kn + 512));
+        let (mut qn, mut new_k, mut new_v) = (at.qn, at.new, at.new + 2048);
         let (mut eps, mut heads) = (j.eps, 16u32);
         self.enqueue(
             self.kernels[K_ATTN_PREP],
@@ -158,7 +178,7 @@ impl AttnStoreOps for Device {
         // Khoá indexer chỉ về cùng K/V khi CPU chưa nhận nó qua hộp thư.
         let key = if j.pick.is_some() { 0 } else { j.mats[3].rows };
         let mut host = self.flow_kv(j.slot, 1024 + key)? as u64;
-        let mut src = self.at(idx);
+        let mut src = at.key;
         let mut words = key as u32;
         self.enqueue(
             self.kernels[K_KV_PUT],

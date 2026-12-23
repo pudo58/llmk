@@ -26,7 +26,11 @@ impl Runtime {
         Ok(())
     }
 
-    fn attn_relay(&mut self, job: &AttnRelayJob<'_>) -> Result<Option<u64>, GpuError> {
+    /// q, k, v, khoá indexer; đầu ra; query indexer. `None` khi có ma trận không ở card.
+    pub(super) fn relay_mats(
+        &self,
+        job: &AttnRelayJob<'_>,
+    ) -> Option<([DevMat; 4], DevMat, Option<DevMat>)> {
         let mut mats = [DevMat {
             ptr: 0,
             rows: 0,
@@ -35,33 +39,37 @@ impl Runtime {
         }; 4];
         for (mat, &(weight, rows)) in mats.iter_mut().zip(&job.proj) {
             if rows > 0 {
-                match self.resident_mat(weight, rows, job.hidden) {
-                    Some(found) => *mat = found,
-                    None => return Ok(None),
-                }
+                *mat = self.resident_mat(weight, rows, job.hidden)?;
             }
         }
-        let Some(out) = self.resident_mat(job.out, job.hidden, 4096) else {
-            return Ok(None);
-        };
+        let out = self.resident_mat(job.out, job.hidden, 4096)?;
         let pick = match job.pick {
-            Some(weight) => match self.resident_mat(weight, 512, job.hidden) {
-                Some(mat) => Some(mat),
-                None => return Ok(None),
-            },
+            Some(weight) => Some(self.resident_mat(weight, 512, job.hidden)?),
             None => None,
         };
-        let q_norm = self.pinned_vec(job.q_norm)?;
-        let k_norm = self.pinned_vec(job.k_norm)?;
-        let need = job.k_cache.len() / 512 + 1;
-        // `flow_begin` đã chừa chỗ; chỉ còn cấp ở đây khi K/V trên card chưa có gì.
+        Some((mats, out, pick))
+    }
+
+    /// K/V trên card của slot theo kịp host và còn chỗ cho `n` token mới. `flow_begin` đã chừa chỗ;
+    /// chỉ còn cấp ở đây khi K/V trên card chưa có gì.
+    pub(super) fn relay_kv(&mut self, job: &AttnRelayJob<'_>, n: usize) -> Result<(), GpuError> {
+        let need = job.k_cache.len() / 512 + n;
         while let Err(err) = self.dev.attn_kv_reserve(job.slot, need, 512, true) {
             if err.code != CUDA_OOM || !self.evict_vram()? {
                 return Err(err);
             }
         }
         self.dev
-            .attn_kv_sync(job.slot, job.k_cache, job.v_cache, 512)?;
+            .attn_kv_sync(job.slot, job.k_cache, job.v_cache, 512)
+    }
+
+    fn attn_relay(&mut self, job: &AttnRelayJob<'_>) -> Result<Option<u64>, GpuError> {
+        let Some((mats, out, pick)) = self.relay_mats(job) else {
+            return Ok(None);
+        };
+        let q_norm = self.pinned_vec(job.q_norm)?;
+        let k_norm = self.pinned_vec(job.k_norm)?;
+        self.relay_kv(job, 1)?;
         self.dev
             .attn_relay(&AttnRelay {
                 mats,

@@ -58,7 +58,7 @@ fn verified_prefix_state_bits() {
                     .unwrap()
                     .unwrap();
                 assert!(mark.prefix);
-                assert!(exp.finish_verify(&mut seq, mark, keep).unwrap());
+                assert!(exp.finish_verify(&mut seq, &session, mark, keep).unwrap());
             }
             let st = seq.state;
             assert_eq!(st.tokens, ids[..7 + keep]);

@@ -43,6 +43,9 @@ impl ExpModel {
         if tokens.len() < 2 || !crate::gpu::gpu_on() || !self.plan.verify_chunk {
             return Ok(None);
         }
+        if let Some(done) = self.verify_lot(seq, session, embeds, tokens)? {
+            return Ok(Some(done));
+        }
         let n = tokens.len();
         let host = self.weights.layers.iter().enumerate().any(|(layer, lw)| {
             matches!(&lw.block, BlockWeights::Delta(w)
@@ -76,7 +79,13 @@ impl ExpModel {
         let ran = self.chunk_decode(seq, session, embeds, tokens, Some(&mut heads));
         seq.verify.active = 0;
         // Lỗi sau khi ghi trạng thái phải huỷ chuỗi.
-        Ok(ran?.then_some((SeqMark { prefix, n, host }, heads)))
+        let mark = SeqMark {
+            prefix,
+            n,
+            host,
+            relay: false,
+        };
+        Ok(ran?.then_some((mark, heads)))
     }
 
     /// D5: nạp lại phần token đã được nhận sau khi cuộn về trước lượt, một lượt theo lô không cần LM head.
@@ -118,14 +127,19 @@ impl ExpModel {
     pub(crate) fn finish_verify(
         &self,
         seq: &mut ExpSequence,
+        session: &Session,
         mark: SeqMark,
         accepted: usize,
     ) -> Result<bool, ExpError> {
         let full = accepted == mark.n;
         let keep = if full || mark.prefix { accepted } else { 0 };
-        seq.admission.verify_end(mark.n, keep);
-        if let Some(cache) = &mut seq.decode_cache {
-            cache.verify_end(mark.n, keep);
+        if mark.relay {
+            self.lot_settle(seq, session, mark.n, keep)?;
+        } else {
+            seq.admission.verify_end(mark.n, keep);
+            if let Some(cache) = &mut seq.decode_cache {
+                cache.verify_end(mark.n, keep);
+            }
         }
         if full {
             return Ok(true);
@@ -136,10 +150,13 @@ impl ExpModel {
         let kv_dim = self.cfg.n_kv * self.cfg.head_dim;
         if mark.prefix {
             buf.rows[i].kv_lengths(kv_dim, &mut buf.dev_kv);
-            let width = seq.state.residual.len();
-            seq.state
-                .residual
-                .copy_from_slice(&buf.residuals[i * width..(i + 1) * width]);
+            // Lô tiếp sức không đọc residual về host, như bước một token.
+            if !mark.relay {
+                let width = seq.state.residual.len();
+                seq.state
+                    .residual
+                    .copy_from_slice(&buf.residuals[i * width..(i + 1) * width]);
+            }
         } else if mark.host {
             seq.state.ssm_s.clone_from(&buf.s);
             seq.state.ssm_conv.clone_from(&buf.conv);
@@ -348,7 +365,7 @@ impl ExpModel {
         if let Some(cache) = seq.decode_cache.as_mut() {
             cache.begin_token();
         }
-        let mut flow = self.flow_begin(&seq.state)?;
+        let mut flow = self.flow_begin(&seq.state, 1)?;
         if flow.mode.relay {
             let tick = profile.then(std::time::Instant::now);
             if self.relay_ready(session)

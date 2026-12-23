@@ -36,6 +36,7 @@ impl Drop for Device {
         }
         self.bulk_free();
         self.relay_free();
+        self.lot_free();
         self.tape_free();
         if self.kv_back.host != 0 {
             // SAFETY: buffer ghim do kv_back_start cấp; stream đã sync phía trên.

@@ -14,11 +14,13 @@ mod chunk_attn;
 mod chunk_ffn;
 mod chunk_layer;
 mod flow;
+mod lot;
 use flow::FlowLayers;
+use lot::LotSteps;
 mod ple_stream;
 mod relay;
 use relay::RelaySteps;
-pub(crate) use relay::relay_late;
+pub(crate) use relay::{RamView, relay_late};
 
 pub struct ExpModel {
     pub(super) cfg: ExpConfig,
@@ -53,6 +55,8 @@ pub(crate) struct SeqMark {
     prefix: bool,
     n: usize,
     host: bool,
+    /// Lượt chạy bằng lô tiếp sức (`LotSteps::verify_lot`).
+    relay: bool,
 }
 
 #[derive(Default)]
@@ -63,6 +67,8 @@ struct VerifyBuffer {
     residuals: Vec<f32>,
     s: Vec<Vec<f32>>,
     conv: Vec<Vec<f32>>,
+    /// Kết quả router của lô tiếp sức: token `t` ở lớp `l` là hàng `l * n + t`.
+    routes: Vec<[u32; 25]>,
 }
 
 impl VerifyBuffer {

@@ -129,6 +129,34 @@ pub(crate) fn attn_relay(job: &AttnRelayJob<'_>) -> Result<Option<u64>, GemvErro
     on_card!(rt::attn_relay(job), Ok(None))
 }
 
+#[cfg_attr(not(any(windows, target_os = "linux")), allow(unused_variables))]
+pub(crate) fn lot_begin(n: usize, shape: (usize, usize, usize)) -> Result<Option<u64>, GemvError> {
+    on_card!(rt::lot_begin(n, shape), Ok(None))
+}
+
+macro_rules! lot_api {
+    ($($(#[$doc:meta])* fn $name:ident($($arg:ident: $ty:ty),*) -> $out:ty;)*) => {$(
+        $(#[$doc])*
+        #[cfg_attr(not(any(windows, target_os = "linux")), allow(unused_variables))]
+        pub(crate) fn $name($($arg: $ty),*) -> Result<$out, GemvError> {
+            on_card!(
+                rt::$name($($arg),*),
+                Err(GemvError::Device("nền này không có card".into()))
+            )
+        }
+    )*};
+}
+
+// Các bước của lô tiếp sức, xem `rt/lot.rs`. Chỉ gọi sau `lot_begin` thành công.
+lot_api! {
+    fn lot_x() -> u64;
+    fn lot_hc(job: &HcResJob<'_>) -> ();
+    fn lot_delta(job: &DeltaJob<'_>, n: usize) -> ();
+    fn lot_attn(job: &AttnRelayJob<'_>, tables: &[Vec<f32>], slots: usize) -> ();
+    fn lot_moe(router: &[u8], layer: usize, hidden: usize, shared: SharedMats, sgate: &[f32], types: [GemvDType; 3]) -> ();
+    fn lot_read(out: &mut [f32]) -> ();
+}
+
 /// Hết phần xếp lệnh và ghi sổ của token tiếp sức.
 pub(crate) fn relay_end() {
     on_card!(rt::relay_end(), ())

@@ -11,8 +11,8 @@ pub(super) struct FlowToken {
 
 /// Các bước của token chạy liền trên `ExpModel`.
 pub(super) trait FlowLayers {
-    /// `state` là trạng thái trước token này.
-    fn flow_begin(&self, state: &ExpState) -> Result<FlowToken, ExpError>;
+    /// `state` là trạng thái trước `rows` token sắp chạy.
+    fn flow_begin(&self, state: &ExpState, rows: usize) -> Result<FlowToken, ExpError>;
 
     /// Khối của `layer` khi `x` nằm trên card: con trỏ đầu ra, và `true` khi gain của combine
     /// phải tính trên card (`inject` không được đọc về).
@@ -43,15 +43,15 @@ pub(super) trait FlowLayers {
 }
 
 impl FlowLayers for ExpModel {
-    fn flow_begin(&self, state: &ExpState) -> Result<FlowToken, ExpError> {
+    fn flow_begin(&self, state: &ExpState, rows: usize) -> Result<FlowToken, ExpError> {
         let cfg = &self.cfg;
         let mode = crate::gpu::flow_begin(
-            cfg.n_layers,
+            cfg.n_layers * rows,
             cfg.n_layers * cfg.experts,
-            super::super::attn::new_floats(cfg),
+            super::super::attn::new_floats(cfg) * rows,
             (
                 state.k_cache.len(),
-                state.tokens.len() + 1,
+                state.tokens.len() + rows,
                 cfg.n_kv * cfg.head_dim,
             ),
         )?;
@@ -82,7 +82,8 @@ impl FlowLayers for ExpModel {
                 }
                 BlockWeights::Attn(w) => {
                     use super::super::attn;
-                    let kind = attn::relay_kind(cfg, state, layer, w).filter(|_| flow.mode.relay);
+                    let kind =
+                        attn::relay_kind(cfg, state, layer, w, 0).filter(|_| flow.mode.relay);
                     match kind {
                         Some(pick) => {
                             let y = attn::step_relay(session, cfg, state, layer, w, x_dev, pick)?;

@@ -16,9 +16,9 @@ pub const PREFILL_TAIL_SMALL_RAM: usize = 128;
 pub const VERIFY_MAX: usize = 14;
 
 /// D5: số token đoán mỗi lượt khi không đặt `LLMK_VERIFY` và card không chứa hết expert. Trên
-/// RTX 4060 lượt 5 token rẻ nhất tính trên mỗi token; lượt 15 token đắt gấp đôi vì mỗi hàng
-/// thêm vào mang theo expert trượt riêng, xem docs/D5.md.
-pub const VERIFY_AUTO: usize = 4;
+/// RTX 4060 lượt 7 token rẻ nhất tính trên mỗi token; lượt dài hơn mang theo nhiều expert trượt
+/// riêng và mất nhiều hơn khi đoán sai, xem docs/D5.md.
+pub const VERIFY_AUTO: usize = 6;
 
 /// D5: hậu tố khớp ngắn nhất được phép đoán. Khớp ngắn (tên, cụm từ, câu trích) hay rẽ sang hướng
 /// khác giữa lượt.

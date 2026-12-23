@@ -72,7 +72,7 @@ impl GreedyDecoder {
         let mut lm_time = std::time::Duration::ZERO;
         let mut rewind = std::time::Duration::ZERO;
         let mut replay = std::time::Duration::ZERO;
-        let checked = self.run(
+        let checked = self.run_token(
             |model, seq| -> Result<Option<(Vec<u32>, bool)>, DecoderError> {
                 let embeds =
                     gather_bound_many(&mut model.session, model.embed, &chunk, model.cfg.hidden)?;
@@ -101,7 +101,9 @@ impl GreedyDecoder {
                 let before = tick
                     .filter(|_| out.len() < chunk.len())
                     .map(|_| std::time::Instant::now());
-                let ready = exp.finish_verify(state, mark, out.len()).map_err(layout)?;
+                let ready = exp
+                    .finish_verify(state, &model.session, mark, out.len())
+                    .map_err(layout)?;
                 if ready {
                     seq.tokens_seen += out.len() as u32;
                 }

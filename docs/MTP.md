@@ -75,7 +75,7 @@ Bản thử chạy trọn vẹn trên card: lớp 40 nạp cùng model (thêm 0,
 
 Với văn bản lặp (lượt 5 token đoán từ n-gram), đi xen kẽ chậm hơn đường theo lô: 76 so với 96 tok/s.
 
-Muốn MTP có lợi, lượt hai token kể cả bước đoán phải dưới khoảng 1,6 lần một bước thường. Hướng còn lại là đưa đường theo lô (đọc trọng số dense một lần cho cả hai hàng) sang tiếp sức và băng ghi.
+Muốn MTP có lợi, lượt hai token kể cả bước đoán phải dưới khoảng 1,6 lần một bước thường. Đường theo lô có tiếp sức ([D5](D5.md#lô-tiếp-sức-23122026)) đã làm sau đó cũng không đủ: lượt hai token tốn 29,5 ms trong khi một bước thường khoảng 17 ms, chưa tính bước đoán.
 
 ## Việc tiếp theo (viết trước khi thử)
 

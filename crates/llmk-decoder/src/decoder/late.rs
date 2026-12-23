@@ -4,11 +4,11 @@ use super::*;
 
 /// Chạy một token của `GreedyDecoder`, tự phục hồi một lần.
 pub(super) trait LateRetry {
-    /// `step` nạp đúng một token. Khi nó lỗi vì CPU trả lời chậm, nạp lại cả chuỗi trước token đó
+    /// `step` chạy một lượt từ trạng thái hiện tại. Khi nó lỗi vì CPU trả lời chậm, nạp lại cả chuỗi trước lượt đó
     /// (không tiếp sức nữa) rồi chạy lại `step`. Lỗi khác trả nguyên.
     fn run_token<T>(
         &mut self,
-        step: impl Fn(&mut DecoderModel, &mut Sequence) -> Result<T, DecoderError>,
+        step: impl FnMut(&mut DecoderModel, &mut Sequence) -> Result<T, DecoderError>,
     ) -> Result<T, DecoderError>;
 
     /// Đặt lại chuỗi rồi nạp `tokens`.
@@ -18,9 +18,9 @@ pub(super) trait LateRetry {
 impl LateRetry for GreedyDecoder {
     fn run_token<T>(
         &mut self,
-        step: impl Fn(&mut DecoderModel, &mut Sequence) -> Result<T, DecoderError>,
+        mut step: impl FnMut(&mut DecoderModel, &mut Sequence) -> Result<T, DecoderError>,
     ) -> Result<T, DecoderError> {
-        let first = self.run(&step);
+        let first = self.run(&mut step);
         let late = first.is_err() && self.model.exp.as_ref().is_some_and(crate::exp::relay_late);
         if !late {
             return first;
@@ -34,7 +34,7 @@ impl LateRetry for GreedyDecoder {
             tokens.len()
         );
         self.refill(&tokens)?;
-        self.run(&step)
+        self.run(&mut step)
     }
 
     fn refill(&mut self, tokens: &[u32]) -> Result<(), DecoderError> {

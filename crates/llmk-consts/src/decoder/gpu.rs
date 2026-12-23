@@ -12,8 +12,11 @@ pub mod drv {
         pub const IN_Y: usize = IN + 64;
         pub const STRIDE: usize = (IN_Y + RELAY_HIDDEN * 4).next_multiple_of(4096);
 
-        /// Byte của ô trên card: `[seq, trễ | vị trí | header mọi vị trí | bảng RoPE]`.
-        pub const TOKEN_CELL: usize = 48 + 256 * 4;
+        /// Ô trên card: `[seq, trễ]` 16 byte, rồi `[vị trí | header mọi vị trí | bảng RoPE]` của từng
+        /// token trong lượt, nhiều nhất `CELL_ROWS`.
+        pub const CELL_HEAD: usize = 16;
+        pub const CELL_ROW: usize = 32 + 256 * 4;
+        pub const CELL_ROWS: usize = crate::decoder::decode::VERIFY_MAX + 1;
 
         /// Ô chọn khối của một lớp attention sparse: chiều card ghi `[cờ | khoá, query indexer]`, rồi
         /// chiều host ghi `[cờ | trễ | header và vị trí]`. Khớp với `gen_host.py`.
@@ -32,6 +35,23 @@ pub mod drv {
         /// Từ lớp này của token kế, ô bảng của expert mới chép mới được ghi: tới đó DMA đã xong,
         /// nên card không phải đợi nó.
         pub const PUBLISH_LAYER: usize = 10;
+    }
+
+    pub mod lot {
+        /// f32 tạm mỗi token của DeltaNet: `[ba 64 | g, beta 64 | qkv 12.288 | o 4.096]`.
+        pub const DELTA_WORK: usize = 64 + 64 + 12_288 + 4_096;
+        /// f32 tạm mỗi token của attention, theo thứ tự trong `lot_attn`: q kèm cổng, k, v, khoá và
+        /// query indexer, bản gửi CPU, `[K | V]` mới, q, đầu ra, danh sách vị trí.
+        pub const ATTN_WORK: usize = 8_192
+            + 512
+            + 512
+            + 128
+            + 512
+            + super::relay::PICK_WORDS
+            + 1_024
+            + 4_096
+            + 4_096
+            + super::relay::PICK_META;
     }
 
     pub mod flow {

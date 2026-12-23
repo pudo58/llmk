@@ -122,6 +122,37 @@ impl StateMark {
             .extend_from_slice(&lanes[lanes.len().saturating_sub(128 * LANES)..]);
     }
 
+    /// Mốc K/V sau `len` vị trí, đặt sau khi cả lượt đã chạy: K/V và khoá thô chỉ nối thêm, khoá khối
+    /// lấy từ `picks` (lớp không có trong đó giữ như trước lượt).
+    pub(super) fn attention_rows(
+        &mut self,
+        state: &ExpState,
+        picks: &super::attn::Picks,
+        len: usize,
+        cfg: &ExpConfig,
+    ) {
+        let kv = len * cfg.n_kv * cfg.head_dim;
+        let t = len - state.tokens.len() - 1;
+        for s in 0..self.attn.len() {
+            self.attention(state, s);
+            let mark = &mut self.attn[s];
+            let has_key = state.idx_k[s].len() == state.tokens.len() * cfg.indexer_dim;
+            let picked = picks.mark(s, t);
+            let key = if has_key || picked.is_some() {
+                len * cfg.indexer_dim
+            } else {
+                0
+            };
+            let lanes = len.div_ceil(LANES) * LANES * cfg.n_kv * cfg.head_dim;
+            let [.., blocks, _, packed] = mark.lengths;
+            let (blocks, packed) = picked.map_or((blocks, packed), |p| (p.0, p.1));
+            mark.lengths = [kv, kv, key, blocks, lanes, packed];
+            if let Some(p) = picked {
+                mark.tail.clone_from(&p.2);
+            }
+        }
+    }
+
     pub(super) fn kv_lengths(&self, kv_dim: usize, out: &mut Vec<usize>) {
         out.clear();
         out.extend(self.attn.iter().map(|m| m.lengths[0] / kv_dim.max(1)));

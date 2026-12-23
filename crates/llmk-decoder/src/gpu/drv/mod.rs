@@ -14,6 +14,7 @@ mod gemv;
 mod graph;
 mod hc;
 mod launch;
+mod lot;
 mod mem;
 mod moe;
 mod moe_group;
@@ -51,6 +52,7 @@ pub(crate) use ffi::nvml_driver_version;
 pub(crate) use flow::{FlowDelta, FlowOut};
 pub(crate) use gdn::GdnLaunch;
 pub(crate) use hc::HcLaunch;
+pub(crate) use lot::{LotHc, LotMoe};
 pub(crate) use moe::{ColdPair, MmaJob, MoeLaunch};
 pub(crate) use moe_group::GroupJob;
 pub(crate) use ple::PleLaunch;
@@ -60,12 +62,13 @@ pub(crate) use relay::RelayPort;
 /// `mod.rs`, `launch.rs`, `graph.rs`). Nơi gọi cần `use ...::drv::ops::*`.
 pub(crate) mod ops {
     pub(crate) use super::attn::AttnOps;
-    pub(crate) use super::attn_relay::AttnRelayOps;
+    pub(crate) use super::attn_relay::{AttnRelayOps, AttnStoreOps};
     pub(crate) use super::dense::{DenseAttnOps, DenseDeltaOps, DenseOps};
     pub(crate) use super::flow::FlowOps;
     pub(crate) use super::gdn::{GdnKernelOps, GdnOps};
     pub(crate) use super::gemv::{GemvOps, GemvRowsOps};
     pub(crate) use super::hc::{HcBatchOps, HcOps};
+    pub(crate) use super::lot::LotOps;
     pub(crate) use super::mem::{BulkOps, CopyOps, MemOps, PinOps, PrefetchOps, PrewarmOps};
     pub(crate) use super::moe::{MoeBatchOps, MoeFastOps, MoeManyOps, MoeOps};
     pub(crate) use super::moe_group::MoeGroupOps;
@@ -188,6 +191,8 @@ pub(crate) struct Device {
     kv_back: dense::KvBack,
     /// Hộp thư giữa card và CPU của token đang chạy.
     relay: relay::Relay,
+    /// Vùng của lượt kiểm nhiều token.
+    lot: lot::Lot,
     /// Mục 4 PLAN_V3: vùng đệm host (bộ nhớ thường) mà `htod_bytes` chép nguồn vào trước khi xếp
     /// lệnh chép lên card.
     /// Cấp lần đầu cần dùng, `up_want` byte. Phần đã dùng chỉ được dùng lại sau một lần

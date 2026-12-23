@@ -15,7 +15,7 @@ pub(crate) fn relay_fits(cfg: &ExpConfig, w: &FfnWeights) -> bool {
 /// thứ tự cộng, nên trùng bit. Lớp lỗi vẫn được trả lời (bằng 0) để card không đợi, và lỗi đầu tiên
 /// được trả cho caller. Dừng sớm khi `stop`.
 pub(crate) fn relay_serve<'a>(
-    ram: impl Fn(ExpertKey) -> Option<&'a [u8]>,
+    ram: super::super::RamView<'a>,
     cfg: &ExpConfig,
     layers: &[super::super::weights::LayerWeights],
     port: RelayPort,
@@ -26,7 +26,7 @@ pub(crate) fn relay_serve<'a>(
     let mut y = vec![0f32; cfg.hidden];
     for (layer, lw) in layers.iter().enumerate() {
         if let super::super::weights::BlockWeights::Attn(w) = &lw.block {
-            match picks.serve(cfg, layer, w, port, stop) {
+            match picks.serve(cfg, layer, w, port, (0, 0), stop) {
                 Ok(true) => {}
                 Ok(false) => break,
                 Err(err) if first.is_ok() => first = Err(err),
@@ -43,7 +43,7 @@ pub(crate) fn relay_serve<'a>(
             continue;
         }
         y.fill(0.);
-        let done = relay_layer(&ram, cfg, layer, &lw.ffn, route, &miss, x, &mut y);
+        let done = relay_layer(ram, cfg, layer, &lw.ffn, route, &miss, x, &mut y);
         if done.is_err() {
             y.fill(0.);
         }
@@ -56,9 +56,123 @@ pub(crate) fn relay_serve<'a>(
     first
 }
 
+/// Như `relay_serve` cho lô `n` token: ở mỗi lớp trả lời attention rồi MoE của mọi token. Hộp thư MoE
+/// của token `t` là `layer * n + t`; `picks` kèm số slot attention của model.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn lot_serve<'a>(
+    ram: super::super::RamView<'a>,
+    cfg: &ExpConfig,
+    layers: &[super::super::weights::LayerWeights],
+    port: RelayPort,
+    (picks, slots): (&mut super::super::attn::Picks, usize),
+    n: usize,
+    stop: &AtomicBool,
+) -> Result<(), ExpError> {
+    let mut first = Ok(());
+    let mut ys = vec![0f32; n * cfg.hidden];
+    'layers: for (layer, lw) in layers.iter().enumerate() {
+        if let super::super::weights::BlockWeights::Attn(w) = &lw.block {
+            for t in 0..n {
+                match picks.serve(cfg, layer, w, port, (t, slots), stop) {
+                    Ok(true) => {}
+                    Ok(false) => break 'layers,
+                    Err(err) if first.is_ok() => first = Err(err),
+                    Err(_) => {}
+                }
+            }
+        }
+        let mut rows = Vec::with_capacity(n);
+        for t in 0..n {
+            let Some(row) = port.wait(layer * n + t, stop) else {
+                break 'layers;
+            };
+            rows.push(row);
+        }
+        ys.fill(0.);
+        let tick = std::time::Instant::now();
+        let done = lot_layer(ram, cfg, layer, &lw.ffn, &rows, &mut ys);
+        if done.is_err() {
+            ys.fill(0.);
+        }
+        for (t, ((rb, _), y)) in rows.iter().zip(ys.chunks_exact(cfg.hidden)).enumerate() {
+            if Routed::new(rb, cfg.top_k).hit_count() < cfg.top_k {
+                port.reply(layer * n + t, y);
+            }
+        }
+        match done {
+            Ok(count) => {
+                MOE_N[0].fetch_add(count as u64, Ordering::Relaxed);
+                if layer_stats() {
+                    layer_add(layer, 1, count as u64);
+                    layer_add(layer, 3, tick.elapsed().as_micros() as u64);
+                }
+            }
+            Err(err) if first.is_ok() => first = Err(err),
+            Err(_) => {}
+        }
+    }
+    first
+}
+
+/// Expert trượt của mọi token ở một lớp, cộng vào hàng của token trong `ys`. Trả số lần tính.
+fn lot_layer<'a>(
+    ram: super::super::RamView<'a>,
+    cfg: &ExpConfig,
+    layer: usize,
+    w: &FfnWeights,
+    rows: &[([u32; ROUTE_WORDS], &[f32])],
+    ys: &mut [f32],
+) -> Result<usize, ExpError> {
+    let mut jobs = Vec::new();
+    for (row, (rb, _)) in rows.iter().enumerate() {
+        let route = Routed::new(rb, cfg.top_k);
+        for slot in route.miss_slots() {
+            let id = route.ids()[slot];
+            let key = ExpertKey {
+                layer: layer as u32,
+                expert: id,
+            };
+            if id as usize >= cfg.experts {
+                return Err(ExpError::Layout("moe_route trả ID expert lệch".into()));
+            }
+            let blob =
+                ram(key).ok_or_else(|| ExpError::Layout(format!("expert {key:?} không ở RAM")))?;
+            jobs.push(RowMiss {
+                row,
+                blob,
+                scale: route.weight(slot),
+            });
+        }
+    }
+    let xs: Vec<&[f32]> = rows.iter().map(|&(_, x)| x).collect();
+    routed_rows(&jobs, &w.part_lens, w.types, (cfg.hidden, cfg.ffn), &xs, ys)?;
+    Ok(jobs.len())
+}
+
+/// Xếp MoE của lô tiếp sức.
+pub(crate) fn lot_moe(
+    session: &Session,
+    cfg: &ExpConfig,
+    layer: usize,
+    w: &FfnWeights,
+) -> Result<(), ExpError> {
+    let [gate, up, down] = w.shared.map(|m| m.bytes(session));
+    let shared = crate::gpu::lookup_shared(gate, up, down, cfg.ffn, cfg.hidden)
+        .ok_or_else(|| ExpError::Layout(format!("shared expert lớp {layer} không ở card")))?;
+    let router = w.router.bytes(session);
+    Ok(crate::gpu::lot_moe(
+        router,
+        layer,
+        cfg.hidden,
+        shared,
+        &w.shared_gate,
+        w.types,
+    )?)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn relay_layer<'a>(
-    ram: &impl Fn(ExpertKey) -> Option<&'a [u8]>,
+    ram: super::super::RamView<'a>,
     cfg: &ExpConfig,
     layer: usize,
     w: &FfnWeights,
