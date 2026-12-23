@@ -1,5 +1,8 @@
 //! Yêu cầu `POST /v1/chat/completions` theo định dạng của OpenAI.
 
+use std::hash::{BuildHasher, RandomState};
+
+use llmk_decoder::Sampling;
 use llmk_tok::{ChatMessage, Effort, Role, Thinking};
 
 use super::http::Refusal;
@@ -13,9 +16,58 @@ pub(super) struct ChatRequest {
     /// `None`: tới khi hết ngữ cảnh.
     pub max_new: Option<u32>,
     pub stop: Vec<String>,
+    pub choice: Choice,
     pub stream: bool,
     /// Gửi số token ở đoạn cuối của luồng.
     pub usage: bool,
+}
+
+/// Cách chọn token bên gọi yêu cầu.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct Choice {
+    pub temperature: Option<f32>,
+    pub top_p: Option<f32>,
+    pub top_k: Option<u32>,
+    pub seed: Option<u64>,
+}
+
+impl Choice {
+    fn read(json: &Json) -> Result<Self, Refusal> {
+        let within = |name, kind, max: f64| {
+            field(json, name, kind, |v| {
+                v.num().filter(|n| (0.0..=max).contains(n))
+            })
+            .map(|n| n.map(|n| n as f32))
+        };
+        Ok(Self {
+            temperature: within("temperature", "số từ 0 đến 2", 2.0)?,
+            top_p: within("top_p", "số từ 0 đến 1", 1.0)?,
+            top_k: field(json, "top_k", "số nguyên không âm", Json::count)?,
+            seed: field(json, "seed", "số nguyên", |v| {
+                v.num()
+                    .filter(|n| n.fract() == 0.0)
+                    .map(|n| n as i64 as u64)
+            })?,
+        })
+    }
+
+    /// `None`: luôn lấy token điểm cao nhất, khi `temperature` là 0 hoặc bên gọi không nói gì. Thông số
+    /// thiếu thì theo `model`; thiếu `seed` thì mỗi yêu cầu một seed.
+    pub fn sampling(&self, model: Sampling) -> Option<Sampling> {
+        let asked = self.top_p.is_some() || self.top_k.is_some();
+        let temperature = self
+            .temperature
+            .or_else(|| asked.then_some(model.temperature))
+            .filter(|t| *t > 0.0)?;
+        Some(Sampling {
+            temperature,
+            top_p: self.top_p.unwrap_or(model.top_p),
+            top_k: self.top_k.map_or(model.top_k, |k| k as usize),
+            seed: self
+                .seed
+                .unwrap_or_else(|| RandomState::new().hash_one(model.seed)),
+        })
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -52,8 +104,8 @@ fn field<T>(
 }
 
 impl ChatRequest {
-    /// `temperature`, `top_p` và các tham số chọn token khác được bỏ qua: llmk luôn chọn token có
-    /// điểm cao nhất. Thứ làm sai nghĩa câu trả lời nếu bỏ qua (tool, ảnh, `n`) thì báo lỗi.
+    /// Tham số chọn token ngoài `Choice` (như `presence_penalty`) được bỏ qua. Thứ làm sai nghĩa câu
+    /// trả lời nếu bỏ qua (tool, ảnh, `n`) thì báo lỗi.
     pub fn parse(body: &[u8]) -> Result<Self, Refusal> {
         let text = std::str::from_utf8(body).map_err(|_| bad("nội dung không phải UTF-8"))?;
         let json = Json::parse(text).map_err(bad)?;
@@ -90,6 +142,7 @@ impl ChatRequest {
                 .into_iter()
                 .filter(|s| !s.is_empty())
                 .collect(),
+            choice: Choice::read(&json)?,
             stream: field(&json, "stream", "true hoặc false", Json::bool)?.unwrap_or(false),
             usage: usage.unwrap_or(false),
         })

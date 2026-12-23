@@ -172,6 +172,15 @@ pub(super) fn append_logits(path: &Path, logits: &[f32]) -> Result<(), DecoderEr
         .map_err(|err| DecoderError::Layout(format!("LLMK_LOGITS_DUMP {}: {err}", path.display())))
 }
 
+pub(super) fn check_logits(logits: &[f32]) -> Result<(), DecoderError> {
+    if logits.iter().any(|v| v.is_nan()) {
+        return Err(DecoderError::Layout(
+            "logits có NaN: trọng số hỏng hoặc phép tính trước đó bị tràn".into(),
+        ));
+    }
+    Ok(())
+}
+
 impl DecoderModel {
     pub(super) fn select(
         &self,
@@ -185,11 +194,7 @@ impl DecoderModel {
         } else {
             dump_logits(&logits)?;
         }
-        if logits.iter().any(|v| v.is_nan()) {
-            return Err(DecoderError::Layout(
-                "logits có NaN: trọng số hỏng hoặc phép tính trước đó bị tràn".into(),
-            ));
-        }
+        check_logits(&logits)?;
         let best = argmax_greedy(&logits);
         if profile_enabled() {
             let top = logits[best as usize];

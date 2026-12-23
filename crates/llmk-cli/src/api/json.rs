@@ -46,6 +46,13 @@ impl Json {
         }
     }
 
+    pub fn num(&self) -> Option<f64> {
+        match self {
+            Self::Num(n) => Some(*n),
+            _ => None,
+        }
+    }
+
     /// Số nguyên không âm vừa `u32`.
     pub fn count(&self) -> Option<u32> {
         match self {

@@ -132,10 +132,11 @@ textarea {
 .tools { display: flex; align-items: center; gap: 16px; margin-top: 10px; font-size: 14px; }
 .tools label { display: flex; align-items: center; gap: 8px; cursor: pointer; }
 .tools input { width: 16px; height: 16px; accent-color: var(--accent); }
+.tools select { padding: 4px 6px; border: 1px solid var(--line); border-radius: 6px; background: var(--panel); color: var(--ink); font: inherit; }
 .hint { flex: 1; color: var(--soft); text-align: right; }
 #send { min-width: 84px; border-color: var(--accent); background: var(--accent); color: var(--accent-ink); font-weight: 600; }
 #send.stop { background: none; color: var(--bad); border-color: var(--bad); }
 @media (max-width: 640px) {
   .hint, #model { display: none; }
-  .tools { justify-content: space-between; }
+  .tools { flex-wrap: wrap; justify-content: space-between; gap: 10px 16px; }
 }

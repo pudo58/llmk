@@ -2,8 +2,8 @@
 // Trang chat của `llmk api`. Chữ của model chỉ đi vào trang qua textContent, không bao giờ qua HTML.
 
 const $ = (id) => document.getElementById(id);
-const [log, empty, form, box, send, think, room] =
-  ["log", "empty", "form", "box", "send", "think", "room"].map($);
+const [log, empty, form, box, send, think, tone, room] =
+  ["log", "empty", "form", "box", "send", "think", "tone", "room"].map($);
 const SAVED = "llmk-chat";
 const count = new Intl.NumberFormat("vi-VN");
 
@@ -209,7 +209,7 @@ function showRoom(used) {
 
 function save() {
   try {
-    localStorage.setItem(SAVED, JSON.stringify({ turns, about, think: think.checked }));
+    localStorage.setItem(SAVED, JSON.stringify({ turns, about, think: think.checked, tone: tone.value }));
   } catch {
     // Hết chỗ lưu thì vẫn chat được, chỉ là tải lại trang sẽ mất.
   }
@@ -221,6 +221,7 @@ function restore() {
     turns = saved.turns.filter((t) => typeof t.content === "string");
     about = typeof saved.about === "string" ? saved.about : "";
     think.checked = saved.think === true;
+    if ([...tone.options].some((one) => one.value === saved.tone)) tone.value = saved.tone;
   } catch {
     turns = [];
   }
@@ -317,6 +318,7 @@ async function ask(question) {
         stream: true,
         stream_options: { include_usage: true },
         enable_thinking: think.checked,
+        temperature: Number(tone.value),
       }),
     });
     if (!reply.ok) {
@@ -397,6 +399,7 @@ box.addEventListener("keydown", (event) => {
   if (!running) form.requestSubmit();
 });
 think.addEventListener("change", save);
+tone.addEventListener("change", save);
 $("fresh").addEventListener("click", () => {
   if (turns.length && !confirm("Xoá hội thoại này và bắt đầu lại?")) return;
   running?.abort();

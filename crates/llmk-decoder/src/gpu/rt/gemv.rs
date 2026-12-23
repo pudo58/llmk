@@ -27,6 +27,32 @@ pub(crate) fn try_greedy(
     Ok(best)
 }
 
+/// Ít nhất `k` token đứng đầu của LM head với `x` đã chuẩn hoá, chưa xếp, điểm trùng bit với GEMV đủ
+/// hàng. `None` khi card không có bản phác hoặc không lọc được: caller lấy cả logits.
+pub(crate) fn try_leaders(
+    session: &Session,
+    output: llmk_core::ResidentId,
+    rows: usize,
+    x: &[f32],
+    k: usize,
+) -> Result<Option<Vec<(f32, u32)>>, GemvError> {
+    let mut slot = access();
+    let Some(rt) = slot.as_mut() else {
+        return Ok(None);
+    };
+    let weight = session.resident(output);
+    let Some(mat) = rt.resident_mat(weight, rows, x.len()) else {
+        return Ok(None);
+    };
+    let started = std::time::Instant::now();
+    let list = rt
+        .leaders_fast(mat, x, k)
+        .map_err(|err| GemvError::Device(err.msg))?;
+    GEMV_US.fetch_add(started.elapsed().as_micros() as u64, Relaxed);
+    GEMV_N.fetch_add(1, Relaxed);
+    Ok(list)
+}
+
 /// D5: token greedy của từng hàng `xs` (`[m, cols]`, đã chuẩn hoá) qua LM head trên card.
 /// `None` khi LM head không ở card hoặc không chạy được theo lô.
 pub(crate) fn try_greedy_many(

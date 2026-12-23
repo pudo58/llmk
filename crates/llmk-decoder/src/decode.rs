@@ -2,7 +2,7 @@ use std::fmt;
 use std::fs::File;
 use std::path::Path;
 
-use crate::decoder::{DecoderError, GreedyDecoder, Resume};
+use crate::decoder::{DecoderError, Dice, Draw, GreedyDecoder, Resume, Sampling};
 pub use llmk_consts::decoder::decode::{
     PREFILL_BATCH_DEFAULT, PREFILL_TAIL_DEFAULT, PREFILL_TAIL_SMALL_RAM,
 };
@@ -161,6 +161,7 @@ pub fn decode_watched(
         max_new: request.max_new,
         use_gpu: request.use_gpu,
         mark: None,
+        sampling: None,
     };
     run_on(&mut dec, &turn, load_secs, watch)
 }
@@ -244,6 +245,8 @@ struct Turn<'a> {
     use_gpu: bool,
     /// Đặt mốc sau chừng này token của prompt để yêu cầu sau quay về được.
     mark: Option<usize>,
+    /// `None`: luôn lấy token điểm cao nhất.
+    sampling: Option<Sampling>,
 }
 
 /// Nạp phần `prompt` mà chuỗi chưa có. `single`: từng token một, không đụng tới expert đang nằm trên
@@ -356,6 +359,7 @@ fn run_on(
     let mut cur = *out.last().expect("ids không rỗng");
     #[cfg(any(windows, target_os = "linux"))]
     let g4 = if request.forced.is_none()
+        && request.sampling.is_none()
         && request.use_gpu
         && !llmk_env::LOGITS_DUMP.is_set()
         && !llmk_env::PROFILE.on()
@@ -378,8 +382,9 @@ fn run_on(
         // context còn lại lẫn số token còn được sinh.
         let room = (ctx - seen).min((request.max_new - timing.gen_tokens) as usize);
         let draft = spec.draft(&out, room - 1);
+        let dice = request.sampling.map(|how| Dice { how, at: out.len() });
         if !draft.is_empty() {
-            let ids = dec.generate_verified(cur, &draft)?;
+            let ids = dec.verify_draft(cur, &draft, dice)?;
             if let Some(log) = &mut routes {
                 log.commit(timing.gen_tokens, ids.len())?;
             }
@@ -408,6 +413,7 @@ fn run_on(
         let fast: Option<u32> = None;
         let next = match fast {
             Some(id) => id,
+            None if dice.is_some() => dec.draw_next(cur, dice)?,
             None => dec
                 .step_with_dump(cur, true, request.dump)?
                 .expect("generate phải trả token"),

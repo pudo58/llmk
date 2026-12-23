@@ -60,7 +60,7 @@ for part in llm.chat.completions.create(
 - `messages` nhận vai `system`, `developer`, `user`, `assistant`. `content` là chuỗi hoặc các phần `text`. Mỗi lần phải gửi lại cả hội thoại, như API của OpenAI; phần trùng với yêu cầu trước không phải đọc lại, xem [Giữ hội thoại](#giữ-hội-thoại).
 - `max_tokens`, `max_completion_tokens`, `stop`, `stream_options.include_usage` hoạt động như của OpenAI. Không đặt số token thì viết tới khi model dừng hoặc hết ngữ cảnh.
 - Thinking: `reasoning_effort` (`none`, `low`, `medium`, `high`, `xhigh`) hoặc `enable_thinking` (đặt ngoài hay trong `chat_template_kwargs` đều được). Phần suy nghĩ nằm ở `reasoning_content`, tách khỏi `content`.
-- `temperature`, `top_p`, `seed` và các tham số chọn token khác bị bỏ qua: llmk luôn chọn token có điểm cao nhất.
+- `temperature` (0–2), `top_p` (0–1), `top_k` và `seed`: xem [Độ ngẫu nhiên](#độ-ngẫu-nhiên). Tham số chọn token khác, như `presence_penalty`, bị bỏ qua.
 - Tool, ảnh, `n` khác 1, `logprobs` và `response_format` khác `text` thì báo lỗi 400 thay vì trả lời sai ý.
 
 Lỗi có dạng `{"error": {"message": ..., "type": ..., "code": ...}}`. Hội thoại dài hơn ngữ cảnh thì `code` là `context_length_exceeded`.
@@ -70,6 +70,16 @@ Lỗi có dạng `{"error": {"message": ..., "type": ..., "code": ...}}`. Hội 
 - **Một yêu cầu một lúc.** Yêu cầu khác xếp hàng, tối đa 32 kết nối. Bên gọi đóng kết nối thì lượt sinh dừng và tới yêu cầu kế.
 - **Hai mẫu chat.** Qwen4 giữ phần suy nghĩ của mọi lượt nếu bên gọi gửi lại `reasoning_content`. Qwen3.6 bỏ phần suy nghĩ trước câu hỏi cuối, và chỉ nhận `system` ở đầu hội thoại. Model có mẫu khác thì `llmk api` báo lỗi lúc mở.
 - **Chỉ trong máy.** Máy chủ nghe ở 127.0.0.1 và ::1, không có mật khẩu và không có HTTPS. Đừng chuyển tiếp cổng này ra mạng.
+
+## Độ ngẫu nhiên
+
+Không đặt gì, hoặc `temperature` bằng 0, thì llmk luôn lấy token có điểm cao nhất. Lớn hơn 0 thì bốc theo xác suất: chia điểm cho `temperature`, giữ `top_k` token đứng đầu, rồi giữ nhóm nhỏ nhất có tổng xác suất đạt `top_p`.
+
+- **Thông số thiếu lấy theo file model** (`general.sampling.*`). Qwen4 khuyên `temperature` 1, `top_p` 0,95, `top_k` 20. Muốn bốc trên cả từ vựng thì gửi `"top_p": 1, "top_k": 0`. Chỉ gửi `top_p` hoặc `top_k` cũng là bật ngẫu nhiên.
+- **`seed`** cố định các số ngẫu nhiên theo vị trí token. Cùng seed thường cho cùng câu trả lời, nhưng nơi tính expert (CPU hay card) làm lệch số lẻ cuối nên không chắc trùng hẳn. Cần trùng hẳn thì chạy với `LLMK_DETERMINISTIC=1` ([tất định](TAT_DINH.md)).
+- **Trang chat** có ba kiểu trả lời: Ổn định (0), Cân bằng (0,6, mặc định) và Sáng tạo (1). Đổi kiểu giữa hội thoại không phải đọc lại gì.
+
+[D5](D5.md) vẫn đoán trước nhiều token khi bật ngẫu nhiên. Token đoán chỉ được nhận khi trùng token vừa bốc ở đúng vị trí đó, nên xác suất của câu trả lời không đổi.
 
 ## Giữ hội thoại
 

@@ -50,13 +50,14 @@ impl DecodeSession {
             max_new,
             use_gpu: self.use_gpu,
             mark: None,
+            sampling: None,
         };
         run_on(&mut self.dec, &turn, 0.0, watch)
     }
 
     /// Như `run`, nhưng giữ lại phần đầu của `ids` đã nạp ở yêu cầu trước và chỉ đọc phần mới
     /// (`DecodeTiming::kept_tokens`). `mark` là số token của `ids` tới hết câu hỏi: yêu cầu sau khác
-    /// ở phần trả lời thì vẫn quay về được chỗ đó.
+    /// ở phần trả lời thì vẫn quay về được chỗ đó. `sampling` là `None` thì luôn lấy token điểm cao nhất.
     ///
     /// Phần giữ lại có thể do lượt sinh tính ra thay vì prefill, hai đường làm tròn khác nhau, nên kết
     /// quả có thể lệch chút ít so với `run`.
@@ -66,6 +67,7 @@ impl DecodeSession {
         mark: usize,
         ctx: u32,
         max_new: u32,
+        sampling: Option<Sampling>,
         watch: Watch<'_>,
     ) -> Result<(Vec<u32>, DecodeTiming), DecodeError> {
         let Some((_, prompt)) = ids.split_last() else {
@@ -85,6 +87,7 @@ impl DecodeSession {
             max_new,
             use_gpu: self.use_gpu,
             mark: Some(mark),
+            sampling,
         };
         let done = run_on(&mut self.dec, &turn, 0.0, watch)?;
         self.whole = true;
@@ -104,6 +107,18 @@ impl DecodeSession {
         }
         self.finish_load()?;
         Ok(true)
+    }
+
+    /// Thông số chọn token ngẫu nhiên mà file model khuyên dùng.
+    pub fn sampling(&self) -> Sampling {
+        let index = self.dec.session().index();
+        let number = |key: &str| index.meta_f64(key).filter(|v| *v >= 0.0);
+        Sampling {
+            temperature: number("general.sampling.temp").unwrap_or(1.0) as f32,
+            top_p: number("general.sampling.top_p").unwrap_or(0.95).min(1.0) as f32,
+            top_k: index.meta_u64("general.sampling.top_k").unwrap_or(20) as usize,
+            seed: 0,
+        }
     }
 
     /// Tên card đang dùng, `None` khi chạy CPU.
@@ -149,6 +164,7 @@ impl DecodeSession {
                 forced: Some(forced),
                 dump: Some(file),
                 mark: None,
+                sampling: None,
                 use_gpu: self.use_gpu,
             };
             let watch = Watch {

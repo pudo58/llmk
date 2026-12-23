@@ -23,9 +23,13 @@ mod generate;
 mod head;
 mod late;
 mod resume;
+mod sample;
+pub(crate) use generate::Draw;
 pub use head::*;
 use late::LateRetry;
 pub(crate) use resume::Resume;
+pub(crate) use sample::Dice;
+pub use sample::Sampling;
 
 #[derive(Debug)]
 pub enum DecoderError {

@@ -14,6 +14,14 @@
 
 Khoá xếp như `greedy_tile`: điểm bằng nhau thì ID lớn hơn thắng, NaN thì quay về đường lấy cả logits.
 
+**Nhiều token đứng đầu.** Khi bật [độ ngẫu nhiên](API.md#độ-ngẫu-nhiên) với `top_k` từ 1 đến 256, hai kernel sau được thay bằng ba kernel:
+
+1. `sketch_seeds` ghi điểm thật của từng hàng trong 970 hàng tốt nhất.
+2. `sketch_rank` lấy điểm hạng `k` trong số đó làm điểm sàn. Đó là điểm thật của `k` hàng có thật, nên không vượt điểm hạng `k` của cả bảng.
+3. `sketch_lead` chấm thật mọi hàng có cận trên chạm tới sàn và ghi các hàng đạt sàn vào danh sách.
+
+Host xếp danh sách, giữ `k` hàng đầu rồi bốc. Danh sách tràn 1.024 hàng, có NaN, hoặc `top_k` ngoài khoảng trên thì tải cả logits về như trước. Trên Qwen4, cùng một văn bản, tải cả logits tốn thêm 1,9 ms mỗi token so với greedy, còn lọc 20 token trên card tốn thêm 0,4 ms (78,2 còn 75,7 token/s, 6 cặp xen kẽ, 200 token). `sketch_lists_the_same_leaders_as_the_full_logits` so danh sách với logits đầy đủ, trùng từng bit.
+
 ## Có an toàn không
 
 Đây là cận theo thống kê, không phải chứng minh. Token đúng chỉ bị bỏ sót khi điểm thô của nó thấp hơn điểm thật quá 10 độ lệch chuẩn. Đo trên logits thật của 12 prompt, 72 bước, khoảng 18 triệu điểm:

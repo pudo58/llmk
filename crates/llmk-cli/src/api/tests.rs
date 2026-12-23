@@ -1,6 +1,7 @@
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 
+use llmk_decoder::Sampling;
 use llmk_tok::{Effort, Role};
 
 use super::json::Json;
@@ -63,6 +64,47 @@ fn parse(body: &str) -> Result<ChatRequest, String> {
 }
 
 #[test]
+fn sampling_fills_what_the_caller_left_out() {
+    let model = Sampling {
+        temperature: 0.9,
+        top_p: 0.8,
+        top_k: 30,
+        seed: 0,
+    };
+    let read = |fields: &str| {
+        let hi = r#""messages":[{"role":"user","content":"x"}]"#;
+        let chat = parse(&format!("{{{hi}{fields}}}")).unwrap();
+        chat.choice.sampling(model)
+    };
+    // Không nói gì, hoặc nói 0, là luôn lấy token điểm cao nhất.
+    assert_eq!(read(""), None);
+    assert_eq!(read(r#","seed":5"#), None);
+    assert_eq!(read(r#","temperature":null"#), None);
+    assert_eq!(read(r#","temperature":0,"top_p":0.5"#), None);
+    // Nhỏ hơn mọi số `f32` thì cũng là 0.
+    assert_eq!(read(r#","temperature":1e-60"#), None);
+
+    let how = |temperature, top_p, top_k, seed| {
+        Some(Sampling {
+            temperature,
+            top_p,
+            top_k,
+            seed,
+        })
+    };
+    let got = read(r#","temperature":0.5,"seed":5"#);
+    assert_eq!(got, how(0.5, 0.8, 30, 5));
+    assert_eq!(
+        read(r#","top_p":0.5,"seed":-1"#),
+        how(0.9, 0.5, 30, u64::MAX)
+    );
+    let got = read(r#","temperature":2,"top_p":1,"top_k":0,"seed":0"#);
+    assert_eq!(got, how(2.0, 1.0, 0, 0));
+    let free = || read(r#","temperature":1"#).unwrap().seed;
+    assert_ne!(free(), free());
+}
+
+#[test]
 fn chat_requests_follow_the_openai_format() {
     let chat = parse(
         r#"{"model":"gì cũng được","temperature":0.7,"stream":true,"stream_options":{"include_usage":true},
@@ -99,6 +141,11 @@ fn chat_requests_follow_the_openai_format() {
     assert_eq!(chat.unwrap().max_new, Some(5));
 
     for (field, why) in [
+        (r#""temperature":2.5"#, "temperature"),
+        (r#""temperature":"cao""#, "temperature"),
+        (r#""top_p":-0.1"#, "top_p"),
+        (r#""top_k":1.5"#, "top_k"),
+        (r#""seed":0.5"#, "seed"),
         (r#""tools":[{}]"#, "tools"),
         (r#""n":2"#, "n = 1"),
         (r#""logprobs":true"#, "logprobs"),

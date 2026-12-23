@@ -199,8 +199,9 @@ fn generate(
         token: &mut token,
     };
     let server = |why: String| Refusal::new(500, why);
+    let sampling = chat.choice.sampling(session.sampling());
     let (all, timing) = session
-        .run_next(&ids, mark, ctx, max_new, watch)
+        .run_next(&ids, mark, ctx, max_new, sampling, watch)
         .map_err(|err| server(err.to_string()))?;
     history.keep(all, ids.len());
     if let Some(err) = broken {

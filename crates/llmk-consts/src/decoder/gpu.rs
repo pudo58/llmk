@@ -405,7 +405,12 @@ pub mod kernel {
     pub const K_SKETCH_SEED: usize = 102;
     pub const K_SKETCH_EXACT: usize = 103;
 
-    pub const KERNEL_NAMES: [&CStr; 104] = [
+    /// Nhóm token đứng đầu qua bản phác (`sketch.ptx`).
+    pub const K_SKETCH_SEEDS: usize = 104;
+    pub const K_SKETCH_RANK: usize = 105;
+    pub const K_SKETCH_LEAD: usize = 106;
+
+    pub const KERNEL_NAMES: [&CStr; 107] = [
         c"gemv",
         c"dequant",
         c"q4gemv",
@@ -510,6 +515,9 @@ pub mod kernel {
         c"sketch_scan",
         c"sketch_seed",
         c"sketch_exact",
+        c"sketch_seeds",
+        c"sketch_rank",
+        c"sketch_lead",
     ];
 }
 
@@ -573,6 +581,15 @@ pub mod sketch {
     /// Cận trên của điểm thật = điểm thô cộng chừng này độ lệch chuẩn. Đo trên 18 triệu điểm:
     /// lệch lớn nhất theo chiều này là 7,9; của token được chọn là 1,9.
     pub const SIGMAS: f32 = 10.0;
+
+    /// `top_k` lớn nhất card tự lọc. Lớn hơn thì tải cả logits về.
+    pub const TOP_MAX: usize = 256;
+
+    /// Số token tối đa của danh sách `sketch_lead`, trùng `LIST` trong `gen_sketch.py`.
+    pub const LIST: usize = 1024;
+
+    /// Đầu danh sách 16 byte (ô đếm), rồi mỗi token 8 byte `[điểm, hàng]`.
+    pub const LIST_BYTES: usize = 16 + LIST * 8;
 
     /// Dưới số slot expert này thì VRAM để cho expert, không dựng bản phác.
     pub const MIN_SLOTS: usize = 1024;

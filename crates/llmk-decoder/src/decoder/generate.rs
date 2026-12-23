@@ -55,8 +55,68 @@ impl GreedyDecoder {
         token: u32,
         draft: &[u32],
     ) -> Result<Vec<u32>, DecoderError> {
+        self.verify_draft(token, draft, None)
+    }
+
+    /// Bước 1: làm nóng cache expert trên card sau lô prefill cuối (`ExpModel::prefill_warm`).
+    pub fn prefill_warm(&mut self) -> Result<(), DecoderError> {
+        self.run(|model, seq| {
+            if let (Some(exp), Some(state)) = (&model.exp, &mut seq.exp) {
+                exp.prefill_warm(state, &mut model.session)
+                    .map_err(|err| DecoderError::Layout(err.to_string()))?;
+            }
+            Ok(())
+        })
+    }
+
+    pub fn prefill(&mut self, token_id: u32) -> Result<(), DecoderError> {
+        self.step_token(token_id, false).map(|_| ())
+    }
+
+    pub fn generate_next(&mut self, token_id: u32) -> Result<u32, DecoderError> {
+        Ok(self.step_token(token_id, true)?.expect("generate"))
+    }
+
+    #[cfg(any(windows, target_os = "linux"))]
+    pub(crate) fn generate_g4(&mut self, token: u32) -> Result<u32, DecoderError> {
+        self.run_token(|model, seq| {
+            // Model còn norm riêng trước LM head thì đầu ra lớp cuối chưa phải đầu vào của nó.
+            let head = (model.session.resident(model.output), model.output_rows);
+            crate::gpu::lm_plan(model.norm_weight.is_none().then_some(head), 0);
+            let hidden = model.forward_token(seq, token)?;
+            let x = model.normalize_output(&hidden)?;
+            let best = crate::gpu::try_greedy(&model.session, model.output, model.output_rows, &x)?;
+            match best {
+                Some(best) => Ok(best),
+                None => model.select(&hidden, None),
+            }
+        })
+    }
+}
+
+/// Sinh token theo `Dice`, hoặc lấy token điểm cao nhất khi không có.
+pub(crate) trait Draw {
+    /// Xem `GreedyDecoder::generate_verified`. Có `dice` thì `draft[i]` được nhận khi trùng token vừa
+    /// bốc ở vị trí đó, nên phân bố của chuỗi ra không đổi so với sinh từng token.
+    fn verify_draft(
+        &mut self,
+        token: u32,
+        draft: &[u32],
+        dice: Option<Dice>,
+    ) -> Result<Vec<u32>, DecoderError>;
+
+    fn draw_next(&mut self, token: u32, dice: Option<Dice>) -> Result<u32, DecoderError>;
+}
+
+impl Draw for GreedyDecoder {
+    fn verify_draft(
+        &mut self,
+        token: u32,
+        draft: &[u32],
+        dice: Option<Dice>,
+    ) -> Result<Vec<u32>, DecoderError> {
         if draft.is_empty() || self.model.exp.is_none() || self.runtime.gpu.is_none() {
-            return Ok(vec![self.generate_next(token)?]);
+            return Ok(vec![self.draw_next(token, dice)?]);
         }
         let chunk: Vec<u32> = std::iter::once(token)
             .chain(draft.iter().copied())
@@ -88,7 +148,17 @@ impl GreedyDecoder {
                 // `heads[i]` chỉ có nghĩa khi mọi token đoán trước nó đều đúng.
                 let mut out = Vec::with_capacity(chunk.len());
                 let lm = tick.map(|tick| tick.elapsed());
-                for (i, id) in model.select_many(&heads)?.into_iter().enumerate() {
+                // Chọn ngẫu nhiên thì tính từng vị trí, khỏi chạy LM head cho phần sau chỗ sai.
+                let mut greedy = match dice {
+                    Some(_) => Vec::new(),
+                    None => model.select_many(&heads)?,
+                }
+                .into_iter();
+                for (i, head) in heads.iter().enumerate() {
+                    let id = match dice {
+                        Some(dice) => model.sample(head, dice, i)?,
+                        None => greedy.next().expect("mỗi vị trí một token"),
+                    };
                     out.push(id);
                     if draft.get(i).is_some_and(|&guess| guess != id) {
                         break;
@@ -114,7 +184,7 @@ impl GreedyDecoder {
             },
         )?;
         let Some((out, ready)) = checked else {
-            return Ok(vec![self.generate_next(token)?]);
+            return Ok(vec![self.draw_next(token, dice)?]);
         };
         if !ready {
             let before = tick.map(|_| std::time::Instant::now());
@@ -157,38 +227,20 @@ impl GreedyDecoder {
         Ok(out)
     }
 
-    /// Bước 1: làm nóng cache expert trên card sau lô prefill cuối (`ExpModel::prefill_warm`).
-    pub fn prefill_warm(&mut self) -> Result<(), DecoderError> {
-        self.run(|model, seq| {
-            if let (Some(exp), Some(state)) = (&model.exp, &mut seq.exp) {
-                exp.prefill_warm(state, &mut model.session)
-                    .map_err(|err| DecoderError::Layout(err.to_string()))?;
-            }
-            Ok(())
-        })
-    }
-
-    pub fn prefill(&mut self, token_id: u32) -> Result<(), DecoderError> {
-        self.step_token(token_id, false).map(|_| ())
-    }
-
-    pub fn generate_next(&mut self, token_id: u32) -> Result<u32, DecoderError> {
-        Ok(self.step_token(token_id, true)?.expect("generate"))
-    }
-
-    #[cfg(any(windows, target_os = "linux"))]
-    pub(crate) fn generate_g4(&mut self, token: u32) -> Result<u32, DecoderError> {
+    fn draw_next(&mut self, token: u32, dice: Option<Dice>) -> Result<u32, DecoderError> {
+        let Some(dice) = dice else {
+            return self.generate_next(token);
+        };
         self.run_token(|model, seq| {
-            // Model còn norm riêng trước LM head thì đầu ra lớp cuối chưa phải đầu vào của nó.
-            let head = (model.session.resident(model.output), model.output_rows);
-            crate::gpu::lm_plan(model.norm_weight.is_none().then_some(head));
-            let hidden = model.forward_token(seq, token)?;
-            let x = model.normalize_output(&hidden)?;
-            let best = crate::gpu::try_greedy(&model.session, model.output, model.output_rows, &x)?;
-            match best {
-                Some(best) => Ok(best),
-                None => model.select(&hidden, None),
+            #[cfg(any(windows, target_os = "linux"))]
+            {
+                // Như `generate_g4`. Không lọc trên card được thì cũng đừng chọn sớm.
+                let top = dice.how.card_top().filter(|_| model.norm_weight.is_none());
+                let head = (model.session.resident(model.output), model.output_rows);
+                crate::gpu::lm_plan(top.map(|_| head), top.unwrap_or(0));
             }
+            let hidden = model.forward_token(seq, token)?;
+            model.sample(&hidden, dice, 0)
         })
     }
 }

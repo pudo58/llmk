@@ -129,6 +129,52 @@ fn sketch_picks_the_same_token_as_a_full_scan() {
     dev.free_ptr(mat.ptr);
 }
 
+/// Danh sách của card chứa đúng `k` token đứng đầu của logits đầy đủ, điểm trùng từng bit.
+#[test]
+fn sketch_lists_the_same_leaders_as_the_full_logits() {
+    let Some(mut dev) = open_or_skip() else {
+        return;
+    };
+    let mut rng = Rng(0x2545_f491_4f6c_dd1d);
+    let rows = BLOCK * 37 + 45;
+    let mut raw = matrix(&mut rng, rows);
+    let row = raw.len() / rows;
+    let copy = raw[300 * row..301 * row].to_vec();
+    raw[9000 * row..9001 * row].copy_from_slice(&copy);
+    let (mat, sketch) = upload(&mut dev, &raw, rows);
+    let mut logits = vec![0f32; rows];
+    for turn in 0..120 {
+        let mut x: Vec<f32> = (0..COLS).map(|_| rng.normal()).collect();
+        if turn % 3 == 1 {
+            for _ in 0..3 {
+                x[(rng.next() % COLS as u64) as usize] *= 60.0;
+            }
+        }
+        dev.gemv_kind(mat, &x, &mut logits).unwrap();
+        let mut want: Vec<(f32, u32)> = logits.iter().copied().zip(0..).collect();
+        want.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+        let k = [1, 20, 37][turn / 3 % 3];
+        let mut got = dev.top_sketch(mat, sketch, &x, k).unwrap().unwrap();
+        assert!(got.len() >= k, "{turn}: {} < {k}", got.len());
+        got.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+        // Mọi hàng trong danh sách là phần đầu của bảng xếp hạng thật, không thiếu hàng nào ở giữa.
+        let bits = |t: &[(f32, u32)]| t.iter().map(|t| (t.0.to_bits(), t.1)).collect::<Vec<_>>();
+        assert_eq!(bits(&got), bits(&want[..got.len()]), "{turn}");
+    }
+    // Mọi điểm bằng nhau thì danh sách tràn; NaN, hoặc `k` lớn hơn số khối: để host lo.
+    let zero = vec![0.0; COLS];
+    assert_eq!(dev.top_sketch(mat, sketch, &zero, 20).unwrap(), None);
+    let mut bad = vec![1.0; COLS];
+    bad[7] = f32::NAN;
+    assert_eq!(dev.top_sketch(mat, sketch, &bad, 20).unwrap(), None);
+    assert_eq!(
+        dev.top_sketch(mat, sketch, &vec![1.0; COLS], 39).unwrap(),
+        None
+    );
+    dev.free_ptr(sketch.bits);
+    dev.free_ptr(mat.ptr);
+}
+
 #[test]
 #[ignore = "đo thời gian, cần GPU CUDA"]
 fn sketch_timing() {
@@ -145,21 +191,24 @@ fn sketch_timing() {
     for _ in 0..20 {
         dev.greedy(mat, &x).unwrap();
         dev.greedy_sketch(mat, sketch, &x).unwrap();
+        dev.top_sketch(mat, sketch, &x, 20).unwrap();
     }
     eprintln!("{}", dev.kprof_flush().unwrap_or_default());
-    let mut times = [Vec::new(), Vec::new()];
+    let mut times = [Vec::new(), Vec::new(), Vec::new()];
+    let mut logits = vec![0f32; rows];
     for turn in 0..201 {
-        for mode in [turn % 2, 1 - turn % 2] {
+        for mode in [turn % 3, (turn + 1) % 3, (turn + 2) % 3] {
             let tick = std::time::Instant::now();
             let got = match mode {
-                0 => dev.greedy(mat, &x),
-                _ => dev.greedy_sketch(mat, sketch, &x),
+                0 => dev.gemv_kind(mat, &x, &mut logits).is_ok(),
+                1 => dev.greedy_sketch(mat, sketch, &x).unwrap().is_some(),
+                _ => dev.top_sketch(mat, sketch, &x, 20).unwrap().is_some(),
             };
-            assert!(got.unwrap().is_some());
+            assert!(got);
             times[mode].push(tick.elapsed().as_micros());
         }
     }
-    for (name, mut times) in ["quét hết", "bản phác"].iter().zip(times) {
+    for (name, mut times) in ["cả logits", "một token", "20 token"].iter().zip(times) {
         times.sort_unstable();
         eprintln!("{name}: {} us", times[times.len() / 2]);
     }

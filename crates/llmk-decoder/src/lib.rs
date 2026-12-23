@@ -32,7 +32,7 @@ pub use decode::{
     DecodeError, DecodeRequest, DecodeSession, DecodeTiming, Finish, Watch, decode, decode_timed,
     decode_watched,
 };
-pub use decoder::{BlockGroupRunner, DecoderError, GreedyDecoder, argmax_greedy};
+pub use decoder::{BlockGroupRunner, DecoderError, GreedyDecoder, Sampling, argmax_greedy};
 pub use deltanet::{DeltaNetError, DeltaNetParams, DeltaNetState, deltanet_step};
 pub use embedding::{EmbedError, gather_embedding_f32};
 pub use exp::runtime_state_bytes;

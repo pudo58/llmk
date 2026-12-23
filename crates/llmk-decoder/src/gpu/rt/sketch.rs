@@ -98,6 +98,14 @@ pub(super) trait SketchRuntime {
 
     /// Token của `x`: lấy từ lượt đã xếp trước nếu đúng vector đó, không thì chạy cả lượt.
     fn greedy_fast(&mut self, mat: DevMat, x: &[f32]) -> Result<Option<u32>, GpuError>;
+
+    /// Như `greedy_fast`, cho ít nhất `k` token đứng đầu (`SketchOps::top_sketch`).
+    fn leaders_fast(
+        &mut self,
+        mat: DevMat,
+        x: &[f32],
+        k: usize,
+    ) -> Result<Option<Vec<(f32, u32)>>, GpuError>;
 }
 
 impl SketchRuntime for Runtime {
@@ -153,7 +161,7 @@ impl SketchRuntime for Runtime {
     }
 
     fn pick_ahead(&mut self, mixed: &mut [f32]) -> Result<bool, GpuError> {
-        let (Some((key, rows)), Some(sketch)) = (self.ahead.plan, self.sketch) else {
+        let (Some((key, rows, top)), Some(sketch)) = (self.ahead.plan, self.sketch) else {
             return Ok(false);
         };
         let Some(mat) = self.resident.get(&key).filter(|mat| mat.rows == rows) else {
@@ -165,38 +173,63 @@ impl SketchRuntime for Runtime {
             cols: mat.cols,
             kind: mat.kind,
         };
-        self.dev.mix_and_pick(mat, sketch, mixed)
+        self.dev.mix_and_pick(mat, sketch, mixed, top)
     }
 
     fn greedy_fast(&mut self, mat: DevMat, x: &[f32]) -> Result<Option<u32>, GpuError> {
         let Some(sketch) = self.sketch else {
             return Ok(None);
         };
-        let same = |sent: Vec<f32>| {
-            sent.len() == x.len() && sent.iter().zip(x).all(|(a, b)| a.to_bits() == b.to_bits())
-        };
-        if self.ahead.sent.take().is_some_and(same) {
+        if self.ahead.take(x, 0) {
             return self.dev.pick_wait();
         }
         self.dev.greedy_sketch(mat, sketch, x)
+    }
+
+    fn leaders_fast(
+        &mut self,
+        mat: DevMat,
+        x: &[f32],
+        k: usize,
+    ) -> Result<Option<Vec<(f32, u32)>>, GpuError> {
+        let Some(sketch) = self.sketch else {
+            return Ok(None);
+        };
+        if self.ahead.take(x, k) {
+            return self.dev.top_wait();
+        }
+        self.dev.top_sketch(mat, sketch, x, k)
     }
 }
 
 /// Lượt chọn token xếp trước cho token đang chạy.
 #[derive(Default)]
 pub(super) struct LmAhead {
-    /// LM head và số hàng; `None` khi token này không cần chọn trên card.
-    plan: Option<(HostKey, usize)>,
-    /// Vector đã giao cho card, chưa lấy kết quả.
-    sent: Option<Vec<f32>>,
+    /// LM head, số hàng, và số token cần lấy (0: chỉ token đứng đầu). `None` khi token này không cần
+    /// chọn trên card.
+    plan: Option<(HostKey, usize, usize)>,
+    /// Vector đã giao cho card cùng số token cần lấy, chưa lấy kết quả.
+    sent: Option<(Vec<f32>, usize)>,
 }
 
-/// Token kế có chọn token bằng `weight` (`rows` hàng) trên đầu ra của lớp cuối hay không.
-pub(crate) fn lm_plan(plan: Option<(&[u8], usize)>) {
+impl LmAhead {
+    /// Lượt đang chờ có đúng là của `x` và `top` không. Lượt chờ bị bỏ dù đúng hay sai.
+    fn take(&mut self, x: &[f32], top: usize) -> bool {
+        self.sent.take().is_some_and(|(sent, asked)| {
+            asked == top
+                && sent.len() == x.len()
+                && sent.iter().zip(x).all(|(a, b)| a.to_bits() == b.to_bits())
+        })
+    }
+}
+
+/// Token kế có chọn token bằng `weight` (`rows` hàng) trên đầu ra của lớp cuối hay không. `top` bằng 0
+/// thì lấy token đứng đầu (`try_greedy`), khác 0 thì lấy chừng ấy token (`try_leaders`).
+pub(crate) fn lm_plan(plan: Option<(&[u8], usize)>, top: usize) {
     let mut slot = access();
     if let Some(rt) = slot.as_mut() {
         rt.ahead = LmAhead {
-            plan: plan.map(|(weight, rows)| (HostKey::of(weight), rows)),
+            plan: plan.map(|(weight, rows)| (HostKey::of(weight), rows, top)),
             sent: None,
         };
     }
@@ -211,7 +244,8 @@ pub(crate) fn mix_ahead(mixed: &mut [f32]) -> Result<(), GemvError> {
     };
     let err = |err: GpuError| GemvError::Device(err.msg);
     if rt.pick_ahead(mixed).map_err(err)? {
-        rt.ahead.sent = Some(mixed.to_vec());
+        let top = rt.ahead.plan.map_or(0, |plan| plan.2);
+        rt.ahead.sent = Some((mixed.to_vec(), top));
         return Ok(());
     }
     rt.dev.mix_read(&mut [], Some(mixed)).map_err(err)

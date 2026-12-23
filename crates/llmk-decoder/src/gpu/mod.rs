@@ -26,7 +26,7 @@ mod drv;
 #[cfg(any(windows, target_os = "linux"))]
 mod rt;
 #[cfg(any(windows, target_os = "linux"))]
-pub(crate) use rt::{lm_plan, try_greedy, try_greedy_many};
+pub(crate) use rt::{lm_plan, try_greedy, try_greedy_many, try_leaders};
 
 mod owner;
 pub(crate) use owner::Owner;

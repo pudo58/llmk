@@ -43,7 +43,10 @@ impl Case {
             stop: &|| false,
             token: &mut |_| true,
         };
-        let (all, timing) = self.session.run_next(ids, mark, ctx(), new, watch).unwrap();
+        let (all, timing) = self
+            .session
+            .run_next(ids, mark, ctx(), new, None, watch)
+            .unwrap();
         assert_eq!(
             (timing.kept_tokens + timing.prefill_tokens) as usize,
             ids.len() - 1
