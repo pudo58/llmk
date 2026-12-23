@@ -5,13 +5,13 @@ use std::collections::HashMap;
 
 type Handle = *mut c_void;
 #[derive(Clone, Copy)]
-pub(super) struct GraphApi {
-    begin: unsafe extern "system" fn(Handle, i32) -> i32,
-    end: unsafe extern "system" fn(Handle, *mut Handle) -> i32,
-    instantiate: unsafe extern "system" fn(*mut Handle, Handle, u64) -> i32,
-    launch: unsafe extern "system" fn(Handle, Handle) -> i32,
-    destroy: unsafe extern "system" fn(Handle) -> i32,
-    free_exec: unsafe extern "system" fn(Handle) -> i32,
+pub(crate) struct GraphApi {
+    pub(super) begin: unsafe extern "system" fn(Handle, i32) -> i32,
+    pub(super) end: unsafe extern "system" fn(Handle, *mut Handle) -> i32,
+    pub(super) instantiate: unsafe extern "system" fn(*mut Handle, Handle, u64) -> i32,
+    pub(super) launch: unsafe extern "system" fn(Handle, Handle) -> i32,
+    pub(super) destroy: unsafe extern "system" fn(Handle) -> i32,
+    pub(super) free_exec: unsafe extern "system" fn(Handle) -> i32,
 }
 
 impl GraphApi {
@@ -47,7 +47,7 @@ impl Device {
             return kernels(self);
         };
         let stream = self.stream as Handle;
-        if self.graphs.disabled || self.kprof.is_some() {
+        if self.graphs.disabled || self.kprof.is_some() || self.tape_on() {
             return kernels(self);
         }
         let exec = if let Some(&saved) = self.graphs.entries.get(&key) {
@@ -112,7 +112,11 @@ impl Device {
     }
 
     pub(crate) fn graph_stats(&self) -> (usize, u64) {
-        (self.graphs.entries.len(), self.graphs.launches)
+        let (graphs, launches) = self.tape_stats();
+        (
+            self.graphs.entries.len() + graphs,
+            self.graphs.launches + launches,
+        )
     }
 
     #[cfg(test)]

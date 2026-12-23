@@ -75,6 +75,7 @@ impl BulkOps for Device {
         if direct && (host as u64 | src).is_multiple_of(16) && bytes.is_multiple_of(4) {
             return self.host_copy(host as u64, src, bytes);
         }
+        self.tape_flush()?;
         // SAFETY: caller giữ `host` là RAM ghim đủ `bytes` byte tới khi lệnh chép xong.
         self.check(unsafe {
             (self.api.dtoh_async)(host as *mut c_void, src, bytes, self.stream as *mut c_void)
@@ -113,6 +114,7 @@ impl BulkOps for Device {
         let mut blocks = bulk.blocks.borrow_mut();
         let mut used = bulk.used.get();
         if blocks.is_empty() || used + n > BULK_BLOCK {
+            self.tape_flush()?;
             if let Some(full) = blocks.get_mut(bulk.at.get()) {
                 // SAFETY: event và stream do context này tạo.
                 self.check(unsafe {

@@ -55,8 +55,8 @@ DONE:
 
 OUT = """
 // One block of 512 threads. Copies the router row (32 words) and x (2048 f32) to the host mailbox,
-// then raises the flag: slot = [flag | 60 bytes | row 128 bytes | x].
-.visible .entry relay_out(.param .u64 pslot, .param .u64 prow, .param .u64 px, .param .u32 pseq)
+// then raises the flag with the token number in cell[0]: slot = [flag | 60 bytes | row 128 bytes | x].
+.visible .entry relay_out(.param .u64 pslot, .param .u64 prow, .param .u64 px, .param .u64 pcell)
 {
     .reg .pred %p;
     .reg .u32 %t, %seq, %a, %b, %c, %d;
@@ -80,7 +80,8 @@ COPIED:
     bar.sync 0;
     setp.ne.u32 %p, %t, 0;
     @%p bra DONE;
-    ld.param.u32 %seq, [pseq];
+    ld.param.u64 %src, [pcell];
+    ld.global.u32 %seq, [%src];
     st.volatile.global.u32 [%slot], %seq;
     membar.sys;
 DONE:
@@ -90,25 +91,30 @@ DONE:
 
 IN = """
 // One block of 512 threads. When the router row has misses (row[24] < 8), waits until the host flag
-// equals seq, then y[i] += slot.y[i]. slot = [flag | late | 56 bytes | y 2048 f32]. After plimit
-// reads without an answer it writes late = seq and leaves y alone; the host fails the token.
+// equals seq = cell[0], then y[i] += slot.y[i]. slot = [flag | late | 56 bytes | y 2048 f32]. After
+// plimit reads without an answer it writes late = seq and leaves y alone; the host fails the token.
+// It also sets cell[1] = seq, so later layers of the same token do not wait again.
 .visible .entry relay_in(
-    .param .u64 pslot, .param .u64 prow, .param .u64 py, .param .u32 pseq, .param .u32 plimit
+    .param .u64 pslot, .param .u64 prow, .param .u64 py, .param .u64 pcell, .param .u32 plimit
 )
 {
     .reg .pred %p;
     .reg .u32 %t, %seq, %v, %n, %limit;
     .reg .f32 %a0, %a1, %a2, %a3, %b0, %b1, %b2, %b3;
-    .reg .u64 %slot, %row, %y, %off;
+    .reg .u64 %slot, %row, %y, %off, %cell;
     ld.param.u64 %row, [prow];
     ld.global.u32 %v, [%row+96];
     setp.ge.u32 %p, %v, 8;
     @%p bra DONE;
     mov.u32 %t, %tid.x;
     ld.param.u64 %slot, [pslot];
-    ld.param.u32 %seq, [pseq];
+    ld.param.u64 %cell, [pcell];
+    ld.global.u32 %seq, [%cell];
     setp.ne.u32 %p, %t, 0;
     @%p bra READY;
+    ld.global.u32 %v, [%cell+4];
+    setp.eq.u32 %p, %v, %seq;
+    @%p bra LATE;
     ld.param.u32 %limit, [plimit];
     mov.u32 %n, 0;
 SPIN:
@@ -118,6 +124,8 @@ SPIN:
     add.u32 %n, %n, 1;
     setp.lt.u32 %p, %n, %limit;
     @%p bra SPIN;
+    st.global.u32 [%cell+4], %seq;
+LATE:
     st.volatile.global.u32 [%slot+4], %seq;
     membar.sys;
 READY:

@@ -1,6 +1,6 @@
 # MTP: lớp đoán token có sẵn của Qwen4
 
-**21/12/2026.** Lớp MTP `blk.40` của Qwen4 đoán đúng greedy của model chính **81,7%** số bước khi model tự sinh (300 bước sau prompt 400 ID). Đó là mức đủ để thử dùng nó làm nguồn token đoán cho [D5](D5.md) trên văn bản thường, chỗ đoán n-gram không giúp được. Hiện mới có bản đo trên CPU (`LLMK_MTP_PROBE=1`); đường chạy thật trên card chưa làm.
+**21/12/2026.** Lớp MTP `blk.40` của Qwen4 đoán đúng greedy của model chính **81,7%** số bước khi model tự sinh (300 bước sau prompt 400 ID). Đó là mức đủ để thử dùng nó làm nguồn token đoán cho [D5](D5.md) trên văn bản thường, chỗ đoán n-gram không giúp được. Đường chạy thật trên card đã thử ngày 23/12/2026 và không nhanh hơn trên RTX 4060, nên không merge ([kết quả](#thử-trên-card-23122026-không-merge)). Trong repo chỉ có bản đo trên CPU (`LLMK_MTP_PROBE=1`).
 
 ## Lớp 40 gồm gì
 
@@ -45,7 +45,39 @@ Tỉ lệ tăng theo độ dài lịch sử vì KV của lớp 40 dựng dần t
 
 Theo bảng hoà vốn trong thiết kế (`v3_1213/gpt/mtp.out.md`), một token đoán (d = 1) với p ≈ 0,8 cho tối đa khoảng 55–58 tok/s nếu lượt kiểm hai token tốn khoảng 30 ms và không phải nạp lại khi sai, hoặc khoảng 48 tok/s nếu phải nạp lại. Decode thường hiện là 40–41 tok/s. Chưa đo p của chuỗi đoán nhiều bước (đưa token MTP vừa đoán vào lại lớp 40).
 
-## Việc tiếp theo
+## Thử trên card (23/12/2026, không merge)
+
+Bản thử chạy trọn vẹn trên card: lớp 40 nạp cùng model (thêm 0,5 GB RAM), K/V dựng từ 512 token cuối của prompt, expert do CPU tính qua hộp thư tiếp sức. Lượt kiểm hai token cho hai hàng đi xen kẽ theo lớp: card chạy hàng này trong lúc CPU tính expert trượt của hàng kia. Mỗi hàng dùng đúng kernel của bước một token, nên với cache card cố định, 96/96 token trùng đường thường cả khi đoán đúng lẫn khi đoán sai.
+
+**Tỉ lệ đoán đúng** (chat, 160 token), khớp với bản đo trên CPU:
+
+| Prompt | CPU | Card |
+|---|---:|---:|
+| Hỏi đáp | 82% | 84% |
+| Code | 84% | 78% |
+| Kể chuyện | 49% | 45% |
+
+**Tốc độ** (tok/s, một lượt mỗi ô, cả hai bên đều có tiếp sức và băng ghi):
+
+| Prompt | Tắt MTP | Bật MTP |
+|---|---:|---:|
+| Hỏi đáp | 58,7 | 55,7 |
+| Code | 52,9 | 53,4 |
+| Kể chuyện | 58,6 | 46,2 |
+
+**Vì sao không có lợi.** Lượt hai token (26–28 ms), LM head cho hai hàng (2,4 ms) và bước đoán (khoảng 3,5 ms, suy ra từ tổng) cộng lại khoảng 33 ms, bằng 1,9 lần một bước thường (17 ms). Một lượt trung bình chỉ cho 1,8 token. Hai token liền nhau dùng chung ít expert nên phần CPU gần như gấp đôi, và CPU đã chạm băng thông RAM.
+
+| Lượt hai token | ms |
+|---|---:|
+| Đường theo lô cũ | 46 |
+| Xen kẽ, tiếp sức | 30,5 |
+| Thêm băng ghi | 26,4 |
+
+Với văn bản lặp (lượt 5 token đoán từ n-gram), đi xen kẽ chậm hơn đường theo lô: 76 so với 96 tok/s.
+
+Muốn MTP có lợi, lượt hai token kể cả bước đoán phải dưới khoảng 1,6 lần một bước thường. Hướng còn lại là đưa đường theo lô (đọc trọng số dense một lần cho cả hai hàng) sang tiếp sức và băng ghi.
+
+## Việc tiếp theo (viết trước khi thử)
 
 1. Dựng KV lớp 40 trong prefill, chạy lớp 40 trên card sau mỗi bước decode.
 2. Ghép với `generate_verified`: đoán 1 token, kiểm hai token một lượt, rewind cả KV lớp 40.

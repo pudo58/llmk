@@ -88,6 +88,9 @@ pub mod drv {
     pub mod graph {
         /// Trần số Graph mỗi device.
         pub const GRAPH_CAP: usize = 256;
+
+        /// Đoạn băng ghi ngắn hơn chừng này lệnh thì chạy từng lệnh, không dựng Graph.
+        pub const TAPE_MIN: usize = 3;
     }
 
     pub mod hc {

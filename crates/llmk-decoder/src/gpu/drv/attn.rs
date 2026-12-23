@@ -168,9 +168,14 @@ impl AttnOps for Device {
     fn attn_step(&mut self, j: &mut AttnLaunch<'_>) -> Result<u64, GpuError> {
         // Dữ liệu HtoD phải sống tới event cuối, kể cả khi CPU chọn block lỗi.
         let mut meta = Vec::new();
-        self.attn_inner(j, &mut meta).inspect_err(|_| {
+        // Vị trí, số hàng K/V và bảng RoPE đổi theo token nên attention chạy ngoài băng ghi.
+        let taped = self.tape_on();
+        self.tape_run(false)?;
+        let run = self.attn_inner(j, &mut meta).inspect_err(|_| {
             let _ = self.stream_sync();
-        })
+        });
+        self.tape_run(taped)?;
+        run
     }
 
     fn attn_inner(&mut self, j: &mut AttnLaunch<'_>, meta: &mut Vec<f32>) -> Result<u64, GpuError> {

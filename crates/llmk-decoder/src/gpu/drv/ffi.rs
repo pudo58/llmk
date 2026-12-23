@@ -202,6 +202,16 @@ impl Api {
         }
         Ok(Device {
             graphs: graph::Graphs::default(),
+            tape: tape::Tape::new(
+                KERNEL_NAMES
+                    .iter()
+                    .zip(kernels)
+                    .filter_map(|(name, func)| {
+                        let sizes = tape::param_sizes(ptx_text(), name.to_str().ok()?)?;
+                        Some((func, sizes))
+                    })
+                    .collect(),
+            ),
             copy_profile: mem::CopyProfile::new(&self),
             ctx: ctx as usize,
             device,
@@ -286,8 +296,9 @@ pub(super) fn kernel(api: &Api, module: *mut c_void, name: &CStr) -> Result<*mut
     Ok(func)
 }
 
-pub(super) fn load_module(api: &Api) -> Result<*mut c_void, GpuError> {
-    let mut image = concat!(
+/// Mã PTX của mọi kernel, nạp thành một module.
+fn ptx_text() -> &'static str {
+    concat!(
         include_str!("../gemv.ptx"),
         "\n",
         include_str!("../prefill.ptx"),
@@ -328,8 +339,10 @@ pub(super) fn load_module(api: &Api) -> Result<*mut c_void, GpuError> {
         "\n",
         include_str!("../host.ptx")
     )
-    .as_bytes()
-    .to_vec();
+}
+
+pub(super) fn load_module(api: &Api) -> Result<*mut c_void, GpuError> {
+    let mut image = ptx_text().as_bytes().to_vec();
     image.push(0);
     let mut module: *mut c_void = std::ptr::null_mut();
     // SAFETY: image là PTX kết thúc bằng NUL; context đã current.

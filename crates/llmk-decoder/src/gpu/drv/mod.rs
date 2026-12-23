@@ -19,12 +19,20 @@ mod moe_group;
 mod plain;
 mod ple;
 mod relay;
+mod tape;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
 pub(crate) use tests::open_or_skip;
 
-/// `LLMK_GPU_G3=3`: decode gộp convolution, SiLU, L2 của DeltaNet và chạy HC bằng CUDA Graph.
+/// `LLMK_GPU_G3=0` tắt băng ghi: token tiếp sức chạy từng kernel.
+fn tape_allowed() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| llmk_env::GPU_G3.parse::<u8>() != Some(0))
+}
+
+/// `LLMK_GPU_G3=3`: ngoài tiếp sức, decode gộp convolution, SiLU, L2 của DeltaNet và chạy HC bằng
+/// CUDA Graph.
 fn g3_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| llmk_env::GPU_G3.parse::<u8>() == Some(3))
@@ -61,6 +69,7 @@ pub(crate) mod ops {
     pub(crate) use super::plain::PlainOps;
     pub(crate) use super::ple::PleOps;
     pub(crate) use super::relay::RelayOps;
+    pub(crate) use super::tape::TapeOps;
 }
 use ops::*;
 
@@ -117,6 +126,8 @@ pub(crate) struct DevMat {
 pub(crate) struct Device {
     api: Api,
     graphs: graph::Graphs,
+    /// Lệnh của token tiếp sức đang gom để chạy bằng graph.
+    tape: tape::Tape,
     ctx: usize,
     device: i32,
     module: usize,
@@ -427,6 +438,7 @@ impl Device {
     }
 
     fn stream_sync(&self) -> Result<(), GpuError> {
+        self.tape_flush()?;
         let started = std::time::Instant::now();
         // SAFETY: stream do open tạo và chưa destroy.
         let run = self.check(unsafe { (self.api.stream_sync)(self.stream as *mut c_void) });

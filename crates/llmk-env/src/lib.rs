@@ -162,7 +162,7 @@ vars! {
     GPU_INSERT = Int, "2";
     GPU_ADMIT = Int, "16";
     GPU_G1 = Int, "auto";
-    GPU_G3 = Int, "0";
+    GPU_G3 = Int, "1";
     GPU_G4 = Int, "1";
     GPU_FLOW = Int, "auto";
     RELAY_STALL = Int, "tắt";

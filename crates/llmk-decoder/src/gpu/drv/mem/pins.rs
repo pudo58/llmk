@@ -75,6 +75,7 @@ pub(crate) trait PinOps {
 impl PinOps for Device {
     fn upload_pinned(&self, dst: u64, src: &[u8]) -> Result<(), GpuError> {
         let cstream = self.cstream as *mut c_void;
+        self.tape_flush()?;
         if !self.fence_frozen.get() {
             // SAFETY: event và hai stream do context này tạo.
             self.check(unsafe {

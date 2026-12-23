@@ -21,6 +21,9 @@ pub(crate) struct Relay {
     layers: usize,
     /// Số hiệu token, cũng là giá trị cờ. 0 là chưa dùng.
     seq: u32,
+    /// `[seq, lần trễ gần nhất]` trên card. Kernel đọc `seq` ở đây thay vì qua tham số, để lệnh của
+    /// mọi token giống nhau (xem `tape.rs`).
+    cell: u64,
     /// Token đang chạy có tiếp sức.
     on: Cell<bool>,
 }
@@ -116,6 +119,7 @@ impl RelayOps for Device {
             self.bind()?;
             self.stream_sync()?;
             self.relay_free();
+            self.relay.cell = self.alloc(16)?;
             let mut ptr: *mut c_void = std::ptr::null_mut();
             // SAFETY: context current; cỡ khác 0.
             self.check(unsafe { (self.api.host_alloc)(&mut ptr, layers * STRIDE) })?;
@@ -125,7 +129,12 @@ impl RelayOps for Device {
             self.relay.layers = layers;
         }
         self.relay.seq = self.relay.seq.wrapping_add(1).max(1);
+        let mut cell = [0u8; 16];
+        cell[..4].copy_from_slice(&self.relay.seq.to_le_bytes());
+        self.bind()?;
+        self.htod_bytes(self.relay.cell, &cell)?;
         self.relay.on.set(true);
+        self.tape_run(true)?;
         Ok(RelayPort {
             host: self.relay.host,
             layers,
@@ -134,6 +143,8 @@ impl RelayOps for Device {
     }
 
     fn relay_close(&self) {
+        // Lỗi khi giao nốt đoạn cuối lộ ra ở lần đợi kế.
+        let _ = self.tape_run(false);
         self.relay.on.set(false);
     }
 
@@ -143,25 +154,25 @@ impl RelayOps for Device {
 
     fn relay_out(&self, mut row: u64, mut x: u64) -> Result<(), GpuError> {
         let mut slot = self.relay_slot(row)?;
-        let mut seq = self.relay.seq;
+        let mut cell = self.relay.cell;
         let mut args = [
             std::ptr::addr_of_mut!(slot).cast::<c_void>(),
             std::ptr::addr_of_mut!(row).cast::<c_void>(),
             std::ptr::addr_of_mut!(x).cast::<c_void>(),
-            std::ptr::addr_of_mut!(seq).cast::<c_void>(),
+            std::ptr::addr_of_mut!(cell).cast::<c_void>(),
         ];
         self.enqueue(self.kernels[K_RELAY_OUT], 1, 512, &mut args)
     }
 
     fn relay_in(&self, mut row: u64, mut y: u64) -> Result<(), GpuError> {
         let mut slot = self.relay_slot(row)? + IN as u64;
-        let mut seq = self.relay.seq;
+        let mut cell = self.relay.cell;
         let mut limit = RELAY_SPINS;
         let mut args = [
             std::ptr::addr_of_mut!(slot).cast::<c_void>(),
             std::ptr::addr_of_mut!(row).cast::<c_void>(),
             std::ptr::addr_of_mut!(y).cast::<c_void>(),
-            std::ptr::addr_of_mut!(seq).cast::<c_void>(),
+            std::ptr::addr_of_mut!(cell).cast::<c_void>(),
             std::ptr::addr_of_mut!(limit).cast::<c_void>(),
         ];
         self.enqueue(self.kernels[K_RELAY_IN], 1, 512, &mut args)?;
@@ -171,6 +182,7 @@ impl RelayOps for Device {
     fn relay_free(&mut self) {
         let old = std::mem::take(&mut self.relay);
         self.relay.seq = old.seq;
+        self.free_ptr(old.cell);
         if old.host != 0 {
             // SAFETY: buffer do `relay_open` cấp; caller đã đợi stream.
             unsafe { (self.api.host_free)(old.host as *mut c_void) };

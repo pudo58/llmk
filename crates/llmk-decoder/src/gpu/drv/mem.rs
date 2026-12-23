@@ -168,6 +168,7 @@ impl MemOps for Device {
         }
         self.mem.give(ptr);
         let _ = self.bind();
+        let _ = self.tape_flush();
         // SAFETY: ptr do cuMemAlloc của context này trả, hoặc 0 đã loại.
         unsafe { (self.api.free)(ptr) };
     }
@@ -177,6 +178,7 @@ impl MemOps for Device {
             return Ok(());
         }
         self.bind()?;
+        self.tape_flush()?;
         // SAFETY: ptr do cuMemAlloc của context này trả, hoặc 0 đã loại.
         self.check(unsafe { (self.api.free)(ptr) })?;
         self.mem.give(ptr);
@@ -231,7 +233,7 @@ impl MemOps for Device {
 
     fn dtod(&mut self, dst: u64, src: u64, bytes: usize) -> Result<(), GpuError> {
         self.bind()?;
-        if bytes == 0 {
+        if bytes == 0 || self.tape_copy(dst, src, bytes) {
             return Ok(());
         }
         let started = std::time::Instant::now();
@@ -304,6 +306,7 @@ impl MemOps for Device {
 
     fn memset_zero(&self, ptr: u64, bytes: usize) -> Result<(), GpuError> {
         self.bind()?;
+        self.tape_flush()?;
         // SAFETY: ptr vừa alloc trong context này. Lệnh nằm trên stream tính,
         // trước kernel đọc cùng vùng nhớ.
         self.check(unsafe { (self.api.memset_async)(ptr, 0, bytes, self.stream as *mut c_void) })

@@ -104,6 +104,41 @@ Trên cùng prompt, mọi mức cho cùng 256 ID. Với `docs_4000` và 64 token
 
 `0` nhanh hơn bản cũ ở `docs_400` (1,088x) vì bản mới nạp hết expert lên card lúc mở model, mất 0,8 s. Đây cũng là lý do prefill `docs_4000` tăng từ khoảng 1.930 lên 2.570 tok/s. Tính cả 0,8 s nạp, lượt prefill đầu tiên còn chậm hơn bản cũ một chút (`docs_4000`: khoảng 2,35 s so với 2,07 s).
 
+## Băng ghi: cả token trong vài CUDA Graph
+
+Trên Windows, mỗi lần khởi động một kernel tốn 6–7 µs của card dù kernel gần như không làm gì. Đo bằng 400 kernel xếp sẵn, µs mỗi kernel:
+
+| Kernel | Từng lệnh | Trong graph |
+|---|---:|---:|
+| gần như rỗng | 6,1 | 0,9 |
+| tính khoảng 6 µs | 8,7 | 6,4 |
+| đọc 16 MB | 18,8 | 17,4 |
+
+Một token chạy 985 kernel. Tiếp sức xếp cả token từ đầu, nên có thể gói các lệnh thành graph. Chia kernel ra hai stream thì không nhanh hơn.
+
+Khi tiếp sức đang chạy, `enqueue` và `dtod` chỉ ghi lệnh vào băng (`gpu/drv/tape.rs`): kernel, lưới và mọi byte tham số. Lệnh nào khác động tới stream (chép host, event, đợi) thì giao đoạn đang có trước:
+
+- đoạn trùng từng byte với đoạn đã dựng graph: phát lại graph đó;
+- đoạn gặp lần thứ hai: dựng graph rồi chạy;
+- đoạn lạ: chạy từng lệnh.
+
+Vì so cả đoạn, một buffer được cấp lại ở địa chỉ khác chỉ làm đoạn đó thành đoạn lạ, không bao giờ chạy graph với địa chỉ cũ. Để lệnh của mọi token giống nhau, `relay_out` và `relay_in` đọc số hiệu token từ một ô trên card thay vì qua tham số. Lớp đã bỏ cuộc vì CPU nghẽn cũng ghi vào ô đó, để các lớp sau trong cùng graph không đợi thêm.
+
+Attention chạy ngoài băng, vì vị trí và số hàng K/V đổi theo token. Mỗi token còn khoảng 110 kernel chạy riêng và 14 lần chạy graph. `LLMK_GPU_G3=0` tắt băng ghi.
+
+**Đo trên RTX 4060 (23/12/2026),** `docs_4000`, so với tiếp sức chưa có băng ghi (`28c36a2`). Hai bản sinh cùng chuỗi token với logits trùng byte, nên so được từng token: lấy trung vị thời gian chạy qua các lớp của mỗi token trong 10 lượt.
+
+| | Trước | Có băng ghi |
+|---|---:|---:|
+| Chạy qua các lớp, ms mỗi token | 17,70 | 16,71 (−5,6%, nhanh hơn ở 192/199 token) |
+| tok/s, 5 cặp lúc máy yên (có profile) | 48,3 / 46,2 / 48,2 / 45,9 / 48,1 | 51,0 / 47,9 / 47,9 / 49,5 / 50,2 (trung vị +4,5%) |
+
+Hai loạt cặp khác đo lúc Docker, WSL chiếm RAM dao động từ 32 đến 54 tok/s trên cùng một bản nên không dùng để kết luận.
+
+Lợi thật nhỏ hơn nhiều so với tổng chi phí khởi động, vì phần lớn thời gian token giờ nằm ở chuỗi card – CPU nối tiếp nhau: mỗi lớp card cần 170–200 µs để tới router (355 µs ở lớp attention), rồi CPU tính expert trượt. Attention tốn gấp đôi vì host phải đợi khoá indexer để chọn khối ngay giữa token; đó là chỗ chậm lớn nhất còn lại phía card.
+
+Kiểm tra: accept lệch 0/14, m5 lệch 0/12 với `LLMK_GPU_FLOW=1`. Ở mặc định, dump logits của 12 prompt trùng byte với bản `28c36a2`.
+
 ## Đo tiếp sức trên RTX 4060 (23/12/2026)
 
 So bản này (tiếp sức, chọn token trên card) với bản trước (`e9aca53`), `--ram 22GiB`, các cặp xen kẽ, tok/s:
@@ -126,4 +161,4 @@ Mỗi token còn khoảng 12 ms card tính, 2–2,8 ms cho lớp đầu ra, và 
 - **Tính lớp 0 trong lúc đọc hàng PLE, và ghi sổ cache trong lúc card tính LM head.** Không khác ngoài nhiễu.
 - **Cache card lớn hơn.** Từ 1.664 lên 2.432 ô chỉ thêm khoảng 2%, nên không làm hai cỡ ô riêng cho Q4_K và Q6_K.
 
-Code: `gpu/gen_flow.py`, `gpu/gen_host.py`, `gpu/drv/{flow,relay}.rs`, `gpu/rt/flow.rs`, `exp/forward/{flow,relay}.rs`, `exp/ffn/relay.rs`, `decoder/late.rs`.
+Code: `gpu/gen_flow.py`, `gpu/gen_host.py`, `gpu/drv/{flow,relay,tape}.rs`, `gpu/rt/flow.rs`, `exp/forward/{flow,relay}.rs`, `exp/ffn/relay.rs`, `decoder/late.rs`.

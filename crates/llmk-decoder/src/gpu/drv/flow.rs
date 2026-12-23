@@ -76,7 +76,11 @@ pub(crate) trait FlowOps {
     fn flow_index(&self, row: u64) -> Option<usize>;
 
     /// Giao ngay các lệnh đã xếp cho card. Trên WDDM driver gom lệnh, có thể giữ tới lần đợi kế.
+    /// Khi băng ghi đang chạy thì để băng giao cả đoạn.
     fn submit(&self) -> Result<(), GpuError>;
+
+    /// `submit` cả khi băng ghi đang chạy.
+    fn stream_kick(&self) -> Result<(), GpuError>;
 
     /// Chỗ ghim cho `floats` f32 K/V mới của `slot`.
     fn flow_kv(&mut self, slot: usize, floats: usize) -> Result<usize, GpuError>;
@@ -97,6 +101,7 @@ impl FlowOps for Device {
     fn flow_open(&mut self, layers: usize, kv_bytes: usize) -> Result<(), GpuError> {
         self.flow.route.set(0);
         self.flow.gain = false;
+        self.relay_close();
         self.flow.kv.clear();
         let rows = layers * ROUTE_ROW * 4;
         let need = rows + kv_bytes;
@@ -246,6 +251,13 @@ impl FlowOps for Device {
     }
 
     fn submit(&self) -> Result<(), GpuError> {
+        if self.tape_on() {
+            return Ok(());
+        }
+        self.stream_kick()
+    }
+
+    fn stream_kick(&self) -> Result<(), GpuError> {
         /// `CUDA_ERROR_NOT_READY`: stream còn lệnh, không phải lỗi.
         const NOT_READY: i32 = 600;
         let Some(query) = self.api.stream_query else {
@@ -271,6 +283,7 @@ impl FlowOps for Device {
 
     fn flow_close(&mut self) -> Result<(), GpuError> {
         self.bind()?;
+        self.tape_flush()?;
         // SAFETY: đầu buffer ghim đủ `layers` hàng; nguồn là bảng cùng cỡ của context này. Buffer
         // chỉ đổi trong `flow_open` sau khi đợi stream.
         self.check(unsafe {

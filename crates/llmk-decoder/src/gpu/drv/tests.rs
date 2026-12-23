@@ -12,6 +12,7 @@ mod moe_fast_cases;
 mod proj_tile_cases;
 mod q8_cases;
 mod state_cases;
+mod tape_cases;
 
 fn check_kind(dev: &mut Device, kind: u32, block_bytes: usize, cpu: fn(&[u8], &mut [f32])) {
     let mut raw = Vec::new();

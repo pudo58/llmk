@@ -1,6 +1,7 @@
 //! Launch kernel và profiler từng kernel (`LLMK_GPU_KERNEL_PROFILE=1`).
 
 use super::*;
+use llmk_consts::decoder::gpu::kernel::K_HOST_COPY;
 
 /// Bật bằng `LLMK_GPU_KERNEL_PROFILE=1`; tắt thì không tốn gì ngoài một lần kiểm `Option`.
 pub(super) fn kernel_profile_on() -> bool {
@@ -64,6 +65,23 @@ impl Device {
         if grid == 0 || grid_y == 0 || grid_z == 0 {
             return Ok(());
         }
+        // `host_copy` đọc vòng khối ghim nên địa chỉ đổi mỗi lần: để ngoài băng ghi.
+        let plain = func == self.kernels[K_HOST_COPY];
+        if !plain && self.tape_kernel(func, [grid, grid_y, grid_z], block, args) {
+            return Ok(());
+        }
+        self.tape_flush()?;
+        self.launch_now(func, [grid, grid_y, grid_z], block, args)
+    }
+
+    /// Giao một kernel cho driver ngay.
+    pub(super) fn launch_now(
+        &self,
+        func: usize,
+        [grid, grid_y, grid_z]: [u32; 3],
+        block: u32,
+        args: &mut [*mut c_void],
+    ) -> Result<(), GpuError> {
         let shape = self.kshape.replace((0, 0, 0, 0));
         let timed = match &self.kprof {
             Some(prof) => Some(self.kprof_begin(prof, func, shape)?),

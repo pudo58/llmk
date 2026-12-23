@@ -160,6 +160,7 @@ impl CopyOps for Device {
         // SAFETY: buffer vừa ghi xong, sống đến khi slot được dùng lại sau copy_sync/event.
         let stage_bytes = unsafe { std::slice::from_raw_parts(stage.get(), src.len()) };
         let cstream = self.cstream as *mut c_void;
+        self.tape_flush()?;
         if !self.fence_frozen.get() {
             // SAFETY: event và stream do context này tạo.
             self.check(unsafe {
@@ -216,6 +217,7 @@ impl CopyOps for Device {
     fn copy_fence(&mut self, freeze: bool) -> Result<(), GpuError> {
         self.bind()?;
         if freeze {
+            self.tape_flush()?;
             self.ensure_copy_stream()?;
             // SAFETY: event và hai stream do context này tạo.
             self.check(unsafe {
@@ -241,6 +243,7 @@ impl CopyOps for Device {
         if !self.copies_pending.get() {
             return Ok(());
         }
+        self.tape_flush()?;
         let end = self.copy_profile.as_ref().and_then(|p| p.begin(self));
         // SAFETY: event và stream do context này tạo.
         self.check(unsafe {
@@ -375,6 +378,7 @@ impl CopyOps for Device {
                 width: bytes,
                 height: rows,
             };
+            self.tape_flush()?;
             // SAFETY: driver đọc `job` trước khi trả; hai vùng device do caller cấp đủ cỡ.
             self.check(unsafe { (self.api.dtod_2d)(&job, self.stream as *mut c_void) })?;
         }
@@ -446,6 +450,7 @@ impl CopyOps for Device {
         if src.is_empty() {
             return Ok(());
         }
+        self.tape_flush()?;
         let started = std::time::Instant::now();
         // SAFETY: caller giữ src tới khi lệnh chép xong (xem trên); dst thuộc context hiện tại.
         let run = self.check(unsafe {
