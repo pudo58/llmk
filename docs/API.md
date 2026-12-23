@@ -16,6 +16,7 @@ Mở `http://127.0.0.1:8080` trong trình duyệt để chat ngay, không cần 
 - Góc trên bên phải là số token của hội thoại trên giới hạn `--ctx`. Gần đầy thì bấm Chat mới.
 - Hội thoại đang mở được lưu trong trình duyệt nên tải lại trang vẫn còn. Trang chỉ giữ một hội thoại, Chat mới sẽ xoá nó.
 - Trang không gửi lại phần suy nghĩ của các câu cũ, để hội thoại đỡ tốn chỗ.
+- Model không tự biết mình chạy ở đâu, nên trang gửi kèm một đoạn `system` ở đầu mỗi hội thoại: đang chạy bằng llmk, tên file model, card, `--ctx` và ngày hôm nay. Rê chuột lên tên model để xem nguyên văn. Đoạn này khoảng 170 token, đọc một lần ở câu đầu và giữ nguyên tới khi bấm Chat mới. Bên gọi API trực tiếp thì llmk không thêm gì.
 
 | Cờ | Mặc định | Ý nghĩa |
 | --- | --- | --- |
@@ -52,7 +53,7 @@ for part in llm.chat.completions.create(
 | Đường dẫn | Việc |
 | --- | --- |
 | `POST /v1/chat/completions` | Trả lời hội thoại, cả câu một lần hoặc gửi dần (`"stream": true`). |
-| `GET /v1/models` | Tên model đang mở, và `max_model_len` là giới hạn của một hội thoại. |
+| `GET /v1/models` | Tên model đang mở, `max_model_len` là giới hạn của một hội thoại, `device` là tên card hoặc `CPU`. |
 | `GET /` | Trang chat. |
 | `GET /health` | `{"status":"ok"}`. |
 

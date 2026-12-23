@@ -266,7 +266,7 @@ pub(crate) struct Runtime {
 
 impl Runtime {
     /// Runtime chưa ghim gì, chưa có chỗ cho expert.
-    fn bare(dev: Device, name: String) -> Self {
+    pub(super) fn bare(dev: Device, name: String) -> Self {
         Self {
             dev,
             name,
@@ -368,6 +368,11 @@ pub(super) fn open(session: &Session) -> Result<Runtime, GpuError> {
     // Card đã có mọi ma trận resident: trả RAM của bản host.
     session.release_residents();
     Ok(rt)
+}
+
+/// Tên card của runtime đang gắn.
+pub(crate) fn card_name() -> Option<String> {
+    access().as_ref().map(|rt| rt.name.clone())
 }
 
 pub(crate) fn gpu_is_on() -> bool {

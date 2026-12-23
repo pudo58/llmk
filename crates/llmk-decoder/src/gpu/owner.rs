@@ -158,6 +158,22 @@ mod scoped {
     }
 }
 
+/// Tên card chỉ đọc được khi runtime đang gắn, và trùng tên driver báo.
+#[cfg(any(windows, target_os = "linux"))]
+#[test]
+fn card_name_needs_an_attached_runtime() {
+    let Some(dev) = super::drv::open_or_skip() else {
+        return;
+    };
+    let name = dev.name().unwrap();
+    let mut runtime = Some(Box::new(Runtime::bare(dev, name.clone())));
+    {
+        let _scope = scoped::enter(&mut runtime);
+        assert_eq!(super::card_name(), Some(name));
+    }
+    assert_eq!(super::card_name(), None);
+}
+
 #[test]
 fn reservation_is_exclusive_and_released_on_error() {
     let owner = Owner::reserve().unwrap();

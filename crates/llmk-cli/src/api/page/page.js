@@ -9,6 +9,8 @@ const count = new Intl.NumberFormat("vi-VN");
 
 /** Hội thoại đang mở: [{role, content, reasoning, foot, bad}]. */
 let turns = [];
+/** Đoạn system đầu hội thoại (`describe`). Giữ nguyên suốt hội thoại: đổi là phải đọc lại từ đầu. */
+let about = "";
 /** Có giá trị khi đang đợi câu trả lời. */
 let running = null;
 let limit = 0;
@@ -207,7 +209,7 @@ function showRoom(used) {
 
 function save() {
   try {
-    localStorage.setItem(SAVED, JSON.stringify({ turns, think: think.checked }));
+    localStorage.setItem(SAVED, JSON.stringify({ turns, about, think: think.checked }));
   } catch {
     // Hết chỗ lưu thì vẫn chat được, chỉ là tải lại trang sẽ mất.
   }
@@ -217,6 +219,7 @@ function restore() {
   try {
     const saved = JSON.parse(localStorage.getItem(SAVED));
     turns = saved.turns.filter((t) => typeof t.content === "string");
+    about = typeof saved.about === "string" ? saved.about : "";
     think.checked = saved.think === true;
   } catch {
     turns = [];
@@ -246,6 +249,20 @@ function busy(on) {
 const WHY = {
   context_length_exceeded: "Hội thoại đã dài hơn giới hạn. Hãy bấm Chat mới, hoặc chạy lại llmk api với --ctx lớn hơn.",
 };
+
+/** Những điều model không tự biết được: đang chạy ở đâu, và hôm nay là ngày nào. */
+function describe(model) {
+  const today = new Intl.DateTimeFormat("vi-VN", { dateStyle: "full" }).format(new Date());
+  const device = model.device === "CPU" ? "CPU" : `card ${model.device} và CPU`;
+  return [
+    "Thông tin do llmk tự điền, không phải lời người dùng:",
+    "- Phần mềm inference đang chạy bạn: llmk, chạy ngay trên máy của người dùng, không qua máy chủ bên ngoài. Không phải vLLM, llama.cpp hay Ollama.",
+    `- File model: ${model.id}. Phần cứng: ${device}. Ngữ cảnh tối đa: ${count.format(limit)} token.`,
+    `- Hôm nay là ${today}.`,
+    "- Bạn không truy cập được mạng và không có công cụ nào.",
+    "Chỉ nhắc tới những điều này khi người dùng hỏi hoặc khi cần cho câu trả lời.",
+  ].join("\n");
+}
 
 async function ask(question) {
   // "Chat mới" thay `turns` bằng mảng khác; lượt đang dở vẫn ghi vào mảng cũ rồi bỏ.
@@ -285,12 +302,18 @@ async function ask(question) {
   }, 1000);
 
   try {
+    if (!about) {
+      const model = await ready;
+      about = model ? describe(model) : "";
+      $("model").title = about;
+    }
+    const system = about ? [{ role: "system", content: about }] : [];
     const reply = await fetch("/v1/chat/completions", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       signal: running.signal,
       body: JSON.stringify({
-        messages: chat.map(({ role, content }) => ({ role, content })),
+        messages: [...system, ...chat.map(({ role, content }) => ({ role, content }))],
         stream: true,
         stream_options: { include_usage: true },
         enable_thinking: think.checked,
@@ -378,6 +401,7 @@ $("fresh").addEventListener("click", () => {
   if (turns.length && !confirm("Xoá hội thoại này và bắt đầu lại?")) return;
   running?.abort();
   turns = [];
+  about = "";
   redraw();
   showRoom(0);
   save();
@@ -386,11 +410,16 @@ $("fresh").addEventListener("click", () => {
 
 restore();
 redraw();
-fetch("/v1/models")
+$("model").title = about;
+const ready = fetch("/v1/models")
   .then((reply) => reply.json())
   .then(({ data: [model] }) => {
     $("model").textContent = model.id;
     limit = model.max_model_len ?? 0;
     showRoom(turns.findLast((turn) => turn.used)?.used);
+    return model;
   })
-  .catch(() => ($("model").textContent = "không kết nối được"));
+  .catch(() => {
+    $("model").textContent = "không kết nối được";
+    return null;
+  });

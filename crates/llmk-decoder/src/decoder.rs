@@ -194,6 +194,10 @@ impl DecoderRuntime {
         Ok(())
     }
 
+    pub(crate) fn card_name(&mut self) -> Option<String> {
+        self.gpu.as_mut()?.install(crate::gpu::card_name)
+    }
+
     /// Runtime GPU đã hỏng sau lỗi đồng bộ: mọi lượt sau đều lỗi, kể cả `reset`.
     pub(crate) fn needs_reopen(&mut self) -> bool {
         self.gpu

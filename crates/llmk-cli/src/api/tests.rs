@@ -254,6 +254,7 @@ fn hub() -> (Arc<Hub>, Receiver<Work>) {
     let hub = Hub {
         model: "m\"x".into(),
         ctx: 9,
+        device: "Card 4060".into(),
         created: 7,
         work,
         open: AtomicUsize::new(0),
@@ -288,6 +289,7 @@ fn routes_and_local_only_checks() {
     let first = &list.get("data").unwrap().items().unwrap()[0];
     assert_eq!(first.get("id").unwrap().str(), Some("m\"x"));
     assert_eq!(first.get("max_model_len").unwrap().count(), Some(9));
+    assert_eq!(first.get("device").unwrap().str(), Some("Card 4060"));
     assert!(!models.contains("Access-Control"));
 
     assert!(get("/health", ok).starts_with("HTTP/1.1 200"));

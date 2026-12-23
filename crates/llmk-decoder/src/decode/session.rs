@@ -106,6 +106,11 @@ impl DecodeSession {
         Ok(true)
     }
 
+    /// Tên card đang dùng, `None` khi chạy CPU.
+    pub fn card_name(&mut self) -> Option<String> {
+        self.dec.runtime.card_name()
+    }
+
     /// Runtime GPU đã hỏng: mọi lượt chạy sau đều lỗi, phải mở lại model.
     pub fn needs_reopen(&mut self) -> bool {
         self.dec.runtime.needs_reopen()

@@ -102,6 +102,16 @@ pub(crate) fn dev_free(ptr: u64) {
     let _ = ptr;
 }
 
+/// Tên card của runtime đang gắn, `None` khi chạy CPU.
+pub(crate) fn card_name() -> Option<String> {
+    #[cfg(any(windows, target_os = "linux"))]
+    {
+        rt::card_name()
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    None
+}
+
 /// D5: xem `rt::seq_save`.
 pub(crate) fn seq_save(rows: usize, kv: &mut Vec<usize>) -> Result<Option<bool>, GemvError> {
     #[cfg(any(windows, target_os = "linux"))]

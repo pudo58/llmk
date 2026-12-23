@@ -61,6 +61,8 @@ struct Work {
 struct Hub {
     model: String,
     ctx: u32,
+    /// Tên card, hoặc `CPU`.
+    device: String,
     created: u64,
     work: Sender<Work>,
     open: AtomicUsize,
@@ -95,6 +97,7 @@ pub(crate) fn api(mut job: Job, port: u16, thinking: Thinking) -> Result<(), Sto
             .file_stem()
             .map_or("llmk".into(), |name| name.to_string_lossy().into_owned()),
         ctx: job.ctx,
+        device: session.card_name().unwrap_or_else(|| "CPU".into()),
         created: now(),
         work,
         open: AtomicUsize::new(0),
@@ -282,7 +285,7 @@ fn handle(stream: &TcpStream, hub: &Hub) -> Result<(), Refusal> {
             Ok(())
         }
         ("GET", "/models") => {
-            let list = reply::models(&hub.model, hub.created, hub.ctx);
+            let list = reply::models(&hub.model, hub.created, hub.ctx, &hub.device);
             send_json(stream, 200, origin, &list);
             Ok(())
         }
