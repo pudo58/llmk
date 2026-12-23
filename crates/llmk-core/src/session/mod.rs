@@ -22,7 +22,7 @@ use crate::plan::{ExpertMode, FilePlan, plan_file};
 
 mod experts;
 mod preload;
-pub use preload::ExpertLoad;
+pub use preload::{ExpertLoad, ShareRam};
 mod row_wait;
 pub use row_wait::RowWait;
 

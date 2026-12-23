@@ -90,7 +90,7 @@ pub(crate) trait PinOps {
     /// Bước cuối của `pin_hosts`: chừa `PIN_HEADROOM` cho các buffer ghim cấp sau.
     fn pin_headroom(&mut self);
 
-    /// Huỷ mọi đăng ký của `pin_hosts`, sau khi stream chép đã xong.
+    /// Huỷ mọi đăng ký của `pin_hosts`, sau khi stream chép đã xong. Sau đó ghim lại từ đầu được.
     fn unpin_hosts(&mut self);
 }
 
@@ -212,6 +212,7 @@ impl PinOps for Device {
     }
 
     fn unpin_hosts(&mut self) {
+        self.host_pins.closed = false;
         if self.host_pins.at.is_empty() {
             return;
         }

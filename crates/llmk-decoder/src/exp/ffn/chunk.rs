@@ -33,6 +33,31 @@ pub(crate) fn warm_ram(session: &mut Session, keys: &[ExpertKey]) -> Result<usiz
     Ok(read)
 }
 
+/// Đang nhường RAM mà đọc lô dài: expert của từng lớp chưa nằm trong RAM lúc bắt đầu. Lô dài chạm gần hết
+/// expert, nên xong lớp nào phải trả RAM lớp đó (`drop_cold`), không thì cả model lại vào RAM.
+pub(crate) fn cold_layers(
+    session: &Session,
+    cfg: &ExpConfig,
+    n: usize,
+) -> Option<Vec<Vec<ExpertKey>>> {
+    const LONG: usize = 256;
+    if n < LONG || !session.giving_ram() {
+        return None;
+    }
+    let cold = |layer| {
+        let keys = super::super::copy_plan::layer_keys(layer, 1, cfg.experts);
+        keys.filter(|key| !session.in_ram(*key)).collect()
+    };
+    Some((0..cfg.n_layers).map(cold).collect())
+}
+
+pub(crate) fn drop_cold(session: &mut Session, keys: &[ExpertKey]) {
+    crate::gpu::dev_settle();
+    // SAFETY: đang nhường RAM nên không vùng nào còn ghim: lệnh chép đọc từ buffer ghim trung gian, và
+    // `dev_settle` vừa đợi chúng xong. Slot còn người giữ thì `drop_ram` bỏ qua.
+    unsafe { session.drop_ram(keys) };
+}
+
 pub(super) fn upload_from_ram(
     session: &mut Session,
     cfg: &ExpConfig,

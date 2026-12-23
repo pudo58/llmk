@@ -184,9 +184,8 @@ pub(crate) fn next_job<T>(
             Ok(job) => return Ok(Some(job)),
             Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(None),
             Err(mpsc::RecvTimeoutError::Timeout) => {
-                if !*settled {
-                    *settled = session.settle().map_err(stop)?;
-                }
+                // Phiên nhường máy có thể vừa trả RAM: nạp lại xong thì phải ghim lại.
+                *settled = session.settle().map_err(stop)?;
                 session.make_way().map_err(stop)?;
             }
         }

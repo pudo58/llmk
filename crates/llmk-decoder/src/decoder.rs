@@ -153,8 +153,10 @@ pub struct GreedyDecoder {
 pub(crate) struct DecoderRuntime {
     gpu: Option<crate::gpu::Owner>,
     pool: WorkerPool,
-    /// Lượt nạp expert chưa ai đợi xong (`GreedyDecoder::finish_load`).
+    /// Lượt nạp expert vào RAM. Xong rồi vẫn giữ khi đang nhường máy, để trả RAM và nạp lại được.
     load: Option<ExpertLoad>,
+    /// Mọi expert đã vào RAM và phần cần ghim đã ghim.
+    settled: bool,
     share: Option<share::Share>,
 }
 
@@ -176,7 +178,7 @@ impl DecoderRuntime {
     /// Đợi mọi expert vào RAM rồi ghim chúng. Không bắt buộc: lượt chạy tự đợi expert nó cần. Dùng
     /// khi phép đo không được lẫn thời gian nạp.
     pub(crate) fn finish_load(&mut self, model: &DecoderModel) -> Result<(), DecoderError> {
-        let Some(load) = self.load.take() else {
+        let Some(load) = self.load.as_ref().filter(|_| !self.settled) else {
             return Ok(());
         };
         let session = &model.session;
@@ -197,6 +199,10 @@ impl DecoderRuntime {
         let _ = std::io::Write::flush(&mut std::io::stderr());
         if let Some(owner) = &mut self.gpu {
             owner.pin_ram(session, 0).map_err(DecoderError::Layout)?;
+        }
+        self.settled = true;
+        if self.share.is_none() {
+            self.load = None;
         }
         Ok(())
     }
@@ -383,6 +389,7 @@ impl GreedyDecoder {
                 gpu,
                 pool: WorkerPool::new(decode_threads()),
                 load,
+                settled: false,
                 share: None,
             },
             sequence: dec.sequence(),

@@ -96,9 +96,9 @@ Ngưỡng lấy từ đo trên Qwen4, `temperature` 1: trong 540 vị trí của
 
 Siết `top_p` xuống 0,8 không thay được khoá: vẫn còn 3–4 chỗ. Khoá không nhận ra từ tiếng Anh chen vào, vì cùng bảng Latinh. Nhóm chữ của mỗi token tính một lần lúc mở (`Tokenizer::token_scripts`), phần lọc nằm ở `Sampling::hold`.
 
-## Nhường card cho ứng dụng khác
+## Nhường máy cho ứng dụng khác
 
-Mở game hay ứng dụng nặng trong lúc llmk đang chạy thì llmk tự trả bớt VRAM, trả lời chậm hơn nhưng không khựng, rồi lấy lại khi ứng dụng kia xong. Cửa sổ lệnh in một dòng mỗi lần nhường. Xem [Nhường máy](NHUONG_MAY.md); tắt bằng `LLMK_SHARE=0`.
+Mở game hay ứng dụng nặng trong lúc llmk đang chạy thì llmk tự trả bớt VRAM và RAM, trả lời chậm hơn nhưng không khựng, rồi lấy lại khi ứng dụng kia xong. Cửa sổ lệnh in một dòng mỗi lần nhường. Xem [Nhường máy](NHUONG_MAY.md); tắt bằng `LLMK_SHARE=0`.
 
 ## Giữ hội thoại
 

@@ -1,6 +1,6 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use llmk_core::{ExpertKey, Session, SessionError};
+use llmk_core::{ExpertKey, Session, SessionError, ShareRam};
 use llmk_cpu::{GemvDType, GemvError, Q8kAct, WorkerPool, gemv, gemv_q8k, uses_q8k};
 
 use super::ExpError;

@@ -413,6 +413,7 @@ impl ExpModel {
         let ffns: Vec<_> = weights.layers.iter().map(|w| &w.ffn).collect();
         // Lớp 1 đã cộng PLE theo đoạn trong lúc gom hàng (`ple_stream`).
         let mut ple_pre = false;
+        let cold = super::super::ffn::cold_layers(session, cfg, n);
         cx.ahead = fixed && cx.keep_warm && super::super::ffn::ahead_on(cfg, n, ffns[0]);
         if cx.ahead {
             super::super::ffn::load_ahead(session, cfg, &ffns, 0, &cx.heat)?;
@@ -505,6 +506,9 @@ impl ExpModel {
                 }
             } else {
                 run(session)?;
+            }
+            if let Some(cold) = &cold {
+                super::super::ffn::drop_cold(session, &cold[layer]);
             }
         }
         Ok(())

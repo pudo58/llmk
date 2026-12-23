@@ -127,7 +127,7 @@ impl DecodeSession {
         self.dec.model.scripts = scripts;
     }
 
-    /// Từ đây nhường VRAM khi ứng dụng khác thiếu, và lấy lại khi họ xong. Bên gọi gọi `make_way` lúc rảnh;
+    /// Từ đây nhường VRAM khi ứng dụng khác thiếu và RAM khi máy sắp hết, rồi lấy lại khi dư. Bên gọi gọi `make_way` lúc rảnh;
     /// trong lượt chạy thì phiên tự làm giữa các token. `false` khi máy không đo được.
     pub fn share_machine(&mut self) -> bool {
         self.dec.runtime.share_machine()

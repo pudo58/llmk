@@ -132,6 +132,23 @@ pub(crate) fn give_vram(bytes: u64) -> Result<(u64, Vec<ExpertKey>), GemvError> 
     Ok((given as u64, gone))
 }
 
+/// Buông RAM của expert: đợi card xong mọi lệnh chép rồi bỏ ghim. Trả các expert card đang giữ, nóng nhất
+/// trước: bản trong RAM của chúng chưa cần tới.
+pub(crate) fn release_ram() -> Result<Vec<ExpertKey>, GemvError> {
+    let mut slot = access();
+    let Some(rt) = slot.as_mut() else {
+        return Ok(Vec::new());
+    };
+    rt.dev
+        .drain()
+        .inspect_err(|_| rt.broken = true)
+        .map_err(|err| GemvError::Device(err.msg))?;
+    rt.dev.unpin_hosts();
+    let mut held: Vec<(u64, ExpertKey)> = rt.experts.iter().map(|(k, s)| (s.last, *k)).collect();
+    held.sort_unstable_by(|a, b| b.cmp(a));
+    Ok(held.into_iter().map(|(_, key)| key).collect())
+}
+
 /// Xem `ShareVram::regain_vram`.
 pub(crate) fn regain_vram(bytes: u64) -> bool {
     let mut slot = access();

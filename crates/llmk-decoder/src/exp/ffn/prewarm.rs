@@ -42,6 +42,13 @@ pub(crate) fn load_ahead(
     let keep = crate::gpu::experts_held().saturating_sub(AHEAD_LAYERS * cfg.experts);
     crate::gpu::restamp_experts(&heat.hottest(keep));
     crate::gpu::restamp_experts(&ahead_stamps(next, layers.len(), cfg.experts));
+    if session.giving_ram() {
+        let missing = |key: &ExpertKey| !crate::gpu::expert_cached(*key);
+        let keys: Vec<_> = layer_keys(next, end - next, cfg.experts)
+            .filter(missing)
+            .collect();
+        session.expert_cache().want(&keys);
+    }
     let mut run = Prewarm::default();
     let mut held = Ok(());
     for key in layer_keys(next, end - next, cfg.experts) {

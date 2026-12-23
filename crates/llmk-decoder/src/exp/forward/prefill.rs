@@ -3,6 +3,7 @@
 use super::super::plan::Prefill;
 use super::*;
 use llmk_consts::decoder::exp::forward::PREFILL_TEMPS;
+use llmk_core::ShareRam;
 
 impl ExpModel {
     /// Prefill theo lô (`LLMK_PREFILL_BATCH`): đưa cả `tokens` qua từng lớp rồi mới sang lớp kế.
@@ -295,8 +296,13 @@ impl ExpModel {
                 !seq.warm_keys.is_empty(),
             )
         };
-        let keys = std::mem::take(&mut seq.warm_keys);
-        let all = std::mem::take(&mut seq.warm_all);
+        let mut keys = std::mem::take(&mut seq.warm_keys);
+        let mut all = std::mem::take(&mut seq.warm_all);
+        if session.giving_ram() {
+            // Làm nóng cache không đáng để đọc lại vài GB từ đĩa vào RAM đang thiếu.
+            keys.retain(|key| crate::gpu::expert_cached(*key) || session.in_ram(*key));
+            all.retain(|key| session.in_ram(*key));
+        }
         if keys.is_empty() || !crate::gpu::gpu_on() {
             return Ok(());
         }

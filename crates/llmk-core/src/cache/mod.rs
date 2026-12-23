@@ -504,6 +504,16 @@ pub(crate) trait LazySlots {
 
     /// Như `ExpertCache::bytes` nhưng chưa đợi expert đang nạp.
     fn blob(&self, slot: usize) -> Option<&Blob>;
+
+    /// Đang nhường RAM.
+    fn giving(&self) -> bool;
+
+    /// Chỗ của expert preload `key`: (khối RAM, số thứ tự, đang có ai giữ không).
+    fn place(&self, key: ExpertKey) -> Option<(&Arc<LazyExperts>, usize, bool)>;
+
+    /// Các expert preload đang nằm trong RAM mà không ai giữ, tới khi đủ `bytes` byte: `first` trước,
+    /// rồi từ lâu chưa dùng nhất.
+    fn to_give(&self, first: &[ExpertKey], bytes: u64) -> Vec<usize>;
 }
 
 impl<R: RandomRead> LazySlots for ExpertCache<R> {
@@ -525,6 +535,42 @@ impl<R: RandomRead> LazySlots for ExpertCache<R> {
 
     fn blob(&self, slot: usize) -> Option<&Blob> {
         self.slots.get(slot)?.as_ref().map(|s| &s.data)
+    }
+
+    fn giving(&self) -> bool {
+        self.lazy.as_ref().is_some_and(|all| all.holding())
+    }
+
+    fn place(&self, key: ExpertKey) -> Option<(&Arc<LazyExperts>, usize, bool)> {
+        let held = self.slots[*self.index.get(&key)?].as_ref()?;
+        match &held.data {
+            Blob::Lazy { all, expert } => Some((all, *expert, held.users > 0)),
+            Blob::Own(_) => None,
+        }
+    }
+
+    fn to_give(&self, first: &[ExpertKey], bytes: u64) -> Vec<usize> {
+        let first = first.iter().filter_map(|key| self.index.get(key).copied());
+        let slots = first.chain(self.idle.iter().map(|&(_, slot)| slot));
+        let mut seen = std::collections::HashSet::new();
+        let mut out = Vec::new();
+        let mut sum = 0;
+        for slot in slots {
+            if sum >= bytes {
+                break;
+            }
+            let Some(held) = self.slots[slot].as_ref().filter(|held| held.users == 0) else {
+                continue;
+            };
+            if let Blob::Lazy { all, expert } = &held.data
+                && all.held(*expert) > 0
+                && seen.insert(*expert)
+            {
+                sum += all.held(*expert) as u64;
+                out.push(*expert);
+            }
+        }
+        out
     }
 }
 

@@ -114,20 +114,32 @@ impl ExpertLoad {
         }
         let all = Arc::new(LazyExperts::new(sources, experts)?);
         cache.fill_lazy(&all)?;
-        let far_limit = load_reads();
-        let threads = far_limit.max(LOAD_NEAR_THREADS);
-        let io = |err: std::io::Error| CacheError::Io(err.to_string());
         let mut load = Self {
             bytes: all.left(),
             since: std::time::Instant::now(),
             all,
-            threads: Vec::with_capacity(threads),
+            threads: Vec::new(),
         };
-        let far = cache.reader().open_bulk(threads, load.left()).map_err(io)?;
-        for far in far {
+        load.start_readers(session)?;
+        Ok(Some(load))
+    }
+
+    /// Mở đủ luồng đọc. Luồng nào hết việc thì đã tự nghỉ.
+    fn start_readers(&mut self, session: &Session) -> Result<(), SessionError> {
+        let far_limit = load_reads();
+        let reader = session.expert_cache.reader();
+        let io = |err: std::io::Error| CacheError::Io(err.to_string());
+        self.threads.retain(|thread| !thread.is_finished());
+        let missing = far_limit
+            .max(LOAD_NEAR_THREADS)
+            .saturating_sub(self.threads.len());
+        if missing == 0 {
+            return Ok(());
+        }
+        for far in reader.open_bulk(missing, self.left()).map_err(io)? {
             let reader = Reader {
-                all: load.all.clone(),
-                near: cache.reader().reopen_buffered().map_err(io)?,
+                all: self.all.clone(),
+                near: reader.reopen_buffered().map_err(io)?,
                 far,
                 far_limit,
             };
@@ -135,9 +147,41 @@ impl ExpertLoad {
                 .name("llmk-nap-expert".into())
                 .spawn(move || reader.run())
                 .map_err(io)?;
-            load.threads.push(thread);
+            self.threads.push(thread);
         }
-        Ok(Some(load))
+        Ok(())
+    }
+
+    /// Trả cho hệ điều hành ít nhất `bytes` byte RAM nếu còn chừng ấy: các expert `first` trước (card
+    /// đang giữ bản khác), rồi expert lâu chưa dùng nhất. Từ đây expert chỉ được đọc khi có người cần,
+    /// tới khi `take_back`. Trả số byte đã nhường.
+    ///
+    /// # Safety
+    /// Không vùng RAM nào của expert còn ghim với CUDA, và card không còn lệnh chép nào đọc chúng.
+    pub unsafe fn give(
+        &mut self,
+        session: &mut Session,
+        first: &[ExpertKey],
+        bytes: u64,
+    ) -> Result<u64, SessionError> {
+        let experts = session.expert_cache.to_give(first, bytes);
+        if experts.is_empty() {
+            return Ok(0);
+        }
+        // SAFETY: `&mut Session` nên không ai mượn byte của expert; phần card do caller bảo đảm.
+        let given = unsafe { self.all.forget(experts) };
+        self.start_readers(session)?;
+        Ok(given)
+    }
+
+    /// Nạp lại những expert đã trả RAM.
+    pub fn take_back(&self) {
+        self.all.hold(false);
+    }
+
+    /// Đang nhường RAM.
+    pub fn giving(&self) -> bool {
+        self.all.holding()
     }
 
     /// Số byte expert chưa vào RAM.
@@ -159,6 +203,47 @@ impl ExpertLoad {
     /// Đợi `count` lớp đầu trong file vào RAM đủ.
     pub fn wait_layers(&self, count: usize) -> Result<(), SessionError> {
         Ok(self.all.wait_layers(count)?)
+    }
+}
+
+/// Phần `Session` nhìn thấy khi đang nhường RAM.
+pub trait ShareRam {
+    /// Đang nhường RAM (`ExpertLoad::give`): expert chưa có trong RAM chỉ được đọc khi có người cần.
+    fn giving_ram(&self) -> bool;
+
+    /// `key` đang nằm trong RAM, dùng thì không phải đọc đĩa.
+    fn in_ram(&self, key: ExpertKey) -> bool;
+
+    /// Trả ngay phần RAM của các expert `keys` vừa đọc xong. Expert còn người giữ thì bỏ qua.
+    ///
+    /// # Safety
+    /// Như `ExpertLoad::give`.
+    unsafe fn drop_ram(&mut self, keys: &[ExpertKey]);
+}
+
+impl ShareRam for Session {
+    fn giving_ram(&self) -> bool {
+        self.expert_cache.giving()
+    }
+
+    fn in_ram(&self, key: ExpertKey) -> bool {
+        match self.expert_cache.place(key) {
+            Some((all, expert, _)) => all.held(expert) > 0,
+            None => self.expert_cache.contains(key),
+        }
+    }
+
+    unsafe fn drop_ram(&mut self, keys: &[ExpertKey]) {
+        let cache = &self.expert_cache;
+        let idle = |key: &ExpertKey| {
+            let (all, expert, busy) = cache.place(*key)?;
+            (!busy && all.held(expert) > 0).then_some(expert)
+        };
+        let experts: Vec<usize> = keys.iter().filter_map(idle).collect();
+        if let Some((all, _, _)) = keys.first().and_then(|key| cache.place(*key)) {
+            // SAFETY: `&mut Session` nên không ai mượn byte; phần card do caller bảo đảm.
+            unsafe { all.forget(experts) };
+        }
     }
 }
 
@@ -251,6 +336,58 @@ mod tests {
             (0..LAYERS).flat_map(|l| (0..EXPERTS as u32).map(move |e| key(l, e))),
         );
         assert!(ExpertLoad::begin(&mut session).unwrap().is_none());
+        drop(session);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn experts_given_back_are_read_again() {
+        let path = model("nhuong");
+        let mut session = Session::open(&path, 1 << 24, 0).unwrap();
+        let mut load = ExpertLoad::begin(&mut session).unwrap().unwrap();
+        load.wait_layers(load.layers()).unwrap();
+        let key = |layer, expert| ExpertKey { layer, expert };
+        let every = || (0..LAYERS).flat_map(|l| (0..EXPERTS as u32).map(move |e| key(l, e)));
+        let one = 24_000 / EXPERTS as u64;
+        // Expert dùng gần nhất ở lại; expert card đang giữ đi trước dù vừa dùng.
+        let hot: Vec<ExpertKey> = (0..20).map(|e| key(4, e)).collect();
+        session.with_experts(&hot, |_| Ok(())).unwrap();
+        // SAFETY: không có card trong test này.
+        let given = unsafe { load.give(&mut session, &hot[..5], one * 180) }.unwrap();
+        assert_eq!((given, load.left()), (one * 180, one * 180));
+        assert!(load.giving());
+        let held = |session: &Session, key| {
+            let cache = &session.expert_cache;
+            cache.to_give(&[key], 1).len() == 1
+                && cache.to_give(&[key], 1)[0] == {
+                    key.layer as usize * EXPERTS + key.expert as usize
+                }
+        };
+        assert!(!held(&session, hot[0]) && held(&session, hot[19]));
+        // Đang nhường thì cần expert nào đọc expert đó, kể cả khi cần cả lớp.
+        check(&session, &path, [key(0, 3), key(4, 0)].into_iter());
+        assert_eq!(load.left(), one * 178);
+        let layer: Vec<ExpertKey> = (0..EXPERTS as u32).map(|e| key(2, e)).collect();
+        session.with_experts(&layer, |_| Ok(())).unwrap();
+        check(&session, &path, layer.iter().copied());
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        assert_eq!(load.left(), one * 138);
+        // Trả ngay những expert vừa đọc.
+        assert!(session.giving_ram() && session.in_ram(layer[7]));
+        // SAFETY: như trên.
+        unsafe { session.drop_ram(&layer) };
+        assert!(!session.in_ram(layer[7]) && session.in_ram(hot[19]));
+        assert_eq!(load.left(), one * 178);
+        // Lấy lại: nạp đủ như cũ, rồi nhường thêm lần nữa vẫn đúng.
+        load.take_back();
+        load.wait_layers(load.layers()).unwrap();
+        assert!(load.left() == 0 && !load.giving());
+        check(&session, &path, every());
+        // SAFETY: như trên.
+        let given = unsafe { load.give(&mut session, &[], u64::MAX) }.unwrap();
+        assert_eq!(given, one * 200);
+        check(&session, &path, every());
+        drop(load);
         drop(session);
         let _ = std::fs::remove_file(&path);
     }

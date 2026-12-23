@@ -145,6 +145,16 @@ pub(crate) fn give_vram(bytes: u64) -> Result<(u64, Vec<ExpertKey>), GemvError> 
     }
 }
 
+/// Xem `rt::release_ram`.
+pub(crate) fn release_ram() -> Result<Vec<ExpertKey>, GemvError> {
+    #[cfg(any(windows, target_os = "linux"))]
+    {
+        rt::release_ram()
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    Ok(Vec::new())
+}
+
 /// Xem `rt::regain_vram`: `true` khi đã lấy lại đủ.
 pub(crate) fn regain_vram(bytes: u64) -> bool {
     #[cfg(any(windows, target_os = "linux"))]

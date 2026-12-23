@@ -18,6 +18,8 @@ use llmk_consts::engine::io::{LOAD_FAR_SPARSE, LOAD_GROUP, LOAD_GROUP_SPARSE};
 
 use super::{CacheError, ExpertKey};
 
+mod give;
+
 /// Phần gate, up, down của một lớp trong file.
 #[derive(Clone, Debug)]
 pub(crate) struct LayerSource {
@@ -96,6 +98,8 @@ struct Desk {
     layer_left: Vec<usize>,
     failed: Option<String>,
     stop: bool,
+    /// Đang nhường RAM (`forget`): luồng đọc chỉ làm việc gấp.
+    hold: bool,
 }
 
 pub(crate) struct LazyExperts {
@@ -149,6 +153,7 @@ impl LazyExperts {
                 layer_left: vec![experts; layers.len()],
                 failed: None,
                 stop: false,
+                hold: false,
             }),
             arrived: Condvar::new(),
             work: Condvar::new(),
@@ -280,7 +285,8 @@ impl LazyExperts {
         let mut desk = self.desk();
         let mut dense: Option<Range<usize>> = None;
         for (layer, experts) in need {
-            if experts.len() * 2 >= self.experts || desk.dense.contains(&layer) {
+            let whole = experts.len() * 2 >= self.experts || desk.dense.contains(&layer);
+            if whole && !desk.hold {
                 let first = dense.map_or(layer, |range| range.start);
                 dense = Some(first..layer + 1);
             } else {
@@ -333,7 +339,7 @@ impl LazyExperts {
             } else {
                 far
             };
-            if desk.near_busy == 0 && desk.far_busy < far {
+            if !desk.hold && desk.near_busy == 0 && desk.far_busy < far {
                 let group = self.next_group(&mut desk)?;
                 desk.far_busy += 1;
                 return Some(LoadJob::Far(group));

@@ -44,7 +44,7 @@ pub use probe::{
 pub use probe::{VramDemand, VramRivals, process_name};
 pub use session::{
     ExpertCatalog, ExpertLoad, ExpertStream, GatherPlan, RowAhead, RowWait, Session, SessionError,
-    SessionPlan,
+    SessionPlan, ShareRam,
 };
 pub use spec::{Arch, ModelSpec};
 pub use transfer::gather_rows;
