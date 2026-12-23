@@ -33,6 +33,12 @@ pub(super) trait ExpertCache {
     /// thì cấp khối mới. Không bao giờ vượt `cap` slot vật lý.
     fn arena_slot(&mut self, bytes: usize) -> Result<Option<(u64, usize, Backing)>, GpuError>;
 
+    /// Cấp thêm một khối ô cho arena, theo `cap` và phần VRAM trên sàn. `false` khi không cấp được.
+    fn grow_arena(&mut self) -> Result<bool, GpuError>;
+
+    /// Số expert card chứa được với phần VRAM đã cấp (ô arena, kể cả ô trống, và ô cấp riêng).
+    fn expert_places(&self) -> usize;
+
     /// Trả bộ nhớ của một slot đã gỡ khỏi `experts`.
     /// Trả chỗ của expert chưa vào sổ (upload lỗi, card đã đợi xong). R11 review C3: cùng chính
     /// sách với `evict_key`, `cuMemFree` lỗi thì cách ly con trỏ, đánh dấu hỏng và trả lỗi.
@@ -63,6 +69,10 @@ pub(super) trait ExpertCache {
 
     /// R8e: giữ expert đã có trên card (trúng). Gọi sau `bind_hosts`; một lần `tick`.
     fn acquire_cached(&mut self, key: ExpertKey);
+
+    /// Cùng kết quả với `lru_victim` trên mọi slot, nhưng một lần quét dùng cho nhiều lần chọn: dấu
+    /// LRU chỉ tăng, nên khoá trong hàng còn nguyên dấu là khoá cũ nhất.
+    fn queued_victim(&mut self, bytes: usize) -> Option<ExpertKey>;
 
     /// R8e: thả một lần giữ. Chỉ lần thả đưa `users` từ 1 về 0 thêm expert vào chỉ mục; thả thừa
     /// (đã 0) không thêm lần hai. Không đổi `last`.
@@ -253,22 +263,29 @@ impl ExpertCache for Runtime {
             self.full = true;
             return Ok(None);
         }
+        if self.arena.as_ref().is_some_and(|a| a.free() == 0) {
+            self.grow_arena()?;
+        }
         let arena = self.arena.as_mut().expect("arena_slot khi có arena");
         let stride = arena.stride;
         if let Some((ptr, backing)) = arena.take() {
             return Ok(Some((ptr, stride, backing)));
         }
+        // VRAM hết: như R7 sau `make_room`, từ giờ dùng lại vùng của expert LRU.
+        self.full = true;
+        Ok(self.reuse_slot(bytes))
+    }
+
+    fn grow_arena(&mut self) -> Result<bool, GpuError> {
+        let physical = self.expert_places();
+        let Some(stride) = self.arena.as_ref().map(|a| a.stride) else {
+            return Ok(false);
+        };
         let floor = if self.ssm == 0 && !self.gdn_cpu {
             RESERVE + SSM_BUDGET
         } else {
             RESERVE
         };
-        let own = self
-            .experts
-            .values()
-            .filter(|s| s.backing == Backing::Own)
-            .count();
-        let physical = self.arena.as_ref().map_or(0, Arena::capacity) + own;
         let remaining = self.cap.saturating_sub(physical);
         let tick = std::time::Instant::now();
         let free = self
@@ -283,10 +300,8 @@ impl ExpertCache for Runtime {
             match got {
                 Ok(base) => {
                     ARENA_ALLOC_N.fetch_add(1, Relaxed);
-                    let arena = self.arena.as_mut().expect("arena");
-                    arena.add_block(base, n);
-                    let (ptr, backing) = arena.take().expect("khối vừa cấp có ô trống");
-                    return Ok(Some((ptr, stride, backing)));
+                    self.arena.as_mut().expect("arena").add_block(base, n);
+                    return Ok(true);
                 }
                 Err(err) if err.code == CUDA_OOM => {
                     ARENA_OOM_N.fetch_add(1, Relaxed);
@@ -295,9 +310,16 @@ impl ExpertCache for Runtime {
                 Err(err) => return Err(err),
             }
         }
-        // VRAM hết: như R7 sau `make_room`, từ giờ dùng lại vùng của expert LRU.
-        self.full = true;
-        Ok(self.reuse_slot(bytes))
+        Ok(false)
+    }
+
+    fn expert_places(&self) -> usize {
+        let own = self
+            .experts
+            .values()
+            .filter(|s| s.backing == Backing::Own)
+            .count();
+        self.arena.as_ref().map_or(0, Arena::capacity) + own
     }
 
     fn release_backing(&mut self, ptr: u64, backing: Backing) -> Result<(), GpuError> {
@@ -418,9 +440,36 @@ impl ExpertCache for Runtime {
 
     fn pick_victim(&mut self, bytes: usize) -> Option<ExpertKey> {
         let tick = std::time::Instant::now();
-        let key = lru_victim(self.lru_view(), bytes);
+        let key = self.queued_victim(bytes);
         INS_SCAN_NS.fetch_add(tick.elapsed().as_nanos() as u64, Relaxed);
         key
+    }
+
+    fn queued_victim(&mut self, bytes: usize) -> Option<ExpertKey> {
+        for fresh in [false, true] {
+            if fresh {
+                let mut all: Vec<_> = self.lru_view().map(|(k, e)| (k, e.last)).collect();
+                if all.len() > VICTIM_QUEUE {
+                    all.select_nth_unstable_by_key(VICTIM_QUEUE, |&(_, last)| last);
+                    all.truncate(VICTIM_QUEUE);
+                }
+                all.sort_unstable_by_key(|&(_, last)| last);
+                self.victims = all.into();
+            }
+            while let Some((key, last)) = self.victims.pop_front() {
+                match self.experts.get(&key).filter(|s| s.last == last) {
+                    // Đã đẩy hoặc vừa dùng lại: giờ mới hơn mọi khoá còn trong hàng.
+                    None => {}
+                    Some(s) if s.users == 0 && s.bytes >= bytes => return Some(key),
+                    Some(_) => {
+                        // Đang bị giữ hoặc ô nhỏ hơn: lần sau vẫn có thể là nạn nhân cũ nhất.
+                        self.victims.clear();
+                        return lru_victim(self.lru_view(), bytes);
+                    }
+                }
+            }
+        }
+        lru_victim(self.lru_view(), bytes)
     }
 
     fn acquire_cached(&mut self, key: ExpertKey) {

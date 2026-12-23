@@ -42,6 +42,15 @@ impl Heat {
         ranked[skip..].iter().map(|&(k, _)| k).collect()
     }
 
+    /// `keep` khoá nóng nhất tới lúc này, nguội trước nóng sau. Thứ hạng của một khoá chỉ giảm khi
+    /// thêm lớp, nên khoá thuộc danh sách cuối lô có mặt ở đây từ lớp của nó.
+    pub(in crate::exp) fn hottest(&self, keep: usize) -> Vec<ExpertKey> {
+        let mut ranked: Vec<_> = self.map.iter().map(|(&k, &score)| (k, score)).collect();
+        ranked.sort_unstable_by_key(warm_order);
+        let skip = ranked.len().saturating_sub(keep);
+        ranked[skip..].iter().map(|&(k, _)| k).collect()
+    }
+
     /// Kết lô: lấy hết số đếm, trả danh sách cho cache card và cache RAM.
     pub(in crate::exp) fn finish(&mut self, cap: usize) -> WarmLists {
         let mut hot: Vec<(ExpertKey, (u32, usize))> =

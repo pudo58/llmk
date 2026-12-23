@@ -38,6 +38,16 @@ pub(crate) fn attention_metadata(
     Ok(longest)
 }
 
+/// Buffer ghim nhận K/V mới của một lớp attention (`kv_back_start`). `bytes` khác 0: đang có lần
+/// đọc chưa ai lấy.
+#[derive(Default)]
+pub(crate) struct KvBack {
+    pub(in crate::gpu::drv) host: usize,
+    cap: usize,
+    pub(in crate::gpu::drv) event: usize,
+    bytes: usize,
+}
+
 /// Chế độ kernel attention prefill theo hàng.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum AttnRowMode {
@@ -68,6 +78,13 @@ pub(crate) trait DenseAttnOps {
         qn: u64,
         kn: u64,
     ) -> Result<usize, GpuError>;
+
+    /// Xếp lệnh đọc K và V mới (`bytes` byte mỗi bảng) về buffer ghim, không đợi card.
+    fn kv_back_start(&mut self, src: [u64; 2], bytes: usize) -> Result<(), GpuError>;
+
+    /// Đợi lần đọc của `kv_back_start` rồi nối K, V vào cuối hai vector. Mỗi lần đọc chỉ lấy được
+    /// một lần, trước lần `kv_back_start` kế.
+    fn kv_back_take(&mut self, rows: [&mut Vec<f32>; 2]) -> Result<(), GpuError>;
 
     /// E: shared expert [2048,512], cùng gate/up với B, mọi token theo thứ tự.
     fn dense_shared(&self, x: u64, y: u64, wg: u64, rows: usize) -> Result<(), GpuError>;
@@ -119,7 +136,6 @@ impl DenseAttnOps for Device {
         let last = j.upto >= n;
         if n == 0
             || base + n > cap
-            || (last && (j.new_k.len() != n * 512 || j.new_v.len() != n * 512))
             || (j.fresh && (j.from != 0 || mats.len() != 4))
             || j.table.len() > n * 256
             || !j.table.len().is_multiple_of(2 * n)
@@ -207,10 +223,57 @@ impl DenseAttnOps for Device {
         if !last {
             return Ok(done);
         }
-        self.read_f32(k + base as u64 * 2048, j.new_k)?;
-        self.read_f32(v + base as u64 * 2048, j.new_v)?;
+        self.kv_back_start([k, v].map(|p| p + base as u64 * 2048), n * 2048)?;
         self.attn_kv[j.slot].2 = base + n;
         Ok(n)
+    }
+
+    fn kv_back_start(&mut self, src: [u64; 2], bytes: usize) -> Result<(), GpuError> {
+        self.bind()?;
+        if self.kv_back.event == 0 {
+            let mut event: *mut c_void = std::ptr::null_mut();
+            // SAFETY: context current; 2 = CU_EVENT_DISABLE_TIMING.
+            self.check(unsafe { (self.api.event_create)(&mut event, 2) })?;
+            self.kv_back.event = event as usize;
+        }
+        if self.kv_back.cap < 2 * bytes {
+            let mut ptr: *mut c_void = std::ptr::null_mut();
+            // SAFETY: context current; bytes > 0.
+            self.check(unsafe { (self.api.host_alloc)(&mut ptr, 2 * bytes) })?;
+            let old = std::mem::replace(&mut self.kv_back.host, ptr as usize);
+            self.kv_back.cap = 2 * bytes;
+            if old != 0 {
+                // Lần đọc trước có thể còn treo khi caller bỏ kết quả của nó.
+                self.stream_sync()?;
+                // SAFETY: buffer cũ do lần gọi trước cấp; không DMA nào còn ghi vào nó.
+                unsafe { (self.api.host_free)(old as *mut c_void) };
+            }
+        }
+        let stream = self.stream as *mut c_void;
+        for (i, src) in src.into_iter().enumerate() {
+            // Buffer ghim đủ `2 * bytes`; nguồn là hàng KV của lô trong vùng của slot.
+            self.read_back(self.kv_back.host + i * bytes, src, bytes)?;
+        }
+        // SAFETY: event và stream do context này tạo.
+        self.check(unsafe { (self.api.event_record)(self.kv_back.event as *mut c_void, stream) })?;
+        self.kv_back.bytes = bytes;
+        Ok(())
+    }
+
+    fn kv_back_take(&mut self, rows: [&mut Vec<f32>; 2]) -> Result<(), GpuError> {
+        let bytes = std::mem::take(&mut self.kv_back.bytes);
+        if bytes == 0 {
+            return Err(GpuError::msg("chưa có K/V nào đang đọc về"));
+        }
+        self.bind()?;
+        // SAFETY: event do `kv_back_start` tạo và đã ghi sau hai lệnh chép.
+        self.check(unsafe { (self.api.event_sync)(self.kv_back.event as *mut c_void) })?;
+        for (i, dst) in rows.into_iter().enumerate() {
+            let src = (self.kv_back.host + i * bytes) as *const f32;
+            // SAFETY: DMA đã xong; buffer ghim căn trang, đủ `2 * bytes` byte f32.
+            dst.extend_from_slice(unsafe { std::slice::from_raw_parts(src, bytes / 4) });
+        }
+        Ok(())
     }
 
     fn dense_shared(&self, mut x: u64, y: u64, wg: u64, rows: usize) -> Result<(), GpuError> {

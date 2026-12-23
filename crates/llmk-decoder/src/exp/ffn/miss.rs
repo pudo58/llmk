@@ -5,7 +5,7 @@ use crate::gpu::ExpertHold;
 use llmk_core::ExpertStream;
 use std::time::Instant;
 
-/// Expert trượt của một token: (chỉ số trong `unique`, ID theo thứ tự trượt, trọng số theo ID).
+/// Expert trượt của một token, theo thứ tự trượt: (chỉ số trong `unique`, ID, trọng số).
 pub(super) type MissPlan = (Vec<usize>, Vec<u32>, Vec<f32>);
 
 /// Bước A: đầu ra phần trượt của từng token và buffer card giữ chúng (0 khi ở host).
@@ -142,7 +142,6 @@ fn miss_plans(
 ) -> Result<(Vec<ExpertKey>, Vec<Option<MissPlan>>), ExpError> {
     let mut unique: Vec<ExpertKey> = Vec::new();
     let mut by_id = vec![usize::MAX; cfg.experts];
-    // Mỗi token: (chỉ số trong `unique`, ID theo thứ tự trượt, trọng số theo ID).
     let mut plans: Vec<Option<MissPlan>> = Vec::with_capacity(toks.len());
     for tok in toks {
         let route = tok.route(cfg.top_k);
@@ -151,7 +150,7 @@ fn miss_plans(
             plans.push(None);
             continue;
         }
-        let mut weights = vec![0f32; cfg.experts];
+        let mut weights = Vec::with_capacity(miss.len());
         let mut at = Vec::with_capacity(miss.len());
         let mut ids = Vec::with_capacity(miss.len());
         for &i in &miss {
@@ -159,7 +158,7 @@ fn miss_plans(
             if id as usize >= cfg.experts {
                 return Err(ExpError::Layout("moe_route trả ID expert lệch".into()));
             }
-            weights[id as usize] = route.weight(i);
+            weights.push(route.weight(i));
             let k = ExpertKey {
                 layer: layer as u32,
                 expert: id,

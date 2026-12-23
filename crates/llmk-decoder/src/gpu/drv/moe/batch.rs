@@ -44,6 +44,17 @@ pub(crate) trait MoeBatchOps {
         hidden: usize,
         ys: u64,
         rbs: &mut [[u32; 25]],
+        inject: (u64, &mut [f32]),
+    ) -> Result<(), GpuError>;
+
+    /// Đọc khối router của `rbs.len()` token (128 byte mỗi token ở `rb`) và `inject` về host sau
+    /// khi đã xếp `next`: card chạy tiếp `next` trong lúc host nhận và xử lý kết quả.
+    fn route_read(
+        &mut self,
+        rb: u64,
+        rbs: &mut [[u32; 25]],
+        inject: (u64, &mut [f32]),
+        next: impl FnOnce(&mut Self) -> Result<(), GpuError>,
     ) -> Result<(), GpuError>;
 
     fn moe_route_batch_in(
@@ -97,6 +108,7 @@ impl MoeBatchOps for Device {
         hidden: usize,
         ys: u64,
         rbs: &mut [[u32; 25]],
+        inject: (u64, &mut [f32]),
     ) -> Result<(), GpuError> {
         let n = rbs.len();
         let (sg, su, sd) = shared;
@@ -173,38 +185,69 @@ impl MoeBatchOps for Device {
             (x, hidden, ys, n, expanded, reuse),
         );
         let read = run.and_then(|()| {
-            let mut host = vec![0u8; n * 128];
-            self.download_staged(buf + off_rb as u64, &mut host)?;
-            for (t, rb) in rbs.iter_mut().enumerate() {
-                for (i, w) in rb.iter_mut().enumerate() {
-                    let at = t * 128 + 4 * i;
-                    *w = u32::from_le_bytes([host[at], host[at + 1], host[at + 2], host[at + 3]]);
+            self.route_read(buf + off_rb as u64, rbs, inject, |dev| {
+                if !reuse {
+                    return Ok(());
                 }
-            }
-            Ok(())
-        });
-        if reuse && read.is_ok() {
-            // Sau readback, cùng stream đọc gain của từng tile, giữ nguyên phép cộng.
-            let run = (|| {
+                // Cùng stream đọc gain của từng tile, giữ nguyên phép cộng.
                 for t0 in (0..n).step_by(tile) {
                     let m = (n - t0).min(tile);
                     let off = (t0 * hidden * 4) as u64;
-                    self.dense_shared(x + off, ys + off, expanded, m)?;
-                    self.shared_gain(ys + off, buf + (off_gain + t0 * 4) as u64, hidden, m)?;
+                    dev.dense_shared(x + off, ys + off, expanded, m)?;
+                    dev.shared_gain(ys + off, buf + (off_gain + t0 * 4) as u64, hidden, m)?;
                 }
                 Ok(())
-            })();
-            return run
-                .inspect_err(|_| {
-                    let _ = self.stream_sync();
-                })
-                .map_err(no_retry);
+            })
+        });
+        if reuse && read.is_ok() {
+            return Ok(());
         }
         let synced = self.stream_sync();
         if !reuse {
             self.free_ptr(buf);
         }
         read.and(synced).map_err(no_retry)
+    }
+
+    fn route_read(
+        &mut self,
+        rb: u64,
+        rbs: &mut [[u32; 25]],
+        (inj, inject): (u64, &mut [f32]),
+        next: impl FnOnce(&mut Self) -> Result<(), GpuError>,
+    ) -> Result<(), GpuError> {
+        let head = rbs.len() * 128;
+        self.ensure_readback(head + inject.len() * 4)?;
+        let stream = self.stream as *mut c_void;
+        for (at, src, bytes) in [(0, rb, head), (head, inj, inject.len() * 4)] {
+            // `rb_host` ghim đủ hai đoạn nối nhau; nguồn là vùng của lô trên card.
+            self.read_back(self.rb_host + at, src, bytes)?;
+        }
+        // SAFETY: event do ensure_readback tạo trong context này.
+        self.check(unsafe { (self.api.event_record)(self.rb_event as *mut c_void, stream) })?;
+        let staged = self.up_used.get();
+        let queued = next(self);
+        // Đợi cả khi `next` lỗi: DMA còn ghi vào buffer ghim.
+        // SAFETY: event vừa ghi ở trên.
+        self.check(unsafe { (self.api.event_sync)(self.rb_event as *mut c_void) })?;
+        queued?;
+        if self.up_used.get() == staged {
+            // Mọi lệnh chép từ vùng đệm của `htod_bytes` nằm trước event vừa đợi.
+            self.up_used.set(0);
+        }
+        // SAFETY: DMA đã xong, buffer ghim căn trang và đủ `head + inject` byte; mọi mẫu bit đều
+        // hợp lệ với u32 và f32.
+        let (words, gains) = unsafe {
+            (
+                std::slice::from_raw_parts(self.rb_host as *const [u32; 32], rbs.len()),
+                std::slice::from_raw_parts((self.rb_host + head) as *const f32, inject.len()),
+            )
+        };
+        for (rb, row) in rbs.iter_mut().zip(words) {
+            rb.copy_from_slice(&row[..25]);
+        }
+        inject.copy_from_slice(gains);
+        Ok(())
     }
 
     fn moe_route_batch_in(

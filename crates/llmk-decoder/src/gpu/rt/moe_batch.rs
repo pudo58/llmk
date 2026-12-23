@@ -14,6 +14,7 @@ pub(crate) fn moe_route_batch(
     sgate: &[f32],
     ys: u64,
     rbs: &mut [[u32; 25]],
+    inject: (u64, &mut [f32]),
 ) -> Result<bool, GemvError> {
     let mut slot = access();
     let Some(rt) = slot.as_mut() else {
@@ -47,7 +48,16 @@ pub(crate) fn moe_route_batch(
     let sg = rt.pinned_vec(sg_bytes).map_err(err)?;
     let started = std::time::Instant::now();
     loop {
-        match rt.dev.moe_route_batch(mat, sg, shared, x, hidden, ys, rbs) {
+        match rt.dev.moe_route_batch(
+            mat,
+            sg,
+            shared,
+            x,
+            hidden,
+            ys,
+            rbs,
+            (inject.0, &mut *inject.1),
+        ) {
             Ok(()) => break,
             // OOM chỉ còn từ lần cấp vùng tạm, trước mọi launch: lấy VRAM của cache rồi thử lại,
             // như `dev_alloc`. Trước R8 đường này trả lỗi và hỏng cả lô khi card đã đầy expert.

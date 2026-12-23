@@ -3,6 +3,8 @@ mod row_cache;
 
 use std::collections::{BTreeSet, HashMap};
 use std::fmt;
+use std::ops::Range;
+use std::sync::Arc;
 use std::time::Instant;
 
 pub use order::sum_in_id_order;
@@ -92,9 +94,37 @@ pub struct BatchReserve {
     pend: Vec<(usize, u64)>,
 }
 
+/// Byte của một expert: buffer riêng (LRU dùng lại), hoặc một đoạn của khối cả lớp (preload).
+/// Expert liền nhau trong khối thì card chép được nhiều expert bằng một lệnh.
+#[derive(Debug)]
+pub(crate) enum Blob {
+    Own(Vec<u8>),
+    Part {
+        block: Arc<Vec<u8>>,
+        range: Range<usize>,
+    },
+}
+
+impl Blob {
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Own(data) => data,
+            Self::Part { block, range } => &block[range.clone()],
+        }
+    }
+
+    /// Buffer dùng lại được cho expert khác; đoạn của khối thì không.
+    fn recycle(self) -> Option<Vec<u8>> {
+        match self {
+            Self::Own(data) => Some(data),
+            Self::Part { .. } => None,
+        }
+    }
+}
+
 struct Slot {
     key: ExpertKey,
-    data: Vec<u8>,
+    data: Blob,
     users: u32,
     last_used: u64,
 }
@@ -234,7 +264,7 @@ impl<R: RandomRead> ExpertCache<R> {
         let last_used = self.tick();
         self.slots[slot] = Some(Slot {
             key,
-            data,
+            data: Blob::Own(data),
             users: 1,
             last_used,
         });
@@ -331,7 +361,7 @@ impl<R: RandomRead> ExpertCache<R> {
         for (&(slot, last_used), (key, data)) in batch.pend.iter().zip(bufs) {
             self.slots[slot] = Some(Slot {
                 key,
-                data,
+                data: Blob::Own(data),
                 users: 1,
                 last_used,
             });
@@ -376,7 +406,7 @@ impl<R: RandomRead> ExpertCache<R> {
     }
 
     /// Đưa expert đã đọc xong vào slot, không giữ. Khóa đã có thì bỏ qua.
-    pub(crate) fn store_idle(&mut self, key: ExpertKey, data: Vec<u8>) -> Result<bool, CacheError> {
+    pub(crate) fn store_idle(&mut self, key: ExpertKey, data: Blob) -> Result<bool, CacheError> {
         if self.index.contains_key(&key) {
             return Ok(false);
         }
@@ -429,7 +459,7 @@ impl<R: RandomRead> ExpertCache<R> {
         let (_, victim) = self.idle.pop_first().ok_or(CacheError::NoFreeSlot)?;
         let old = self.slots[victim].take().expect("victim đang có dữ liệu");
         self.index.remove(&old.key);
-        Ok((victim, Some(old.data)))
+        Ok((victim, old.data.recycle()))
     }
 }
 

@@ -213,6 +213,8 @@ impl HcBatchOps for Device {
             return Ok(0);
         }
         self.drain().map_err(|err| (0, err))?;
+        let rows = std::mem::take(&mut self.rows_tmp).0;
+        self.try_free_ptr(rows).map_err(|err| (rows, err))?;
         let bytes = self.batch_tmp_cap;
         self.batch_tmp = 0;
         self.batch_tmp_cap = 0;

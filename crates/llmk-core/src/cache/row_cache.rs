@@ -72,6 +72,11 @@ impl RowCache {
         }
     }
 
+    /// Hàng đang nằm trong cache (không đổi LRU).
+    pub(crate) fn contains(&self, key: RowKey) -> bool {
+        self.map.contains_key(&key)
+    }
+
     pub fn copy_row(&mut self, key: RowKey, dst: &mut [u8]) -> bool {
         let tick = self.tick();
         let Some(entry) = self.map.get_mut(&key) else {

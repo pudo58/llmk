@@ -75,10 +75,8 @@ impl DenseDeltaOps for Device {
         let bytes = std::mem::size_of_val(host);
         self.ensure_readback(bytes)?;
         let stream = self.stream as *mut c_void;
-        // SAFETY: rb_host của Device đủ bytes, ba và inject liền nhau, cùng stream.
-        self.check(unsafe {
-            (self.api.dtoh_async)(self.rb_host as *mut c_void, ba, bytes, stream)
-        })?;
+        // `rb_host` đủ `bytes`; ba và inject liền nhau.
+        self.read_back(self.rb_host, ba, bytes)?;
         let run = (|| {
             // SAFETY: ensure_readback đã tạo event trên context hiện hành.
             self.check(unsafe { (self.api.event_record)(self.rb_event as *mut c_void, stream) })?;

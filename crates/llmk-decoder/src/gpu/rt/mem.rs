@@ -150,6 +150,33 @@ pub(crate) fn attention_dense(
         .map_err(|e| GemvError::Device(e.msg))
 }
 
+pub(crate) fn attention_kv_take(k: &mut Vec<f32>, v: &mut Vec<f32>) -> Result<(), GemvError> {
+    let mut slot = access();
+    let Some(rt) = slot.as_mut() else {
+        return Err(GemvError::Device("GPU đã tắt giữa lô".into()));
+    };
+    rt.dev
+        .kv_back_take([k, v])
+        .map_err(|err| GemvError::Device(err.msg))
+}
+
+pub(crate) fn residual_start(
+    dst: u64,
+    tmp: u64,
+    embeds: &[Vec<f32>],
+    hc: usize,
+) -> Result<(), GemvError> {
+    let mut slot = access();
+    let Some(rt) = slot.as_mut() else {
+        return Err(GemvError::Device("GPU đã tắt giữa lô".into()));
+    };
+    let hidden = embeds.first().map_or(0, Vec::len);
+    rt.dev
+        .upload_rows(tmp, embeds)
+        .and_then(|()| rt.dev.repeat_rows(dst, tmp, embeds.len(), hidden * 4, hc))
+        .map_err(|err| GemvError::Device(err.msg))
+}
+
 /// L11: attention decode trên card. `None` khi trọng số không resident.
 pub(crate) fn try_attn_dev(job: AttnJob<'_>) -> Result<Option<u64>, GemvError> {
     let mut slot = access();

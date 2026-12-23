@@ -5,7 +5,8 @@ use super::*;
 
 impl ExpModel {
     /// HC trước FFN, router (theo lô, nhiều token hoặc từng token), expert trượt và combine.
-    /// `next` là trọng số lớp kế (để chép trước expert của nó), `None` ở lớp cuối.
+    /// `next` là trọng số lớp kế (để chép trước expert của nó), `None` ở lớp cuối; `ffns` là FFN
+    /// của mọi lớp (nạp trước vài lớp).
     pub(super) fn chunk_ffn(
         &self,
         cx: &mut ChunkRun<'_>,
@@ -13,6 +14,7 @@ impl ExpModel {
         session: &mut Session,
         layer: usize,
         (lw, next): (&LayerWeights, Option<&LayerWeights>),
+        ffns: &[&super::super::weights::FfnWeights],
     ) -> Result<(), ExpError> {
         use super::super::plan::Prefill;
         let cfg = &self.cfg;
@@ -65,6 +67,8 @@ impl ExpModel {
             if let Some(tick) = tick {
                 cx.hc_t += tick.elapsed();
             }
+            // Card đang chạy HC: lúc này nối K/V của lớp attention vào cache host.
+            cx.kv_done(&mut seq.state)?;
             if ok {
                 let tick = cx.profile.then(std::time::Instant::now);
                 let guard = super::super::ffn::CopyGuard::before_shared(cx.n)?;
@@ -222,6 +226,7 @@ impl ExpModel {
                 }
             }
         }
+        cx.kv_done(&mut seq.state)?;
         // PF48: luồng chép trước chỉ được đợi sau đường trượt. Mỗi lần lấy expert chép trước đã
         // đợi riêng DMA của nó, slot RAM nguồn vẫn giữ tới lúc đó.
         let tick = cx.profile.then(std::time::Instant::now);
@@ -239,6 +244,8 @@ impl ExpModel {
         if cx.gbuf == 0 && self.plan.combine_batch && super::super::ffn::chunk_gpu_on() {
             cx.gbuf = cx.tmp.alloc(cx.n * self.plan.bytes.hidden)?;
         }
+        // Expert nạp thẳng cho lớp này: mọi kernel xếp sau đợi DMA của chúng.
+        crate::gpu::prewarm_layer(layer)?;
         let cpu_cbuf = super::super::ffn::chunk_cpu(
             session,
             cfg,
@@ -315,9 +322,12 @@ impl ExpModel {
                 )?;
             }
         }
+        if cx.ahead && route_b {
+            super::super::ffn::load_ahead(session, cfg, ffns, layer + 1, &cx.heat)?;
+        }
         // Router batch xem mọi expert là trượt. warm() vẫn duyệt đủ khoá
         // theo thứ tự cũ, kể cả khi đã có trên card.
-        if cx.keep_warm && route_b {
+        if cx.keep_warm && !cx.ahead && route_b {
             let keys = cx.heat.candidates(cx.cap, cfg.experts);
             if !keys.is_empty() {
                 crate::gpu::restamp_experts(&keys);
@@ -325,6 +335,7 @@ impl ExpModel {
         }
         if let Some(next) = next
             && route_b
+            && !cx.ahead
             && super::super::ffn::prefetch_on(cfg, cx.n, &next.ffn)
         {
             cx.prefetch = super::super::ffn::Prefetch::start(session, cfg, layer + 1, &next.ffn)?;

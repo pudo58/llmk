@@ -227,12 +227,18 @@ pub(crate) fn chunk_route_batch(
     .ok_or_else(|| ExpError::Layout(format!("shared expert lớp {layer} không ở card")))?;
     let router = w.router.bytes(session);
     let mut rbs = vec![[0u32; ROUTE_WORDS]; n];
-    // Lấy inject trước, tránh dev_read xả stream sau khi đã xếp shared.
-    let early = n >= 1024;
-    if early {
-        crate::gpu::dev_read(inj, inject)?;
-    }
-    if !crate::gpu::moe_route_batch(router, x, hidden, shared, &w.shared_gate, ys, &mut rbs)? {
+    // Inject về cùng lần đọc router: không xả stream trước router hay sau shared.
+    let sgate = &w.shared_gate;
+    if !crate::gpu::moe_route_batch(
+        router,
+        x,
+        hidden,
+        shared,
+        sgate,
+        ys,
+        &mut rbs,
+        (inj, inject),
+    )? {
         return Ok(None);
     }
     // F: bỏ DtoH của toàn bộ activation nếu cả hai đường expert dùng x_dev.
@@ -242,9 +248,6 @@ pub(crate) fn chunk_route_batch(
     if !lazy {
         mixed.resize(n * hidden, 0.);
         crate::gpu::dev_read(x, &mut mixed)?;
-    }
-    if !early {
-        crate::gpu::dev_read(inj, inject)?;
     }
     let toks = rbs
         .into_iter()

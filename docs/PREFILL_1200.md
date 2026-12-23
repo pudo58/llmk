@@ -1,6 +1,6 @@
 # Prefill trên 1.200 tok/s: nhật ký đêm 16/12/2026
 
-Prefill trên `prompts/docs_4000.txt` tăng từ khoảng 595 lên **khoảng 1.019–1.041 tok/s** (+71–75%, ghim RAM 16 GiB), logits trùng từng byte với bản cũ. **Chưa đạt mốc 1.200 tok/s** (dưới 3,34 s). Điểm xuất phát là `main` `aa1ff7f` (`REF34.exe`). Phần dưới ghi từng phương pháp, số đo và quyết định; phần cuối nói vì sao chưa tới 1.200 và việc tiếp theo.
+Prefill trên `prompts/docs_4000.txt` tăng từ khoảng 595 lên **khoảng 1.019–1.041 tok/s** (+71–75%, ghim RAM 16 GiB), logits trùng từng byte với bản cũ. **Đêm đó chưa đạt mốc 1.200 tok/s** (dưới 3,34 s); mốc này đạt ngày 23/12/2026 với 1.307 tok/s, xem mục [IN1](#nạp-trước-hai-lớp-và-chép-không-qua-bộ-chép-pcie-in1-23122026). Điểm xuất phát là `main` `aa1ff7f` (`REF34.exe`). Phần dưới ghi từng phương pháp, số đo và quyết định; phần cuối nói vì sao chưa tới 1.200 và việc tiếp theo.
 
 ## Tóm tắt
 
@@ -479,7 +479,44 @@ Bản sửa lỗi Qwen3.6 lệch giữa các lần chạy, chi tiết ở [THIET
 - Trùng bit: Qwen4 nghiệm thu HC0 lệch 0/14, m5 trùng 12/12. Dump Qwen3.6 giống nhau qua mọi lần chạy.
 - A/B với P01B, 3 cặp xen kẽ, `docs_4000`, trung vị: Qwen4 prefill 1.054 → 1.074 tok/s (+1,9%), sinh 41,9 → 40,2; Qwen3.6 prefill 1.273 → 1.317 (+3,5%), sinh 21,15 → 20,57.
 
-## Vì sao chưa tới 1.200 tok/s
+### Nạp trước hai lớp và chép không qua bộ chép PCIe (IN1, 23/12/2026)
+
+Prefill `docs_4000` tăng từ 1.068 lên **1.307 tok/s** (+22%), logits trùng từng byte. Đây là lần đầu vượt mốc 1.200.
+
+Dòng thời gian của bản trước (`5258ccb`): trong 3,85 s, card rảnh 981 ms, cộng 170–220 ms làm nóng cache cuối lô. Bản mới còn rảnh khoảng 230 ms.
+
+| Việc | Trước | Cách sửa |
+|---|---:|---|
+| Đợi chép expert nguội đầu mỗi MoE | 333 ms | `load_ahead`: cuối mỗi lớp, luồng phụ chép expert của hai lớp kế thẳng vào cache card, đè lên expert của lớp đã xong. MoE mỗi lớp chỉ đợi expert của lớp đó. |
+| Đọc hàng PLE và tính PLE lớp 1 | 290 ms | Đọc nền cả lô ngay từ đầu prefill (`RowAhead`), chia 4 đoạn; hoãn trả vùng tạm, vì `cuMemFree` đợi mọi DMA đang chạy. |
+| Làm nóng cache cuối lô | 170–220 ms | Giữ expert nóng ngay từ lớp đầu (`Heat::hottest`), và cấp đủ ô trước khi làm nóng: số expert phải chép lại giảm từ 1.070 xuống khoảng 540. |
+| Cuối mỗi lớp attention | 91 ms | K/V mới về buffer ghim sau, host nối vào cache khi card đã có việc kế. |
+| Chép residual đầu | 50 ms | Chép embedding một lần, card tự lặp cho 4 luồng HC. |
+
+Bốn phát hiện quyết định phần lớn mức tăng:
+
+- **Bộ chép PCIe là một hàng chung.** Lệnh chép nhỏ của stream tính (cổng DeltaNet, danh sách vị trí attention, kết quả router) xếp sau các lệnh chép expert. Hàng chép expert càng sâu thì card càng phải đợi, còn hàng nông thì expert tới muộn. Trong lô prefill, các lệnh nhỏ giờ đi bằng kernel `host_copy`, đọc và ghi thẳng RAM ghim. Riêng bước này đưa tốc độ từ khoảng 1.150 lên 1.310 tok/s.
+- **Chép từ RAM thường giữ host lại** tới khi DMA xong: tổng 430–660 ms mỗi prefill. Lệnh từ 1 KiB trở lên giờ đi qua vòng khối ghim (`Bulk`).
+- **Mỗi lệnh chép riêng tranh khoá driver** với luồng đang xếp kernel. Lúc card chạy DeltaNet, luồng phụ chỉ chép được 6,2 GB/s (đo riêng 12,2). Giờ expert của một lớp nằm liền trong một khối RAM và ghim theo khối (mất 1,0 s thay vì 2,1 s), và luồng phụ chỉ ghi event sau mỗi 16 MiB.
+- **Đọc không đệm trong tiến trình bị Windows xếp hàng** khi file model đang được ánh xạ hoặc có trong page cache: 20.000 hàng mất 2.000 ms, so với 81 ms khi không ánh xạ. Vì vậy vẫn đọc hàng PLE có đệm.
+
+**Đo.** RTX 4060, `docs_4000`, `--ram 22GiB`, 64 token sinh, các cặp xen kẽ, tok/s:
+
+| Cấu hình | `5258ccb` | IN1 | Tỷ lệ từng cặp |
+|---|---|---|---|
+| Mặc định (ghim 14 GiB), 5 cặp | 1.072,5 / 1.067,9 / 1.067,8 / 1.068,0 / 1.066,7 | 1.312,1 / 1.306,7 / 1.299,7 / 1.309,1 / 1.304,4 | 1,217–1,226 |
+| `LLMK_GPU_PIN_RAM=0`, 2 cặp | 935,4 / 935,7 | 1.231,5 / 1.169,2 | 1,317 / 1,250 |
+| Prompt lặp, 2 cặp | 1.082,8 / 1.080,9 | 1.338,6 / 1.336,0 | 1,236 / 1,236 |
+
+Tốc độ sinh không đổi (41,6 và 42,2 tok/s).
+
+**Kiểm tra.** m5 trùng SHA 12/12, accept lệch 0/14 (kể cả LRU 8 GiB, cache card 128 và 300 ô, đuôi 128 token). Mọi test đạt, có test chép hai chiều qua `host_copy` và thứ tự các lớp nạp thẳng.
+
+**Đã thử, không dùng:** chép trước 160–224 expert ở đường PF48 (chậm hơn 128), nạp trước 3–4 lớp (chép lại nhiều expert nóng hơn, không nhanh hơn), đọc PLE bằng 96–160 luồng (không nhanh hơn 48).
+
+**Khi nào không áp dụng.** `load_ahead` cần mọi expert trong RAM (preload), cache card từ 1.024 ô, prompt từ 1.024 token và không có đuôi từng token. Các trường hợp khác đi đường PF48 như cũ. Chưa đo trên card lớn và Linux.
+
+## Vì sao chưa tới 1.200 tok/s (trước IN1)
 
 - **Kernel.** Kprof MAIN39 có tổng kernel 3.464 ms; K12c bớt thêm khoảng 190 ms, còn khoảng 3,27 s. Riêng phần này đã gần bằng ngân sách 3,34 s của mốc 1.200, nên kể cả card không nghỉ chút nào cũng chỉ quanh 1.200. Nhóm MoE (`mma_deq_grp`, `mma_dn`, `mma_gu_grp`, `mma_gu`, khoảng 1,25 s) là phần lớn nhất còn lại.
 - **Card rảnh** khoảng 2,1 s trong span. Phần lớn là chờ chép expert: mỗi lớp cần 196–252 expert và không expert nào còn trên card, nên prefill luôn chép đủ 17,6 GB qua PCIe (khoảng 1,5 s ở 11,7 GB/s), chỉ chồng 52–57% với kernel.

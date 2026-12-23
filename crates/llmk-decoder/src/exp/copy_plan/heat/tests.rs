@@ -84,3 +84,18 @@ fn tails_cut_from_the_hot_end() {
     assert_eq!(ram_tail(&keys, 65), &keys[99..]);
     assert_eq!(ram_tail(&keys, 1000).len(), 100);
 }
+
+#[test]
+fn hottest_is_the_tail_of_the_final_warm_list() {
+    let mut heat = Heat::default();
+    for t in 0..6 {
+        for e in 0..=t as u32 {
+            heat.record(0, t, 2, &[e]);
+        }
+        heat.record(1, t, 2, &[t as u32 % 2]);
+    }
+    let part = heat.hottest(3);
+    assert_eq!(heat.hottest(100).len(), 8);
+    let last = heat.finish(100).keys;
+    assert_eq!(part, last[last.len() - 3..]);
+}

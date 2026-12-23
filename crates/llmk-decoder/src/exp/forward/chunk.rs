@@ -69,6 +69,48 @@ pub(super) struct ChunkRun<'a> {
     pub(super) tokens: &'a [u32],
     /// PF47: expert lớp này đang được chép trước từ cuối lớp trước.
     pub(super) prefetch: Option<super::super::ffn::Prefetch>,
+    /// K/V lớp attention vừa xếp, chưa nối vào cache host.
+    pub(super) kv_late: Option<super::super::attn::KvLate>,
+    /// Expert các lớp kế nạp thẳng vào cache card (`ffn::load_ahead`) thay cho PF48.
+    pub(super) ahead: bool,
+}
+
+/// Lượt gom hàng PLE của lô, chạy từ đầu prefill tới trước lớp 1.
+struct PleAhead<'w> {
+    table: llmk_core::GatherPlan,
+    /// Token của chuỗi trước lô.
+    before: Vec<u32>,
+    stream: Option<super::ple_stream::PleStream<'w>>,
+    rows: Option<llmk_core::RowAhead>,
+}
+
+impl<'w> PleAhead<'w> {
+    fn start(
+        session: &mut Session,
+        cfg: &ExpConfig,
+        table: llmk_core::GatherPlan,
+        before: &[u32],
+        tokens: &[u32],
+        plan: impl FnOnce(usize) -> Option<super::ple_stream::PleStream<'w>>,
+    ) -> Result<Self, ExpError> {
+        let stream = plan(tokens.len());
+        let whole = [tokens.len()];
+        let ends = stream.as_ref().map_or(&whole[..], |s| s.ends());
+        let rows = super::super::ple::read_ahead(session, table, cfg, before, tokens, ends)?;
+        Ok(Self {
+            table,
+            before: before.to_vec(),
+            stream,
+            rows,
+        })
+    }
+}
+
+impl ChunkRun<'_> {
+    /// Nối K/V của lớp attention vừa xếp vào cache host. Gọi sau khi card đã có việc kế tiếp.
+    pub(super) fn kv_done(&mut self, state: &mut ExpState) -> Result<(), ExpError> {
+        self.kv_late.take().map_or(Ok(()), |kv| kv.finish(state))
+    }
 }
 
 /// Kết quả lượt 1 DeltaNet của một lớp.
@@ -120,15 +162,25 @@ impl ExpModel {
         // Mục 1 PREFILL_1000: residual của cả lô nằm liền nhau trong arena thì đọc/ghi một lần
         // cho cả lô thay vì mỗi token một lần (mỗi lần đọc phải đợi stream).
         let packed = packed_base(slots, bytes, width);
+        // SSD đọc hàng PLE của cả lô ngay từ đây, trước cả khi card có embedding.
+        let pending = match pending {
+            Some(table) => Some(PleAhead::start(
+                session,
+                cfg,
+                table,
+                &seq.state.tokens,
+                tokens,
+                |n| {
+                    let batch = self.plan.ple_batch;
+                    super::ple_stream::PleStream::plan(batch, &weights.layers, packed, n)
+                },
+            )?),
+            None => None,
+        };
         let mut starts: Vec<Vec<f32>> = Vec::with_capacity(n);
         if let Some(base_ptr) = packed {
-            let mut all = vec![0f32; n * width];
-            for (row, embed) in all.chunks_exact_mut(width).zip(embeds) {
-                for s in 0..hc {
-                    row[s * hidden..(s + 1) * hidden].copy_from_slice(embed);
-                }
-            }
-            crate::gpu::dev_write(base_ptr, &all)?;
+            // `ys` chưa ai dùng tới MoE lớp 0: làm chỗ tạm cho embedding.
+            crate::gpu::residual_start(base_ptr, ys, embeds, hc)?;
             // Như đường từng token: residual đang dùng là của token cuối.
             crate::gpu::res_swap(slots[n - 1], bytes)?;
         } else {
@@ -248,13 +300,17 @@ impl ExpModel {
             bytes,
             tokens,
             prefetch: None,
+            kv_late: None,
+            ahead: false,
         };
         let ran = self.chunk_layers(&mut cx, seq, session, ples, pending, purpose);
         if let Some(run) = cx.prefetch.take() {
             // Chỉ còn khi một lớp lỗi: thả slot RAM nguồn trước khi báo lỗi đó.
             let _ = run.finish(session);
         }
+        let kept = cx.kv_done(&mut seq.state);
         ran?;
+        kept?;
         crate::gpu::prefetch_release()?;
         if cx.verify
             && let Some(cache) = &mut seq.decode_cache
@@ -345,25 +401,25 @@ impl ExpModel {
         seq: &mut ExpSequence,
         session: &mut Session,
         mut ples: Vec<Option<Vec<f32>>>,
-        pending: Option<llmk_core::GatherPlan>,
+        mut pending: Option<PleAhead<'_>>,
         purpose: ChunkPurpose,
     ) -> Result<(), ExpError> {
         let cfg = &self.cfg;
         let weights = &self.weights;
-        let (n, packed, profile) = (cx.n, cx.packed, cx.profile);
+        let (n, profile) = (cx.n, cx.profile);
         let (tokens, slots, bytes) = (cx.tokens, cx.slots, cx.bytes);
         // Nạp sẵn chỉ có ở lịch router cố định (HostToken không trả danh sách ID cho heat).
         let fixed = self.plan.prefill == super::super::plan::Prefill::Fixed;
+        let ffns: Vec<_> = weights.layers.iter().map(|w| &w.ffn).collect();
         // Lớp 1 đã cộng PLE theo đoạn trong lúc gom hàng (`ple_stream`).
         let mut ple_pre = false;
+        cx.ahead = fixed && cx.keep_warm && super::super::ffn::ahead_on(cfg, n, ffns[0]);
+        if cx.ahead {
+            super::super::ffn::load_ahead(session, cfg, &ffns, 0, &cx.heat)?;
+        }
         for layer in 0..cfg.n_layers {
             let lw = &weights.layers[layer];
-            let before = pending
-                .filter(|_| layer == 0)
-                .map(|table| (table, seq.state.tokens.clone()));
-            let stream = before.as_ref().and_then(|_| {
-                super::ple_stream::PleStream::plan(self.plan.ple_batch, &weights.layers, packed, n)
-            });
+            let before = pending.take_if(|_| layer == 0);
             let pre = std::mem::take(&mut ple_pre) && lw.ple.is_some();
             let mut run = |session: &mut Session| {
                 let ple_done = if pre {
@@ -388,14 +444,19 @@ impl ExpModel {
                     self.paths.block(layer, path, cx.n);
                 }
                 let next = weights.layers.get(layer + 1);
-                self.chunk_ffn(cx, seq, session, layer, (lw, next))
+                self.chunk_ffn(cx, seq, session, layer, (lw, next), &ffns)
             };
-            if let Some((table, before)) = before {
+            if let Some(PleAhead {
+                table,
+                before,
+                stream,
+                rows,
+            }) = before
+            {
                 let tick = profile.then(std::time::Instant::now);
                 let mut body = std::time::Duration::ZERO;
-                let first = stream.as_ref().map_or(n, |s| s.first());
+                let first = stream.as_ref().map_or(n, |s| s.ends()[0]);
                 // Nạp sẵn expert các lớp sau vào ô trống của card trong lúc đợi gom hàng PLE.
-                let ffns: Vec<_> = weights.layers[1..].iter().map(|w| &w.ffn).collect();
                 let mut warm = None;
                 let got = super::super::ple::gather_while(
                     session,
@@ -403,6 +464,7 @@ impl ExpModel {
                     cfg,
                     &before,
                     &tokens[..first],
+                    rows.as_ref().map(|rows| (rows, 0)),
                     Some(|s: &mut Session| {
                         let start = std::time::Instant::now();
                         let result = run(s);
@@ -424,6 +486,7 @@ impl ExpModel {
                             tokens,
                             &mut seq.state,
                             &mut got,
+                            rows.as_ref(),
                         )?;
                         if ple_pre {
                             // Như `chunk_ple`: residual đang dùng là của token cuối.
@@ -432,7 +495,7 @@ impl ExpModel {
                     }
                     Ok(got)
                 });
-                // Lượt nạp sẵn phải xong và trả slot RAM cả khi gom hàng lỗi.
+                // Lượt nạp sẵn phải trả slot RAM cả khi gom hàng lỗi.
                 let warmed = warm.take().map_or(Ok(()), |warm| warm.finish(session));
                 let got = rest?;
                 warmed?;

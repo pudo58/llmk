@@ -3,6 +3,7 @@
 
 use std::ffi::c_void;
 
+use super::ops::CopyOps;
 use super::{Device, GpuError};
 use llmk_consts::decoder::gpu::kernel::{K_PLE_CONV, K_PLE_FIX, K_PLE_GATE, K_PLE_NORM};
 
@@ -152,7 +153,6 @@ impl PleOps for Device {
         if dst.is_empty() {
             return Ok(());
         }
-        // SAFETY: dst đủ dài; src là bộ nhớ device của context này, compute stream đã xong.
-        self.check(unsafe { (self.api.dtoh)(dst.as_mut_ptr().cast(), src, dst.len()) })
+        self.dtoh_bytes(dst, src)
     }
 }

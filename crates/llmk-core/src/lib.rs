@@ -40,6 +40,8 @@ pub use probe::{
     disk_probe_file, memory_status, probe_model, probe_report, probe_with, ram_read_bytes_per_sec,
     ram_read_mt,
 };
-pub use session::{ExpertCatalog, ExpertStream, GatherPlan, Session, SessionError, SessionPlan};
+pub use session::{
+    ExpertCatalog, ExpertStream, GatherPlan, RowAhead, Session, SessionError, SessionPlan,
+};
 pub use spec::{Arch, ModelSpec};
 pub use transfer::gather_rows;

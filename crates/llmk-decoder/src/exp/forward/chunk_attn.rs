@@ -39,7 +39,7 @@ impl ExpModel {
             }
             if ok {
                 let tick = cx.profile.then(std::time::Instant::now);
-                if super::super::attn::dense_batch(
+                if let Some(late) = super::super::attn::dense_batch(
                     session,
                     cfg,
                     &mut seq.state,
@@ -50,8 +50,9 @@ impl ExpModel {
                     cx.xbuf,
                     cx.ys,
                     cx.n,
+                    (cx.injbuf, &mut cx.tok_inj),
                 )? {
-                    crate::gpu::dev_read(cx.injbuf, &mut cx.tok_inj)?;
+                    cx.kv_late = Some(late);
                     for (inj, gain) in cx
                         .tok_inj
                         .chunks_exact(cx.hc)

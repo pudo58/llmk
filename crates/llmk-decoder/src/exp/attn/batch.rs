@@ -2,7 +2,36 @@
 
 use super::*;
 
-/// D1–D3: giữ phép chọn block chính xác trên host, gom projection và attention trên GPU.
+/// K/V mới của một lớp attention đang đọc về host sau `dense_batch`: `n` hàng từ vị trí `base`.
+/// Phải gọi `finish` trước lớp attention kế và trước khi đọc KV của slot trên host.
+pub(crate) struct KvLate {
+    slot: usize,
+    base: usize,
+    n: usize,
+}
+
+impl KvLate {
+    /// Đợi K/V rồi nối vào cache host. Gọi khi card đang có việc khác để chạy.
+    pub(crate) fn finish(self, state: &mut ExpState) -> Result<(), ExpError> {
+        let Self { slot, base, n } = self;
+        let (k, v) = (&mut state.k_cache[slot], &mut state.v_cache[slot]);
+        if base == 0 && n >= 2048 {
+            // Khi decode bắt đầu, không phải cấp lại ngay hai vùng này.
+            k.reserve_exact((n + 256) * 512);
+            v.reserve_exact((n + 256) * 512);
+        }
+        crate::gpu::attention_kv_take(k, v)?;
+        let rows = &k[base * 512..];
+        for (i, row) in rows.as_chunks::<512>().0.iter().enumerate() {
+            push_lanes(&mut state.k_lanes[slot], row, base + i, 256);
+        }
+        Ok(())
+    }
+}
+
+/// D1–D3: giữ phép chọn block chính xác trên host, gom projection và attention trên GPU. `inject`
+/// là (vùng trên card, đích) của gain HC, đọc cùng lúc với q/khoá indexer để cuối lớp không phải
+/// đợi card. `None`: chưa xếp gì vào `out`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn dense_batch(
     session: &Session,
@@ -15,9 +44,10 @@ pub(crate) fn dense_batch(
     x: u64,
     out: u64,
     n: usize,
-) -> Result<bool, ExpError> {
+    inject: (u64, &mut [f32]),
+) -> Result<Option<KvLate>, ExpError> {
     let Some(slot) = state.attn_slot[layer] else {
-        return Ok(false);
+        return Ok(None);
     };
     let base = state.k_cache[slot].len() / 512;
     let compress = w.plan.compress;
@@ -25,7 +55,7 @@ pub(crate) fn dense_batch(
         || state.idx_k[slot].len() != base * cfg.indexer_dim
         || state.v_cache[slot].len() != base * 512
     {
-        return Ok(false);
+        return Ok(None);
     }
     // Không có indexer (`qwen35moe`): mọi hàng nhìn cả prefix, không cần khoá indexer.
     let t0 = match w.idx_k {
@@ -42,7 +72,7 @@ pub(crate) fn dense_batch(
             &mut [&mut keys],
         )?
     {
-        return Ok(false);
+        return Ok(None);
     }
     let mut q = vec![0.; (n - t0) * 512];
     if t0 < n {
@@ -53,9 +83,10 @@ pub(crate) fn dense_batch(
             (x + t0 as u64 * 8192, 2048, n - t0),
             &mut [&mut q],
         )? {
-            return Ok(false);
+            return Ok(None);
         }
     }
+    crate::gpu::dev_read(inject.0, inject.1)?;
     let mut selected = vec![Vec::new(); n];
     let before = state.idx_blk[slot].len();
     state.idx_k[slot].extend_from_slice(&keys);
@@ -100,8 +131,6 @@ pub(crate) fn dense_batch(
                     selected: &selected,
                     keys: &state.k_cache[slot],
                     values: &state.v_cache[slot],
-                    new_k: &mut [],
-                    new_v: &mut [],
                     fresh: true,
                     from: 0,
                     upto: t0,
@@ -167,19 +196,6 @@ pub(crate) fn dense_batch(
             since.elapsed().as_micros() as u64,
             std::sync::atomic::Ordering::Relaxed,
         );
-        let take = base == 0 && n >= 2048;
-        let alloc = || {
-            if take {
-                // Khi decode bắt đầu, không phải cấp lại ngay hai vùng vừa nhận.
-                let mut v = Vec::with_capacity((n + 256) * 512);
-                v.resize(n * 512, 0.);
-                v
-            } else {
-                vec![0.; n * 512]
-            }
-        };
-        let mut new_k = alloc();
-        let mut new_v = alloc();
         if crate::gpu::attention_dense(
             plan,
             &mut crate::gpu::DenseAttention {
@@ -193,8 +209,6 @@ pub(crate) fn dense_batch(
                 selected: &selected,
                 keys: &state.k_cache[slot],
                 values: &state.v_cache[slot],
-                new_k: &mut new_k,
-                new_v: &mut new_v,
                 fresh: from.is_none(),
                 from: from.unwrap_or(0),
                 upto: n,
@@ -204,16 +218,6 @@ pub(crate) fn dense_batch(
         {
             return Ok(false);
         }
-        for (i, row) in new_k.as_chunks::<512>().0.iter().enumerate() {
-            push_lanes(&mut state.k_lanes[slot], row, base + i, 256);
-        }
-        if take {
-            state.k_cache[slot] = new_k;
-            state.v_cache[slot] = new_v;
-        } else {
-            state.k_cache[slot].extend_from_slice(&new_k);
-            state.v_cache[slot].extend_from_slice(&new_v);
-        }
         Ok(true)
     })();
     if !matches!(result, Ok(true)) {
@@ -221,7 +225,7 @@ pub(crate) fn dense_batch(
         state.idx_blk[slot].truncate(before);
         state.idx_lanes[slot].clear();
     }
-    result
+    Ok(result?.then_some(KvLate { slot, base, n }))
 }
 
 /// q indexer thô (`[m, indexer_heads * indexer_dim]`) và khoá indexer mới (`[m, indexer_dim]`).

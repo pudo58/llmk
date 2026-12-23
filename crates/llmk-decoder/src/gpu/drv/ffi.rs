@@ -6,6 +6,27 @@ use super::*;
 pub(super) type EventQuery = unsafe extern "system" fn(*mut c_void) -> i32;
 pub(super) type EventElapsed = unsafe extern "system" fn(*mut f32, *mut c_void, *mut c_void) -> i32;
 
+/// `CUDA_MEMCPY2D` của `cuda.h`.
+#[repr(C)]
+pub(super) struct Copy2d {
+    pub(super) src_x: usize,
+    pub(super) src_y: usize,
+    pub(super) src_type: u32,
+    pub(super) src_host: *const c_void,
+    pub(super) src_device: u64,
+    pub(super) src_array: *mut c_void,
+    pub(super) src_pitch: usize,
+    pub(super) dst_x: usize,
+    pub(super) dst_y: usize,
+    pub(super) dst_type: u32,
+    pub(super) dst_host: *mut c_void,
+    pub(super) dst_device: u64,
+    pub(super) dst_array: *mut c_void,
+    pub(super) dst_pitch: usize,
+    pub(super) width: usize,
+    pub(super) height: usize,
+}
+
 pub(super) struct Api {
     pub(super) graph: Option<graph::GraphApi>,
     pub(super) init: unsafe extern "system" fn(u32) -> i32,
@@ -21,6 +42,7 @@ pub(super) struct Api {
     pub(super) htod_async: unsafe extern "system" fn(u64, *const c_void, usize, *mut c_void) -> i32,
     pub(super) dtoh: unsafe extern "system" fn(*mut c_void, u64, usize) -> i32,
     pub(super) dtod_async: unsafe extern "system" fn(u64, u64, usize, *mut c_void) -> i32,
+    pub(super) dtod_2d: unsafe extern "system" fn(*const Copy2d, *mut c_void) -> i32,
     pub(super) host_alloc: unsafe extern "system" fn(*mut *mut c_void, usize) -> i32,
     pub(super) host_free: unsafe extern "system" fn(*mut c_void) -> i32,
     /// `cuMemHostRegister_v2(p, bytes, flags)`: ghim vùng RAM có sẵn để DMA đọc thẳng.
@@ -77,6 +99,7 @@ impl Api {
             htod_async: sym(lib, "cuMemcpyHtoDAsync_v2")?,
             dtoh: sym(lib, "cuMemcpyDtoH_v2")?,
             dtod_async: sym(lib, "cuMemcpyDtoDAsync_v2")?,
+            dtod_2d: sym(lib, "cuMemcpy2DAsync_v2")?,
             host_alloc: sym(lib, "cuMemAllocHost_v2")?,
             host_free: sym(lib, "cuMemFreeHost")?,
             host_register: sym(lib, "cuMemHostRegister_v2")?,
@@ -200,7 +223,7 @@ impl Api {
             copy_at: Cell::new(0),
             stage_pool: std::sync::OnceLock::new(),
             free_seen: Cell::new(None),
-            host_pins: std::collections::HashMap::new(),
+            host_pins: mem::HostPins::default(),
             copy_inflight: Cell::new(0),
             cstream: 0,
             copy_done: 0,
@@ -216,6 +239,8 @@ impl Api {
             up_used: Cell::new(0),
             up_want: Cell::new(UPLOAD_ARENA),
             rb_event: 0,
+            bulk: mem::Bulk::default(),
+            kv_back: dense::KvBack::default(),
             res: 0,
             res_cap: 0,
             hcb: 0,
@@ -228,6 +253,7 @@ impl Api {
             comb_cap: 0,
             batch_tmp: 0,
             batch_tmp_cap: 0,
+            rows_tmp: (0, 0),
             hc_fp32_only: false,
             silu_gate: false,
             comb_pending: Cell::new(None),
@@ -295,7 +321,9 @@ pub(super) fn load_module(api: &Api) -> Result<*mut c_void, GpuError> {
         "\n",
         include_str!("../q8.ptx"),
         "\n",
-        include_str!("../flow.ptx")
+        include_str!("../flow.ptx"),
+        "\n",
+        include_str!("../host.ptx")
     )
     .as_bytes()
     .to_vec();

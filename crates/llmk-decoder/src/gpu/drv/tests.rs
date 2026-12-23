@@ -6,6 +6,7 @@ mod flow_cases;
 mod gemv_cases;
 mod group_cases;
 mod hc_cases;
+mod host_cases;
 mod moe_cases;
 mod moe_fast_cases;
 mod proj_tile_cases;

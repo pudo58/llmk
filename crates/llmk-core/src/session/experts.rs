@@ -3,13 +3,23 @@
 use super::*;
 
 impl GatherPlan {
-    /// Đọc hàng trên luồng phụ trong lúc luồng gọi dùng expert và resident.
+    /// Bắt đầu đọc trước mọi hàng của các đoạn `parts` mà cache hàng chưa có. `None` thì cứ gom như
+    /// thường.
+    pub fn read_ahead(self, session: &mut Session, parts: &[Vec<u32>]) -> Option<RowAhead> {
+        let threads = llmk_env::GPU_PLE_READ.parse::<usize>().unwrap_or(48);
+        let reader = session.expert_cache.reader_mut();
+        RowAhead::start(reader, &session.row_cache, self, parts, threads.min(256))
+    }
+
+    /// Đọc hàng trên luồng phụ trong lúc luồng gọi dùng expert và resident. `ahead` là lượt đọc
+    /// trước và số thứ tự đoạn của `rows` trong nó.
     /// work không được dùng cache hàng vì cache đang đi cùng nhóm đọc.
     pub fn gather_while<R>(
         self,
         session: &mut Session,
         rows: &[u32],
         dst: &mut [u8],
+        ahead: Option<(&RowAhead, usize)>,
         work: impl FnOnce(&mut Session) -> R,
     ) -> Result<(u64, R), SessionError> {
         if rows.iter().any(|&row| u64::from(row) >= self.rows) {
@@ -30,7 +40,10 @@ impl GatherPlan {
                     self.row_bytes as u64,
                     rows,
                     dst,
-                    |pos, buf| read_rows(&mut reader, &mut pool, pos, buf),
+                    |pos, buf| match ahead {
+                        Some((ahead, part)) => ahead.fill(part, &mut reader, pos, buf),
+                        None => read_rows(&mut reader, &mut pool, pos, buf),
+                    },
                 )
             })?;
             let output = work(session);

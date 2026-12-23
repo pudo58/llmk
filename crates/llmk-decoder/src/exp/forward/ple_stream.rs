@@ -36,9 +36,9 @@ impl<'w> PleStream<'w> {
         })
     }
 
-    /// Số token của đoạn đầu (gom cùng lớp 0).
-    pub(super) fn first(&self) -> usize {
-        self.ends[0]
+    /// Token cuối (không gồm) của từng đoạn; đoạn đầu gom cùng lớp 0.
+    pub(super) fn ends(&self) -> &[usize] {
+        &self.ends
     }
 
     /// `ples` là vector PLE của đoạn đầu; gom tiếp các đoạn sau vào đó, mỗi lần gom thì tính
@@ -54,6 +54,7 @@ impl<'w> PleStream<'w> {
         tokens: &[u32],
         state: &mut ExpState,
         ples: &mut Vec<Vec<f32>>,
+        ahead: Option<&llmk_core::RowAhead>,
     ) -> Result<bool, ExpError> {
         let mut run: Option<PleRun> = None;
         let mut ok = true;
@@ -95,6 +96,7 @@ impl<'w> PleStream<'w> {
                             cfg,
                             &ctx,
                             &tokens[b..c],
+                            ahead.map(|a| (a, k + 1)),
                             Some(step),
                         )?)
                     }

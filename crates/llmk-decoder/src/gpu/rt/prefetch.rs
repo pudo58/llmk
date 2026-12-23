@@ -30,13 +30,24 @@ pub(crate) fn prefetch_join() -> Result<(), GpuError> {
     rt.dev.prefetch_join().inspect_err(|_| rt.broken = true)
 }
 
-/// Trả vùng chép trước khi hết lô prefill.
+/// Trả vùng chép trước và các vùng tạm hoãn trả (`Runtime::later`) khi hết lô prefill.
 pub(crate) fn prefetch_release() -> Result<(), GpuError> {
     let mut slot = access();
     let Some(rt) = slot.as_mut() else {
         return Ok(());
     };
-    rt.dev.prefetch_release().inspect_err(|_| rt.broken = true)
+    rt.dev
+        .prefetch_release()
+        .inspect_err(|_| rt.broken = true)?;
+    if !rt.later.is_empty() {
+        rt.dev.drain().inspect_err(|_| rt.broken = true)?;
+        for ptr in std::mem::take(&mut rt.later) {
+            rt.dev.free_ptr(ptr);
+        }
+        rt.shrunk = false;
+        rt.full = false;
+    }
+    Ok(())
 }
 
 /// Số expert cỡ `bytes` cache card còn nhận được mà không đẩy expert nào: ô arena chưa gắn
@@ -83,8 +94,8 @@ pub(crate) fn copy_wait() -> Result<(), GpuError> {
 }
 
 /// Nạp sẵn một expert vào ô trống: ghi sổ như `insert_expert`. Byte lấy từ vùng chép trước nếu
-/// expert đang nằm ở đó, không thì thêm (ô, nguồn) vào `direct` để `prewarm_kick` giao luồng
-/// phụ. `false` khi card không nhận.
+/// expert đang nằm ở đó, không thì thêm (ô, nguồn) vào `direct`: caller phải đưa `direct` cho
+/// `prewarm_kick`, kể cả khi có lỗi giữa chừng. `false` khi card không nhận.
 pub(crate) fn prewarm_expert<'a>(
     job: &ExpertJob<'a>,
     direct: &mut Vec<(u64, &'a [u8])>,
@@ -105,28 +116,30 @@ pub(crate) fn prewarm_expert<'a>(
     Ok(hold.is_some())
 }
 
-/// Giao lô nạp sẵn cho luồng phụ; chưa có luồng phụ thì chép trên stream chép như đường thường.
-pub(crate) fn prewarm_kick(direct: &[(u64, &[u8])]) -> Result<(), GpuError> {
+/// Giao expert của `layer` đã ghi sổ cho luồng phụ chép. Lỗi thì runtime hỏng: ô đã có sổ mà
+/// chưa có byte.
+pub(crate) fn prewarm_kick(layer: usize, direct: &[(u64, &[u8])]) -> Result<(), GpuError> {
     let mut slot = access();
     let Some(rt) = slot.as_mut() else {
         return Ok(());
     };
-    let sent = rt.dev.prewarm_kick(direct);
-    let res = match sent {
-        Ok(true) => Ok(()),
-        Ok(false) => direct
-            .iter()
-            .try_for_each(|&(ptr, raw)| rt.dev.upload_queued(ptr, raw)),
-        Err(err) => Err(err),
-    };
-    res.inspect_err(|_| rt.broken = true)
+    rt.dev
+        .prewarm_kick(layer, direct)
+        .inspect_err(|_| rt.broken = true)
 }
 
-/// Cho stream chép đợi DMA của lô nạp sẵn. Lỗi thì runtime hỏng.
-pub(crate) fn prewarm_fence() -> Result<(), GpuError> {
+/// Kernel xếp sau đợi expert nạp thẳng của `layer`. Lỗi thì runtime hỏng.
+pub(crate) fn prewarm_layer(layer: usize) -> Result<(), GpuError> {
     let mut slot = access();
     let Some(rt) = slot.as_mut() else {
         return Ok(());
     };
-    rt.dev.prewarm_fence().inspect_err(|_| rt.broken = true)
+    rt.dev
+        .prewarm_layer(layer)
+        .inspect_err(|_| rt.broken = true)
+}
+
+/// Số expert đang có trong sổ cache card.
+pub(crate) fn experts_held() -> usize {
+    access().as_ref().map_or(0, |rt| rt.experts.len())
 }

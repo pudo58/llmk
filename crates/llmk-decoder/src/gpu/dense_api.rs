@@ -37,14 +37,12 @@ pub(crate) struct DenseAttention<'a> {
     pub selected: &'a [Vec<u32>],
     pub keys: &'a [f32],
     pub values: &'a [f32],
-    pub new_k: &'a mut [f32],
-    pub new_v: &'a mut [f32],
     /// Lần gọi đầu của lớp: kiểm trọng số, cấp KV và bung trọng số chiếu.
     pub fresh: bool,
     /// Hàng bắt đầu, bội số cỡ tile (lấy từ kết quả lần gọi trước).
     pub from: usize,
-    /// Chỉ xếp các tile kết thúc trước `upto`; `upto == n` xếp hết, đọc KV mới về
-    /// `new_k`/`new_v` và chốt độ dài KV trên card.
+    /// Chỉ xếp các tile kết thúc trước `upto`; `upto == n` xếp hết, xếp lệnh đọc KV mới về host
+    /// (lấy bằng `attention_kv_take`) và chốt độ dài KV trên card.
     pub upto: usize,
 }
 
@@ -62,6 +60,38 @@ pub(crate) fn attention_dense(
     {
         let _ = (plan, job);
         Ok(None)
+    }
+}
+
+/// Đợi K, V mới của lớp attention vừa xếp rồi nối vào cuối `k` và `v`.
+pub(crate) fn attention_kv_take(k: &mut Vec<f32>, v: &mut Vec<f32>) -> Result<(), GemvError> {
+    #[cfg(any(windows, target_os = "linux"))]
+    {
+        rt::attention_kv_take(k, v)
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        let _ = (k, v);
+        Ok(())
+    }
+}
+
+/// Residual đầu của cả lô: `embeds[t]` (`hidden` f32) lặp `hc` lần ở hàng `t` của `dst`. Chỉ
+/// chép embedding qua PCIe một lần (vào `tmp`, `[n, hidden]`), card tự lặp.
+pub(crate) fn residual_start(
+    dst: u64,
+    tmp: u64,
+    embeds: &[Vec<f32>],
+    hc: usize,
+) -> Result<(), GemvError> {
+    #[cfg(any(windows, target_os = "linux"))]
+    {
+        rt::residual_start(dst, tmp, embeds, hc)
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        let _ = (dst, tmp, embeds, hc);
+        Err(GemvError::Device("GPU cần Windows".into()))
     }
 }
 

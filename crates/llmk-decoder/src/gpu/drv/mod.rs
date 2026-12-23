@@ -3,6 +3,7 @@
 #![deny(clippy::undocumented_unsafe_blocks)]
 
 mod attn;
+mod close;
 mod dense;
 mod dl;
 mod ffi;
@@ -52,7 +53,7 @@ pub(crate) mod ops {
     pub(crate) use super::gdn::{GdnKernelOps, GdnOps};
     pub(crate) use super::gemv::{GemvOps, GemvRowsOps};
     pub(crate) use super::hc::{HcBatchOps, HcOps};
-    pub(crate) use super::mem::{CopyOps, MemOps, PrefetchOps, PrewarmOps};
+    pub(crate) use super::mem::{BulkOps, CopyOps, MemOps, PinOps, PrefetchOps, PrewarmOps};
     pub(crate) use super::moe::{MoeBatchOps, MoeFastOps, MoeManyOps, MoeOps};
     pub(crate) use super::moe_group::MoeGroupOps;
     pub(crate) use super::plain::PlainOps;
@@ -141,9 +142,9 @@ pub(crate) struct Device {
     stage_pool: std::sync::OnceLock<llmk_cpu::WorkerPool>,
     /// `mem_free_near`: `(byte trống, byte llmk đang giữ)` ở lần hỏi driver gần nhất.
     free_seen: Cell<Option<(u64, u64)>>,
-    /// `LLMK_GPU_PIN_RAM`: vùng RAM chứa expert đã đăng ký với CUDA (địa chỉ -> số byte).
+    /// `LLMK_GPU_PIN_RAM`: vùng RAM chứa expert đã đăng ký với CUDA.
     /// `upload_queued` chép thẳng từ các vùng này, không qua buffer ghim trung gian.
-    host_pins: std::collections::HashMap<usize, usize>,
+    host_pins: mem::HostPins,
     copy_inflight: Cell<usize>,
     /// Stream riêng cho copy expert, để DMA chạy song song với kernel trên `stream`.
     cstream: usize,
@@ -164,6 +165,10 @@ pub(crate) struct Device {
     rb_host: usize,
     rb_cap: usize,
     rb_event: usize,
+    /// Vùng đệm ghim của các lệnh chép lớn trong lô prefill.
+    bulk: mem::Bulk,
+    /// K/V mới của lớp attention prefill đang đọc về host.
+    kv_back: dense::KvBack,
     /// Mục 4 PLAN_V3: vùng đệm host (bộ nhớ thường) mà `htod_bytes` chép nguồn vào trước khi xếp
     /// lệnh chép lên card.
     /// Cấp lần đầu cần dùng, `up_want` byte. Phần đã dùng chỉ được dùng lại sau một lần
@@ -189,6 +194,8 @@ pub(crate) struct Device {
     /// xếp lệnh trên cùng compute stream nên lần dùng sau không đè lệnh trước còn đọc vùng này.
     batch_tmp: u64,
     batch_tmp_cap: usize,
+    /// Vùng (địa chỉ, số byte) nhận kết quả `gemv_rows_dev`, dùng lại trong một lô prefill.
+    rows_tmp: (u64, usize),
     /// Chỉ bật sau khi không còn expert rảnh để nhường chỗ cho HC MMA trong lô này.
     pub(super) hc_fp32_only: bool,
     /// Cổng gated RMSNorm của DeltaNet đang xếp: `z * sigmoid(z)` (`qwen35moe`) thay vì
@@ -211,91 +218,6 @@ pub(crate) struct Device {
     res_own: u64,
     /// PF47: đang hoãn lệnh chép expert để giao cho luồng chép trước (`PrefetchOps`).
     prefetcher: Option<mem::Prefetcher>,
-}
-
-impl Drop for Device {
-    fn drop(&mut self) {
-        let _ = self.bind();
-        // Luồng chép trước còn ghi vào ô device: dừng nó trước khi đợi và trả mọi thứ khác.
-        self.prefetch_shutdown();
-        let _ = self.stream_sync();
-        self.release_graphs();
-        // Trước khi huỷ stream chép: `unpin_hosts` đợi DMA còn đọc RAM đã ghim.
-        self.unpin_hosts();
-        if self.cstream != 0 {
-            // SAFETY: stream và event do ensure_copy_stream tạo; đợi DMA xong rồi huỷ.
-            unsafe {
-                (self.api.stream_sync)(self.cstream as *mut c_void);
-                (self.api.stream_destroy)(self.cstream as *mut c_void);
-            }
-        }
-        if self.rb_host != 0 {
-            // SAFETY: buffer ghim do ensure_readback cấp; stream đã sync phía trên.
-            unsafe { (self.api.host_free)(self.rb_host as *mut c_void) };
-        }
-        if let Some(prof) = self.copy_profile.take() {
-            prof.destroy(&self.api);
-        }
-        if let Some(prof) = self.kprof.take() {
-            for (start, end) in prof.into_inner().events {
-                // SAFETY: event do kprof_begin tạo; stream đã sync phía trên.
-                unsafe {
-                    (self.api.event_destroy)(start as *mut c_void);
-                    (self.api.event_destroy)(end as *mut c_void);
-                }
-            }
-        }
-        for event in [self.copy_done, self.compute_done, self.rb_event]
-            .into_iter()
-            .chain(self.slot_done)
-        {
-            if event != 0 {
-                // SAFETY: event do ensure_copy_stream tạo.
-                unsafe { (self.api.event_destroy)(event as *mut c_void) };
-            }
-        }
-        if self.stream != 0 {
-            // Copy bất đồng bộ phải xong trước khi giải phóng bộ nhớ device.
-            // SAFETY: stream do open tạo và chưa huỷ; context đã bind phía trên.
-            unsafe { (self.api.stream_sync)(self.stream as *mut c_void) };
-        }
-        for (ptr, _, _) in std::mem::take(&mut self.attn_kv) {
-            self.free_ptr(ptr);
-        }
-        self.free_ptr(self.x);
-        self.free_ptr(self.y);
-        self.free_ptr(self.res);
-        self.free_ptr(self.hcb);
-        self.free_ptr(self.comb);
-        self.flow_release();
-        self.free_ptr(self.batch_tmp);
-        self.free_ptr(self.mma);
-        #[cfg(test)]
-        self.free_ptr(self.w);
-        self.free_ptr(self.scratch);
-        if self.stage != 0 {
-            // SAFETY: stage do cuMemAllocHost của context này.
-            unsafe { (self.api.host_free)(self.stage as *mut c_void) };
-        }
-        // Stream đã sync phía trên.
-        self.upload_arena_free();
-        for buf in self.copy_buf {
-            if buf != 0 {
-                // SAFETY: buffer ghim của cụm copy, stream đã sync phía trên.
-                unsafe { (self.api.host_free)(buf as *mut c_void) };
-            }
-        }
-        if self.stream != 0 {
-            // SAFETY: stream do open tạo, mọi kernel đã sync trước khi drop.
-            unsafe { (self.api.stream_destroy)(self.stream as *mut c_void) };
-        }
-        if self.module != 0 {
-            // SAFETY: module do cuModuleLoadDataEx của context này.
-            unsafe { (self.api.unload)(self.module as *mut c_void) };
-        }
-        // SAFETY: mỗi open một lần retain.
-        unsafe { (self.api.release)(self.device) };
-    }
 }
 
 fn f32_bytes(src: &[f32]) -> &[u8] {

@@ -23,7 +23,7 @@ mod arena;
 use arena::{Arena, Backing};
 use llmk_consts::decoder::gpu::rt::{
     DECODE_CAP_STEP, DECODE_WORK, ETAB_EXPERTS, ETAB_LAYERS, PIN_AUTO_MIN_FREE, PIN_AUTO_SHARE,
-    REGROW_BYTES, SSM_BUDGET,
+    REGROW_BYTES, SSM_BUDGET, VICTIM_QUEUE,
 };
 
 mod gemv;
@@ -224,6 +224,8 @@ pub(crate) struct Runtime {
     gdn_cpu: bool,
     conv: u64,
     conv_bytes: usize,
+    /// Hàng nạn nhân LRU đã xếp sẵn từ một lần quét (`pick_victim`): (khoá, dấu lúc quét).
+    victims: std::collections::VecDeque<(ExpertKey, u64)>,
     /// Vector f32 nhỏ (trọng số RMS của HC) ghim theo con trỏ host, chép lên một lần.
     vecs: HashMap<HostKey, u64>,
     /// L16: bảng expert trên card, `ETAB_LAYERS` × `ETAB_EXPERTS` ô 32 byte (gate, up, down, 0).
@@ -244,6 +246,8 @@ pub(crate) struct Runtime {
     broken: bool,
     /// R8: slot cấp riêng bị cách ly như trên, trả ở `Drop`.
     lost: Vec<u64>,
+    /// Vùng tạm đã xong việc giữa lô prefill, trả ở `prefetch_release` cuối lô.
+    later: Vec<u64>,
 }
 
 impl Runtime {
@@ -255,6 +259,7 @@ impl Runtime {
             resident: HashMap::new(),
             experts: HashMap::new(),
             by_host: HashMap::new(),
+            victims: std::collections::VecDeque::new(),
             cap: 0,
             decode_cap: 0,
             prefill_cap: 0,
@@ -273,6 +278,7 @@ impl Runtime {
             arena: None,
             broken: false,
             lost: Vec::new(),
+            later: Vec::new(),
         }
     }
 }
@@ -405,7 +411,7 @@ impl Drop for Runtime {
                     .map(|slot| slot.ptr),
             )
             .chain(self.arena.iter().flat_map(Arena::bases))
-            .chain(self.lost.iter().copied())
+            .chain(self.lost.iter().chain(&self.later).copied())
             .chain(self.vecs.values().copied())
             .chain(std::iter::once(self.ssm))
             .chain([self.conv, self.etab])

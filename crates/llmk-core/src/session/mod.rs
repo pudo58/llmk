@@ -2,6 +2,8 @@
 
 mod catalog;
 mod error;
+mod row_ahead;
+pub use row_ahead::RowAhead;
 mod row_pool;
 
 use std::path::Path;

@@ -45,5 +45,15 @@ pub(crate) fn settle_decode(keep: &[ExpertKey], total: usize) -> Result<usize, G
     if rt.experts.len() < rt.cap {
         rt.full = false;
     }
+    // Cấp đủ ô ngay từ đây. Để tới lúc `warm` mới thiếu ô thì mỗi lần nạp lại đẩy đúng expert
+    // nóng kế tiếp chưa tới lượt chạm, và cả phần sau của danh sách phải chép lại.
+    if rt.arena.is_some() {
+        while rt.expert_places() < n && rt.grow_arena().map_err(err)? {}
+        let fit = n.min(rt.expert_places());
+        for key in &keep[keep.len() - n..keep.len() - fit] {
+            rt.evict_key(*key).map_err(err)?;
+        }
+        return Ok(fit);
+    }
     Ok(n)
 }

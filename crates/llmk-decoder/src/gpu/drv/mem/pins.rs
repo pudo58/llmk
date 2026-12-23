@@ -1,0 +1,219 @@
+//! RAM chứa expert đã ghim với CUDA: DMA đọc thẳng, không qua buffer ghim trung gian.
+
+use super::*;
+use std::collections::BTreeMap;
+
+/// Các vùng RAM đã đăng ký: địa chỉ đầu -> số byte. Một vùng gồm nhiều expert liền nhau.
+#[derive(Default)]
+pub(crate) struct HostPins(BTreeMap<usize, usize>);
+
+impl HostPins {
+    /// Địa chỉ đầu của vùng chứa trọn `src`. Một lệnh chép không được vắt qua hai vùng.
+    pub(super) fn region(&self, src: &[u8]) -> Option<usize> {
+        let at = src.as_ptr() as usize;
+        let (&start, &len) = self.0.range(..=at).next_back()?;
+        (at + src.len() <= start + len).then_some(start)
+    }
+}
+
+/// Gom các vùng liền nhau trong `blobs` (bỏ vùng rỗng) thành đoạn: (chỉ số đầu, số vùng).
+fn runs(blobs: &[(usize, usize)]) -> Vec<(usize, usize)> {
+    let mut out: Vec<(usize, usize)> = Vec::new();
+    for (i, &(at, len)) in blobs.iter().enumerate() {
+        if len == 0 {
+            continue;
+        }
+        match out.last_mut() {
+            Some((first, n)) if *first + *n == i && blobs[i - 1].0 + blobs[i - 1].1 == at => {
+                *n += 1;
+            }
+            _ => out.push((i, 1)),
+        }
+    }
+    out
+}
+
+/// Số vùng đầu của `run` có tổng byte không vượt `room`.
+fn fit(run: &[(usize, usize)], room: usize) -> usize {
+    let mut used = 0usize;
+    run.iter()
+        .take_while(|(_, len)| {
+            used = used.saturating_add(*len);
+            used <= room
+        })
+        .count()
+}
+
+/// Ghim RAM chứa expert và chép thẳng từ đó.
+pub(crate) trait PinOps {
+    /// `src` nằm trong vùng đã ghim bằng `pin_hosts`: DMA đọc thẳng, không memcpy. Cùng phụ
+    /// thuộc stream và event `copy_done` như đường qua buffer ghim; không dùng slot trung gian.
+    fn upload_pinned(&self, dst: u64, src: &[u8]) -> Result<(), GpuError>;
+
+    /// Đăng ký các vùng RAM `blobs` với CUDA (`cuMemHostRegister`), tối đa `limit` byte, theo
+    /// thứ tự. Trả `(số vùng, số byte)` đã ghim. Vùng đầu tiên bị từ chối thì dừng, phần còn
+    /// lại đi đường buffer ghim trung gian như cũ.
+    ///
+    /// Driver giới hạn tổng bộ nhớ ghim của tiến trình (trên máy 32 GB đo được khoảng 15 GiB),
+    /// và các buffer ghim cấp sau này (slot chép, readback) dùng chung giới hạn đó. Vì vậy sau
+    /// khi đăng ký, hàm thử cấp `PIN_HEADROOM` byte ghim; không được thì huỷ bớt các vùng cuối
+    /// cho tới khi được.
+    ///
+    /// # Safety
+    /// Mỗi vùng phải giữ nguyên địa chỉ và nội dung, và còn sống, tới khi `unpin_hosts` chạy
+    /// (muộn nhất là lúc `Device` bị huỷ).
+    unsafe fn pin_hosts(
+        &mut self,
+        blobs: &[&[u8]],
+        limit: usize,
+    ) -> Result<(usize, usize), GpuError>;
+
+    /// Huỷ mọi đăng ký của `pin_hosts`, sau khi stream chép đã xong.
+    fn unpin_hosts(&mut self);
+}
+
+impl PinOps for Device {
+    fn upload_pinned(&self, dst: u64, src: &[u8]) -> Result<(), GpuError> {
+        let cstream = self.cstream as *mut c_void;
+        if !self.fence_frozen.get() {
+            // SAFETY: event và hai stream do context này tạo.
+            self.check(unsafe {
+                (self.api.event_record)(
+                    self.compute_done as *mut c_void,
+                    self.stream as *mut c_void,
+                )
+            })?;
+            // SAFETY: cstream và event compute_done do ensure_copy_stream tạo.
+            self.check(unsafe {
+                (self.api.stream_wait_event)(cstream, self.compute_done as *mut c_void, 0)
+            })?;
+        }
+        // SAFETY: `src` đã đăng ký với CUDA và, theo hợp đồng của `pin_hosts`, giữ nguyên địa
+        // chỉ lẫn nội dung tới khi `unpin_hosts`; dst thuộc context hiện tại.
+        self.check(unsafe { (self.api.htod_async)(dst, src.as_ptr().cast(), src.len(), cstream) })?;
+        // SAFETY: event copy_done và cstream do ensure_copy_stream tạo.
+        self.check(unsafe { (self.api.event_record)(self.copy_done as *mut c_void, cstream) })?;
+        self.copies_pending.set(true);
+        self.copy_inflight.set(self.copy_inflight.get() + 1);
+        super::super::PIN_UP.fetch_add(1, Relaxed);
+        Ok(())
+    }
+
+    unsafe fn pin_hosts(
+        &mut self,
+        blobs: &[&[u8]],
+        limit: usize,
+    ) -> Result<(usize, usize), GpuError> {
+        const PIN_HEADROOM: usize = 1 << 30;
+        const PIN_BACKOFF: usize = 256 << 20;
+        // Bị từ chối thì chia đôi đoạn tới cỡ này rồi mới thôi.
+        const PIN_MIN: usize = 64 << 20;
+        self.bind()?;
+        let at: Vec<(usize, usize)> = blobs
+            .iter()
+            .map(|b| (b.as_ptr() as usize, b.len()))
+            .collect();
+        let mut bytes = 0usize;
+        let mut count = 0usize;
+        let mut done: Vec<(usize, usize, usize)> = Vec::new();
+        'all: for (first, n) in runs(&at) {
+            let (mut i, end) = (first, first + n);
+            if self.host_pins.region(blobs[first]).is_some() {
+                continue;
+            }
+            let mut take = fit(&at[i..end], limit - bytes);
+            while i < end {
+                let len: usize = at[i..i + take].iter().map(|b| b.1).sum();
+                if take == 0 {
+                    break 'all;
+                }
+                // SAFETY: caller bảo đảm vùng nhớ sống và không đổi tới khi huỷ đăng ký; các
+                // vùng của đoạn liền nhau.
+                let code = unsafe { (self.api.host_register)(at[i].0 as *mut c_void, len, 0) };
+                if code == 0 {
+                    self.host_pins.0.insert(at[i].0, len);
+                    done.push((at[i].0, len, take));
+                    bytes += len;
+                    count += take;
+                    i += take;
+                    take = take.min(end - i).min(fit(&at[i..end], limit - bytes));
+                } else if len > PIN_MIN && take > 1 {
+                    take /= 2;
+                } else {
+                    eprintln!(
+                        "llmk: cuMemHostRegister từ chối ở {:.2} GiB (mã {code}), phần còn lại chép như cũ",
+                        bytes as f64 / (1u64 << 30) as f64
+                    );
+                    break 'all;
+                }
+            }
+        }
+        while !done.is_empty() {
+            let mut probe: *mut c_void = std::ptr::null_mut();
+            // SAFETY: context current; chỉ thử cấp rồi trả ngay.
+            if unsafe { (self.api.host_alloc)(&mut probe, PIN_HEADROOM) } == 0 {
+                // SAFETY: probe vừa do host_alloc trả, chưa ai dùng.
+                unsafe { (self.api.host_free)(probe) };
+                break;
+            }
+            let mut back = 0usize;
+            while back < PIN_BACKOFF {
+                let Some((at, len, n)) = done.pop() else {
+                    break;
+                };
+                // SAFETY: địa chỉ vừa đăng ký ở trên, chưa lệnh chép nào dùng.
+                unsafe { (self.api.host_unregister)(at as *mut c_void) };
+                self.host_pins.0.remove(&at);
+                bytes -= len;
+                count -= n;
+                back += len;
+            }
+        }
+        Ok((count, bytes))
+    }
+
+    fn unpin_hosts(&mut self) {
+        if self.host_pins.0.is_empty() {
+            return;
+        }
+        let _ = self.bind();
+        let _ = self.copy_sync();
+        for (at, _) in std::mem::take(&mut self.host_pins.0) {
+            // SAFETY: địa chỉ do `pin_hosts` đăng ký; không lệnh chép nào còn đọc nó.
+            unsafe { (self.api.host_unregister)(at as *mut c_void) };
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn runs_join_only_touching_blobs() {
+        let at = [(100, 10), (110, 10), (130, 5), (0, 0), (135, 5), (140, 5)];
+        assert_eq!(runs(&at), [(0, 2), (2, 1), (4, 2)]);
+        assert!(runs(&[]).is_empty());
+    }
+
+    #[test]
+    fn fit_stops_before_the_limit() {
+        let run = [(0, 10), (10, 10), (20, 10)];
+        assert_eq!(fit(&run, 25), 2);
+        assert_eq!(fit(&run, 30), 3);
+        assert_eq!(fit(&run, 9), 0);
+    }
+
+    #[test]
+    fn region_needs_the_whole_blob_inside() {
+        let ram = [0u8; 64];
+        let at = ram.as_ptr() as usize;
+        let pins = HostPins(BTreeMap::from([(at + 8, 16), (at + 24, 16)]));
+        assert_eq!(pins.region(&ram[8..24]), Some(at + 8));
+        assert_eq!(pins.region(&ram[12..20]), Some(at + 8));
+        assert_eq!(pins.region(&ram[24..40]), Some(at + 24));
+        assert_eq!(pins.region(&ram[20..28]), None);
+        assert_eq!(pins.region(&ram[0..8]), None);
+        assert_eq!(pins.region(&ram[36..44]), None);
+    }
+}

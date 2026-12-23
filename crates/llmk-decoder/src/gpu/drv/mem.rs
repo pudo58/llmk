@@ -8,6 +8,10 @@ mod copy_profile;
 pub(super) use copy_profile::CopyProfile;
 mod copy;
 pub(crate) use copy::CopyOps;
+mod bulk;
+pub(crate) use bulk::{Bulk, BulkOps};
+mod pins;
+pub(crate) use pins::{HostPins, PinOps};
 mod prefetch;
 pub(crate) use prefetch::{PrefetchOps, Prefetcher, PrewarmOps};
 
@@ -267,6 +271,7 @@ impl MemOps for Device {
             self.hcb,
             self.comb,
             self.batch_tmp,
+            self.rows_tmp.0,
             self.mma,
         ]
         .into_iter()

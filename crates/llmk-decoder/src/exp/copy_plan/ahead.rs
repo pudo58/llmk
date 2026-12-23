@@ -46,6 +46,15 @@ pub(in crate::exp) fn layer_keys(
     })
 }
 
+/// Khoá cần đóng dấu LRU mới trước khi nạp thêm: mọi expert từ lớp `next`, lớp xa trước để lớp
+/// gần bị đẩy sau cùng. Khoá chưa có trên card thì đóng dấu không làm gì.
+pub(in crate::exp) fn ahead_stamps(next: usize, layers: usize, experts: usize) -> Vec<ExpertKey> {
+    (next..layers)
+        .rev()
+        .flat_map(|layer| layer_keys(layer, 1, experts))
+        .collect()
+}
+
 /// Bước kế của vòng chọn nạp sẵn sau khi giữ thêm một slot (`held` slot, card còn `room` ô).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::exp) enum PickStep {

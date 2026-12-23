@@ -170,8 +170,8 @@ fn store_idle_stays_until_acquire_and_does_not_reread() {
         layer: 1,
         expert: 2,
     };
-    assert!(cache.store_idle(key, vec![7, 7, 7, 7]).unwrap());
-    assert!(!cache.store_idle(key, vec![1, 1, 1, 1]).unwrap());
+    assert!(cache.store_idle(key, Blob::Own(vec![7, 7, 7, 7])).unwrap());
+    assert!(!cache.store_idle(key, Blob::Own(vec![1, 1, 1, 1])).unwrap());
     assert_eq!(cache.read_count(), 1);
     let slot = cache.acquire(key, 0, 4).unwrap();
     assert_eq!(cache.bytes(slot).unwrap()[0], 7);

@@ -9,6 +9,20 @@ pub mod drv {
         /// và số luồng của pool chép trước.
         pub const STAGE_THREADS: usize = 4;
 
+        /// Trong lô prefill, lệnh chép lên từ chừng này byte đi qua vòng khối ghim `Bulk`.
+        pub const BULK_MIN: usize = 1 << 10;
+        pub const BULK_BLOCK: usize = 8 << 20;
+        pub const BULK_BLOCKS: usize = 6;
+
+        /// Luồng chép phụ, nguồn đã ghim: cứ chừng này byte ghi một event, và tối đa chừng này cụm nằm
+        /// chờ trên stream.
+        pub const PINNED_GROUP_BYTES: usize = 16 << 20;
+        pub const PINNED_GROUPS: usize = 4;
+
+        /// Byte tối đa của một lệnh chép gộp nhiều expert liền nhau. Lệnh chép nhỏ của kernel phải
+        /// xếp sau tối đa vài lệnh này trên bộ chép PCIe.
+        pub const MERGE_BYTES: usize = 8 << 20;
+
         /// `LLMK_DETERMINISTIC`: VRAM chừa ngoài ngân sách mặc định cho màn hình, driver và ứng
         /// dụng khác.
         pub const BUDGET_HEADROOM: u64 = 5 << 28;
@@ -318,7 +332,10 @@ pub mod kernel {
     pub const K_Q4M2: usize = 93;
     pub const K_Q6M2: usize = 94;
 
-    pub const KERNEL_NAMES: [&CStr; 95] = [
+    /// Chép RAM ghim lên card bằng stream tính (`host.ptx`).
+    pub const K_HOST_COPY: usize = 95;
+
+    pub const KERNEL_NAMES: [&CStr; 96] = [
         c"gemv",
         c"dequant",
         c"q4gemv",
@@ -414,6 +431,7 @@ pub mod kernel {
         c"flow_gate",
         c"q4gemm2",
         c"q6gemm2",
+        c"host_copy",
     ];
 }
 
@@ -429,6 +447,9 @@ pub mod rt {
     }
 
     pub const SSM_BUDGET: u64 = 64 * 1024 * 1024;
+
+    /// Số nạn nhân LRU xếp sẵn mỗi lần quét cache expert: khoảng một lớp của lượt nạp trước.
+    pub const VICTIM_QUEUE: usize = 256;
 
     /// `LLMK_GPU_PIN_RAM=auto`: ghim tối đa `1 / PIN_AUTO_SHARE` RAM vật lý của máy, phần còn lại
     /// Windows vẫn đẩy ra đĩa được khi ứng dụng khác cần.

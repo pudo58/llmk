@@ -45,10 +45,10 @@ Measured on an i5-13400F, 32 GB DDR4, RTX 4060 8 GB (PCIe Gen4 x8) and Windows 1
 | --- | ---: | ---: |
 | Decode after a 400-token prompt, 24 GiB budget | **45.87 tok/s** | 29.14 tok/s |
 | Decode, 8 GiB RAM budget | **34.83 tok/s** | — |
-| Prefill, 3,999-token prompt | **1,074 tok/s** | not measured at this length |
+| Prefill, 3,999-token prompt | **1,307 tok/s** | not measured at this length |
 
 - **Decode:** measured at commit `6bf40dd` (2026-12-12). llama.cpp ran `llama-bench -p 0 -n 256 -d 400 -ncmoe 28 -t 10`, its best setting on this card.
-- **Prefill:** median of 3 interleaved pairs at commit `155baa6` (`prompts/docs_4000.txt`, `--ctx 4352`, default settings, with 16 GiB of expert RAM pinned as `LLMK_GPU_PIN_RAM=auto` does when at least 2 GiB of RAM is free; without pinning it is about 5–8% slower). The refactors after it stayed within about 1% in paired runs. The optimization log is in [`docs/PREFILL_1200.md`](docs/PREFILL_1200.md).
+- **Prefill:** median of 5 interleaved pairs on 2026-12-23 (`prompts/docs_4000.txt`, `--ctx 4352`, `--ram 22GiB`, default settings, with 14 GiB of expert RAM pinned as `LLMK_GPU_PIN_RAM=auto` does when at least 2 GiB of RAM is free; without pinning it is about 8% slower). The optimization log is in [`docs/PREFILL_1200.md`](docs/PREFILL_1200.md).
 - **Qwen3.6-35B-A3B** (`Qwen3.6-35B-A3B-Q4_K_M.gguf`, same machine and prompt, interleaved paired runs): prefill **1,317 tok/s** (`155baa6`) and decode 27.8 tok/s (`7032a81`, 5 pairs), against 14.4 and 11.6 tok/s on the CPU-only path. See [`docs/QWEN35_PREFILL.md`](docs/QWEN35_PREFILL.md).
 - Full tables are in [Detailed benchmarks](#detailed-benchmarks).
 
@@ -270,9 +270,9 @@ The defaults are the fastest measured configuration. The `LLMK_*` variables belo
 | `LLMK_FORCE_SCALAR` | tắt | `1`: tắt AVX2/FMA trên x86-64, chạy đường scalar |
 | `LLMK_GPU_ROUTE` | bật | `0`: tắt route MoE trên card (L16), quay về chọn expert trên host |
 | `LLMK_GPU_ATTN` | bật | `0`: tắt attention decode trên card (L11), quay về lõi CPU trùng bit |
-| `LLMK_GPU_PLE_READ` | 48 | Số luồng tạm (2–64) khi gom từ 16.384 hàng thiếu, gồm PLE lô dài. Dưới 2 thì giữ nhóm `LLMK_ROW_READ`. |
-| `LLMK_GPU_PREFETCH_MAX` | 128 | Số expert tối đa chép trước mỗi lớp, theo thứ tự ID. Phần còn lại đi đường cũ lúc MoE, chồng lên lúc card tính phần đã có. |
-| `LLMK_GPU_PREFETCH_RING` | 4 | Số lệnh chép trước được chờ cùng lúc trên stream riêng (2–16). Ít thì lệnh chép nhỏ của attention ít phải xếp sau. |
+| `LLMK_GPU_PLE_READ` | 48 | Số luồng tạm (2–256) đọc hàng PLE của lô prefill dài: đọc nền ngay từ đầu prefill khi thiếu từ 4.096 hàng. Lượt gom không có đọc nền dùng tối đa 64 luồng, từ 16.384 hàng thiếu. Dưới 2 thì giữ nhóm `LLMK_ROW_READ`. |
+| `LLMK_GPU_PREFETCH_MAX` | 128 | Chỉ dùng khi prefill không nạp trước được cả lớp vào cache card (LRU RAM, có đuôi từng token, cache card nhỏ): số expert tối đa chép trước mỗi lớp, theo thứ tự ID. Phần còn lại đi đường cũ lúc MoE, chồng lên lúc card tính phần đã có. |
+| `LLMK_GPU_PREFETCH_RING` | 4 | Số lệnh chép trước từ RAM chưa ghim được chờ cùng lúc (2–16); mỗi lệnh giữ một buffer ghim. RAM đã ghim thì chờ tối đa 64 MiB, không theo số này. |
 | `LLMK_GPU_ATTN_SPARSE` | bật | Bước 3B: attention có indexer (> 2.048 vị trí) trên card: q/khoá indexer chạy GEMV trên card, host chọn khối, kernel `attn_gather` gom K/V được chọn rồi chạy `attn_part`/`attn_merge`. `0`: về lõi CPU. 4.000 token, 24 GiB: `attn_ms` 30,7 s → 14,2 s, prefill 98,2 s → 82,7 s (token sinh ra giống hệt; logits lệch nhẹ so với lõi CPU, KL ≤ 4e-4) |
 | `LLMK_GPU_DENSE_STAGE` | `7` | [Prefill GPU theo lô](docs/PREFILL_GPU.md). `0` dùng đường Step B; giá trị khác là `7`: DeltaNet, attention, shared expert MMA và activation MoE theo lô trên card. |
 | `LLMK_GPU_DENSE_WINDOW` | `512` | Số hàng activation DeltaNet mỗi cửa sổ, từ 64 đến 4096, làm tròn lên bội 64. |

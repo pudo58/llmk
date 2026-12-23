@@ -102,17 +102,43 @@ pub fn gather_many(
         cfg,
         before,
         tokens,
+        None,
         None::<fn(&mut Session) -> Result<(), ExpError>>,
     )
 }
 
-/// Khi lớp đầu không đọc bảng PLE, chạy lớp đó trong lúc nhóm đọc gom hàng.
+/// Bắt đầu đọc trước mọi hàng PLE của lô; `ends` là token cuối (không gồm) của từng đoạn sẽ gom.
+pub(super) fn read_ahead(
+    session: &mut Session,
+    table: llmk_core::GatherPlan,
+    cfg: &ExpConfig,
+    before: &[u32],
+    tokens: &[u32],
+    ends: &[usize],
+) -> Result<Option<llmk_core::RowAhead>, ExpError> {
+    let rows = batch_rows(&cfg.ple, before, tokens)?;
+    let mut from = 0;
+    let parts: Vec<Vec<u32>> = ends
+        .iter()
+        .map(|&end| {
+            let part = rows[from * cfg.ple.heads..end * cfg.ple.heads].to_vec();
+            from = end;
+            part
+        })
+        .collect();
+    Ok(table.read_ahead(session, &parts))
+}
+
+/// Khi lớp đầu không đọc bảng PLE, chạy lớp đó trong lúc nhóm đọc gom hàng. `ahead` là lượt
+/// `read_ahead` và số thứ tự đoạn của `tokens` trong nó.
+#[allow(clippy::type_complexity)]
 pub(super) fn gather_while(
     session: &mut Session,
     table: llmk_core::GatherPlan,
     cfg: &ExpConfig,
     before: &[u32],
     tokens: &[u32],
+    ahead: Option<(&llmk_core::RowAhead, usize)>,
     work: Option<impl FnOnce(&mut Session) -> Result<(), ExpError>>,
 ) -> Result<Vec<Vec<f32>>, ExpError> {
     let started = std::time::Instant::now();
@@ -121,7 +147,7 @@ pub(super) fn gather_while(
     let (ty, row_bytes) = (table.ty(), table.row_bytes());
     let mut raw = vec![0u8; row_bytes * rows.len()];
     let moved = if let Some(work) = work {
-        let (bytes, done) = table.gather_while(session, &rows, &mut raw, work)?;
+        let (bytes, done) = table.gather_while(session, &rows, &mut raw, ahead, work)?;
         done?;
         bytes
     } else {

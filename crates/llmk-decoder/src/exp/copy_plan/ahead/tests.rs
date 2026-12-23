@@ -56,3 +56,10 @@ fn pick_step_stops_at_room_and_undoes_overshoot() {
     assert_eq!(pick_step(3, 3), PickStep::Stop);
     assert_eq!(pick_step(1, 0), PickStep::UndoLastAndStop);
 }
+
+#[test]
+fn ahead_stamps_leave_the_next_layer_newest() {
+    let keys = ahead_stamps(3, 5, 2);
+    assert_eq!(keys, [key(4, 0), key(4, 1), key(3, 0), key(3, 1)]);
+    assert!(ahead_stamps(5, 5, 2).is_empty());
+}

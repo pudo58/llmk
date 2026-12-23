@@ -1,43 +1,99 @@
-//! Nạp sẵn expert các lớp đầu vào ô trống của cache card trong lúc host đợi gom hàng PLE.
+//! Nạp expert thẳng vào cache card trước khi lớp của nó chạy, qua luồng chép phụ.
 //!
-//! Suốt quãng gom PLE (đọc ngẫu nhiên SSD) cả card lẫn bộ chép PCIe đều rảnh. Sau lớp 0, host
-//! ghi sổ expert lớp 1, 2, ... theo thứ tự ID vào các ô còn trống, không đẩy expert nào, rồi
-//! giao DMA cho luồng chép phụ. Tới MoE các lớp đó expert đã trên card nên bỏ lệnh chép; phép
-//! tính và thứ tự cộng không đổi. Expert nạp sẵn mà lớp không dùng giữ dấu LRU cũ nên bị đẩy
-//! trước, như ô trống của đường cũ.
+//! - `Prewarm`: trong lúc host đợi gom hàng PLE, cả card lẫn bộ chép PCIe đều rảnh. Sau lớp 0,
+//!   expert các lớp sau vào những ô còn trống, theo lớp rồi ID, không đẩy expert nào.
+//! - `load_ahead`: suốt prefill, cuối mỗi lớp nạp tiếp cho `AHEAD_LAYERS` lớp kế, đè lên expert
+//!   của lớp đã xong.
+//!
+//! DMA chạy chồng lên lúc card tính; MoE của mỗi lớp chỉ đợi expert của lớp đó
+//! (`gpu::prewarm_layer`). Router theo lô coi mọi expert là trượt và xếp kernel theo cùng thứ tự
+//! dù expert đã trên card, nên phép tính không đổi.
 
 use super::*;
+use llmk_consts::decoder::exp::ffn::{AHEAD_LAYERS, PREWARM_CAP_ABOVE, PREWARM_MAX};
 
 /// Cùng điều kiện với chép trước PF48: lô prefill lớn, đường DMA có mốc cố định.
 pub(crate) fn prewarm_on(n: usize) -> bool {
     super::super::copy_plan::fixed_copy(n, chunk_gpu_on, crate::gpu::dense_stage)
 }
 
-/// Lượt nạp sẵn đang chạy: slot RAM giữ làm nguồn tới khi DMA xong.
+/// `load_ahead` chạy được: thêm điều kiện cache card chứa cùng lúc lớp đang tính, các lớp nạp
+/// trước và một lớp dự phòng. Caller đã biết RAM ở chế độ preload.
+pub(crate) fn ahead_on(cfg: &ExpConfig, n: usize, w: &FfnWeights) -> bool {
+    prewarm_on(n)
+        && crate::gpu::expert_room((AHEAD_LAYERS + 2) * cfg.experts, w.part_lens.iter().sum())
+}
+
+/// Nạp expert còn thiếu của các lớp từ `next` tới `next + AHEAD_LAYERS - 1` vào cache card, đè
+/// lên expert dùng lâu nhất. Expert của các lớp sắp chạy và expert nóng cuối prompt (`heat`,
+/// cho decode) được đóng dấu mới trước, nên bị đẩy sau cùng. `layers` là FFN của mọi lớp.
+pub(crate) fn load_ahead(
+    session: &mut Session,
+    cfg: &ExpConfig,
+    layers: &[&FfnWeights],
+    next: usize,
+    heat: &super::super::copy_plan::Heat,
+) -> Result<(), ExpError> {
+    use super::super::copy_plan::{ahead_stamps, layer_keys};
+    let end = (next + AHEAD_LAYERS).min(layers.len());
+    if next >= end {
+        return Ok(());
+    }
+    let keep = crate::gpu::experts_held().saturating_sub(AHEAD_LAYERS * cfg.experts);
+    crate::gpu::restamp_experts(&heat.hottest(keep));
+    crate::gpu::restamp_experts(&ahead_stamps(next, layers.len(), cfg.experts));
+    let mut run = Prewarm::default();
+    let mut held = Ok(());
+    for key in layer_keys(next, end - next, cfg.experts) {
+        if !crate::gpu::expert_cached(key) && session.expert_cache().contains(key) {
+            held = run.hold(session, key).map(|_| ());
+            if held.is_err() {
+                break;
+            }
+        }
+    }
+    let sent = held.and_then(|()| run.send(session, cfg, layers));
+    let done = run.finish(session);
+    sent?;
+    done
+}
+
+/// Lượt nạp: slot RAM giữ làm nguồn cho DMA.
+#[derive(Default)]
 pub(crate) struct Prewarm {
     ram: Vec<(ExpertKey, usize)>,
 }
 
 impl Prewarm {
-    /// Ghi sổ và giao DMA cho các expert của `layers` (lớp `first`, `first + 1`, ...) có trong
-    /// RAM mà card chưa có, tới khi cache card hết ô trống (card lớn: đủ `PREWARM_MAX` expert).
+    /// Ghi sổ và giao DMA cho các expert từ lớp `first` trở đi có trong RAM mà card chưa có, tới
+    /// khi cache card hết ô trống (card lớn: đủ `PREWARM_MAX` expert). `layers` là FFN của mọi
+    /// lớp.
     pub(crate) fn start(
         session: &mut Session,
         cfg: &ExpConfig,
         first: usize,
         layers: &[&FfnWeights],
     ) -> Result<Self, ExpError> {
-        let mut run = Self { ram: Vec::new() };
-        let picked = run.pick(session, cfg, first, layers);
-        let sent = picked.and_then(|()| run.send(session, cfg, first, layers));
+        let mut run = Self::default();
+        let picked = run.pick(session, cfg, first, layers.len());
+        let sent = picked.and_then(|()| run.send(session, cfg, layers));
         if let Err(err) = sent {
-            // Lệnh chép đã xếp còn đọc slot RAM nguồn.
-            let _ = crate::gpu::prewarm_fence();
-            let _ = crate::gpu::copy_wait();
-            run.release(session);
+            let _ = run.finish(session);
             return Err(err);
         }
         Ok(run)
+    }
+
+    /// Giữ slot RAM đã có của `key`; `fill` không chạy với khóa trúng.
+    fn hold(&mut self, session: &mut Session, key: ExpertKey) -> Result<usize, ExpError> {
+        let slot = session
+            .expert_cache_mut()
+            .acquire_fill(key, 0, |_, _| {
+                Err(llmk_core::CacheError::Io("expert rời RAM".into()))
+            })
+            .map_err(SessionError::from)?;
+        self.ram.push((key, slot));
+        Ok(slot)
     }
 
     /// Giữ slot RAM của các expert sẽ nạp, theo lớp rồi ID, tối đa số ô trống của card.
@@ -46,25 +102,17 @@ impl Prewarm {
         session: &mut Session,
         cfg: &ExpConfig,
         first: usize,
-        layers: &[&FfnWeights],
+        layers: usize,
     ) -> Result<(), ExpError> {
         use super::super::copy_plan::{PickStep, layer_keys, pick_step};
         let mut room = None;
-        for key in layer_keys(first, layers.len(), cfg.experts) {
+        for key in layer_keys(first, layers.saturating_sub(first), cfg.experts) {
             if crate::gpu::expert_cached(key) || !session.expert_cache().contains(key) {
                 continue;
             }
-            // Chỉ lấy slot đã có: `fill` không chạy với khóa trúng.
-            let slot = session
-                .expert_cache_mut()
-                .acquire_fill(key, 0, |_, _| {
-                    Err(llmk_core::CacheError::Io("expert rời RAM".into()))
-                })
-                .map_err(SessionError::from)?;
-            self.ram.push((key, slot));
+            let slot = self.hold(session, key)?;
             let room = *room.get_or_insert_with(|| {
                 let bytes = session.expert_cache().bytes(slot).map_or(0, <[u8]>::len);
-                use llmk_consts::decoder::exp::ffn::{PREWARM_CAP_ABOVE, PREWARM_MAX};
                 let free = crate::gpu::expert_free_slots(bytes);
                 if free > PREWARM_CAP_ABOVE {
                     PREWARM_MAX
@@ -85,50 +133,61 @@ impl Prewarm {
         Ok(())
     }
 
-    /// Ghi sổ từng expert đã chọn rồi giao lô DMA cho luồng phụ.
+    /// Ghi sổ các expert đang giữ rồi giao từng lớp cho luồng phụ. Card hết chỗ thì dừng; expert
+    /// còn lại đi đường trượt như thường.
     fn send(
         &self,
         session: &Session,
         cfg: &ExpConfig,
-        first: usize,
         layers: &[&FfnWeights],
     ) -> Result<(), ExpError> {
-        let mut direct = Vec::with_capacity(self.ram.len());
-        for &(key, slot) in &self.ram {
-            let w = layers[key.layer as usize - first];
-            let blob = session
-                .expert_cache()
-                .bytes(slot)
-                .map_err(SessionError::from)?;
-            let job = crate::gpu::ExpertJob {
-                key,
-                blob,
-                part_lens: &w.part_lens,
-                types: w.types,
-                hidden: cfg.hidden,
-                intermediate: cfg.ffn,
-            };
-            if !crate::gpu::prewarm_expert(&job, &mut direct)? {
+        for group in self.ram.chunk_by(|a, b| a.0.layer == b.0.layer) {
+            let layer = group[0].0.layer as usize;
+            let w = layers[layer];
+            let mut direct = Vec::with_capacity(group.len());
+            let mut all: Result<bool, ExpError> = Ok(true);
+            for &(key, slot) in group {
+                all = session
+                    .expert_cache()
+                    .bytes(slot)
+                    .map_err(|err| SessionError::from(err).into())
+                    .and_then(|blob| {
+                        let job = crate::gpu::ExpertJob {
+                            key,
+                            blob,
+                            part_lens: &w.part_lens,
+                            types: w.types,
+                            hidden: cfg.hidden,
+                            intermediate: cfg.ffn,
+                        };
+                        Ok(crate::gpu::prewarm_expert(&job, &mut direct)?)
+                    });
+                if !matches!(all, Ok(true)) {
+                    break;
+                }
+            }
+            // Ô đã vào sổ phải có byte, kể cả khi expert sau nó lỗi.
+            crate::gpu::prewarm_kick(layer, &direct)?;
+            if !all? {
                 break;
             }
         }
-        crate::gpu::prewarm_kick(&direct)?;
         Ok(())
     }
 
-    /// Cho stream chép đợi DMA của lượt nạp, đợi nó xong rồi thả slot RAM nguồn.
-    pub(crate) fn finish(mut self, session: &mut Session) -> Result<(), ExpError> {
-        let fenced = crate::gpu::prewarm_fence();
-        let waited = crate::gpu::copy_wait();
-        self.release(session);
-        fenced?;
-        waited?;
-        Ok(())
-    }
-
-    fn release(&mut self, session: &mut Session) {
-        for (_, slot) in self.ram.drain(..) {
+    /// Thả slot RAM nguồn. Preload không bao giờ thu hồi slot (`Session::preloaded_experts`), nên
+    /// thả ngay trong lúc DMA còn đọc; chế độ LRU thì đợi DMA xong.
+    pub(crate) fn finish(self, session: &mut Session) -> Result<(), ExpError> {
+        let preload = session.plan().file.decision.mode == llmk_core::ExpertMode::Preload;
+        let waited = if preload {
+            Ok(())
+        } else {
+            crate::gpu::copy_wait()
+        };
+        for (_, slot) in self.ram {
             let _ = session.expert_cache_mut().release(slot);
         }
+        waited?;
+        Ok(())
     }
 }

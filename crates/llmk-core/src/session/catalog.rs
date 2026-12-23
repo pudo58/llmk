@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
-use crate::cache::{CacheError, ExpertKey, RandomRead};
+use crate::cache::{Blob, CacheError, ExpertKey, RandomRead};
 use crate::gguf::{GgufIndex, TensorClass};
 use crate::plan::{ExpertUnit, FilePlan, PlanError};
 
@@ -233,15 +234,13 @@ impl ExpertCatalog {
                 cache.reader_mut().read_at(*base, &mut buf)?;
                 parts.push((*slice, buf));
             }
+            let (block, first) = layer_block(&parts, len, experts)?;
             for expert in 0..experts {
-                let mut data = Vec::new();
-                data.try_reserve_exact(len)
-                    .map_err(|_| CacheError::Io("hết RAM cho expert".into()))?;
-                for (slice, buf) in &parts {
-                    let start = expert * slice;
-                    let end = start + slice;
-                    data.extend_from_slice(&buf[start..end]);
-                }
+                let start = first + expert * len;
+                let data = Blob::Part {
+                    block: block.clone(),
+                    range: start..start + len,
+                };
                 let key = ExpertKey {
                     layer: *layer,
                     expert: u32::try_from(expert).map_err(|_| CacheError::Overflow)?,
@@ -254,6 +253,30 @@ impl ExpertCatalog {
         }
         Ok(stored)
     }
+}
+
+/// Mọi expert của một lớp nằm liền nhau theo ID, mỗi expert là gate, up, down nối nhau. Expert
+/// đầu nằm ở đầu trang, để ghim được từng đoạn của khối (`LLMK_GPU_PIN_RAM`). Trả khối và vị trí
+/// của expert đầu.
+fn layer_block(
+    parts: &[(usize, Vec<u8>)],
+    len: usize,
+    experts: usize,
+) -> Result<(Arc<Vec<u8>>, usize), CacheError> {
+    const PAGE: usize = 4096;
+    let total = len.checked_mul(experts).ok_or(CacheError::Overflow)?;
+    let mut block: Vec<u8> = Vec::new();
+    block
+        .try_reserve_exact(total.checked_add(PAGE).ok_or(CacheError::Overflow)?)
+        .map_err(|_| CacheError::Io("hết RAM cho expert".into()))?;
+    let first = block.as_ptr().align_offset(PAGE).min(PAGE);
+    block.resize(first, 0);
+    for expert in 0..experts {
+        for (slice, buf) in parts {
+            block.extend_from_slice(&buf[expert * slice..(expert + 1) * slice]);
+        }
+    }
+    Ok((Arc::new(block), first))
 }
 
 fn alloc_buf(bytes: usize) -> Result<Vec<u8>, CacheError> {

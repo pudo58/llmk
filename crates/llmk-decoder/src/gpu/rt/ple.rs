@@ -275,11 +275,8 @@ impl PleBufs {
         }
         let mut slot = access();
         if let Some(rt) = slot.as_mut() {
-            // Lệnh trên card có thể còn đọc vùng này (lỗi giữa chừng).
-            let _ = rt.dev.sync_copies();
-            rt.dev.free_ptr(block);
-            rt.shrunk = false;
-            rt.full = false;
+            // `cuMemFree` đợi mọi DMA đang chạy, kể cả lô expert nạp sẵn: để cuối lô mới trả.
+            rt.later.push(block);
         }
     }
 }

@@ -248,7 +248,7 @@ pub(super) fn token_outs(
         if gpu_miss && !overlap && all_on_card {
             let cold: Vec<usize> = (0..at.len()).filter(|&pos| !card.hot[at[pos]]).collect();
             let keys: Vec<ExpertKey> = cold.iter().map(|&pos| job.unique[at[pos]]).collect();
-            let scales: Vec<f32> = cold.iter().map(|&pos| weights[ids[pos] as usize]).collect();
+            let scales: Vec<f32> = cold.iter().map(|&pos| weights[pos]).collect();
             let queued = crate::gpu::moe_routed_begin(
                 &keys,
                 &scales,
@@ -277,10 +277,15 @@ pub(super) fn token_outs(
         } else {
             &tok.x
         };
+        // `routed_batched` tra trọng số theo ID.
+        let mut by_id = vec![0f32; ids.iter().max().map_or(0, |&id| id as usize + 1)];
+        for (&id, &weight) in ids.iter().zip(weights) {
+            by_id[id as usize] = weight;
+        }
         routed_batched(
             &mine,
             ids,
-            weights,
+            &by_id,
             job.part_lens,
             job.types,
             hidden,
@@ -302,10 +307,10 @@ pub(super) fn expert_lists(
 ) -> Vec<(Vec<u32>, Vec<f32>)> {
     let mut lists: Vec<(Vec<u32>, Vec<f32>)> = vec![(Vec::new(), Vec::new()); experts];
     for (t, plan) in plans.iter().enumerate() {
-        if let Some((at, ids, weights)) = plan {
+        if let Some((at, _, weights)) = plan {
             for (pos, &index) in at.iter().enumerate() {
                 lists[index].0.push(t as u32);
-                lists[index].1.push(weights[ids[pos] as usize]);
+                lists[index].1.push(weights[pos]);
             }
         }
     }
@@ -335,7 +340,7 @@ pub(super) fn cold_batch(
     let mut cold_toks = Vec::new();
     let mut who = Vec::new();
     for (t, (tok, plan)) in toks.iter().zip(plans).enumerate() {
-        let Some((at, ids, weights)) = plan else {
+        let Some((at, _, weights)) = plan else {
             continue;
         };
         let cold: Vec<usize> = (0..at.len()).filter(|&pos| !hot[at[pos]]).collect();
@@ -344,7 +349,7 @@ pub(super) fn cold_batch(
         }
         cold_toks.push(crate::gpu::ColdTok {
             keys: cold.iter().map(|&pos| unique[at[pos]]).collect(),
-            scales: cold.iter().map(|&pos| weights[ids[pos] as usize]).collect(),
+            scales: cold.iter().map(|&pos| weights[pos]).collect(),
             x_dev: tok.xd,
             dst: gbuf + (t * hidden * 4) as u64,
         });

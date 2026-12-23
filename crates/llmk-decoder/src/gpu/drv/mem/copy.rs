@@ -1,6 +1,7 @@
 //! Chép host ↔ device: stream chép riêng, slot ghim, vùng RAM đã đăng ký, arena upload, đọc sớm.
 
 use super::*;
+use llmk_consts::decoder::gpu::drv::mem::BULK_MIN;
 
 /// Chép host/device, stream chép và sự kiện.
 pub(crate) trait CopyOps {
@@ -15,31 +16,6 @@ pub(crate) trait CopyOps {
     /// chỉ thấy bản copy sau `wait_copies` (MoE gọi trước khi đọc expert). Copy chỉ chạy
     /// sau mọi kernel đã xếp trên stream tính, nên ghi đè slot cũ an toàn.
     fn upload_queued(&mut self, dst: u64, src: &[u8]) -> Result<(), GpuError>;
-
-    /// `src` nằm trong vùng đã ghim bằng `pin_hosts`: DMA đọc thẳng, không memcpy. Cùng phụ
-    /// thuộc stream và event `copy_done` như đường qua buffer ghim; không dùng slot trung gian.
-    fn upload_pinned(&self, dst: u64, src: &[u8]) -> Result<(), GpuError>;
-
-    /// Đăng ký các vùng RAM `blobs` với CUDA (`cuMemHostRegister`), tối đa `limit` byte, theo
-    /// thứ tự. Trả `(số vùng, số byte)` đã ghim. Vùng đầu tiên bị từ chối thì dừng, phần còn
-    /// lại đi đường buffer ghim trung gian như cũ.
-    ///
-    /// Driver giới hạn tổng bộ nhớ ghim của tiến trình (trên máy 32 GB đo được khoảng 15 GiB),
-    /// và các buffer ghim cấp sau này (slot chép, readback) dùng chung giới hạn đó. Vì vậy sau
-    /// khi đăng ký, hàm thử cấp `PIN_HEADROOM` byte ghim; không được thì huỷ bớt các vùng cuối
-    /// cho tới khi được.
-    ///
-    /// # Safety
-    /// Mỗi vùng phải giữ nguyên địa chỉ và nội dung, và còn sống, tới khi `unpin_hosts` chạy
-    /// (muộn nhất là lúc `Device` bị huỷ).
-    unsafe fn pin_hosts(
-        &mut self,
-        blobs: &[&[u8]],
-        limit: usize,
-    ) -> Result<(usize, usize), GpuError>;
-
-    /// Huỷ mọi đăng ký của `pin_hosts`, sau khi stream chép đã xong.
-    fn unpin_hosts(&mut self);
 
     fn ensure_copy_stream(&mut self) -> Result<(), GpuError>;
 
@@ -59,6 +35,21 @@ pub(crate) trait CopyOps {
     fn grow_copy_slot(&mut self, index: usize, bytes: usize) -> Result<(), GpuError>;
 
     fn upload_staged(&mut self, dst: u64, src: &[u8]) -> Result<(), GpuError>;
+
+    /// Chép các hàng f32 dài bằng nhau, liền nhau trên card từ `dst`, qua buffer ghim. Đợi xong rồi
+    /// mới trả.
+    fn upload_rows(&mut self, dst: u64, rows: &[Vec<f32>]) -> Result<(), GpuError>;
+
+    /// Hàng `t` của `src` (`bytes` byte) lặp `times` lần liền nhau ở hàng `t` của `dst`, trên stream
+    /// tính.
+    fn repeat_rows(
+        &self,
+        dst: u64,
+        src: u64,
+        rows: usize,
+        bytes: usize,
+        times: usize,
+    ) -> Result<(), GpuError>;
 
     /// Đợi stream rồi đọc `dst.len()` byte từ `src` qua buffer ghim (bản pageable trên WDDM chậm).
     fn download_staged(&mut self, src: u64, dst: &mut [u8]) -> Result<(), GpuError>;
@@ -130,11 +121,8 @@ impl CopyOps for Device {
             return Ok(());
         }
         self.ensure_copy_stream()?;
-        if self
-            .host_pins
-            .get(&(src.as_ptr() as usize))
-            .is_some_and(|&len| len >= src.len())
-        {
+        self.prewarm_settle()?;
+        if self.host_pins.region(src).is_some() {
             return self.upload_pinned(dst, src);
         }
         let index = self.copy_at.get() % COPY_SLOTS;
@@ -199,96 +187,6 @@ impl CopyOps for Device {
         self.copy_at.set(self.copy_at.get() + 1);
         self.copy_inflight.set(self.copy_inflight.get() + 1);
         Ok(())
-    }
-
-    fn upload_pinned(&self, dst: u64, src: &[u8]) -> Result<(), GpuError> {
-        let cstream = self.cstream as *mut c_void;
-        if !self.fence_frozen.get() {
-            // SAFETY: event và hai stream do context này tạo.
-            self.check(unsafe {
-                (self.api.event_record)(
-                    self.compute_done as *mut c_void,
-                    self.stream as *mut c_void,
-                )
-            })?;
-            // SAFETY: cstream và event compute_done do ensure_copy_stream tạo.
-            self.check(unsafe {
-                (self.api.stream_wait_event)(cstream, self.compute_done as *mut c_void, 0)
-            })?;
-        }
-        // SAFETY: `src` đã đăng ký với CUDA và, theo hợp đồng của `pin_hosts`, giữ nguyên địa
-        // chỉ lẫn nội dung tới khi `unpin_hosts`; dst thuộc context hiện tại.
-        self.check(unsafe { (self.api.htod_async)(dst, src.as_ptr().cast(), src.len(), cstream) })?;
-        // SAFETY: event copy_done và cstream do ensure_copy_stream tạo.
-        self.check(unsafe { (self.api.event_record)(self.copy_done as *mut c_void, cstream) })?;
-        self.copies_pending.set(true);
-        self.copy_inflight.set(self.copy_inflight.get() + 1);
-        super::super::PIN_UP.fetch_add(1, Relaxed);
-        Ok(())
-    }
-
-    unsafe fn pin_hosts(
-        &mut self,
-        blobs: &[&[u8]],
-        limit: usize,
-    ) -> Result<(usize, usize), GpuError> {
-        const PIN_HEADROOM: usize = 1 << 30;
-        const PIN_BACKOFF: usize = 256 << 20;
-        self.bind()?;
-        let mut bytes = 0usize;
-        let mut done: Vec<(usize, usize)> = Vec::new();
-        for blob in blobs {
-            let at = blob.as_ptr() as usize;
-            if blob.is_empty() || self.host_pins.contains_key(&at) {
-                continue;
-            }
-            if bytes + blob.len() > limit {
-                break;
-            }
-            // SAFETY: caller bảo đảm vùng nhớ sống và không đổi tới khi huỷ đăng ký.
-            let code = unsafe { (self.api.host_register)(at as *mut c_void, blob.len(), 0) };
-            if code != 0 {
-                eprintln!(
-                    "llmk: cuMemHostRegister từ chối ở {:.2} GiB (mã {code}), phần còn lại chép như cũ",
-                    bytes as f64 / (1u64 << 30) as f64
-                );
-                break;
-            }
-            self.host_pins.insert(at, blob.len());
-            done.push((at, blob.len()));
-            bytes += blob.len();
-        }
-        while !done.is_empty() {
-            let mut probe: *mut c_void = std::ptr::null_mut();
-            // SAFETY: context current; chỉ thử cấp rồi trả ngay.
-            if unsafe { (self.api.host_alloc)(&mut probe, PIN_HEADROOM) } == 0 {
-                // SAFETY: probe vừa do host_alloc trả, chưa ai dùng.
-                unsafe { (self.api.host_free)(probe) };
-                break;
-            }
-            let mut back = 0usize;
-            while back < PIN_BACKOFF {
-                let Some((at, len)) = done.pop() else { break };
-                // SAFETY: địa chỉ vừa đăng ký ở trên, chưa lệnh chép nào dùng.
-                unsafe { (self.api.host_unregister)(at as *mut c_void) };
-                self.host_pins.remove(&at);
-                bytes -= len;
-                back += len;
-            }
-        }
-        Ok((done.len(), bytes))
-    }
-
-    fn unpin_hosts(&mut self) {
-        if self.host_pins.is_empty() {
-            return;
-        }
-        let _ = self.bind();
-        let _ = self.copy_sync();
-        for (at, _) in self.host_pins.drain() {
-            // SAFETY: địa chỉ do `pin_hosts` đăng ký; không lệnh chép nào còn đọc nó.
-            unsafe { (self.api.host_unregister)(at as *mut c_void) };
-        }
     }
 
     fn ensure_copy_stream(&mut self) -> Result<(), GpuError> {
@@ -366,6 +264,7 @@ impl CopyOps for Device {
     }
 
     fn copy_sync(&self) -> Result<(), GpuError> {
+        self.prewarm_settle()?;
         if self.cstream != 0 {
             // SAFETY: stream do ensure_copy_stream tạo.
             self.check(unsafe { (self.api.stream_sync)(self.cstream as *mut c_void) })?;
@@ -417,6 +316,71 @@ impl CopyOps for Device {
         Ok(())
     }
 
+    fn upload_rows(&mut self, dst: u64, rows: &[Vec<f32>]) -> Result<(), GpuError> {
+        const CHUNK: usize = 8 * 1024 * 1024;
+        let bytes = rows.first().map_or(0, |row| row.len() * 4);
+        if bytes == 0 || rows.iter().any(|row| row.len() * 4 != bytes) {
+            return Err(GpuError::msg("các hàng cần chép dài khác nhau"));
+        }
+        self.bind()?;
+        let per = (CHUNK / bytes).max(1);
+        self.grow_stage(per.min(rows.len()) * bytes)?;
+        for (i, part) in rows.chunks(per).enumerate() {
+            let stage = self.stage as *mut u8;
+            for (at, row) in part.iter().enumerate() {
+                // SAFETY: stage ghim đủ `per * bytes` byte, lệnh chép trước đã xong.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        row.as_ptr().cast::<u8>(),
+                        stage.add(at * bytes),
+                        bytes,
+                    );
+                }
+            }
+            // SAFETY: như trên; vùng còn sống tới `stream_sync`.
+            let ready = unsafe { std::slice::from_raw_parts(stage, part.len() * bytes) };
+            self.htod_async(dst + (i * per * bytes) as u64, ready)?;
+            self.stream_sync()?;
+        }
+        Ok(())
+    }
+
+    fn repeat_rows(
+        &self,
+        dst: u64,
+        src: u64,
+        rows: usize,
+        bytes: usize,
+        times: usize,
+    ) -> Result<(), GpuError> {
+        /// `CU_MEMORYTYPE_DEVICE`.
+        const DEVICE: u32 = 2;
+        self.bind()?;
+        for s in 0..times {
+            let job = Copy2d {
+                src_x: 0,
+                src_y: 0,
+                src_type: DEVICE,
+                src_host: std::ptr::null(),
+                src_device: src,
+                src_array: std::ptr::null_mut(),
+                src_pitch: bytes,
+                dst_x: s * bytes,
+                dst_y: 0,
+                dst_type: DEVICE,
+                dst_host: std::ptr::null_mut(),
+                dst_device: dst,
+                dst_array: std::ptr::null_mut(),
+                dst_pitch: times * bytes,
+                width: bytes,
+                height: rows,
+            };
+            // SAFETY: driver đọc `job` trước khi trả; hai vùng device do caller cấp đủ cỡ.
+            self.check(unsafe { (self.api.dtod_2d)(&job, self.stream as *mut c_void) })?;
+        }
+        Ok(())
+    }
+
     fn download_staged(&mut self, src: u64, dst: &mut [u8]) -> Result<(), GpuError> {
         const CHUNK: usize = 8 * 1024 * 1024;
         self.bind()?;
@@ -429,15 +393,7 @@ impl CopyOps for Device {
         while off < dst.len() {
             let n = (dst.len() - off).min(self.stage_cap);
             let stage = self.stage as *mut u8;
-            // SAFETY: stage ghim đủ `n` byte; src + off .. + n nằm trong vùng device của caller.
-            self.check(unsafe {
-                (self.api.dtoh_async)(
-                    stage.cast(),
-                    src + off as u64,
-                    n,
-                    self.stream as *mut c_void,
-                )
-            })?;
+            self.read_back(stage as usize, src + off as u64, n)?;
             self.stream_sync()?;
             // SAFETY: bản copy vào stage đã xong (stream_sync); dst đủ chỗ cho `off + n`.
             unsafe { std::ptr::copy_nonoverlapping(stage, dst.as_mut_ptr().add(off), n) };
@@ -505,6 +461,9 @@ impl CopyOps for Device {
     }
 
     fn htod_bytes(&self, dst: u64, src: &[u8]) -> Result<(), GpuError> {
+        if self.batch_tmp != 0 && src.len() >= BULK_MIN {
+            return self.htod_bulk(dst, src);
+        }
         let mut off = 0;
         while off < src.len() {
             let (base, cap) = self.upload_arena()?;
@@ -570,6 +529,9 @@ impl CopyOps for Device {
     fn dtoh_bytes(&self, dst: &mut [u8], src: u64) -> Result<(), GpuError> {
         if dst.is_empty() {
             return Ok(());
+        }
+        if self.batch_tmp != 0 {
+            return self.dtoh_bulk(dst, src);
         }
         // SAFETY: dst đủ dài; src là bộ nhớ device, kernel trên stream đã sync.
         self.check(unsafe { (self.api.dtoh)(dst.as_mut_ptr().cast(), src, dst.len()) })

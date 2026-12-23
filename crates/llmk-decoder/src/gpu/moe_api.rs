@@ -159,7 +159,8 @@ pub(crate) fn moe_gpu_dev(
     }
 }
 
-/// Bước A2: router + shared expert của cả lô prefill trên card. Xem `rt::moe_route_batch`.
+/// Bước A2: router + shared expert của cả lô prefill trên card. Xem `rt::moe_route_batch`. `inject`
+/// (vùng trên card, đích) là gain HC, đọc về cùng lần với kết quả router.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn moe_route_batch(
     router: &[u8],
@@ -169,14 +170,15 @@ pub(crate) fn moe_route_batch(
     sgate: &[f32],
     ys: u64,
     rbs: &mut [[u32; 25]],
+    inject: (u64, &mut [f32]),
 ) -> Result<bool, GemvError> {
     #[cfg(any(windows, target_os = "linux"))]
     {
-        rt::moe_route_batch(router, x, hidden, shared, sgate, ys, rbs)
+        rt::moe_route_batch(router, x, hidden, shared, sgate, ys, rbs, inject)
     }
     #[cfg(not(any(windows, target_os = "linux")))]
     {
-        let _ = (router, x, hidden, shared, sgate, ys, rbs);
+        let _ = (router, x, hidden, shared, sgate, ys, rbs, inject);
         Ok(false)
     }
 }
@@ -295,27 +297,40 @@ pub(crate) fn prewarm_expert<'a>(
     }
 }
 
-/// Giao lô nạp sẵn cho luồng chép phụ.
-pub(crate) fn prewarm_kick(direct: &[(u64, &[u8])]) -> Result<(), GemvError> {
+/// Giao expert nạp thẳng của `layer` cho luồng chép phụ.
+pub(crate) fn prewarm_kick(layer: usize, direct: &[(u64, &[u8])]) -> Result<(), GemvError> {
     #[cfg(any(windows, target_os = "linux"))]
     {
-        rt::prewarm_kick(direct).map_err(|err| GemvError::Device(err.msg))
+        rt::prewarm_kick(layer, direct).map_err(|err| GemvError::Device(err.msg))
     }
     #[cfg(not(any(windows, target_os = "linux")))]
     {
-        let _ = direct;
+        let _ = (layer, direct);
         Ok(())
     }
 }
 
-/// Cho stream chép đợi DMA của lô nạp sẵn.
-pub(crate) fn prewarm_fence() -> Result<(), GemvError> {
+/// Số expert đang nằm trong cache card.
+pub(crate) fn experts_held() -> usize {
     #[cfg(any(windows, target_os = "linux"))]
     {
-        rt::prewarm_fence().map_err(|err| GemvError::Device(err.msg))
+        rt::experts_held()
     }
     #[cfg(not(any(windows, target_os = "linux")))]
     {
+        0
+    }
+}
+
+/// Kernel xếp sau đợi DMA của các expert nạp thẳng cho `layer`.
+pub(crate) fn prewarm_layer(layer: usize) -> Result<(), GemvError> {
+    #[cfg(any(windows, target_os = "linux"))]
+    {
+        rt::prewarm_layer(layer).map_err(|err| GemvError::Device(err.msg))
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        let _ = layer;
         Ok(())
     }
 }

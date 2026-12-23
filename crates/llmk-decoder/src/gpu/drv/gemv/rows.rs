@@ -214,6 +214,16 @@ impl GemvRowsOps for Device {
         self.bind()?;
         let pad = |n: usize| (n * 4).next_multiple_of(256);
         let total: usize = ys.iter().map(|y| pad(y.len())).sum();
+        if self.batch_tmp != 0 {
+            // `cuMemFree` đợi mọi DMA đang chạy, nên trong lô prefill giữ vùng này tới cuối lô.
+            if self.rows_tmp.1 < total {
+                let old = std::mem::take(&mut self.rows_tmp);
+                self.free_ptr(old.0);
+                self.rows_tmp = (self.alloc(total)?, total);
+            }
+            let run = self.gemv_rows_in(self.rows_tmp.0, mats, (base, stride, m), ys);
+            return run.map_err(super::super::no_retry);
+        }
         let buf = self.alloc(total)?;
         let run = self.gemv_rows_in(buf, mats, (base, stride, m), ys);
         let synced = self.stream_sync();

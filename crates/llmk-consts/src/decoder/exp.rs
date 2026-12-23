@@ -29,6 +29,10 @@ pub mod ffn {
     /// Byte trọng số mỗi task. Đủ lớn để chi phí lượng tử hoá activation mỗi task không đáng kể.
     pub const TASK_BYTES: usize = 96 * 1024;
 
+    /// Prefill nạp thẳng vào cache card expert của chừng này lớp kế tiếp, chạy chồng lên lớp đang
+    /// tính.
+    pub const AHEAD_LAYERS: usize = 2;
+
     /// Số expert tối đa nạp sẵn vào ô trống của card trong lúc gom PLE, khi card còn hơn
     /// `PREWARM_CAP_ABOVE` ô trống. RTX 5080 16 GB (7.071 ô, 4.000 token): không giới hạn
     /// 1.152 tok/s prefill, 512 → 1.491, 1.024 → 1.431, 2.048 → 1.221; ghi sổ quá nhiều expert
@@ -51,7 +55,7 @@ pub mod forward {
 
     /// PLE lớp 1 của lô gom song song chia thành chừng này đoạn: đoạn sau đang gom thì PLE của
     /// đoạn trước đã tính.
-    pub const PLE_PARTS: usize = 2;
+    pub const PLE_PARTS: usize = 4;
 }
 
 pub mod plan {
