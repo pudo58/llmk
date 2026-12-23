@@ -58,6 +58,9 @@ fn history_keeps_every_turn_and_its_thinking() {
     let ids = super::build(&tok, Qwen4, &turns, on).unwrap();
     // Lượt đầu giữ nguyên tiền tố của prompt một lượt, tới thẻ mở thinking.
     assert!(ids.starts_with(&one));
+    assert_eq!(tok.answer_start(&one).unwrap(), one.len() - 1);
+    let off = super::build(&tok, Qwen4, &turns, Thinking::Off).unwrap();
+    assert_eq!(tok.answer_start(&off).unwrap(), off.len() - 2);
     let mut rest = vec![u32::from(b'R'), 263];
     rest.extend("B </think>".bytes().map(u32::from));
     rest.extend([260, 10, 261, 257, 10, 67, 260, 10]);
@@ -93,6 +96,11 @@ fn qwen36_drops_thinking_before_the_last_question() {
     want.extend(text("\n\nD"));
     want.extend([260, 10, 261, 258, 10, 262, 10]);
     assert_eq!(super::build(&tok, Qwen36, &turns, on).unwrap(), want);
+    // Phần trước thẻ mở thinking còn nguyên khi câu trả lời thành lượt cũ.
+    let first = super::build(&tok, Qwen36, &turns[..1], Thinking::Off).unwrap();
+    let kept = tok.answer_start(&first).unwrap();
+    assert_eq!(first[..kept], want[..kept]);
+    assert_eq!(kept, 9);
 
     let system = ChatMessage::new(Role::System, "S");
     assert!(super::build(&tok, Qwen36, &[ask("A"), system], on).is_err());

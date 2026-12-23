@@ -49,6 +49,10 @@ pub mod forward {
     /// trên card). Lô lớn hơn đi đường dense hoặc GEMV từng token như trước.
     pub const DELTA_PRE_MAX: usize = 64;
 
+    /// VRAM tạm của một lô prefill ngoài residual: đo được 111 MiB ở 72 token, 192 MiB ở 1.372 token
+    /// và 332 MiB ở 3.872 token, tức không quá mức này cộng thêm một lần residual.
+    pub const PREFILL_TEMPS: u64 = 192 << 20;
+
     /// Bước 1: số token cuối lô prefill dùng để đếm tần suất expert (`LLMK_PREFILL_WARM`, mặc định
     /// `PREFILL_WARM_DEFAULT`). `0` tắt làm nóng cache card.
     pub const PREFILL_WARM_DEFAULT: usize = 128;

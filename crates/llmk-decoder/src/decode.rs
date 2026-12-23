@@ -2,7 +2,7 @@ use std::fmt;
 use std::fs::File;
 use std::path::Path;
 
-use crate::decoder::{DecoderError, GreedyDecoder};
+use crate::decoder::{DecoderError, GreedyDecoder, Resume};
 pub use llmk_consts::decoder::decode::{
     PREFILL_BATCH_DEFAULT, PREFILL_TAIL_DEFAULT, PREFILL_TAIL_SMALL_RAM,
 };
@@ -57,7 +57,10 @@ impl From<DecoderError> for DecodeError {
 /// Thời gian của một lần `decode_timed`, không gồm mở model và nạp expert.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct DecodeTiming {
+    /// Token của prompt phải đọc, không gồm phần còn giữ từ yêu cầu trước.
     pub prefill_tokens: u32,
+    /// Token đầu prompt còn giữ từ yêu cầu trước (`DecodeSession::run_next`).
+    pub kept_tokens: u32,
     pub prefill_secs: f64,
     pub gen_tokens: u32,
     pub gen_secs: f64,
@@ -157,6 +160,7 @@ pub fn decode_watched(
         ctx: request.ctx,
         max_new: request.max_new,
         use_gpu: request.use_gpu,
+        mark: None,
     };
     run_on(&mut dec, &turn, load_secs, watch)
 }
@@ -238,6 +242,61 @@ struct Turn<'a> {
     ctx: u32,
     max_new: u32,
     use_gpu: bool,
+    /// Đặt mốc sau chừng này token của prompt để yêu cầu sau quay về được.
+    mark: Option<usize>,
+}
+
+/// Nạp phần `prompt` mà chuỗi chưa có. `single`: từng token một, không đụng tới expert đang nằm trên
+/// card. Trả `false` khi `stop` yêu cầu dừng.
+fn feed(
+    dec: &mut GreedyDecoder,
+    prompt: &[u32],
+    ctx: usize,
+    single: bool,
+    stop: &dyn Fn() -> bool,
+    timing: &mut DecodeTiming,
+) -> Result<bool, DecodeError> {
+    let mut batch = if single { 1 } else { prefill_batch() };
+    let tail = prefill_tail_for(dec);
+    // Đuôi prompt nạp từng token: cache RAM/VRAM về lại thứ tự "theo token" trước decode.
+    let batched_end = if batch > 1 {
+        prompt.len().saturating_sub(tail)
+    } else {
+        0
+    };
+    let mut at = dec.tokens_seen() as usize;
+    let mut last_batched = false;
+    while at < prompt.len() {
+        if stop() {
+            return Ok(false);
+        }
+        if at >= batched_end {
+            batch = 1;
+        }
+        let room = ctx.saturating_sub(dec.tokens_seen() as usize);
+        if room == 0 {
+            break;
+        }
+        let take = batch.min(batched_end.saturating_sub(at)).min(room);
+        if take > 1 {
+            if dec.prefill_batch_inner(&prompt[at..at + take], at + take == prompt.len())? {
+                timing.prefill_tokens += take as u32;
+                at += take;
+                last_batched = true;
+                continue;
+            }
+            // Đường lô không chạy được (CPU, model khác): từng token như cũ.
+            batch = 1;
+        }
+        dec.step_token(prompt[at], false)?;
+        timing.prefill_tokens += 1;
+        at += 1;
+        last_batched = false;
+    }
+    if last_batched {
+        dec.prefill_warm()?;
+    }
+    Ok(true)
 }
 
 fn run_on(
@@ -250,6 +309,7 @@ fn run_on(
     let ctx = usize::try_from(request.ctx).unwrap_or(usize::MAX);
     let mut timing = DecodeTiming {
         loading: dec.runtime.loading(),
+        kept_tokens: dec.tokens_seen(),
         ..DecodeTiming::default()
     };
     let trace = llmk_env::TIMING.on();
@@ -261,50 +321,23 @@ fn run_on(
     let tick = std::time::Instant::now();
     if out.len() > 1 {
         let prompt = &out[..out.len() - 1];
-        let mut batch = prefill_batch();
-        let tail = prefill_tail_for(dec);
-        // Đuôi prompt nạp từng token: cache RAM/VRAM về lại thứ tự "theo token" trước decode.
-        let batched_end = if batch > 1 {
-            prompt.len().saturating_sub(tail)
-        } else {
-            0
-        };
-        let mut at = 0;
-        let mut last_batched = false;
-        while at < prompt.len() {
-            if stop() {
-                timing.finish = Finish::Stopped;
-                break;
-            }
-            if at >= batched_end {
-                batch = 1;
-            }
-            let room = ctx.saturating_sub(dec.tokens_seen() as usize);
-            if room == 0 {
-                break;
-            }
-            let take = batch.min(batched_end.saturating_sub(at)).min(room);
-            if take > 1 {
-                if dec.prefill_batch_inner(&prompt[at..at + take], at + take == prompt.len())? {
-                    timing.prefill_tokens += take as u32;
-                    at += take;
-                    last_batched = true;
-                    continue;
+        let mark = request
+            .mark
+            .filter(|&at| at > timing.kept_tokens as usize && at <= prompt.len());
+        let fed = match mark {
+            Some(at) => {
+                feed(dec, &prompt[..at], ctx, false, stop, &mut timing)? && {
+                    dec.mark_turn()?;
+                    // Vài token mở lượt trả lời.
+                    feed(dec, prompt, ctx, true, stop, &mut timing)?
                 }
-                // Đường lô không chạy được (CPU, model khác): từng token như cũ.
-                batch = 1;
             }
-            dec.step_token(prompt[at], false)?;
-            timing.prefill_tokens += 1;
-            at += 1;
-            last_batched = false;
-        }
-        if timing.finish == Finish::Stopped {
+            None => feed(dec, prompt, ctx, false, stop, &mut timing)?,
+        };
+        if !fed {
+            timing.finish = Finish::Stopped;
             timing.prefill_secs = tick.elapsed().as_secs_f64();
             return Ok((out, timing));
-        }
-        if last_batched {
-            dec.prefill_warm()?;
         }
         dec.gpu_memory_report("prefill_done");
     }
@@ -448,5 +481,7 @@ fn run_on(
     Ok((out, timing))
 }
 
+#[cfg(test)]
+mod resume_tests;
 #[cfg(test)]
 mod tests;

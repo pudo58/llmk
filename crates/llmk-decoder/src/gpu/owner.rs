@@ -79,6 +79,17 @@ impl Owner {
         Ok(())
     }
 
+    /// Xem `Runtime::next_turn`.
+    pub(crate) fn next_turn(&mut self) -> Result<(), String> {
+        #[cfg(any(windows, target_os = "linux"))]
+        self.runtime
+            .as_mut()
+            .expect("attached")
+            .next_turn()
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
     pub(crate) fn install<T>(&mut self, f: impl FnOnce() -> T) -> T {
         #[cfg(any(windows, target_os = "linux"))]
         let _scope = scoped::enter(&mut self.runtime);

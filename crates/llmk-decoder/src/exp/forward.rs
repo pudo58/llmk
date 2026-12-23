@@ -20,7 +20,9 @@ use lot::LotSteps;
 mod ple_stream;
 mod relay;
 use relay::RelaySteps;
+mod turn;
 pub(crate) use relay::{RamView, relay_late};
+pub(crate) use turn::{TurnMark, TurnSteps};
 
 pub struct ExpModel {
     pub(super) cfg: ExpConfig,

@@ -25,7 +25,7 @@ pub(crate) struct Relay {
     seq: u32,
     /// `[seq, lần trễ gần nhất]`, rồi phần của `relay_token`, trên card. Kernel đọc `seq` ở đây thay vì qua tham số, để lệnh của
     /// mọi token giống nhau (xem `tape.rs`).
-    cell: u64,
+    pub(super) cell: u64,
     /// Vị trí mà `relay_token` đã ghi cho từng token của lượt này.
     pos: Cell<[Option<usize>; CELL_ROWS]>,
     /// Token đang chạy có tiếp sức.

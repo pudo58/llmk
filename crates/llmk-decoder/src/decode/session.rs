@@ -9,6 +9,8 @@ pub struct DecodeSession {
     pub(super) dec: GreedyDecoder,
     use_gpu: bool,
     pub(super) used: bool,
+    /// Chuỗi đang giữ là của một lượt `run_next` chạy xong không lỗi.
+    pub(super) whole: bool,
 }
 
 impl DecodeSession {
@@ -22,6 +24,7 @@ impl DecodeSession {
             dec: GreedyDecoder::open_mode(model, ram_bytes, state_bytes, use_gpu)?,
             use_gpu,
             used: false,
+            whole: false,
         })
     }
 
@@ -46,8 +49,46 @@ impl DecodeSession {
             ctx,
             max_new,
             use_gpu: self.use_gpu,
+            mark: None,
         };
         run_on(&mut self.dec, &turn, 0.0, watch)
+    }
+
+    /// Như `run`, nhưng giữ lại phần đầu của `ids` đã nạp ở yêu cầu trước và chỉ đọc phần mới
+    /// (`DecodeTiming::kept_tokens`). `mark` là số token của `ids` tới hết câu hỏi: yêu cầu sau khác
+    /// ở phần trả lời thì vẫn quay về được chỗ đó.
+    ///
+    /// Phần giữ lại có thể do lượt sinh tính ra thay vì prefill, hai đường làm tròn khác nhau, nên kết
+    /// quả có thể lệch chút ít so với `run`.
+    pub fn run_next(
+        &mut self,
+        ids: &[u32],
+        mark: usize,
+        ctx: u32,
+        max_new: u32,
+        watch: Watch<'_>,
+    ) -> Result<(Vec<u32>, DecodeTiming), DecodeError> {
+        let Some((_, prompt)) = ids.split_last() else {
+            return Ok((Vec::new(), DecodeTiming::default()));
+        };
+        check_ctx(ids, ctx)?;
+        if std::mem::take(&mut self.whole) {
+            self.dec.resume(prompt)?;
+        } else {
+            self.begin(true)?;
+        }
+        let turn = Turn {
+            forced: None,
+            dump: None,
+            ids,
+            ctx,
+            max_new,
+            use_gpu: self.use_gpu,
+            mark: Some(mark),
+        };
+        let done = run_on(&mut self.dec, &turn, 0.0, watch)?;
+        self.whole = true;
+        Ok(done)
     }
 
     /// Đợi model nạp hết vào RAM rồi ghim. Không gọi thì mỗi yêu cầu tự đợi phần nó cần.
@@ -71,6 +112,7 @@ impl DecodeSession {
     }
 
     fn begin(&mut self, keep_experts: bool) -> Result<(), DecodeError> {
+        self.whole = false;
         if self.used {
             self.dec.reset_with_cache(keep_experts)?;
         }
@@ -101,6 +143,7 @@ impl DecodeSession {
                 max_new,
                 forced: Some(forced),
                 dump: Some(file),
+                mark: None,
                 use_gpu: self.use_gpu,
             };
             let watch = Watch {

@@ -115,6 +115,14 @@ impl Tokenizer {
         build(self, self.chat_kind()?, messages, thinking)
     }
 
+    /// Số token của `ids` (từ `chat_messages`) tới hết phần không phụ thuộc câu trả lời kế: ngay trước
+    /// thẻ mở thinking của lượt assistant vừa mở. Yêu cầu sau của cùng hội thoại bắt đầu bằng đúng
+    /// phần này.
+    pub fn answer_start(&self, ids: &[u32]) -> Result<usize, TokError> {
+        let think = special_id(self, THINK_START)?;
+        Ok(ids.iter().rposition(|&id| id == think).unwrap_or(ids.len()))
+    }
+
     pub fn thinking_boundary(&self) -> Result<ThinkingBoundary, TokError> {
         let kind = self.chat_kind()?;
         Ok(ThinkingBoundary {

@@ -94,6 +94,10 @@ struct AttentionMark {
 }
 
 impl StateMark {
+    pub(super) fn tokens(&self) -> usize {
+        self.tokens
+    }
+
     pub(super) fn prepare(&mut self, state: &ExpState, accepted: usize) {
         self.tokens = state.tokens.len() + accepted;
         self.attn.resize_with(state.k_cache.len(), Default::default);

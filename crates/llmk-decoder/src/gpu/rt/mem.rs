@@ -25,6 +25,30 @@ pub(crate) fn dev_alloc(bytes: usize) -> Result<u64, GemvError> {
     }
 }
 
+/// Trước một lô prefill: gỡ expert cũ nhất tới khi card còn trống `bytes`, cộng phần K/V phải nới cho
+/// `positions` vị trí và sàn `RESERVE`. Không còn gì gỡ được thì thôi.
+///
+/// Không đợi driver báo thiếu được: trên Windows, `cuMemAlloc` vẫn thành công khi VRAM đã hết rồi đẩy
+/// bớt sang RAM, và prefill chậm đi 6–30 lần. Prompt đầu không gặp vì card chưa có expert.
+pub(crate) fn prefill_reserve(bytes: u64, positions: usize) -> Result<(), GemvError> {
+    let mut slot = access();
+    let Some(rt) = slot.as_mut() else {
+        return Ok(());
+    };
+    let err = |e: GpuError| GemvError::Device(e.msg);
+    let need = bytes
+        .saturating_add(super::super::drv::kv_growth(&rt.dev, positions))
+        .saturating_add(RESERVE);
+    while rt.dev.mem_info().map_err(err)?.0 < need {
+        if !rt.evict_vram().map_err(err)? {
+            break;
+        }
+        rt.full = true;
+        rt.shrunk = true;
+    }
+    Ok(())
+}
+
 /// D3: đợi mọi lệnh đã xếp (kể cả combine đang treo và copy expert) trước khi trả vùng tạm.
 /// Lỗi đồng bộ được bỏ qua ở đây: caller đang trên đường dọn dẹp và đã có lỗi gốc để trả.
 pub(crate) fn dev_settle() {

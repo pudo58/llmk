@@ -22,8 +22,10 @@ use crate::stack_map::{
 mod generate;
 mod head;
 mod late;
+mod resume;
 pub use head::*;
 use late::LateRetry;
+pub(crate) use resume::Resume;
 
 #[derive(Debug)]
 pub enum DecoderError {
@@ -203,6 +205,8 @@ impl DecoderRuntime {
 struct Sequence {
     tokens_seen: u32,
     exp: Option<ExpSequence>,
+    /// Mốc cuối câu hỏi gần nhất (`Resume::mark_turn`). Đặt lại chuỗi là bỏ luôn mốc.
+    turn: Option<crate::exp::TurnMark>,
 }
 
 pub(crate) struct DecoderModel {
@@ -223,6 +227,7 @@ impl DecoderModel {
         Sequence {
             tokens_seen: 0,
             exp: self.exp.as_ref().map(ExpModel::sequence),
+            turn: None,
         }
     }
 }

@@ -82,6 +82,19 @@ pub(crate) fn dev_zero(ptr: u64, bytes: usize) -> Result<(), GemvError> {
     }
 }
 
+/// Xem `rt::prefill_reserve`.
+pub(crate) fn prefill_reserve(bytes: u64, positions: usize) -> Result<(), GemvError> {
+    #[cfg(any(windows, target_os = "linux"))]
+    {
+        rt::prefill_reserve(bytes, positions)
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        let _ = (bytes, positions);
+        Ok(())
+    }
+}
+
 pub(crate) fn dev_free(ptr: u64) {
     #[cfg(any(windows, target_os = "linux"))]
     rt::dev_free(ptr);
@@ -108,6 +121,39 @@ pub(crate) fn seq_slot(t: usize, layer: usize, slots: usize) -> Result<(), GemvE
     {
         let _ = (t, layer, slots);
         Ok(())
+    }
+}
+
+/// Nơi giữ trạng thái cộng dồn của chuỗi lúc lưu mốc.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TurnHome {
+    Card,
+    Host,
+}
+
+/// Xem `rt::turn_save`.
+pub(crate) fn turn_save(kv: &mut Vec<usize>) -> Result<Option<TurnHome>, GemvError> {
+    #[cfg(any(windows, target_os = "linux"))]
+    {
+        rt::turn_save(kv)
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        let _ = kv;
+        Ok(Some(TurnHome::Host))
+    }
+}
+
+/// Xem `rt::turn_restore`.
+pub(crate) fn turn_restore(home: TurnHome, kv: &[usize]) -> Result<bool, GemvError> {
+    #[cfg(any(windows, target_os = "linux"))]
+    {
+        rt::turn_restore(home, kv)
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        let _ = kv;
+        Ok(home == TurnHome::Host)
     }
 }
 

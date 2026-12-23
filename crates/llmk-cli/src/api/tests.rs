@@ -182,6 +182,53 @@ fn stop_strings_cut_text_even_when_split_across_tokens() {
     assert_eq!(run(&["b", "a"], &["xaby"]), (own(&["x", ""]), true));
 }
 
+/// Tokenizer byte với hai mảnh ghép "AB" (256) và thẻ kết thúc (257).
+fn tiny_tokenizer(name: &str) -> Tokenizer {
+    use llmk_consts::tok::{EOS, GPT2_BYTE, MERGES, MODEL, PRE, TOKEN_TYPE, TOKENS};
+    use llmk_core::{OutValue, write_gguf};
+    let mut tokens = vec![String::new(); 256];
+    for (code, byte) in GPT2_BYTE.iter().enumerate() {
+        if let Some(b) = byte {
+            tokens[*b as usize] = char::from_u32(code as u32).unwrap().to_string();
+        }
+    }
+    tokens.extend(["AB".into(), "<eos>".into()]);
+    let mut kinds = vec![1; 257];
+    kinds.push(3);
+    let meta = [
+        (MODEL.into(), OutValue::Str("gpt2".into())),
+        (PRE.into(), OutValue::Str("qwen4".into())),
+        (TOKENS.into(), OutValue::StrArray(tokens)),
+        (TOKEN_TYPE.into(), OutValue::I32Array(kinds)),
+        (MERGES.into(), OutValue::StrArray(vec!["A B".into()])),
+        (EOS.into(), OutValue::U32(257)),
+    ];
+    let path = std::env::temp_dir().join(format!("llmk-api-{name}-{}.gguf", std::process::id()));
+    std::fs::write(&path, write_gguf(&meta, &[]).unwrap()).unwrap();
+    let tok = llmk_tok::open(&path).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    tok
+}
+
+#[test]
+fn an_old_answer_keeps_the_tokens_the_model_generated() {
+    let tok = tiny_tokenizer("history");
+    let mut history = History::default();
+    let next = |answer: &[u32]| [&[1, 2][..], answer, &[257, 10, 7]].concat();
+    // Chưa có gì để nhận.
+    assert_eq!(history.adopt(&tok, next(&[256])), next(&[256]));
+    // Model sinh "A", "B" rời; mã hoá lại chữ "AB" ra một token.
+    history.keep(vec![1, 2, 65, 66, 257], 2);
+    assert_eq!(history.adopt(&tok, next(&[256])), next(&[65, 66]));
+    assert_eq!(history.adopt(&tok, next(&[65, 66])), next(&[65, 66]));
+    // Chữ khác, prompt khác, hoặc câu bị dừng giữa chừng thì để nguyên.
+    assert_eq!(history.adopt(&tok, next(&[256, 65])), next(&[256, 65]));
+    let other = vec![1, 3, 256, 257, 7];
+    assert_eq!(history.adopt(&tok, other.clone()), other);
+    history.keep(vec![1, 2, 65, 66], 2);
+    assert_eq!(history.adopt(&tok, next(&[256])), next(&[256]));
+}
+
 /// Một cặp socket: gửi `raw`, đóng chiều gửi, đọc hết câu trả lời.
 fn exchange(hub: &Arc<Hub>, raw: &[u8]) -> String {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
@@ -353,6 +400,7 @@ fn whole_and_streamed_answers_carry_the_same_text() {
     play(jobs, move |_| {
         let usage = Usage {
             prompt: 5,
+            kept: 4,
             generated: 3,
         };
         vec![
@@ -377,6 +425,11 @@ fn whole_and_streamed_answers_carry_the_same_text() {
     assert_eq!(choice.get("finish_reason").unwrap().str(), Some("stop"));
     let total = body.get("usage").unwrap().get("total_tokens").unwrap();
     assert_eq!(total.count(), Some(8));
+    let details = body.get("usage").unwrap().get("prompt_tokens_details");
+    assert_eq!(
+        details.unwrap().get("cached_tokens").unwrap().count(),
+        Some(4)
+    );
 
     let options = r#""stream":true,"stream_options":{"include_usage":true}"#;
     let got = exchange(&hub, &post(json, &format!("{{{hi},{options}}}")));

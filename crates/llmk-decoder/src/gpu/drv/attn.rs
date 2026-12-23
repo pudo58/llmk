@@ -70,6 +70,19 @@ pub(crate) trait AttnOps {
     fn attn_inner(&mut self, j: &mut AttnLaunch<'_>, meta: &mut Vec<f32>) -> Result<u64, GpuError>;
 }
 
+/// Số byte phải cấp thêm để K/V của mọi lớp chứa `positions` vị trí, kể cả lúc bản cũ của một lớp còn
+/// sống để chép sang. Lớp chưa cấp lần nào thì không tính được.
+pub(crate) fn kv_growth(dev: &Device, positions: usize) -> u64 {
+    let want = positions.next_multiple_of(256);
+    let (mut grow, mut copy) = (0u64, 0u64);
+    for &(ptr, cap, _) in dev.attn_kv.iter().filter(|kv| kv.1 > 0 && kv.1 < want) {
+        let old = dev.mem.size_of(ptr) as u64;
+        grow += old / cap as u64 * (want - cap) as u64;
+        copy = copy.max(old);
+    }
+    grow + copy
+}
+
 impl AttnOps for Device {
     fn attn_kv_reserve(
         &mut self,

@@ -275,6 +275,8 @@ impl MemOps for Device {
             self.batch_tmp,
             self.rows_tmp.0,
             self.mma,
+            self.flow.rows,
+            self.relay.cell,
         ]
         .into_iter()
         .map(size)

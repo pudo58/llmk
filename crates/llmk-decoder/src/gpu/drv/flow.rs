@@ -21,7 +21,7 @@ pub(crate) struct Flow {
     /// `(slot KV, offset byte trong host, số f32)`.
     kv: Vec<(usize, usize, usize)>,
     /// Bảng hàng router trên card.
-    rows: u64,
+    pub(super) rows: u64,
     layers: usize,
     /// Hàng nhận kết quả router của lần `moe_gpu` kế; 0 là đường thường.
     route: Cell<u64>,

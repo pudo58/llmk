@@ -47,7 +47,7 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 use super::GpuError;
 
-pub(crate) use attn::AttnLaunch;
+pub(crate) use attn::{AttnLaunch, kv_growth};
 pub(crate) use attn_relay::AttnRelay;
 pub(crate) use ffi::{arch_of, nvml_driver_version};
 pub(crate) use flow::{FlowDelta, FlowOut};
@@ -336,6 +336,19 @@ pub(crate) fn call_take() -> [(u64, f64); 3] {
     })
 }
 
+/// Đợi card xong rồi bỏ những gì gắn với vùng tạm của lượt trước. Chuỗi giữ nguyên.
+pub(crate) fn settle_sequence(dev: &mut Device) -> Result<(), GpuError> {
+    dev.drain()?;
+    dev.free_seen.set(None);
+    dev.hc_fp32_only = false;
+    // A new prefill may assign different residual and scratch addresses.
+    dev.release_graphs();
+    dev.fence_frozen.set(false);
+    dev.route_defer.set(0);
+    dev.copies_pending.set(false);
+    Ok(())
+}
+
 impl Device {
     pub(crate) fn open() -> Result<Self, GpuError> {
         let api = Api::load()?;
@@ -413,14 +426,7 @@ impl Device {
         recurrent: [(u64, usize); 2],
         keep_experts: bool,
     ) -> Result<(), GpuError> {
-        self.drain()?;
-        self.free_seen.set(None);
-        self.hc_fp32_only = false;
-        // A new prefill may assign different residual and scratch addresses.
-        self.release_graphs();
-        self.fence_frozen.set(false);
-        self.route_defer.set(0);
-        self.copies_pending.set(false);
+        settle_sequence(self)?;
         if keep_experts {
             for (_, _, have) in &mut self.attn_kv {
                 *have = 0;

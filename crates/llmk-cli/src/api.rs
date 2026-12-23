@@ -7,8 +7,9 @@
 //! GET  /health
 //! ```
 //!
-//! Mỗi kết nối có một luồng lo phần HTTP. Luồng chính giữ model và làm lần lượt từng yêu cầu, mỗi yêu
-//! cầu bắt đầu từ chuỗi rỗng nên phải gửi lại cả hội thoại. Bên gọi đóng kết nối thì lượt sinh dừng.
+//! Mỗi kết nối có một luồng lo phần HTTP. Luồng chính giữ model và làm lần lượt từng yêu cầu. Yêu cầu
+//! nào cũng gửi cả hội thoại; phần đầu trùng với yêu cầu ngay trước thì không phải đọc lại
+//! (`DecodeSession::run_next`). Bên gọi đóng kết nối thì lượt sinh dừng.
 //! Xem `docs/API.md`.
 
 use std::net::{Ipv4Addr, Ipv6Addr, TcpListener, TcpStream};
@@ -25,10 +26,12 @@ use crate::args::Job;
 use crate::error::Stop;
 use crate::{serve, text};
 
+mod history;
 mod http;
 mod json;
 mod reply;
 mod request;
+use history::History;
 use http::{Refusal, Request};
 use reply::{Reply, StopText, Usage};
 use request::ChatRequest;
@@ -109,8 +112,9 @@ pub(crate) fn api(mut job: Job, port: u16, thinking: Thinking) -> Result<(), Sto
         hub.model
     );
     let mut settled = false;
+    let mut history = History::default();
     while let Some(work) = serve::next_job(&jobs, &mut session, &mut settled)? {
-        answer(&mut session, &tok, job.ctx, thinking, work);
+        answer(&mut session, &tok, &mut history, (job.ctx, thinking), work);
         if session.needs_reopen() {
             return Err(Stop::Data(
                 "GPU hỏng sau lỗi đồng bộ, hãy chạy lại llmk api".into(),
@@ -121,12 +125,18 @@ pub(crate) fn api(mut job: Job, port: u16, thinking: Thinking) -> Result<(), Sto
 }
 
 /// Chạy một yêu cầu trên luồng chính. Lỗi báo cho bên gọi, máy chủ chạy tiếp.
-fn answer(session: &mut DecodeSession, tok: &Tokenizer, ctx: u32, thinking: Thinking, work: Work) {
+fn answer(
+    session: &mut DecodeSession,
+    tok: &Tokenizer,
+    history: &mut History,
+    defaults: (u32, Thinking),
+    work: Work,
+) {
     let Work { chat, out, gone } = work;
     if gone.load(Ordering::Relaxed) {
         return;
     }
-    let done = generate(session, tok, ctx, thinking, chat, &out, &gone);
+    let done = generate(session, tok, history, defaults, chat, &out, &gone);
     // Bên gọi đã đi thì không ai nhận, bỏ qua.
     let _ = out.send(done.unwrap_or_else(Event::Failed));
 }
@@ -134,8 +144,8 @@ fn answer(session: &mut DecodeSession, tok: &Tokenizer, ctx: u32, thinking: Thin
 fn generate(
     session: &mut DecodeSession,
     tok: &Tokenizer,
-    ctx: u32,
-    thinking: Thinking,
+    history: &mut History,
+    (ctx, thinking): (u32, Thinking),
     chat: ChatRequest,
     out: &Sender<Event>,
     gone: &AtomicBool,
@@ -144,6 +154,8 @@ fn generate(
     let messages: Vec<ChatMessage<'_>> = chat.messages.iter().map(|m| m.view()).collect();
     let bad = |err: llmk_tok::TokError| Refusal::new(400, err.to_string());
     let ids = tok.chat_messages(&messages, thinking).map_err(bad)?;
+    let ids = history.adopt(tok, ids);
+    let mark = tok.answer_start(&ids).map_err(bad)?;
     let room = (ctx as usize).saturating_sub(ids.len());
     if room == 0 {
         let mut refusal = Refusal::new(
@@ -184,9 +196,10 @@ fn generate(
         token: &mut token,
     };
     let server = |why: String| Refusal::new(500, why);
-    let (_, timing) = session
-        .run(&ids, ctx, max_new, watch)
+    let (all, timing) = session
+        .run_next(&ids, mark, ctx, max_new, watch)
         .map_err(|err| server(err.to_string()))?;
+    history.keep(all, ids.len());
     if let Some(err) = broken {
         return Err(server(err.to_string()));
     }
@@ -213,6 +226,7 @@ fn generate(
     };
     let usage = Usage {
         prompt: ids.len(),
+        kept: timing.kept_tokens as usize,
         generated: timing.gen_tokens as usize,
     };
     Ok(Event::Done(finish, usage))

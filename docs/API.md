@@ -56,7 +56,7 @@ for part in llm.chat.completions.create(
 | `GET /` | Trang chat. |
 | `GET /health` | `{"status":"ok"}`. |
 
-- `messages` nhận vai `system`, `developer`, `user`, `assistant`. `content` là chuỗi hoặc các phần `text`. Máy chủ không nhớ gì giữa hai yêu cầu, nên mỗi lần phải gửi lại cả hội thoại, như API của OpenAI.
+- `messages` nhận vai `system`, `developer`, `user`, `assistant`. `content` là chuỗi hoặc các phần `text`. Mỗi lần phải gửi lại cả hội thoại, như API của OpenAI; phần trùng với yêu cầu trước không phải đọc lại, xem [Giữ hội thoại](#giữ-hội-thoại).
 - `max_tokens`, `max_completion_tokens`, `stop`, `stream_options.include_usage` hoạt động như của OpenAI. Không đặt số token thì viết tới khi model dừng hoặc hết ngữ cảnh.
 - Thinking: `reasoning_effort` (`none`, `low`, `medium`, `high`, `xhigh`) hoặc `enable_thinking` (đặt ngoài hay trong `chat_template_kwargs` đều được). Phần suy nghĩ nằm ở `reasoning_content`, tách khỏi `content`.
 - `temperature`, `top_p`, `seed` và các tham số chọn token khác bị bỏ qua: llmk luôn chọn token có điểm cao nhất.
@@ -67,9 +67,35 @@ Lỗi có dạng `{"error": {"message": ..., "type": ..., "code": ...}}`. Hội 
 ## Giới hạn
 
 - **Một yêu cầu một lúc.** Yêu cầu khác xếp hàng, tối đa 32 kết nối. Bên gọi đóng kết nối thì lượt sinh dừng và tới yêu cầu kế.
-- **Đọc lại cả hội thoại mỗi lượt.** Chưa giữ lại phần đã đọc của lượt trước.
 - **Hai mẫu chat.** Qwen4 giữ phần suy nghĩ của mọi lượt nếu bên gọi gửi lại `reasoning_content`. Qwen3.6 bỏ phần suy nghĩ trước câu hỏi cuối, và chỉ nhận `system` ở đầu hội thoại. Model có mẫu khác thì `llmk api` báo lỗi lúc mở.
 - **Chỉ trong máy.** Máy chủ nghe ở 127.0.0.1 và ::1, không có mật khẩu và không có HTTPS. Đừng chuyển tiếp cổng này ra mạng.
+
+## Giữ hội thoại
+
+Yêu cầu sau của cùng hội thoại chỉ phải đọc phần mới. Đo trên RTX 4060, tài liệu 3.500 token rồi ba câu hỏi nối tiếp, thời gian tới chữ đầu tiên:
+
+| | Câu 1 | Câu 2 | Câu 3 | Câu 4 |
+| --- | ---: | ---: | ---: | ---: |
+| Đọc lại từ đầu, trước khi sửa lỗi VRAM bên dưới | 3,2 s | 100,8 s | 105,8 s | 15,8 s |
+| Giữ hội thoại, tắt suy nghĩ | 3,1 s | 0,5 s | 0,4 s | 0,5 s |
+| Giữ hội thoại, bật suy nghĩ | 3,0 s | 1,4 s | 1,2 s | 0,6 s |
+
+`usage.prompt_tokens_details.cached_tokens` cho biết số token được giữ.
+
+Máy chủ giữ hai điểm của yêu cầu ngay trước (`DecodeSession::run_next`):
+
+- **Cuối câu trả lời.** Hội thoại mới nối tiếp đúng các token đã đọc và đã sinh thì chạy tiếp luôn. Bên gọi gửi lại câu trả lời dưới dạng chữ, mã hoá lại có thể ra dãy token khác, nên khi chữ giống nhau thì `api/history.rs` dùng lại dãy đã sinh.
+- **Cuối câu hỏi.** Câu trả lời trong hội thoại mới khác câu đã sinh, thường vì phần suy nghĩ đã bị bỏ, thì quay về đây và chỉ đọc lại câu trả lời.
+
+Không khớp cả hai thì đọc từ đầu: hội thoại khác, sửa một câu hỏi cũ, hoặc đổi chế độ suy nghĩ (Qwen4 ghi chế độ đó ở đầu prompt). Giao diện nào xen yêu cầu khác vào giữa, ví dụ để đặt tên hội thoại, cũng làm mất phần đang giữ.
+
+DeltaNet cộng dồn trạng thái qua từng token nên không cắt lùi về chỗ bất kỳ như K/V được. Vì vậy điểm cuối câu hỏi phải lưu sẵn một bản trạng thái trên card (`rt::turn_save`) và mốc K/V trên host (`StateMark`).
+
+Phần giữ lại do lượt sinh tính ra, làm tròn khác với đường prefill, nên câu trả lời có thể khác chút ít so với đọc lại từ đầu. `serve` không giữ hội thoại: ở đó mỗi yêu cầu vẫn độc lập ([D7](D7.md)). `LLMK_DETERMINISTIC=1` cũng tắt việc giữ.
+
+**Kiểm tra.** `resumed_turns_match_a_full_read` và `resumed_turns_cross_the_sparse_boundary`: chạy CPU thì logits sau khi nối tiếp và sau khi lùi trùng từng bit với đọc lại từ đầu; trên card với chính sách expert cố định ([D5](D5.md)), lùi về mốc trùng từng bit với một chuỗi chưa từng sinh gì, kể cả khi câu trả lời đi qua mốc 2.048 vị trí.
+
+**Lỗi VRAM đã sửa cùng lúc.** Từ prompt dài thứ hai của một phiên, tốc độ đọc rơi từ khoảng 1.200 xuống 110–200 token/s, có lúc 36. Sau câu đầu, cache expert lấp gần kín VRAM; lô prefill kế cần thêm vài trăm MB vùng tạm, và Windows vẫn cấp nhưng đẩy bớt sang RAM thay vì báo thiếu. Giờ mỗi lô prefill gỡ bớt expert cũ cho tới khi card còn đủ chỗ thật (`rt::prefill_reserve`): lần hai và lần ba đạt 1.350 token/s. `serve` cũng được lợi.
 
 ## An toàn với trang web lạ
 

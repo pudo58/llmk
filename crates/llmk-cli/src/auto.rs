@@ -164,6 +164,9 @@ pub(crate) fn speed_line(timing: &DecodeTiming) -> String {
         timing.gen_tokens,
         rate(timing.gen_tokens, timing.gen_secs)
     );
+    if timing.kept_tokens > 0 {
+        line.push_str(&format!(", giữ {} token đã đọc", timing.kept_tokens));
+    }
     if timing.loading {
         line.push_str(", tính cả lúc còn nạp model");
     }

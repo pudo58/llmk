@@ -2,6 +2,7 @@
 
 use super::super::plan::Prefill;
 use super::*;
+use llmk_consts::decoder::exp::forward::PREFILL_TEMPS;
 
 impl ExpModel {
     /// Prefill theo lô (`LLMK_PREFILL_BATCH`): đưa cả `tokens` qua từng lớp rồi mới sang lớp kế.
@@ -228,7 +229,13 @@ impl ExpModel {
         let (bufs, ys): (Vec<u64>, u64) = {
             let stride = bytes.next_multiple_of(256);
             let rows = n.checked_mul(stride).ok_or_else(too_big)?;
-            let base = held.alloc(rows.checked_add(ys_bytes).ok_or_else(too_big)?)?;
+            let need = rows.checked_add(ys_bytes).ok_or_else(too_big)?;
+            if purpose != ChunkPurpose::Decode {
+                // Vùng tạm của các lớp lớn theo lô như residual, cộng một phần cố định.
+                let bytes = (need as u64).saturating_mul(2) + PREFILL_TEMPS;
+                crate::gpu::prefill_reserve(bytes, seq.state.tokens.len() + n)?;
+            }
+            let base = held.alloc(need)?;
             (
                 (0..n).map(|t| base + (t * stride) as u64).collect(),
                 base + rows as u64,

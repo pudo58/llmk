@@ -73,7 +73,8 @@ impl Runtime {
         let size = |ptr: u64| self.dev.mem.size_of(ptr) as u64;
         let weights = self.resident.values().map(|m| size(m.ptr)).sum::<u64>()
             + self.vecs.values().map(|&p| size(p)).sum::<u64>()
-            + size(self.etab);
+            + size(self.etab)
+            + self.sketch.map_or(0, |sketch| size(sketch.bits));
         // R8: Ledger chỉ biết địa chỉ gốc của từng lần cấp: đếm khối arena và slot cấp riêng.
         let own: Vec<u64> = self
             .experts
@@ -95,6 +96,7 @@ impl Runtime {
                 .ckpt
                 .iter()
                 .flatten()
+                .chain(&self.turn)
                 .map(|&ptr| size(ptr))
                 .sum::<u64>();
         let d = self.dev.mem_snapshot();
@@ -143,13 +145,7 @@ impl Runtime {
             return Err(err);
         }
         self.gdn_cpu = false;
-        // Lượt prefill mới dùng lại sức chứa của prefill.
-        if self.prefill_cap != 0 {
-            self.cap = std::mem::take(&mut self.prefill_cap);
-            if self.experts.len() < self.cap {
-                self.full = false;
-            }
-        }
+        prefill_room(self);
         if !keep_experts && let Err(err) = self.clear_experts() {
             self.broken = true;
             return Err(err);

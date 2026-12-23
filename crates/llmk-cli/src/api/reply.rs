@@ -15,6 +15,8 @@ pub(super) struct Reply<'a> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Usage {
     pub prompt: usize,
+    /// Phần của `prompt` không phải đọc lại.
+    pub kept: usize,
     pub generated: usize,
 }
 
@@ -29,10 +31,11 @@ pub(super) fn finish_reason(finish: Finish) -> &'static str {
 impl Usage {
     fn json(self) -> String {
         format!(
-            r#"{{"prompt_tokens":{},"completion_tokens":{},"total_tokens":{}}}"#,
+            r#"{{"prompt_tokens":{},"completion_tokens":{},"total_tokens":{},"prompt_tokens_details":{{"cached_tokens":{}}}}}"#,
             self.prompt,
             self.generated,
-            self.prompt + self.generated
+            self.prompt + self.generated,
+            self.kept
         )
     }
 }
