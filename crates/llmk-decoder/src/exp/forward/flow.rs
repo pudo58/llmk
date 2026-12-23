@@ -81,7 +81,17 @@ impl FlowLayers for ExpModel {
                     }
                 }
                 BlockWeights::Attn(w) => {
-                    super::super::attn::step_flow(session, cfg, state, layer, w, x_dev)?
+                    use super::super::attn;
+                    let kind = attn::relay_kind(cfg, state, layer, w).filter(|_| flow.mode.relay);
+                    match kind {
+                        Some(pick) => {
+                            let y = attn::step_relay(session, cfg, state, layer, w, x_dev, pick)?;
+                            let gone =
+                                || ExpError::Layout(format!("attention lớp {layer} rời card"));
+                            Some(y.ok_or_else(gone)?)
+                        }
+                        None => attn::step_flow(session, cfg, state, layer, w, x_dev)?,
+                    }
                 }
             };
             if let Some(y) = y {

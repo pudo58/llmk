@@ -14,6 +14,8 @@ mod batch;
 pub(crate) use batch::*;
 mod flow;
 pub(crate) use flow::*;
+mod relay;
+pub(crate) use relay::*;
 
 /// Chọn khối điểm cao và phần đuôi chưa đủ khối. `n_pos <= top_tokens` thì giữ mọi vị trí.
 pub fn select_blocks(
@@ -148,7 +150,6 @@ pub fn step_dev_pre(
     let head = cfg.head_dim;
     let q_dim = cfg.n_q * head * 2;
     let kv_dim = cfg.n_kv * head;
-    let compress = w.plan.compress;
     let n_pos = state.k_cache[slot].len() / kv_dim.max(1) + 1;
     use super::plan::AttentionKernel;
     let kernel = w.plan.select(n_pos, pre.is_some());
@@ -211,31 +212,13 @@ pub fn step_dev_pre(
         }
         let mut kv_new = vec![0f32; 2 * kv_dim + proj[3].1];
         let mut since = std::time::Instant::now();
-        let pos_count = n_pos / compress.max(1);
         let raw = &mut state.idx_k[slot];
         let blocks = &mut state.idx_blk[slot];
         let lanes = &mut state.idx_lanes[slot];
         let mut pick = |query: &[f32], key: &[f32]| -> Result<Vec<u32>, String> {
             // Chỉ tính trên CPU. Driver đang giữ khoá runtime CUDA.
             let tick = std::time::Instant::now();
-            let result = (|| -> Result<Vec<u32>, ExpError> {
-                if raw.len() != (n_pos - 1) * 128 || key.len() != 128 || query.len() != 512 {
-                    return Err(ExpError::Layout("indexer decode lệch kích thước".into()));
-                }
-                raw.extend_from_slice(key);
-                if blocks.len() < pos_count * 128 {
-                    let norm = &w.indexer()?.k_norm;
-                    indexer_blocks(cfg, raw, blocks, pos_count, compress, norm)?;
-                }
-                let mut q = query.to_vec();
-                let norm = &w.indexer()?.q_norm;
-                indexer_query(cfg, &mut q, norm, pos)?;
-                // Đường khác có thể đã thêm khoá vào nhóm 8 cuối.
-                pack_indexer(lanes, blocks, pos_count);
-                let scores = indexer_scores(&q, lanes, pos_count);
-                let picked = select_blocks(&scores, n_pos, compress, cfg.indexer_topk);
-                Ok(picked.into_iter().map(|v| v as u32).collect())
-            })();
+            let result = pick_positions(cfg, w, n_pos, (raw, blocks, lanes), query, key);
             ATTN_US[4].fetch_add(
                 tick.elapsed().as_micros() as u64,
                 std::sync::atomic::Ordering::Relaxed,
@@ -320,6 +303,35 @@ pub fn step_dev_pre(
         .ok_or_else(|| ExpError::Layout(format!("attn_output lớp {layer} rời card")))?;
     attn_tick(3, &mut since);
     Ok(Some(y))
+}
+
+/// Nối khoá indexer `key` của vị trí mới rồi chọn các vị trí mà `query` nhìn, tăng dần. `keys` là
+/// (khoá thô, khoá khối, khoá khối xếp làn) của lớp; `n_pos` tính cả vị trí mới.
+fn pick_positions(
+    cfg: &ExpConfig,
+    w: &AttnWeights,
+    n_pos: usize,
+    (raw, blocks, lanes): (&mut Vec<f32>, &mut Vec<f32>, &mut Vec<f32>),
+    query: &[f32],
+    key: &[f32],
+) -> Result<Vec<u32>, ExpError> {
+    if raw.len() != (n_pos - 1) * 128 || key.len() != 128 || query.len() != 512 {
+        return Err(ExpError::Layout("indexer decode lệch kích thước".into()));
+    }
+    let compress = w.plan.compress;
+    let count = n_pos / compress.max(1);
+    raw.extend_from_slice(key);
+    if blocks.len() < count * 128 {
+        let norm = &w.indexer()?.k_norm;
+        indexer_blocks(cfg, raw, blocks, count, compress, norm)?;
+    }
+    let mut q = query.to_vec();
+    indexer_query(cfg, &mut q, &w.indexer()?.q_norm, n_pos as u32 - 1)?;
+    // Đường khác có thể đã thêm khoá vào nhóm 8 cuối.
+    pack_indexer(lanes, blocks, count);
+    let scores = indexer_scores(&q, lanes, count);
+    let picked = select_blocks(&scores, n_pos, compress, cfg.indexer_topk);
+    Ok(picked.into_iter().map(|v| v as u32).collect())
 }
 
 /// q, k, v và khoá indexer cùng số hàng; thiếu khoá indexer thì phần tử cuối là `(&[], 0)`.

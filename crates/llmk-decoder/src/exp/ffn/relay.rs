@@ -10,19 +10,29 @@ pub(crate) fn relay_fits(cfg: &ExpConfig, w: &FfnWeights) -> bool {
     w.gpu_route && router_shape8(cfg) && cfg.hidden == RELAY_HIDDEN
 }
 
-/// Trả lời hộp thư của mọi lớp theo thứ tự. Chạy trên luồng phụ, trong pool GEMV. Mỗi expert trượt
-/// (byte lấy từ `ram`) tính như `gpu_route_rest`: cùng thứ tự cộng, nên trùng bit. Lớp lỗi vẫn được trả lời (bằng 0) để
-/// card không đợi, và lỗi đầu tiên được trả cho caller. Dừng sớm khi `stop`.
+/// Trả lời hộp thư của mọi lớp theo thứ tự: chọn khối cho attention (`picks`) rồi MoE. Chạy trên
+/// luồng phụ, trong pool GEMV. Mỗi expert trượt (byte lấy từ `ram`) tính như `gpu_route_rest`: cùng
+/// thứ tự cộng, nên trùng bit. Lớp lỗi vẫn được trả lời (bằng 0) để card không đợi, và lỗi đầu tiên
+/// được trả cho caller. Dừng sớm khi `stop`.
 pub(crate) fn relay_serve<'a>(
     ram: impl Fn(ExpertKey) -> Option<&'a [u8]>,
     cfg: &ExpConfig,
     layers: &[super::super::weights::LayerWeights],
     port: RelayPort,
+    picks: &mut super::super::attn::Picks,
     stop: &AtomicBool,
 ) -> Result<(), ExpError> {
     let mut first = Ok(());
     let mut y = vec![0f32; cfg.hidden];
     for (layer, lw) in layers.iter().enumerate() {
+        if let super::super::weights::BlockWeights::Attn(w) = &lw.block {
+            match picks.serve(cfg, layer, w, port, stop) {
+                Ok(true) => {}
+                Ok(false) => break,
+                Err(err) if first.is_ok() => first = Err(err),
+                Err(_) => {}
+            }
+        }
         let Some((rb, x)) = port.wait(layer, stop) else {
             break;
         };

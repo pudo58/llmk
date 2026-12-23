@@ -124,9 +124,9 @@ Khi tiếp sức đang chạy, `enqueue` và `dtod` chỉ ghi lệnh vào băng 
 
 Vì so cả đoạn, một buffer được cấp lại ở địa chỉ khác chỉ làm đoạn đó thành đoạn lạ, không bao giờ chạy graph với địa chỉ cũ. Để lệnh của mọi token giống nhau, `relay_out` và `relay_in` đọc số hiệu token từ một ô trên card thay vì qua tham số. Lớp đã bỏ cuộc vì CPU nghẽn cũng ghi vào ô đó, để các lớp sau trong cùng graph không đợi thêm.
 
-Attention chạy ngoài băng, vì vị trí và số hàng K/V đổi theo token. Mỗi token còn khoảng 110 kernel chạy riêng và 14 lần chạy graph. `LLMK_GPU_G3=0` tắt băng ghi.
+`LLMK_GPU_G3=0` tắt băng ghi.
 
-**Đo trên RTX 4060 (23/12/2026),** `docs_4000`, so với tiếp sức chưa có băng ghi (`28c36a2`). Hai bản sinh cùng chuỗi token với logits trùng byte, nên so được từng token: lấy trung vị thời gian chạy qua các lớp của mỗi token trong 10 lượt.
+**Đo trên RTX 4060 (23/12/2026),** `docs_4000`, so với tiếp sức chưa có băng ghi (`28c36a2`). Ở phép đo này attention còn chạy ngoài băng. Hai bản sinh cùng chuỗi token với logits trùng byte, nên so được từng token: lấy trung vị thời gian chạy qua các lớp của mỗi token trong 10 lượt.
 
 | | Trước | Có băng ghi |
 |---|---:|---:|
@@ -135,9 +135,28 @@ Attention chạy ngoài băng, vì vị trí và số hàng K/V đổi theo toke
 
 Hai loạt cặp khác đo lúc Docker, WSL chiếm RAM dao động từ 32 đến 54 tok/s trên cùng một bản nên không dùng để kết luận.
 
-Lợi thật nhỏ hơn nhiều so với tổng chi phí khởi động, vì phần lớn thời gian token giờ nằm ở chuỗi card – CPU nối tiếp nhau: mỗi lớp card cần 170–200 µs để tới router (355 µs ở lớp attention), rồi CPU tính expert trượt. Attention tốn gấp đôi vì host phải đợi khoá indexer để chọn khối ngay giữa token; đó là chỗ chậm lớn nhất còn lại phía card.
+Lợi thật nhỏ hơn nhiều so với tổng chi phí khởi động, vì phần lớn thời gian token giờ nằm ở chuỗi card – CPU nối tiếp nhau: mỗi lớp card cần 170–200 µs để tới router (355 µs ở lớp attention), rồi CPU tính expert trượt. Attention tốn gấp đôi vì host phải đợi khoá indexer để chọn khối ngay giữa token; mục sau bỏ lần đợi này.
 
 Kiểm tra: accept lệch 0/14, m5 lệch 0/12 với `LLMK_GPU_FLOW=1`. Ở mặc định, dump logits của 12 prompt trùng byte với bản `28c36a2`.
+
+## Attention không đợi host
+
+Trước đây mỗi lớp attention phải chạy ngoài băng: vị trí và số hàng K/V nằm trong tham số kernel, và khi quá 2.048 vị trí host còn phải đợi khoá indexer rồi mới chọn khối. Giờ (`gpu/drv/attn_relay.rs`):
+
+- Vị trí, header của lõi attention và bảng RoPE nằm trong một ô trên card, ghi một lần mỗi token. Lệnh của mọi token giống nhau nên attention nằm trong graph.
+- K, V mới ra một vùng tạm cố định, rồi kernel `kv_put` đưa vào đúng hàng và gửi về RAM ghim.
+- Quá 2.048 vị trí, `pick_out` gửi khoá và query indexer qua hộp thư. Luồng CPU của tiếp sức chọn khối (`exp/attn/relay.rs`), `pick_in` nhận danh sách vị trí. Khi CPU nghẽn thì bỏ cuộc và phục hồi như MoE.
+
+Mỗi token còn 11 kernel chạy riêng (trước là 110) và 9 lần host đợi card (trước là 19). Dưới 64 vị trí vẫn đi đường cũ, vì ở đó đường thường dùng kernel khác.
+
+Đo trên RTX 4060 (23/12/2026), so với bản chỉ có băng ghi (`cbd7884`): thời gian chạy qua các lớp của từng token, gộp mọi lượt theo phân vị. Máy đang thiếu RAM trống nên từng lượt dao động nhiều; hai bản chạy xen kẽ, đảo thứ tự ở nửa sau.
+
+| Prompt | Lượt mỗi bản | Nhanh nhất, ms | Phân vị 25, ms | Trung vị, ms |
+|---|---:|---:|---:|---:|
+| `docs_4000` (sparse) | 10 | 15,52 → 14,84 (−4,4%) | 17,06 → 15,99 (−6,3%) | 18,66 → 17,18 (−7,9%) |
+| 500 token đầu của nó (dense) | 8 | 14,53 → 14,01 (−3,6%) | 15,28 → 14,75 (−3,5%) | 15,85 → 15,56 (−1,8%) |
+
+Kiểm tra: với cache card cố định, logits trùng byte với bản trước ở prompt 30, 500, 2.010 (vượt mốc 2.048 giữa lúc sinh) và 4.000 token. Ở mặc định, dump của 12 prompt trùng byte. Accept lệch 0/14, m5 lệch 0/12 với `LLMK_GPU_FLOW=1`.
 
 ## Đo tiếp sức trên RTX 4060 (23/12/2026)
 
@@ -161,4 +180,4 @@ Mỗi token còn khoảng 12 ms card tính, 2–2,8 ms cho lớp đầu ra, và 
 - **Tính lớp 0 trong lúc đọc hàng PLE, và ghi sổ cache trong lúc card tính LM head.** Không khác ngoài nhiễu.
 - **Cache card lớn hơn.** Từ 1.664 lên 2.432 ô chỉ thêm khoảng 2%, nên không làm hai cỡ ô riêng cho Q4_K và Q6_K.
 
-Code: `gpu/gen_flow.py`, `gpu/gen_host.py`, `gpu/drv/{flow,relay,tape}.rs`, `gpu/rt/flow.rs`, `exp/forward/{flow,relay}.rs`, `exp/ffn/relay.rs`, `decoder/late.rs`.
+Code: `gpu/gen_flow.py`, `gpu/gen_host.py`, `gpu/drv/{flow,relay,tape,attn_relay}.rs`, `exp/attn/relay.rs`, `gpu/rt/flow.rs`, `exp/forward/{flow,relay}.rs`, `exp/ffn/relay.rs`, `decoder/late.rs`.

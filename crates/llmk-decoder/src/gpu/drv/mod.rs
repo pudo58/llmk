@@ -3,6 +3,7 @@
 #![deny(clippy::undocumented_unsafe_blocks)]
 
 mod attn;
+mod attn_relay;
 mod close;
 mod dense;
 mod dl;
@@ -45,6 +46,7 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use super::GpuError;
 
 pub(crate) use attn::AttnLaunch;
+pub(crate) use attn_relay::AttnRelay;
 pub(crate) use ffi::nvml_driver_version;
 pub(crate) use flow::{FlowDelta, FlowOut};
 pub(crate) use gdn::GdnLaunch;
@@ -58,6 +60,7 @@ pub(crate) use relay::RelayPort;
 /// `mod.rs`, `launch.rs`, `graph.rs`). Nơi gọi cần `use ...::drv::ops::*`.
 pub(crate) mod ops {
     pub(crate) use super::attn::AttnOps;
+    pub(crate) use super::attn_relay::AttnRelayOps;
     pub(crate) use super::dense::{DenseAttnOps, DenseDeltaOps, DenseOps};
     pub(crate) use super::flow::FlowOps;
     pub(crate) use super::gdn::{GdnKernelOps, GdnOps};

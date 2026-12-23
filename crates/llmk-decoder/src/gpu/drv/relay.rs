@@ -7,10 +7,12 @@
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, Ordering, fence};
 
+use super::dense::attention_metadata;
 use super::ops::*;
-use super::{Cell, Device, GpuError};
+use super::{AttnRelay, Cell, Device, GpuError, f32_bytes};
 use llmk_consts::decoder::gpu::drv::relay::{
-    IN, IN_LATE, IN_Y, OUT_ROW, OUT_X, RELAY_HIDDEN, RELAY_SPINS, STRIDE,
+    IN, IN_LATE, IN_Y, OUT_ROW, OUT_X, PICK_IN, PICK_IN_META, PICK_META, PICK_OUT, PICK_STRIDE,
+    PICK_WORDS, RELAY_HIDDEN, RELAY_SPINS, STRIDE, TOKEN_CELL,
 };
 use llmk_consts::decoder::gpu::kernel::{K_RELAY_IN, K_RELAY_OUT};
 
@@ -21,11 +23,22 @@ pub(crate) struct Relay {
     layers: usize,
     /// Số hiệu token, cũng là giá trị cờ. 0 là chưa dùng.
     seq: u32,
-    /// `[seq, lần trễ gần nhất]` trên card. Kernel đọc `seq` ở đây thay vì qua tham số, để lệnh của
+    /// `[seq, lần trễ gần nhất]`, rồi phần của `relay_token`, trên card. Kernel đọc `seq` ở đây thay vì qua tham số, để lệnh của
     /// mọi token giống nhau (xem `tape.rs`).
     cell: u64,
+    /// Vị trí mà `relay_token` đã ghi cho token này.
+    pos: Cell<Option<usize>>,
     /// Token đang chạy có tiếp sức.
     on: Cell<bool>,
+}
+
+/// Các phần của ô trên card mà lệnh attention đọc.
+#[derive(Clone, Copy)]
+pub(crate) struct TokenCell {
+    pub seq: u64,
+    pub pos: u64,
+    pub head: u64,
+    pub table: u64,
 }
 
 /// Đầu host của hộp thư trong một token. Chỉ dùng tới hết token đó.
@@ -74,14 +87,69 @@ impl RelayPort {
         }
     }
 
+    /// Ô chọn khối của slot K/V `slot`, nằm sau các ô MoE.
+    fn pick_slot(&self, slot: usize) -> usize {
+        assert!(slot < self.layers, "slot ngoài hộp thư");
+        self.host + self.layers * STRIDE + slot * PICK_STRIDE
+    }
+
+    /// Đợi card gửi `[khoá mới | query]` của indexer. `None` khi `stop` được đặt trước.
+    pub(crate) fn wait_pick(&self, slot: usize, stop: &AtomicBool) -> Option<&[f32]> {
+        let at = self.pick_slot(slot);
+        // SAFETY: như `wait`.
+        while unsafe { std::ptr::read_volatile(at as *const u32) } != self.seq {
+            if stop.load(Ordering::Relaxed) {
+                return None;
+            }
+            std::hint::spin_loop();
+        }
+        fence(Ordering::Acquire);
+        // SAFETY: như `wait`: card ghi xong đoạn này trước khi dựng cờ.
+        Some(unsafe { std::slice::from_raw_parts((at + PICK_OUT) as *const f32, PICK_WORDS) })
+    }
+
+    /// Trả các vị trí được chọn cho token đứng sau `have` vị trí. Danh sách không hợp lệ thì trả
+    /// header rỗng để card không đợi, và báo lỗi.
+    pub(crate) fn reply_pick(
+        &self,
+        slot: usize,
+        have: usize,
+        positions: Vec<u32>,
+    ) -> Result<(), String> {
+        let at = self.pick_slot(slot);
+        let mut meta = Vec::with_capacity(PICK_META);
+        let mut run = if positions.is_empty() {
+            Err("thiếu vị trí attention sparse".to_string())
+        } else {
+            let made = attention_metadata(&mut meta, have, &[positions]);
+            made.map(|_| ()).map_err(|err| err.msg)
+        };
+        if run.is_ok() && meta.len() > PICK_META {
+            run = Err("quá nhiều vị trí attention sparse".into());
+        }
+        if run.is_err() {
+            meta.clear();
+            meta.resize(4, 0.);
+        }
+        // SAFETY: ô nằm trong buffer ghim đủ `PICK_META` từ; card chỉ đọc sau khi thấy cờ.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                meta.as_ptr(),
+                (at + PICK_IN_META) as *mut f32,
+                meta.len(),
+            );
+            fence(Ordering::Release);
+            std::ptr::write_volatile((at + PICK_IN) as *mut u32, self.seq);
+        }
+        run
+    }
+
     /// Card đã bỏ cuộc ở lớp nào đó vì host trả lời quá chậm. Đọc sau lần đợi cuối token.
     pub(crate) fn late(&self) -> bool {
-        (0..self.layers).any(|layer| {
-            // SAFETY: như `wait`; stream đã đợi xong.
-            let late =
-                unsafe { std::ptr::read_volatile((self.slot(layer) + IN_LATE) as *const u32) };
-            late == self.seq
-        })
+        // SAFETY: như `wait`; stream đã đợi xong.
+        let late = |at: usize| unsafe { std::ptr::read_volatile(at as *const u32) } == self.seq;
+        (0..self.layers)
+            .any(|i| late(self.slot(i) + IN_LATE) || late(self.pick_slot(i) + PICK_IN + 4))
     }
 }
 
@@ -98,6 +166,12 @@ pub(crate) trait RelayOps {
 
     /// Sau khi trộn: đợi phần CPU của lớp (nếu có expert trượt) rồi cộng vào `y`.
     fn relay_in(&self, row: u64, y: u64) -> Result<(), GpuError>;
+
+    /// Ghi vị trí và bảng RoPE của token lên card, một lần mỗi token. `have`: số vị trí đã có.
+    fn relay_token(&self, have: usize, table: &[f32]) -> Result<TokenCell, GpuError>;
+
+    /// Ô chọn khối của slot K/V: chiều card ghi (`out`) hoặc chiều host ghi.
+    fn relay_pick(&self, slot: usize, out: bool) -> Result<u64, GpuError>;
 
     /// Trả buffer. Caller đã đợi stream.
     fn relay_free(&mut self);
@@ -119,12 +193,13 @@ impl RelayOps for Device {
             self.bind()?;
             self.stream_sync()?;
             self.relay_free();
-            self.relay.cell = self.alloc(16)?;
+            self.relay.cell = self.alloc(TOKEN_CELL)?;
+            let bytes = layers * (STRIDE + PICK_STRIDE);
             let mut ptr: *mut c_void = std::ptr::null_mut();
             // SAFETY: context current; cỡ khác 0.
-            self.check(unsafe { (self.api.host_alloc)(&mut ptr, layers * STRIDE) })?;
-            // SAFETY: vừa cấp đủ `layers * STRIDE` byte. Cờ 0 không trùng số hiệu token nào.
-            unsafe { std::ptr::write_bytes(ptr.cast::<u8>(), 0, layers * STRIDE) };
+            self.check(unsafe { (self.api.host_alloc)(&mut ptr, bytes) })?;
+            // SAFETY: vừa cấp đủ `bytes` byte. Cờ 0 không trùng số hiệu token nào.
+            unsafe { std::ptr::write_bytes(ptr.cast::<u8>(), 0, bytes) };
             self.relay.host = ptr as usize;
             self.relay.layers = layers;
         }
@@ -134,10 +209,11 @@ impl RelayOps for Device {
         self.bind()?;
         self.htod_bytes(self.relay.cell, &cell)?;
         self.relay.on.set(true);
+        self.relay.pos.set(None);
         self.tape_run(true)?;
         Ok(RelayPort {
             host: self.relay.host,
-            layers,
+            layers: self.relay.layers,
             seq: self.relay.seq,
         })
     }
@@ -177,6 +253,36 @@ impl RelayOps for Device {
         ];
         self.enqueue(self.kernels[K_RELAY_IN], 1, 512, &mut args)?;
         self.submit()
+    }
+
+    fn relay_token(&self, have: usize, table: &[f32]) -> Result<TokenCell, GpuError> {
+        let at = self.relay.cell;
+        let cell = TokenCell {
+            seq: at,
+            pos: at + 16,
+            head: at + 32,
+            table: at + 48,
+        };
+        if at == 0 || !self.relay_on() || table.len() > 256 {
+            return Err(GpuError::msg("chưa bật tiếp sức"));
+        }
+        if self.relay.pos.get() != Some(have) {
+            let mut bytes = [0u8; TOKEN_CELL - 16];
+            bytes[..4].copy_from_slice(&(have as u32).to_le_bytes());
+            bytes[16..32].copy_from_slice(&AttnRelay::head(have)?);
+            bytes[32..32 + table.len() * 4].copy_from_slice(f32_bytes(table));
+            self.htod_bytes(cell.pos, &bytes)?;
+            self.relay.pos.set(Some(have));
+        }
+        Ok(cell)
+    }
+
+    fn relay_pick(&self, slot: usize, out: bool) -> Result<u64, GpuError> {
+        if slot >= self.relay.layers {
+            return Err(GpuError::msg("slot ngoài hộp thư"));
+        }
+        let at = self.relay.host + self.relay.layers * STRIDE + slot * PICK_STRIDE;
+        Ok((at + if out { 0 } else { PICK_IN }) as u64)
     }
 
     fn relay_free(&mut self) {

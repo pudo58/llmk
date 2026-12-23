@@ -97,6 +97,14 @@ impl RelayPort {
         match *self {}
     }
 
+    pub(crate) fn wait_pick(&self, _: usize, _: &std::sync::atomic::AtomicBool) -> Option<&[f32]> {
+        match *self {}
+    }
+
+    pub(crate) fn reply_pick(&self, _: usize, _: usize, _: Vec<u32>) -> Result<(), String> {
+        match *self {}
+    }
+
     pub(crate) fn late(&self) -> bool {
         match *self {}
     }
@@ -106,6 +114,12 @@ impl RelayPort {
 #[cfg_attr(not(any(windows, target_os = "linux")), allow(unused_variables))]
 pub(crate) fn relay_begin(layers: usize) -> Option<RelayPort> {
     on_card!(rt::relay_begin(layers), None)
+}
+
+/// Attention không đợi host. `None` khi trọng số không ở card: chưa xếp gì.
+#[cfg_attr(not(any(windows, target_os = "linux")), allow(unused_variables))]
+pub(crate) fn attn_relay(job: &AttnRelayJob<'_>) -> Result<Option<u64>, GemvError> {
+    on_card!(rt::attn_relay(job), Ok(None))
 }
 
 /// Hết phần xếp lệnh và ghi sổ của token tiếp sức.

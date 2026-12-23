@@ -12,6 +12,19 @@ pub mod drv {
         pub const IN_Y: usize = IN + 64;
         pub const STRIDE: usize = (IN_Y + RELAY_HIDDEN * 4).next_multiple_of(4096);
 
+        /// Byte của ô trên card: `[seq, trễ | vị trí | header mọi vị trí | bảng RoPE]`.
+        pub const TOKEN_CELL: usize = 48 + 256 * 4;
+
+        /// Ô chọn khối của một lớp attention sparse: chiều card ghi `[cờ | khoá, query indexer]`, rồi
+        /// chiều host ghi `[cờ | trễ | header và vị trí]`. Khớp với `gen_host.py`.
+        pub const PICK_WORDS: usize = 640;
+        pub const PICK_OUT: usize = 64;
+        pub const PICK_IN: usize = PICK_OUT + PICK_WORDS * 4;
+        pub const PICK_IN_META: usize = PICK_IN + 64;
+        /// Từ tối đa của header (4) và vị trí được chọn (2.048 và đuôi chưa đủ khối).
+        pub const PICK_META: usize = 2056;
+        pub const PICK_STRIDE: usize = (PICK_IN_META + PICK_META * 4).next_multiple_of(4096);
+
         /// Số lần kernel đọc cờ của host trước khi bỏ cuộc: khoảng 1–1,5 giây qua PCIe. Windows
         /// dừng driver khi card không nhường được trong 2 giây.
         pub const RELAY_SPINS: u32 = 1_500_000;
@@ -362,8 +375,12 @@ pub mod kernel {
     /// Hộp thư giữa card và CPU trong một token decode.
     pub const K_RELAY_OUT: usize = 96;
     pub const K_RELAY_IN: usize = 97;
+    /// K/V mới vào đúng hàng và về host; gửi khoá indexer cho CPU; nhận vị trí CPU đã chọn.
+    pub const K_KV_PUT: usize = 98;
+    pub const K_PICK_OUT: usize = 99;
+    pub const K_PICK_IN: usize = 100;
 
-    pub const KERNEL_NAMES: [&CStr; 98] = [
+    pub const KERNEL_NAMES: [&CStr; 101] = [
         c"gemv",
         c"dequant",
         c"q4gemv",
@@ -462,6 +479,9 @@ pub mod kernel {
         c"host_copy",
         c"relay_out",
         c"relay_in",
+        c"kv_put",
+        c"pick_out",
+        c"pick_in",
     ];
 }
 

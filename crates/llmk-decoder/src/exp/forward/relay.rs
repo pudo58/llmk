@@ -87,13 +87,25 @@ impl RelaySteps for ExpModel {
         };
         let stop = AtomicBool::new(false);
         let mut served = Ok(());
+        let sparse = self
+            .weights
+            .layers
+            .iter()
+            .enumerate()
+            .filter(|(layer, lw)| {
+                matches!(&lw.block, BlockWeights::Attn(w)
+                if super::super::attn::relay_kind(cfg, &seq.state, *layer, w) == Some(true))
+            });
+        let sparse: Vec<usize> = sparse.map(|(layer, _)| layer).collect();
+        let mut picks = super::super::attn::Picks::take(&mut seq.state, sparse.into_iter());
         let layers = &self.weights.layers;
         let cache = session.expert_cache();
         let queued = llmk_cpu::WorkerPool::with_current(|pool| {
             let ram = |key| cache.peek(key);
             let stall = llmk_env::RELAY_STALL.parse::<u64>()
                 == Some(self.relay.count.fetch_add(1, Ordering::Relaxed) + 1);
-            let serve = || super::super::ffn::relay_serve(ram, cfg, layers, port, &stop);
+            let mut serve =
+                || super::super::ffn::relay_serve(ram, cfg, layers, port, &mut picks, &stop);
             side.scope(
                 || {
                     if stall {
@@ -114,6 +126,7 @@ impl RelaySteps for ExpModel {
                 },
             )
         });
+        picks.put_back(&mut seq.state);
         let out = queued.and_then(|mixed| {
             served?;
             if port.late() {

@@ -185,6 +185,23 @@ pub(crate) struct AttnJob<'a> {
     pub flow: bool,
 }
 
+/// Attention của token tiếp sức, xem `Device::attn_relay`.
+pub(crate) struct AttnRelayJob<'a> {
+    pub proj: [(&'a [u8], usize); 4],
+    pub out: &'a [u8],
+    /// Query của indexer khi CPU phải chọn khối.
+    pub pick: Option<&'a [u8]>,
+    pub hidden: usize,
+    pub x_dev: u64,
+    pub q_norm: &'a [u8],
+    pub k_norm: &'a [u8],
+    pub table: &'a [f32],
+    pub slot: usize,
+    pub eps: f32,
+    pub k_cache: &'a [f32],
+    pub v_cache: &'a [f32],
+}
+
 pub(crate) struct DeltaJob<'a> {
     pub qkv: &'a [u8],
     pub qkv_rows: usize,

@@ -1,7 +1,8 @@
 //! Decode chạy liền qua runtime: chọn chế độ, DeltaNet, MoE và combine không đợi host.
 
+use super::super::AttnRelayJob;
 use super::super::FlowMode;
-use super::super::drv::{FlowDelta, FlowOut, RelayPort};
+use super::super::drv::{AttnRelay, FlowDelta, FlowOut, RelayPort};
 use super::*;
 
 impl Runtime {
@@ -23,6 +24,57 @@ impl Runtime {
             }
         }
         Ok(())
+    }
+
+    fn attn_relay(&mut self, job: &AttnRelayJob<'_>) -> Result<Option<u64>, GpuError> {
+        let mut mats = [DevMat {
+            ptr: 0,
+            rows: 0,
+            cols: job.hidden,
+            kind: DevKind::F32,
+        }; 4];
+        for (mat, &(weight, rows)) in mats.iter_mut().zip(&job.proj) {
+            if rows > 0 {
+                match self.resident_mat(weight, rows, job.hidden) {
+                    Some(found) => *mat = found,
+                    None => return Ok(None),
+                }
+            }
+        }
+        let Some(out) = self.resident_mat(job.out, job.hidden, 4096) else {
+            return Ok(None);
+        };
+        let pick = match job.pick {
+            Some(weight) => match self.resident_mat(weight, 512, job.hidden) {
+                Some(mat) => Some(mat),
+                None => return Ok(None),
+            },
+            None => None,
+        };
+        let q_norm = self.pinned_vec(job.q_norm)?;
+        let k_norm = self.pinned_vec(job.k_norm)?;
+        let need = job.k_cache.len() / 512 + 1;
+        // `flow_begin` đã chừa chỗ; chỉ còn cấp ở đây khi K/V trên card chưa có gì.
+        while let Err(err) = self.dev.attn_kv_reserve(job.slot, need, 512, true) {
+            if err.code != CUDA_OOM || !self.evict_vram()? {
+                return Err(err);
+            }
+        }
+        self.dev
+            .attn_kv_sync(job.slot, job.k_cache, job.v_cache, 512)?;
+        self.dev
+            .attn_relay(&AttnRelay {
+                mats,
+                out,
+                pick,
+                x: job.x_dev,
+                q_norm,
+                k_norm,
+                table: job.table,
+                slot: job.slot,
+                eps: job.eps,
+            })
+            .map(Some)
     }
 
     /// Chế độ của token kế, sau khi KV đã đủ chỗ cho nó.
@@ -139,6 +191,14 @@ pub(crate) fn flow_combine(src: u64, hidden: usize) -> Result<(), GemvError> {
 pub(crate) fn relay_begin(layers: usize) -> Option<RelayPort> {
     let mut slot = access();
     slot.as_mut()?.dev.relay_open(layers).ok()
+}
+
+pub(crate) fn attn_relay(job: &AttnRelayJob<'_>) -> Result<Option<u64>, GemvError> {
+    let mut slot = access();
+    let Some(rt) = slot.as_mut() else {
+        return Ok(None);
+    };
+    rt.attn_relay(job).map_err(|err| GemvError::Device(err.msg))
 }
 
 /// Hết phần xếp lệnh và ghi sổ của token tiếp sức.
