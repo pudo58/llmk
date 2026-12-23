@@ -35,6 +35,9 @@ pub(super) trait FlowLayers {
         x_dev: u64,
     ) -> Result<bool, ExpError>;
 
+    /// Nối K/V mới của token vào host, trả hàng router của mọi lớp. Gọi sau lần đợi cuối token.
+    fn flow_read(&self, state: &mut ExpState) -> Vec<[u32; 25]>;
+
     /// Sau lần đợi cuối token: nối K/V mới vào host, kiểm mọi expert đã trúng card.
     fn flow_finish(&self, flow: &FlowToken, state: &mut ExpState) -> Result<(), ExpError>;
 }
@@ -115,11 +118,16 @@ impl FlowLayers for ExpModel {
         Ok(true)
     }
 
-    fn flow_finish(&self, flow: &FlowToken, state: &mut ExpState) -> Result<(), ExpError> {
+    fn flow_read(&self, state: &mut ExpState) -> Vec<[u32; 25]> {
         let (routes, rows) = crate::gpu::flow_take();
         for (slot, row) in rows {
             super::super::attn::push_new(&self.cfg, state, slot, &row);
         }
+        routes
+    }
+
+    fn flow_finish(&self, flow: &FlowToken, state: &mut ExpState) -> Result<(), ExpError> {
+        let routes = self.flow_read(state);
         for &layer in &flow.moe {
             let rb = routes
                 .get(layer)
@@ -127,6 +135,13 @@ impl FlowLayers for ExpModel {
             super::super::ffn::settle_route(&self.cfg, layer, rb)?;
         }
         Ok(())
+    }
+}
+
+impl FlowToken {
+    /// Các lớp có MoE chạy liền trong token này.
+    pub(super) fn moe_layers(&self) -> &[usize] {
+        &self.moe
     }
 }
 

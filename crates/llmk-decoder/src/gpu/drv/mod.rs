@@ -18,6 +18,7 @@ mod moe;
 mod moe_group;
 mod plain;
 mod ple;
+mod relay;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
@@ -43,6 +44,7 @@ pub(crate) use hc::HcLaunch;
 pub(crate) use moe::{ColdPair, MmaJob, MoeLaunch};
 pub(crate) use moe_group::GroupJob;
 pub(crate) use ple::PleLaunch;
+pub(crate) use relay::RelayPort;
 
 /// Method của `Device` theo nhóm, mỗi file `drv` một trait (`Device` giữ phần lõi trong
 /// `mod.rs`, `launch.rs`, `graph.rs`). Nơi gọi cần `use ...::drv::ops::*`.
@@ -58,6 +60,7 @@ pub(crate) mod ops {
     pub(crate) use super::moe_group::MoeGroupOps;
     pub(crate) use super::plain::PlainOps;
     pub(crate) use super::ple::PleOps;
+    pub(crate) use super::relay::RelayOps;
 }
 use ops::*;
 
@@ -169,6 +172,8 @@ pub(crate) struct Device {
     bulk: mem::Bulk,
     /// K/V mới của lớp attention prefill đang đọc về host.
     kv_back: dense::KvBack,
+    /// Hộp thư giữa card và CPU của token đang chạy.
+    relay: relay::Relay,
     /// Mục 4 PLAN_V3: vùng đệm host (bộ nhớ thường) mà `htod_bytes` chép nguồn vào trước khi xếp
     /// lệnh chép lên card.
     /// Cấp lần đầu cần dùng, `up_want` byte. Phần đã dùng chỉ được dùng lại sau một lần

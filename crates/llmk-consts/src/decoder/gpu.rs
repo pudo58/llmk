@@ -1,4 +1,26 @@
 pub mod drv {
+    pub mod relay {
+        /// Kiểu tiếp sức chỉ chạy với `hidden` này: một khối 512 luồng, mỗi luồng 4 f32.
+        pub const RELAY_HIDDEN: usize = 2048;
+
+        /// Mốc byte trong ô hộp thư của một lớp: chiều card ghi `[cờ | hàng router | x]`, rồi chiều
+        /// host ghi `[cờ | trễ | y]`. Khớp với `gen_host.py`.
+        pub const OUT_ROW: usize = 64;
+        pub const OUT_X: usize = OUT_ROW + super::flow::ROUTE_ROW * 4;
+        pub const IN: usize = OUT_X + RELAY_HIDDEN * 4;
+        pub const IN_LATE: usize = IN + 4;
+        pub const IN_Y: usize = IN + 64;
+        pub const STRIDE: usize = (IN_Y + RELAY_HIDDEN * 4).next_multiple_of(4096);
+
+        /// Số lần kernel đọc cờ của host trước khi bỏ cuộc: khoảng 1–1,5 giây qua PCIe. Windows
+        /// dừng driver khi card không nhường được trong 2 giây.
+        pub const RELAY_SPINS: u32 = 1_500_000;
+
+        /// Từ lớp này của token kế, ô bảng của expert mới chép mới được ghi: tới đó DMA đã xong,
+        /// nên card không phải đợi nó.
+        pub const PUBLISH_LAYER: usize = 10;
+    }
+
     pub mod flow {
         /// Từ `u32` mỗi hàng router của token chạy liền (25 từ dùng, căn 128 byte).
         pub const ROUTE_ROW: usize = 32;
@@ -334,8 +356,11 @@ pub mod kernel {
 
     /// Chép RAM ghim lên card bằng stream tính (`host.ptx`).
     pub const K_HOST_COPY: usize = 95;
+    /// Hộp thư giữa card và CPU trong một token decode.
+    pub const K_RELAY_OUT: usize = 96;
+    pub const K_RELAY_IN: usize = 97;
 
-    pub const KERNEL_NAMES: [&CStr; 96] = [
+    pub const KERNEL_NAMES: [&CStr; 98] = [
         c"gemv",
         c"dequant",
         c"q4gemv",
@@ -432,6 +457,8 @@ pub mod kernel {
         c"q4gemm2",
         c"q6gemm2",
         c"host_copy",
+        c"relay_out",
+        c"relay_in",
     ];
 }
 

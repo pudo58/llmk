@@ -61,8 +61,8 @@ fn with_experts(n: usize) -> Option<Runtime> {
     Some(rt)
 }
 
-/// KV hết chỗ khi card đang giữ đủ expert: expert bị đẩy trước khi token chọn chế độ, nên MoE
-/// về đường thường thay vì trượt giữa token. K/V đã có giữ nguyên bit.
+/// KV hết chỗ khi card đang giữ đủ expert: expert bị đẩy trước khi token chọn chế độ, nên token
+/// chuyển sang tiếp sức thay vì trượt giữa chừng. K/V đã có giữ nguyên bit.
 #[test]
 fn kv_growth_evicts_before_the_token_picks_its_mode() {
     let Some(mut rt) = with_experts(4) else {
@@ -74,10 +74,11 @@ fn kv_growth_evicts_before_the_token_picks_its_mode() {
     rt.dev.attn_kv_sync(0, &k, &v, KV).unwrap();
     // Còn 1 MiB, vùng KV mới cần 2 MiB.
     rt.dev.mem.limit = rt.dev.mem.bytes + (1 << 20);
-    assert!(rt.flow_mode(None, 4, (1, 256, KV)).unwrap().moe);
+    let mode = rt.flow_mode(None, 4, (1, 256, KV)).unwrap();
+    assert!(mode.moe && !mode.relay);
     assert_eq!(rt.experts.len(), 4, "chưa hết chỗ thì không đẩy gì");
     let mode = rt.flow_mode(None, 4, (1, 257, KV)).unwrap();
-    assert!(mode.block && !mode.moe);
+    assert!(mode.block && mode.relay);
     assert!(rt.experts.is_empty());
     assert!(!rt.dev.attn_kv_full(0, 257), "vị trí 257 đã có chỗ");
     let bits = |x: &[f32]| x.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
@@ -116,13 +117,13 @@ fn failed_route_keeps_pending_table_cells() {
         return;
     };
     rt.etab_pending = vec![(3, [1, 2, 3, 0]), (3, [0; 4])];
-    let failed = rt.with_etab_pending(|_, cells| {
+    let failed = rt.with_etab_pending(0, |_, cells| {
         assert_eq!(cells, [(96, [1, 2, 3, 0]), (96, [0; 4])]);
         Err::<(), _>(GpuError::msg("lỗi"))
     });
     assert!(failed.is_err());
     assert_eq!(rt.etab_pending.len(), 2);
-    let again = rt.with_etab_pending(|_, cells| Ok(cells.len())).unwrap();
+    let again = rt.with_etab_pending(0, |_, cells| Ok(cells.len())).unwrap();
     assert_eq!(again, 2);
     assert!(rt.etab_pending.is_empty());
 }

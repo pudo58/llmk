@@ -461,7 +461,7 @@ impl CopyOps for Device {
     }
 
     fn htod_bytes(&self, dst: u64, src: &[u8]) -> Result<(), GpuError> {
-        if self.batch_tmp != 0 && src.len() >= BULK_MIN {
+        if (self.batch_tmp != 0 || self.relay_on()) && src.len() >= BULK_MIN {
             return self.htod_bulk(dst, src);
         }
         let mut off = 0;
@@ -530,7 +530,7 @@ impl CopyOps for Device {
         if dst.is_empty() {
             return Ok(());
         }
-        if self.batch_tmp != 0 {
+        if self.batch_tmp != 0 || self.relay_on() {
             return self.dtoh_bulk(dst, src);
         }
         // SAFETY: dst đủ dài; src là bộ nhớ device, kernel trên stream đã sync.

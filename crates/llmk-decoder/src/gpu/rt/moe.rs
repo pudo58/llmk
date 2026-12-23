@@ -1,6 +1,7 @@
 //! MoE decode: giữ/thả expert, chọn expert trên card, nhiều expert một lần, expert lạnh.
 
 use super::*;
+use llmk_consts::decoder::gpu::drv::relay::PUBLISH_LAYER;
 
 pub(crate) fn hold_expert(job: ExpertJob<'_>) -> Result<Option<ExpertHold>, GemvError> {
     if !gpu_on() {
@@ -236,10 +237,15 @@ pub(super) fn etab_entry(slot: Option<(u64, [Part; 3])>) -> [u64; 4] {
 impl Runtime {
     /// Chạy `f` với các ô bảng expert chờ ghi (địa chỉ, nội dung). `f` lỗi thì giữ lại mọi ô để
     /// lần sau ghi lại, vì không biết ô nào đã tới card; ghi hai lần cùng thứ tự cho cùng bảng.
+    /// Token tiếp sức chưa tới `PUBLISH_LAYER` thì các ô hoãn (`etab_late`) vẫn chờ.
     pub(super) fn with_etab_pending<T>(
         &mut self,
+        layer: usize,
         f: impl FnOnce(&mut Device, &[(u64, [u64; 4])]) -> Result<T, GpuError>,
     ) -> Result<T, GpuError> {
+        if !self.dev.relay_on() || layer >= PUBLISH_LAYER {
+            self.etab_pending.append(&mut self.etab_late);
+        }
         let base = self.etab;
         let cells: Vec<(u64, [u64; 4])> = self
             .etab_pending
@@ -295,7 +301,7 @@ pub(crate) fn moe_gpu_dev(
     let mut rb = [0u32; 25];
     let started = std::time::Instant::now();
     let y = rt
-        .with_etab_pending(|dev, pending| {
+        .with_etab_pending(layer, |dev, pending| {
             dev.moe_gpu(
                 mat,
                 x_dev,
@@ -357,7 +363,7 @@ pub(crate) fn moe_gpu_many(
     let sg = rt.pinned_vec(sg_bytes).map_err(err)?;
     let tab_row = rt.etab + (layer * ETAB_EXPERTS * 32) as u64;
     let started = std::time::Instant::now();
-    rt.with_etab_pending(|dev, pending| {
+    rt.with_etab_pending(layer, |dev, pending| {
         dev.moe_gpu_many(
             mat,
             xs,

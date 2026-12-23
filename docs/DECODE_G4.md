@@ -1,6 +1,6 @@
 # G4 trên Windows với CUDA
 
-`LLMK_GPU_G4` điều khiển vòng greedy trong `decode_timed` của `run` và `bench`. Mặc định là 0. Khi có `LLMK_PROFILE`, `LLMK_LOGITS_DUMP` hoặc khi chạy CPU, decoder dùng đường cũ.
+`LLMK_GPU_G4` điều khiển vòng greedy trong `decode_timed` của `run` và `bench`. Từ 23/12/2026 mặc định là `1`: cùng ID với mức 0, nhanh hơn khoảng 1,5–2% (`DECODE_FLOW.md`). Khi có `LLMK_PROFILE`, `LLMK_LOGITS_DUMP` hoặc khi chạy CPU, decoder dùng đường cũ.
 
 | Mức | Cách chạy |
 |---|---|

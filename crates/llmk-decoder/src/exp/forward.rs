@@ -16,6 +16,9 @@ mod chunk_layer;
 mod flow;
 use flow::FlowLayers;
 mod ple_stream;
+mod relay;
+use relay::RelaySteps;
+pub(crate) use relay::relay_late;
 
 pub struct ExpModel {
     pub(super) cfg: ExpConfig,
@@ -24,6 +27,8 @@ pub struct ExpModel {
     pub(super) plan: super::plan::ExecutionPlan,
     /// Bộ đếm đường khối thực của prefill theo lô (`LLMK_PLAN`).
     paths: super::path_stats::PathStats,
+    /// Luồng CPU của token tiếp sức.
+    relay: relay::RelayThread,
 }
 
 pub(crate) struct ExpSequence {
@@ -95,6 +100,13 @@ impl BlockWeights {
     }
 }
 
+impl ExpSequence {
+    /// Token đã nạp trọn vẹn.
+    pub(crate) fn tokens(&self) -> &[u32] {
+        &self.state.tokens
+    }
+}
+
 impl ExpModel {
     pub fn vocab(&self) -> usize {
         self.cfg.vocab
@@ -116,6 +128,7 @@ impl ExpModel {
             .transpose()?;
         Ok(Self {
             paths: super::path_stats::PathStats::new(cfg.n_layers, plan_on),
+            relay: relay::RelayThread::default(),
             cfg,
             weights,
             plan,

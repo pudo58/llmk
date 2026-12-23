@@ -8,22 +8,25 @@ use crate::exp::math::{exp32, ln32};
 pub(crate) struct FlowMode {
     /// DeltaNet và attention.
     pub block: bool,
-    /// MoE. Mọi expert router chọn phải đang trên card.
+    /// MoE. Mọi expert router chọn phải đang trên card, trừ khi `relay`.
     pub moe: bool,
+    /// MoE chạy liền nhờ CPU tính expert trượt qua hộp thư (`RelayPort`) trong lúc card chạy.
+    pub relay: bool,
 }
 
 impl FlowMode {
     /// Mặc định DeltaNet và attention chạy liền trên mọi card, MoE chỉ khi card giữ đủ expert
-    /// (`full`). `1` không bao giờ bật MoE; `2` bật MoE dù thiếu expert, chỉ để kiểm: expert trượt
-    /// thì token báo lỗi.
+    /// (`full`), không đủ thì tiếp sức; caller tắt `moe` và `relay` khi model hay RAM không hợp. `1`
+    /// không bao giờ bật MoE; `2` bật MoE dù thiếu expert, chỉ để kiểm: expert trượt thì token báo
+    /// lỗi.
     pub(crate) fn pick(level: Option<u8>, full: bool) -> Self {
-        let (block, moe) = match level {
-            Some(0) => (false, false),
-            Some(1) => (true, false),
-            Some(2) => (true, true),
-            _ => (true, full),
+        let (block, moe, relay) = match level {
+            Some(0) => (false, false, false),
+            Some(1) => (true, false, false),
+            Some(2) => (true, true, false),
+            _ => (true, true, !full),
         };
-        Self { block, moe }
+        Self { block, moe, relay }
     }
 }
 
@@ -72,6 +75,44 @@ pub(crate) fn flow_begin(
     )
 }
 
+#[cfg(any(windows, target_os = "linux"))]
+pub(crate) use super::drv::RelayPort;
+
+/// Nền không có card: không bao giờ có hộp thư.
+#[cfg(not(any(windows, target_os = "linux")))]
+#[derive(Clone, Copy)]
+pub(crate) enum RelayPort {}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+impl RelayPort {
+    pub(crate) fn wait(
+        &self,
+        _: usize,
+        _: &std::sync::atomic::AtomicBool,
+    ) -> Option<([u32; 25], &[f32])> {
+        match *self {}
+    }
+
+    pub(crate) fn reply(&self, _: usize, _: &[f32]) {
+        match *self {}
+    }
+
+    pub(crate) fn late(&self) -> bool {
+        match *self {}
+    }
+}
+
+/// Bật tiếp sức cho token vừa `flow_begin`. `None` khi card không nhận.
+#[cfg_attr(not(any(windows, target_os = "linux")), allow(unused_variables))]
+pub(crate) fn relay_begin(layers: usize) -> Option<RelayPort> {
+    on_card!(rt::relay_begin(layers), None)
+}
+
+/// Hết phần xếp lệnh và ghi sổ của token tiếp sức.
+pub(crate) fn relay_end() {
+    on_card!(rt::relay_end(), ())
+}
+
 #[cfg_attr(not(any(windows, target_os = "linux")), allow(unused_variables))]
 pub(crate) fn flow_delta(job: &DeltaJob<'_>) -> Result<Option<u64>, GemvError> {
     on_card!(rt::flow_delta(job), Ok(None))
@@ -108,12 +149,12 @@ pub(crate) fn card_missing(total: usize) -> usize {
 }
 
 #[test]
-fn moe_flows_only_when_the_card_holds_every_expert() {
-    let mode = |block, moe| FlowMode { block, moe };
-    assert_eq!(FlowMode::pick(None, false), mode(true, false));
-    assert_eq!(FlowMode::pick(None, true), mode(true, true));
-    assert_eq!(FlowMode::pick(Some(0), true), mode(false, false));
-    assert_eq!(FlowMode::pick(Some(1), false), mode(true, false));
-    assert_eq!(FlowMode::pick(Some(1), true), mode(true, false));
-    assert_eq!(FlowMode::pick(Some(2), false), mode(true, true));
+fn moe_relays_when_the_card_lacks_experts() {
+    let mode = |block, moe, relay| FlowMode { block, moe, relay };
+    assert_eq!(FlowMode::pick(None, false), mode(true, true, true));
+    assert_eq!(FlowMode::pick(None, true), mode(true, true, false));
+    assert_eq!(FlowMode::pick(Some(0), true), mode(false, false, false));
+    assert_eq!(FlowMode::pick(Some(1), false), mode(true, false, false));
+    assert_eq!(FlowMode::pick(Some(1), true), mode(true, false, false));
+    assert_eq!(FlowMode::pick(Some(2), false), mode(true, true, false));
 }

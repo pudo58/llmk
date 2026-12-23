@@ -71,8 +71,8 @@ impl BulkOps for Device {
     }
 
     fn read_back(&self, host: usize, src: u64, bytes: usize) -> Result<(), GpuError> {
-        if self.batch_tmp != 0 && (host as u64 | src).is_multiple_of(16) && bytes.is_multiple_of(4)
-        {
+        let direct = self.batch_tmp != 0 || self.relay_on();
+        if direct && (host as u64 | src).is_multiple_of(16) && bytes.is_multiple_of(4) {
             return self.host_copy(host as u64, src, bytes);
         }
         // SAFETY: caller giữ `host` là RAM ghim đủ `bytes` byte tới khi lệnh chép xong.

@@ -368,7 +368,10 @@ impl MoeOps for Device {
         }
         self.bind()?;
         if !pending.is_empty() {
-            self.wait_copies()?;
+            // Ô bị xoá không cần đợi: DMA đè lên ô nhớ cũ của nó chỉ chạy sau các kernel đã đọc.
+            if pending.iter().any(|(_, entry)| entry[0] != 0) {
+                self.wait_copies()?;
+            }
             for (addr, entry) in pending {
                 let bytes: Vec<u8> = entry.iter().flat_map(|v| v.to_le_bytes()).collect();
                 self.htod_bytes(*addr, &bytes)?;
@@ -422,6 +425,10 @@ impl MoeOps for Device {
             (hidden, inter),
             [psg, psu, psd],
         )?;
+        let relay = row != 0 && self.relay_on();
+        if relay {
+            self.relay_out(row, x_dev)?;
+        }
         let hc_floats = off_mixed + hidden - rank;
         let defer = self.route_defer.get();
         if defer != 0 {
@@ -478,6 +485,9 @@ impl MoeOps for Device {
             self.launch_kind(sd, h + (8 * inter * 4) as u64, d + (8 * hidden * 4) as u64)?;
         }
         self.launch_mix_experts(d, a, y, hidden, 9)?;
+        if relay {
+            self.relay_in(row, y)?;
+        }
         if defer != 0 || row != 0 {
             return Ok(y);
         }

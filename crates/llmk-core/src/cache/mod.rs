@@ -397,6 +397,12 @@ impl<R: RandomRead> ExpertCache<R> {
         self.acquire_fill(key, len, |reader, dst| reader.read_at(offset, dst))
     }
 
+    /// Byte của expert `key` nếu đang có trong cache, không giữ và không đổi LRU. Ở chế độ preload
+    /// không slot nào bị thu hồi nên byte sống cùng cache.
+    pub fn peek(&self, key: ExpertKey) -> Option<&[u8]> {
+        self.bytes(*self.index.get(&key)?).ok()
+    }
+
     pub fn bytes(&self, slot: usize) -> Result<&[u8], CacheError> {
         self.slots
             .get(slot)

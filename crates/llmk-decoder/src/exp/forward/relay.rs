@@ -1,0 +1,199 @@
+//! Token decode tiếp sức: luồng này xếp lệnh của mọi lớp, luồng phụ tính expert trượt trên CPU.
+
+use super::flow::{FlowLayers, FlowToken};
+use super::*;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+/// Luồng phụ của `ExpModel`, tạo ở token tiếp sức đầu tiên.
+#[derive(Default)]
+pub(super) struct RelayThread {
+    side: std::sync::Mutex<Option<llmk_cpu::SideThread>>,
+    /// Số token tiếp sức đã chạy, cho `LLMK_RELAY_STALL`.
+    count: AtomicU64,
+    /// CPU từng trả lời quá chậm: không tiếp sức nữa.
+    off: AtomicBool,
+    /// Token vừa lỗi vì trả lời chậm, decoder chưa biết.
+    late: AtomicBool,
+}
+
+/// `true` một lần sau token lỗi vì CPU trả lời chậm. Trạng thái chuỗi đã hỏng, nhưng
+/// `ExpSequence::tokens` vẫn là các token trước token đó, đủ để dựng lại.
+pub(crate) fn relay_late(exp: &ExpModel) -> bool {
+    exp.relay.late.swap(false, Ordering::Relaxed)
+}
+
+/// Các bước của token tiếp sức trên `ExpModel`.
+pub(super) trait RelaySteps {
+    /// Model và RAM cho phép tiếp sức: mọi lớp chọn expert trên card, mọi expert nằm yên trong RAM.
+    fn relay_ready(&self, session: &Session) -> bool;
+
+    /// Mọi lớp của một token, residual đã ở trên card. `None`: chưa xếp gì, caller đi đường thường.
+    /// Lỗi giữa chừng để trạng thái dở như đường thường.
+    fn step_relay(
+        &self,
+        flow: &mut FlowToken,
+        seq: &mut ExpSequence,
+        session: &Session,
+        ple: Option<&[f32]>,
+    ) -> Result<Option<Vec<f32>>, ExpError>;
+
+    /// Xếp lệnh của mọi lớp rồi đợi `mixed` đầu ra, là lần đợi cuối của token.
+    fn relay_layers(
+        &self,
+        flow: &mut FlowToken,
+        seq: &mut ExpSequence,
+        session: &Session,
+        ple: Option<&[f32]>,
+    ) -> Result<Vec<f32>, ExpError>;
+
+    /// Nối K/V mới, rồi ghi sổ cache card của mọi lớp theo thứ tự.
+    fn relay_finish(
+        &self,
+        flow: &FlowToken,
+        seq: &mut ExpSequence,
+        session: &Session,
+    ) -> Result<(), ExpError>;
+}
+
+impl RelaySteps for ExpModel {
+    fn relay_ready(&self, session: &Session) -> bool {
+        !self.relay.off.load(Ordering::Relaxed)
+            && session.plan().file.decision.mode == llmk_core::ExpertMode::Preload
+            && self
+                .weights
+                .layers
+                .iter()
+                .all(|lw| super::super::ffn::relay_fits(&self.cfg, &lw.ffn))
+    }
+
+    fn step_relay(
+        &self,
+        flow: &mut FlowToken,
+        seq: &mut ExpSequence,
+        session: &Session,
+        ple: Option<&[f32]>,
+    ) -> Result<Option<Vec<f32>>, ExpError> {
+        let cfg = &self.cfg;
+        let mut thread = self.relay.side.lock().unwrap_or_else(|e| e.into_inner());
+        let side = match thread.as_mut() {
+            Some(side) => side,
+            None => match llmk_cpu::SideThread::new("llmk-relay") {
+                Ok(side) => thread.insert(side),
+                Err(_) => return Ok(None),
+            },
+        };
+        let Some(port) = crate::gpu::relay_begin(cfg.n_layers) else {
+            return Ok(None);
+        };
+        let stop = AtomicBool::new(false);
+        let mut served = Ok(());
+        let layers = &self.weights.layers;
+        let cache = session.expert_cache();
+        let queued = llmk_cpu::WorkerPool::with_current(|pool| {
+            let ram = |key| cache.peek(key);
+            let stall = llmk_env::RELAY_STALL.parse::<u64>()
+                == Some(self.relay.count.fetch_add(1, Ordering::Relaxed) + 1);
+            let serve = || super::super::ffn::relay_serve(ram, cfg, layers, port, &stop);
+            side.scope(
+                || {
+                    if stall {
+                        std::thread::sleep(std::time::Duration::from_secs(4));
+                    }
+                    served = match pool {
+                        Some(pool) => pool.install(serve),
+                        None => serve(),
+                    }
+                },
+                || {
+                    let run = self.relay_layers(flow, seq, session, ple);
+                    if run.is_err() {
+                        // Card có thể không bao giờ ghi các hộp thư còn lại.
+                        stop.store(true, Ordering::Relaxed);
+                    }
+                    run
+                },
+            )
+        });
+        let out = queued.and_then(|mixed| {
+            served?;
+            if port.late() {
+                self.relay.off.store(true, Ordering::Relaxed);
+                self.relay.late.store(true, Ordering::Relaxed);
+                return Err(ExpError::Layout(
+                    "CPU không kịp trả expert cho card trong 1 giây: máy đang thiếu RAM hoặc quá tải"
+                        .into(),
+                ));
+            }
+            self.relay_finish(flow, seq, session)?;
+            Ok(mixed)
+        });
+        crate::gpu::relay_end();
+        out.map(Some)
+    }
+
+    fn relay_layers(
+        &self,
+        flow: &mut FlowToken,
+        seq: &mut ExpSequence,
+        session: &Session,
+        ple: Option<&[f32]>,
+    ) -> Result<Vec<f32>, ExpError> {
+        let cfg = &self.cfg;
+        let mut inject = vec![0f32; cfg.hc];
+        let mut gains = vec![0f32; cfg.hc];
+        for (layer, lw) in self.weights.layers.iter().enumerate() {
+            if let Some(pw) = &lw.ple {
+                let ple = ple.ok_or_else(|| ExpError::Layout("thiếu PLE".into()))?;
+                crate::gpu::res_read(&mut seq.state.residual)?;
+                super::super::ple::apply(session, cfg, &mut seq.state, pw, ple)?;
+                crate::gpu::res_write(&seq.state.residual)?;
+            }
+            let x = hc_dev(session, cfg, &lw.hc_attn, true)?
+                .ok_or_else(|| ExpError::Layout(format!("HC lớp {layer} rời card")))?;
+            match self.block_dev(flow, session, &mut seq.state, layer, x, &mut inject)? {
+                Some((y, true)) => crate::gpu::flow_combine(y, cfg.hidden)?,
+                Some((y, false)) => {
+                    gains_of(&inject, &mut gains);
+                    crate::gpu::combine(y, None, None, &gains, cfg.hidden)?;
+                }
+                None => return Err(ExpError::Layout(format!("khối lớp {layer} rời card"))),
+            }
+            let x = hc_dev(session, cfg, &lw.hc_ffn, true)?
+                .ok_or_else(|| ExpError::Layout(format!("HC ffn lớp {layer} rời card")))?;
+            if !self.ffn_flow(flow, session, layer, x)? {
+                return Err(ExpError::Layout(format!("router lớp {layer} rời card")));
+            }
+        }
+        hc_dev(session, cfg, &self.weights.head, false)?
+            .ok_or_else(|| ExpError::Layout("HC đầu ra rời card".into()))?;
+        let mut mixed = vec![0f32; cfg.hidden];
+        crate::gpu::flow_close()?;
+        crate::gpu::mix_read(&mut [], Some(&mut mixed))?;
+        Ok(mixed)
+    }
+
+    fn relay_finish(
+        &self,
+        flow: &FlowToken,
+        seq: &mut ExpSequence,
+        session: &Session,
+    ) -> Result<(), ExpError> {
+        seq.admission.clock += 1;
+        let routes = self.flow_read(&mut seq.state);
+        for &layer in flow.moe_layers() {
+            let rb = routes
+                .get(layer)
+                .ok_or_else(|| ExpError::Layout("thiếu kết quả router của token".into()))?;
+            super::super::ffn::relay_settle(
+                session,
+                &self.cfg,
+                layer,
+                &self.weights.layers[layer].ffn,
+                rb,
+                seq.decode_cache.as_mut(),
+                &mut seq.admission,
+            )?;
+        }
+        Ok(())
+    }
+}

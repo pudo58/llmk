@@ -234,6 +234,8 @@ pub(crate) struct Runtime {
     /// Ô bảng đổi từ lần ghi trước (chỉ số ô, nội dung). Ghi trước `moe_route` kế, sau khi
     /// stream tính đợi copy expert.
     etab_pending: Vec<(usize, [u64; 4])>,
+    /// Token tiếp sức: ô của expert vừa chép, ghi từ lớp `PUBLISH_LAYER` của token kế.
+    etab_late: Vec<(usize, [u64; 4])>,
     /// Bước 2: `dev_alloc` đã gỡ expert để lấy chỗ cho activation prefill; `dev_free` kế
     /// mở lại sức chứa (`full = false`) để cache card lớn lại khi decode.
     shrunk: bool,
@@ -273,6 +275,7 @@ impl Runtime {
             vecs: HashMap::new(),
             etab: 0,
             etab_pending: Vec::new(),
+            etab_late: Vec::new(),
             shrunk: false,
             ckpt: Vec::new(),
             arena: None,

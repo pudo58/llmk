@@ -349,6 +349,25 @@ impl ExpModel {
             cache.begin_token();
         }
         let mut flow = self.flow_begin(&seq.state)?;
+        if flow.mode.relay {
+            let tick = profile.then(std::time::Instant::now);
+            if self.relay_ready(session)
+                && let Some(mixed) = self.step_relay(&mut flow, seq, session, ple)?
+            {
+                seq.state.tokens.push(token);
+                if let Some(tick) = tick {
+                    eprintln!(
+                        "LLMK_PROFILE relay_ms={:.1} {} {}",
+                        tick.elapsed().as_secs_f64() * 1000.0,
+                        crate::gpu::profile_note(),
+                        super::super::ffn::moe_note(),
+                    );
+                }
+                return Ok(Some(mixed));
+            }
+            flow.mode.relay = false;
+            flow.mode.moe = false;
+        }
         for (layer, lw) in self.weights.layers.iter().enumerate() {
             if let Some(pw) = &lw.ple {
                 let ple = ple.ok_or_else(|| ExpError::Layout("thiếu PLE".into()))?;

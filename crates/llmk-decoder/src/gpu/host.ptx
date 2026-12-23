@@ -41,3 +41,87 @@ TAIL:
 DONE:
     ret;
 }
+
+// One block of 512 threads. Copies the router row (32 words) and x (2048 f32) to the host mailbox,
+// then raises the flag: slot = [flag | 60 bytes | row 128 bytes | x].
+.visible .entry relay_out(.param .u64 pslot, .param .u64 prow, .param .u64 px, .param .u32 pseq)
+{
+    .reg .pred %p;
+    .reg .u32 %t, %seq, %a, %b, %c, %d;
+    .reg .u64 %slot, %src, %dst, %off;
+    mov.u32 %t, %tid.x;
+    mul.wide.u32 %off, %t, 16;
+    ld.param.u64 %slot, [pslot];
+    ld.param.u64 %src, [px];
+    add.u64 %src, %src, %off;
+    add.u64 %dst, %slot, %off;
+    ld.global.v4.u32 {%a, %b, %c, %d}, [%src];
+    st.global.v4.u32 [%dst+192], {%a, %b, %c, %d};
+    setp.ge.u32 %p, %t, 8;
+    @%p bra COPIED;
+    ld.param.u64 %src, [prow];
+    add.u64 %src, %src, %off;
+    ld.global.v4.u32 {%a, %b, %c, %d}, [%src];
+    st.global.v4.u32 [%dst+64], {%a, %b, %c, %d};
+COPIED:
+    membar.sys;
+    bar.sync 0;
+    setp.ne.u32 %p, %t, 0;
+    @%p bra DONE;
+    ld.param.u32 %seq, [pseq];
+    st.volatile.global.u32 [%slot], %seq;
+    membar.sys;
+DONE:
+    ret;
+}
+
+// One block of 512 threads. When the router row has misses (row[24] < 8), waits until the host flag
+// equals seq, then y[i] += slot.y[i]. slot = [flag | late | 56 bytes | y 2048 f32]. After plimit
+// reads without an answer it writes late = seq and leaves y alone; the host fails the token.
+.visible .entry relay_in(
+    .param .u64 pslot, .param .u64 prow, .param .u64 py, .param .u32 pseq, .param .u32 plimit
+)
+{
+    .reg .pred %p;
+    .reg .u32 %t, %seq, %v, %n, %limit;
+    .reg .f32 %a0, %a1, %a2, %a3, %b0, %b1, %b2, %b3;
+    .reg .u64 %slot, %row, %y, %off;
+    ld.param.u64 %row, [prow];
+    ld.global.u32 %v, [%row+96];
+    setp.ge.u32 %p, %v, 8;
+    @%p bra DONE;
+    mov.u32 %t, %tid.x;
+    ld.param.u64 %slot, [pslot];
+    ld.param.u32 %seq, [pseq];
+    setp.ne.u32 %p, %t, 0;
+    @%p bra READY;
+    ld.param.u32 %limit, [plimit];
+    mov.u32 %n, 0;
+SPIN:
+    ld.volatile.global.u32 %v, [%slot];
+    setp.eq.u32 %p, %v, %seq;
+    @%p bra READY;
+    add.u32 %n, %n, 1;
+    setp.lt.u32 %p, %n, %limit;
+    @%p bra SPIN;
+    st.volatile.global.u32 [%slot+4], %seq;
+    membar.sys;
+READY:
+    bar.sync 0;
+    ld.volatile.global.u32 %v, [%slot];
+    setp.ne.u32 %p, %v, %seq;
+    @%p bra DONE;
+    mul.wide.u32 %off, %t, 16;
+    add.u64 %slot, %slot, %off;
+    ld.param.u64 %y, [py];
+    add.u64 %y, %y, %off;
+    ld.volatile.global.v4.f32 {%a0, %a1, %a2, %a3}, [%slot+64];
+    ld.global.v4.f32 {%b0, %b1, %b2, %b3}, [%y];
+    add.rn.f32 %b0, %b0, %a0;
+    add.rn.f32 %b1, %b1, %a1;
+    add.rn.f32 %b2, %b2, %a2;
+    add.rn.f32 %b3, %b3, %a3;
+    st.global.v4.f32 [%y], {%b0, %b1, %b2, %b3};
+DONE:
+    ret;
+}

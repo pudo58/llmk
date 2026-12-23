@@ -4,7 +4,7 @@ Trong một token decode, host xếp lệnh của mọi lớp rồi chỉ đợi
 
 | Mức | DeltaNet và attention | MoE |
 |---|---|---|
-| không đặt | chạy liền trên mọi card | chạy liền khi card giữ đủ mọi expert |
+| không đặt | chạy liền trên mọi card | chạy liền; card thiếu expert thì [tiếp sức](#tiếp-sức-moe-chạy-liền-trên-card-nhỏ) |
 | `0` | đợi host như trước | đợi host như trước |
 | `1` | chạy liền | đợi host như trước |
 | `2` | chạy liền | chạy liền dù card thiếu expert; expert trượt thì token báo lỗi. Chỉ để kiểm |
@@ -30,7 +30,25 @@ Trên L40 48 GB, mọi expert nằm trên card nên CPU không tính gì, vậy 
 - **Router không về host.** Kernel `moe_route` vốn đã tự tra bảng expert trên card. Kết quả của mọi lớp ghi vào một bảng, đọc một lần ở cuối token để kiểm mọi expert đã trúng và cập nhật LRU.
 - **Nạp đủ expert.** Khi sức chứa decode đủ cho mọi expert, llmk nạp hết lên card lúc mở model ở mọi mức, kể cả `0`, và nạp bù sau prefill nếu vùng tạm của lô đã đẩy vài expert ra. Qwen4-35B-A3B Q4_K_M cần khoảng 21 GiB cho expert và trọng số cố định, cộng vùng làm việc.
 
-MoE chỉ chạy liền khi card giữ đủ expert, vì khi có expert trượt host phải biết router chọn gì để tính phần đó trên CPU. Card nhỏ hơn vẫn đi đường MoE cũ.
+Khi card thiếu expert, host phải biết router chọn gì để tính phần trượt trên CPU. Card nhỏ vì vậy dùng cách tiếp sức ở mục sau. Khi tiếp sức không chạy được, MoE đợi host ở từng lớp như trước.
+
+## Tiếp sức: MoE chạy liền trên card nhỏ
+
+Host xếp lệnh của cả token, còn phần trượt đi qua một hộp thư trong RAM ghim mà cả card lẫn CPU đọc ghi trực tiếp:
+
+1. Sau router, kernel `relay_out` ghi kết quả router và `x` của lớp vào hộp thư rồi dựng cờ. Card tính tiếp các expert trúng và shared expert.
+2. Một luồng CPU riêng đọc cờ, tính các expert trượt bằng pool GEMV, ghi tổng của chúng vào hộp thư và dựng cờ trả lời.
+3. Cuối MoE, kernel `relay_in` đọc cờ trả lời cho tới khi thấy rồi cộng phần CPU vào `y`. Lớp không có expert trượt thì bỏ qua bước này.
+
+Trước đây mỗi lớp phải qua hai lượt driver: card báo xong cho host, host xếp lệnh tiếp. Trên Windows việc này để card rảnh khoảng 0,27 ms ở mỗi lớp có expert trượt.
+
+**Thứ tự cộng giữ nguyên** (`y` cộng phần CPU, rồi nhân gain), nên với cùng cách chia việc, logits trùng bit với đường đợi.
+
+**Cache card cập nhật ở cuối token.** Bảng expert trên card đứng yên trong một token. Hết token, host mới cập nhật LRU và chọn expert nhận vào card. Ô của expert bị đẩy xoá ngay đầu token kế; ô của expert mới ghi từ lớp 10, khi DMA đã xong. So với đường đợi, một expert mới lên card muộn hơn tối đa một token, nên hai đường có thể chia việc khác nhau và lệch nhau ở mức làm tròn.
+
+**Khi CPU bị nghẽn.** Windows dừng driver nếu card không nhường được trong 2 giây, nên `relay_in` bỏ cuộc sau khoảng 1–1,5 giây (ví dụ lúc máy tráo RAM ra đĩa). Token đó hỏng; decoder nạp lại cả chuỗi, tắt tiếp sức tới hết phiên và sinh tiếp. `LLMK_RELAY_STALL=N` mô phỏng việc này.
+
+**Điều kiện.** Mọi expert nằm trong RAM (preload), router 256 chọn 8 chạy trên card, `hidden` 2.048. Lượt kiểm nhiều token (`LLMK_VERIFY`) không dùng tiếp sức.
 
 ## Kiểm tra
 
@@ -39,12 +57,19 @@ MoE chỉ chạy liền khi card giữ đủ expert, vì khi có expert trượt
 
 ```powershell
 $env:LLMK_GGUF = 'model.gguf'; $env:LLMK_GPU_INSERT = '8'; $env:LLMK_GPU_ADMIT = '0'; $env:LLMK_GPU_G1 = '0'
-cargo test --release -p llmk-decoder --test flow -- --ignored --nocapture
+cargo test --release -p llmk-decoder --test flow flow_ -- --ignored --nocapture
 ```
 
-## Đo trên RTX 4060 8 GB
+- `relay_matches_the_waiting_path` (model thật): cache card cố định 1.024 ô và không nhận expert mới, nên mỗi token có hơn trăm expert trượt. Chuỗi 300 và 2.100 vị trí, 24 token, ba lượt tiếp sức đều trùng bit với mức 0.
 
-Card này giữ 2.376 trong 10.240 expert, nên MoE vẫn đi đường cũ; chỉ DeltaNet và attention chạy liền. So `LLMK_GPU_FLOW=1` với `0` trên cùng binary, chế độ tất định, 256 token sinh, các cặp xen kẽ thứ tự. Mọi cặp trùng 256/256 ID.
+```powershell
+$env:LLMK_GGUF = 'model.gguf'; $env:LLMK_GPU_INSERT = '0'; $env:LLMK_GPU_EXPERT_CAP = '1024'
+cargo test --release -p llmk-decoder --test flow relay -- --ignored --nocapture
+```
+
+## Đo mức `1` trên RTX 4060 8 GB
+
+Phép đo này có trước tiếp sức. Card giữ 2.376 trong 10.240 expert, nên MoE đi đường cũ; chỉ DeltaNet và attention chạy liền. So `LLMK_GPU_FLOW=1` với `0` trên cùng binary, chế độ tất định, 256 token sinh, các cặp xen kẽ thứ tự. Mọi cặp trùng 256/256 ID.
 
 | Prompt | Cặp | Trung vị | Khoảng | Máy |
 |---|---:|---:|---:|---|
@@ -79,4 +104,26 @@ Trên cùng prompt, mọi mức cho cùng 256 ID. Với `docs_4000` và 64 token
 
 `0` nhanh hơn bản cũ ở `docs_400` (1,088x) vì bản mới nạp hết expert lên card lúc mở model, mất 0,8 s. Đây cũng là lý do prefill `docs_4000` tăng từ khoảng 1.930 lên 2.570 tok/s. Tính cả 0,8 s nạp, lượt prefill đầu tiên còn chậm hơn bản cũ một chút (`docs_4000`: khoảng 2,35 s so với 2,07 s).
 
-Code: `gpu/gen_flow.py`, `gpu/drv/flow.rs`, `gpu/rt/flow.rs`, `exp/forward/flow.rs`.
+## Đo tiếp sức trên RTX 4060 (23/12/2026)
+
+So bản này (tiếp sức, chọn token trên card) với bản trước (`e9aca53`), `--ram 22GiB`, các cặp xen kẽ, tok/s:
+
+| Prompt | Bản trước | Bản này | Tỷ lệ từng cặp |
+|---|---|---|---|
+| `docs_4000`, 256 token, 5 cặp | 42,6 / 45,7 / 45,4 / 44,1 / 43,4 | 49,7 / 48,8 / 48,8 / 48,9 / 47,3 | 1,167 / 1,068 / 1,075 / 1,110 / 1,089 |
+| Chat ngắn, 300 token, 3 cặp | 47,3 / 47,1 / 47,0 | 52,6 / 51,8 / 52,7 | 1,112 / 1,101 / 1,121 |
+| Văn bản lặp, 256 token, 3 cặp | 96,7 / 94,4 / 94,8 | 93,7 / 94,4 / 98,4 | 0,969 / 0,999 / 1,038 |
+
+Văn bản lặp chạy bằng lượt kiểm nhiều token nên không đổi. Riêng việc chọn token trên card (`LLMK_GPU_G4`, nay bật mặc định) góp khoảng 1,5–2%.
+
+Kiểm tra: với `LLMK_GPU_FLOW=1` (cách chia việc cũ), accept lệch 0/14 và m5 lệch 0/12. Ở mặc định, cổng KL v2 đạt: 361/384 token đúng top-1, bằng bản cũ; số bước vượt trần 54,5 (trần 60), prompt vượt trung bình 3,0 (trần 4), lỗi top-1 mới 7 (trần 8).
+
+Mỗi token còn khoảng 12 ms card tính, 2–2,8 ms cho lớp đầu ra, và phần đợi CPU. CPU tốn khoảng 50 µs cố định cho mỗi lớp có expert trượt, cộng 62 µs mỗi expert: 2 MB ở khoảng 30 GB/s, gần hết băng thông DDR4-2666 hai kênh. Thêm luồng không nhanh hơn (8 luồng ngang 12, 14 luồng chậm hẳn).
+
+**Đã thử, không giữ:**
+
+- **Đoán expert sắp cần để nạp sẵn vào cache L3.** Chạy router trên đầu vào của khối đứng trước, 16 ID đứng đầu phủ được 66% expert trượt. Tốc độ lại giảm: 39 tok/s với 12 luồng, 44–47 với 1–4 luồng, so với 47–49 khi không đoán. Các luồng nạp giành lõi với luồng xếp lệnh cho card.
+- **Tính lớp 0 trong lúc đọc hàng PLE, và ghi sổ cache trong lúc card tính LM head.** Không khác ngoài nhiễu.
+- **Cache card lớn hơn.** Từ 1.664 lên 2.432 ô chỉ thêm khoảng 2%, nên không làm hai cỡ ô riêng cho Q4_K và Q6_K.
+
+Code: `gpu/gen_flow.py`, `gpu/gen_host.py`, `gpu/drv/{flow,relay}.rs`, `gpu/rt/flow.rs`, `exp/forward/{flow,relay}.rs`, `exp/ffn/relay.rs`, `decoder/late.rs`.

@@ -104,3 +104,31 @@ fn flow_matches_the_waiting_path() {
         );
     }
 }
+
+/// Tiếp sức: CPU tính expert trượt trong lúc card chạy. Cache card cố định (không nhận expert mới)
+/// thì hai đường chia việc như nhau, nên logits phải trùng bit dù mỗi token có nhiều expert trượt.
+#[test]
+#[ignore = "LLMK_GGUF, CUDA, LLMK_GPU_INSERT=0 LLMK_GPU_EXPERT_CAP=1024 (see docs/DECODE_FLOW.md)"]
+fn relay_matches_the_waiting_path() {
+    let model = PathBuf::from(llmk_env::GGUF.os().unwrap());
+    let mut dec = GreedyDecoder::open_mode(&model, 24 << 30, 0, true).unwrap();
+    let words = |n: u32, step: u32| (0..n).map(|i| 1000 + (i * step) % 9000).collect::<Vec<_>>();
+    // Ca sau quá 2.048 vị trí: host còn chọn block cho attention giữa token.
+    for (name, len) in [("ngắn", 300), ("dài", 2100)] {
+        let case = Case {
+            name,
+            prompt: words(len, 37),
+            lead: vec![],
+            steps: words(24, 53),
+            batch: true,
+            levels: &[],
+        };
+        let want = run(&mut dec, &case, "0");
+        for pass in 0..3 {
+            let got = run(&mut dec, &case, "3");
+            let diff = got.iter().zip(&want).filter(|(a, b)| a != b).count();
+            assert_eq!(diff, 0, "{name}: tiếp sức lượt {pass} lệch {diff} logits");
+        }
+        eprintln!("{name}: tiếp sức trùng {} logits", want.len());
+    }
+}

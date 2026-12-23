@@ -158,6 +158,7 @@ impl Runtime {
         self.dev.try_free_ptr(self.etab)?;
         self.etab = 0;
         self.etab_pending.clear();
+        self.etab_late.clear();
         for key in self.experts.keys().copied().collect::<Vec<_>>() {
             self.evict_key(key)?;
         }
@@ -413,8 +414,14 @@ impl Runtime {
             return;
         }
         let entry = etab_entry(slot);
-        self.etab_pending
-            .push((layer * ETAB_EXPERTS + expert, entry));
+        let cell = layer * ETAB_EXPERTS + expert;
+        if slot.is_some() && self.dev.relay_on() {
+            self.etab_late.push((cell, entry));
+            return;
+        }
+        // Expert vừa chép đã bị đẩy: bỏ lần ghi còn hoãn, nếu không nó sẽ đè lên lần xoá này.
+        self.etab_late.retain(|&(late, _)| late != cell);
+        self.etab_pending.push((cell, entry));
     }
 
     /// Mục 4 PLAN_V3: mỗi ô của bảng trên card phải trỏ đúng expert host đang giữ ở đó, hoặc 0
@@ -434,7 +441,7 @@ impl Runtime {
             return Ok(held);
         }
         let mut waiting: HashMap<usize, [u64; 4]> = HashMap::new();
-        for &(cell, entry) in &self.etab_pending {
+        for &(cell, entry) in self.etab_pending.iter().chain(&self.etab_late) {
             waiting.insert(cell, entry);
         }
         let mut raw = vec![0f32; cells * 8];
@@ -486,6 +493,7 @@ impl Runtime {
         }
         self.etab = ptr;
         self.etab_pending.clear();
+        self.etab_late.clear();
         Ok(())
     }
 

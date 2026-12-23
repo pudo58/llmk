@@ -21,7 +21,9 @@ use crate::stack_map::{
 
 mod generate;
 mod head;
+mod late;
 pub use head::*;
+use late::LateRetry;
 
 #[derive(Debug)]
 pub enum DecoderError {
@@ -445,7 +447,7 @@ impl GreedyDecoder {
         generate: bool,
         dump: Option<&std::fs::File>,
     ) -> Result<Option<u32>, DecoderError> {
-        self.run(|model, seq| {
+        self.run_token(|model, seq| {
             let hidden = model.forward_token(seq, token_id)?;
             generate.then(|| model.select(&hidden, dump)).transpose()
         })
@@ -453,7 +455,7 @@ impl GreedyDecoder {
 
     /// Nạp `token_id` rồi trả logits cho token kế tiếp. Dùng cho so sánh teacher-forced.
     pub fn next_logits(&mut self, token_id: u32) -> Result<Vec<f32>, DecoderError> {
-        self.run(|model, seq| {
+        self.run_token(|model, seq| {
             let hidden = model.forward_token(seq, token_id)?;
             model.lm_head(&hidden)
         })

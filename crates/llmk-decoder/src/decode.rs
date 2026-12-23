@@ -415,10 +415,7 @@ fn run_on(
         && !llmk_env::LOGITS_DUMP.is_set()
         && !llmk_env::PROFILE.on()
     {
-        match llmk_env::GPU_G4.raw().as_deref() {
-            Some("1") => 1,
-            _ => 0,
-        }
+        u8::from(llmk_env::GPU_G4.parse::<u64>().unwrap_or(1) != 0)
     } else {
         0
     };

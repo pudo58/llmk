@@ -1,7 +1,7 @@
 //! Decode chạy liền qua runtime: chọn chế độ, DeltaNet, MoE và combine không đợi host.
 
 use super::super::FlowMode;
-use super::super::drv::{FlowDelta, FlowOut};
+use super::super::drv::{FlowDelta, FlowOut, RelayPort};
 use super::*;
 
 impl Runtime {
@@ -133,6 +133,19 @@ pub(crate) fn flow_combine(src: u64, hidden: usize) -> Result<(), GemvError> {
     rt.dev
         .flow_combine(src, hidden)
         .map_err(|err| GemvError::Device(err.msg))
+}
+
+/// Bật tiếp sức cho token vừa `flow_begin`. `None` khi card không nhận (thiếu RAM ghim).
+pub(crate) fn relay_begin(layers: usize) -> Option<RelayPort> {
+    let mut slot = access();
+    slot.as_mut()?.dev.relay_open(layers).ok()
+}
+
+/// Hết phần xếp lệnh và ghi sổ của token tiếp sức.
+pub(crate) fn relay_end() {
+    if let Some(rt) = access().as_ref() {
+        rt.dev.relay_close();
+    }
 }
 
 /// Đặt hàng router của lần `moe_gpu_dev` kế; `None` trả về đường thường.

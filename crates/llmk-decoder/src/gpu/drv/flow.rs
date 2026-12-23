@@ -72,6 +72,12 @@ pub(crate) trait FlowOps {
     /// Hàng router đang đặt, 0 khi đi đường thường.
     fn flow_row(&self) -> u64;
 
+    /// Lớp có hàng router `row`.
+    fn flow_index(&self, row: u64) -> Option<usize>;
+
+    /// Giao ngay các lệnh đã xếp cho card. Trên WDDM driver gom lệnh, có thể giữ tới lần đợi kế.
+    fn submit(&self) -> Result<(), GpuError>;
+
     /// Chỗ ghim cho `floats` f32 K/V mới của `slot`.
     fn flow_kv(&mut self, slot: usize, floats: usize) -> Result<usize, GpuError>;
 
@@ -229,6 +235,27 @@ impl FlowOps for Device {
 
     fn flow_row(&self) -> u64 {
         self.flow.route.get()
+    }
+
+    fn flow_index(&self, row: u64) -> Option<usize> {
+        let off = row
+            .checked_sub(self.flow.rows)
+            .filter(|_| self.flow.rows != 0)?;
+        let layer = usize::try_from(off).ok()? / (ROUTE_ROW * 4);
+        (layer < self.flow.layers).then_some(layer)
+    }
+
+    fn submit(&self) -> Result<(), GpuError> {
+        /// `CUDA_ERROR_NOT_READY`: stream còn lệnh, không phải lỗi.
+        const NOT_READY: i32 = 600;
+        let Some(query) = self.api.stream_query else {
+            return Ok(());
+        };
+        // SAFETY: stream do context này tạo.
+        match unsafe { query(self.stream as *mut c_void) } {
+            NOT_READY => Ok(()),
+            code => self.check(code),
+        }
     }
 
     fn flow_kv(&mut self, slot: usize, floats: usize) -> Result<usize, GpuError> {
