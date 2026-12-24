@@ -1,6 +1,6 @@
 //! Giữ hội thoại trên model thật. Mặc định chạy CPU: mọi token đi từng bước nên phần giữ lại phải trùng
 //! từng bit với đọc lại từ đầu. Có `LLMK_TEST_GPU` thì chạy card, và chỉ so từng bit khi chính sách
-//! expert cố định (docs/D5.md).
+//! expert cố định (docs/D5.md). Thêm `LLMK_LONG_CTX=1` thì cả bộ này chạy theo đường chuỗi dài.
 
 use super::*;
 
@@ -26,7 +26,7 @@ impl Case {
         let model = std::path::PathBuf::from(llmk_env::GGUF.os().unwrap());
         let gpu = llmk_env::TEST_GPU.on();
         let index = llmk_core::open(&model).unwrap();
-        let state = crate::runtime_state_bytes(&index, ctx().into());
+        let state = crate::runtime_state_bytes(&index, ctx().into(), false);
         let session =
             DecodeSession::open(&model, if gpu { 22 << 30 } else { 3 << 30 }, state, gpu).unwrap();
         Self { session, gpu }

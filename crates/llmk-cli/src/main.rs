@@ -75,7 +75,11 @@ fn run() -> Result<(), Stop> {
             } = job;
             warn_ram(ram);
             let index = open(&model).map_err(|err| Stop::Data(err.to_string()))?;
-            let state = state.max(llmk_decoder::runtime_state_bytes(&index, u64::from(ctx)));
+            let state = state.max(llmk_decoder::runtime_state_bytes(
+                &index,
+                u64::from(ctx),
+                gpu,
+            ));
             let plan = plan_file(&index, ram, state).map_err(|err| Stop::Data(err.to_string()))?;
             let probe = probe_model(probe_config(ssd_file_mib), &model)
                 .map_err(|err| Stop::Data(err.to_string()))?;
@@ -190,6 +194,7 @@ fn run_or_bench(mut job: args::Job, prompt: Prompt, bench: bool) -> Result<(), S
     let state = job.state.max(llmk_decoder::runtime_state_bytes(
         &index,
         u64::from(job.ctx),
+        job.gpu,
     ));
     let plan = plan_file(&index, job.ram, state).map_err(|err| Stop::Data(err.to_string()))?;
     if !plan.decision.can_run() {

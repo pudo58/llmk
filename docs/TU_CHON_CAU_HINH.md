@@ -16,7 +16,7 @@ Lúc mở, llmk in những gì đã chọn; `run` in thêm tốc độ đo đư�
 |---|---|---|
 | Card | Dùng card khi card từ đời Ampere (RTX 30xx) và VRAM trống chứa được phần nền của model (1,6 GiB với Qwen4-35B Q4_K_M). Không cần giữ hết expert. Không đạt thì chạy CPU và in lý do. | `--gpu`, `--cpu` |
 | RAM | Mức nhỏ nhất nạp hết model, làm tròn lên GiB. Không đủ thì LRU: lấy RAM trống trừ 1 GiB. | `--ram 24GiB` |
-| Ngữ cảnh | Prompt cộng số token mới, làm tròn lên 256. `serve` dùng 8.192, `plan` dùng 4.096. | `--ctx` |
+| Ngữ cảnh | Prompt cộng số token mới, làm tròn lên 256. `serve` và `api` dùng 32.768 khi có card và RAM vẫn nạp hết model ở mức đó, không thì 8.192. `plan` dùng 4.096. | `--ctx` |
 | Số token mới | Văn bản 1.024, chat 4.096 (dừng sớm ở EOS); file ID, `bench` và `tune` 128. | `--max-new` |
 | Cấu hình `LLMK_*` | Áp mục `llmk tune` đã lưu nếu khớp đúng card, driver, model và RAM. | đặt biến môi trường |
 

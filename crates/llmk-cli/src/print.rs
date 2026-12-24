@@ -238,8 +238,8 @@ Chạy nhanh, llmk tự chọn card, RAM và ngữ cảnh cho máy này:
   llmk bench --model MODEL PROMPT [--ctx 4096] [--max-new 128] [--state 256MiB] [MÁY] [--json]
   llmk bench --model MODEL --gate-list FILE --ctx 4352 --max-new 32 --ram 24GiB [--gpu] [--gate-warm]
   llmk tune --model MODEL PROMPT [--ctx 4096] [--max-new 128] [MÁY] [--repeats 3] [--min-gain 3] [--try TÊN=GIÁ_TRỊ] [--tune-file FILE]
-  llmk serve --model MODEL [--ctx 8192] [--state 256MiB] [MÁY]
-  llmk api --model MODEL [--port 8080] [--ctx 8192] [--thinking on|off] [--effort xhigh|high|low] [--state 256MiB] [MÁY]
+  llmk serve --model MODEL [--ctx N] [--state 256MiB] [MÁY]
+  llmk api --model MODEL [--port 8080] [--ctx N] [--thinking on|off] [--effort xhigh|high|low] [--state 256MiB] [MÁY]
 
 MÁY là [--ram 24GiB|auto] [--gpu | --cpu]. Bỏ trống thì llmk dùng card nếu card chạy được model,
 và lấy mức RAM nhỏ nhất nạp hết model. Đặt --ram bằng số thì phải thêm --gpu mới dùng card.

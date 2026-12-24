@@ -21,6 +21,7 @@ pub(crate) fn settle_decode(keep: &[ExpertKey], total: usize) -> Result<usize, G
     };
     let err = |e: GpuError| GemvError::Device(e.msg);
     rt.ensure_healthy().map_err(err)?;
+    long::stage_done(rt).map_err(err)?;
     if total > 0 && rt.decode_cap >= total && rt.cap >= total {
         return Ok(keep.len());
     }

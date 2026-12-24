@@ -10,7 +10,7 @@ use super::attn_relay::StorePtrs;
 use super::dense::AttnRowMode;
 use super::ops::*;
 use super::{AttnRelay, DevKind, DevMat, Device, FlowDelta, GpuError};
-use llmk_consts::decoder::gpu::drv::attn::ATTN_SPLIT_MAX;
+use llmk_consts::decoder::gpu::drv::attn::{ATTN_SPLIT_MAX, DENSE_MAX};
 use llmk_consts::decoder::gpu::drv::lot::{ATTN_WORK, DELTA_WORK};
 use llmk_consts::decoder::gpu::drv::relay::{PICK_META, PICK_WORDS, RELAY_SPINS};
 use llmk_consts::decoder::gpu::kernel::{
@@ -387,8 +387,10 @@ impl LotOps for Device {
                     &mut args![slot, dst, seq, limit],
                 )?;
                 dst
-            } else {
+            } else if have + t < DENSE_MAX {
                 cell.head
+            } else {
+                return Err(GpuError::msg("chuỗi quá dài để nhìn mọi vị trí"));
             };
             self.attention_core_rows(
                 1,

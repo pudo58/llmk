@@ -14,6 +14,8 @@ mod chunk_attn;
 mod chunk_ffn;
 mod chunk_layer;
 mod flow;
+mod long;
+use long::LongSteps;
 mod lot;
 use flow::FlowLayers;
 use lot::LotSteps;
@@ -199,6 +201,7 @@ impl ExpModel {
         for s in 0..hc {
             seq.state.residual[s * hidden..(s + 1) * hidden].copy_from_slice(embed);
         }
+        self.lengthen(seq, 1)?;
         if crate::gpu::gpu_on()
             && let Some(out) = self.step_dev(seq, session, token, ple)?
         {

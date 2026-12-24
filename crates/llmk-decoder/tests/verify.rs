@@ -167,7 +167,7 @@ fn open(positions: usize) -> (GreedyDecoder, bool) {
     let model = PathBuf::from(llmk_env::GGUF.os().unwrap());
     let fixed = fixed_policy();
     let index = llmk_core::open(&model).unwrap();
-    let state = runtime_state_bytes(&index, positions as u64);
+    let state = runtime_state_bytes(&index, positions as u64, false);
     (
         GreedyDecoder::open_mode(&model, 8 << 30, state, true).unwrap(),
         fixed,

@@ -38,6 +38,8 @@ fn rewind_restores_host_state() {
         idx_lanes: vec![vec![1.0]; SLOTS],
         k_lanes: vec![Vec::new(); SLOTS],
         ple_hist: vec![vec![0.0; 3]],
+        long: None,
+        compress: 4,
     };
     type Snap = (Vec<u32>, [Vec<Vec<f32>>; 6]);
     let snap = |st: &ExpState| -> Snap {
@@ -68,6 +70,7 @@ fn rewind_restores_host_state() {
             let packed = vec![-0.0_f32; 2 * 128 * 8];
             st.idx_lanes[0].clone_from(&packed);
             let mark = st.mark();
+            assert_eq!(mark.loose[0], st.idx_k[0][kept / 4 * 4..], "{tag}");
             for p in kept..kept + extra {
                 push(&mut st, p, 0.5);
             }

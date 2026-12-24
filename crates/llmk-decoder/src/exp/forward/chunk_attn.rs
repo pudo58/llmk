@@ -39,19 +39,36 @@ impl ExpModel {
             }
             if ok {
                 let tick = cx.profile.then(std::time::Instant::now);
-                if let Some(late) = super::super::attn::dense_batch(
-                    session,
-                    cfg,
-                    &mut seq.state,
-                    layer,
-                    w,
-                    &mut cx.dense,
-                    &mut cx.rope,
-                    cx.xbuf,
-                    cx.ys,
-                    cx.n,
-                    (cx.injbuf, &mut cx.tok_inj),
-                )? {
+                let late = if seq.state.long.is_some() {
+                    Some(super::super::attn::long_batch(
+                        session,
+                        cfg,
+                        &mut seq.state,
+                        layer,
+                        w,
+                        &mut cx.dense,
+                        &mut cx.rope,
+                        cx.xbuf,
+                        cx.ys,
+                        cx.n,
+                        (cx.injbuf, &mut cx.tok_inj),
+                    )?)
+                } else {
+                    super::super::attn::dense_batch(
+                        session,
+                        cfg,
+                        &mut seq.state,
+                        layer,
+                        w,
+                        &mut cx.dense,
+                        &mut cx.rope,
+                        cx.xbuf,
+                        cx.ys,
+                        cx.n,
+                        (cx.injbuf, &mut cx.tok_inj),
+                    )?
+                };
+                if let Some(late) = late {
                     cx.kv_late = Some(late);
                     for (inj, gain) in cx
                         .tok_inj

@@ -14,6 +14,7 @@ mod gemv;
 mod graph;
 mod hc;
 mod launch;
+mod long;
 mod lot;
 mod mem;
 mod moe;
@@ -53,6 +54,7 @@ pub(crate) use ffi::{arch_of, nvml_driver_version};
 pub(crate) use flow::{FlowDelta, FlowOut};
 pub(crate) use gdn::GdnLaunch;
 pub(crate) use hc::HcLaunch;
+pub(crate) use long::{FillBox, PackedRows};
 pub(crate) use lot::{LotHc, LotMoe};
 pub(crate) use moe::{ColdPair, MmaJob, MoeLaunch};
 pub(crate) use moe_group::GroupJob;
@@ -70,6 +72,7 @@ pub(crate) mod ops {
     pub(crate) use super::gdn::{GdnKernelOps, GdnOps};
     pub(crate) use super::gemv::{GemvOps, GemvRowsOps};
     pub(crate) use super::hc::{HcBatchOps, HcOps};
+    pub(crate) use super::long::LongOps;
     pub(crate) use super::lot::LotOps;
     pub(crate) use super::mem::{BulkOps, CopyOps, MemOps, PinOps, PrefetchOps, PrewarmOps};
     pub(crate) use super::moe::{MoeBatchOps, MoeFastOps, MoeManyOps, MoeOps};
@@ -195,6 +198,7 @@ pub(crate) struct Device {
     kv_back: dense::KvBack,
     /// Hộp thư giữa card và CPU của token đang chạy.
     relay: relay::Relay,
+    long: long::LongCard,
     /// Vùng của lượt kiểm nhiều token.
     lot: lot::Lot,
     /// Mục 4 PLAN_V3: vùng đệm host (bộ nhớ thường) mà `htod_bytes` chép nguồn vào trước khi xếp

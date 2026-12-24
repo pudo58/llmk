@@ -279,7 +279,7 @@ impl GreedyDecoder {
             .transpose()
             .map_err(DecoderError::Layout)?;
         let index = llmk_core::open(path).map_err(|err| DecoderError::Layout(err.to_string()))?;
-        let state_bytes = state_bytes.max(runtime_state_bytes(&index, 4096));
+        let state_bytes = state_bytes.max(runtime_state_bytes(&index, 4096, use_gpu));
         // Chạy trên card thì card giữ bản chính của trọng số resident.
         let session = Session::open_index(path, index, ram_bytes, state_bytes, use_gpu)?;
         let cfg = stack_config_from_index(session.index())?;

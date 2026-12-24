@@ -372,12 +372,17 @@ impl AttnOps for Device {
             if selected.is_empty() {
                 return Err(GpuError::msg("thiếu vị trí attention sparse"));
             }
-            super::dense::attention_metadata(meta, have, &[selected])?;
+            // Chuỗi dài: `selected` là ô trong vùng của lớp, không phải vị trí.
+            let last = if self.long_on() { cap - 1 } else { have };
+            super::dense::attention_metadata(meta, last, &[selected])?;
             self.htod_bytes(self.at(off_sel), f32_bytes(meta))?;
         }
         if !j.flow {
             // SAFETY: event do ensure_readback tạo.
             self.check(unsafe { (self.api.event_record)(self.rb_event as *mut c_void, stream) })?;
+        }
+        if self.long_on() {
+            self.long_fill(j.slot, kc_all, vc_all)?;
         }
         if j.direct {
             self.attention_core_rows(

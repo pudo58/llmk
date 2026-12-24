@@ -16,6 +16,10 @@ pub(crate) fn relay_kind(
     use super::super::plan::AttentionKernel::{Dense, Pipeline};
     use llmk_consts::decoder::gpu::drv::attn::ATTN_SPLIT_POS;
     let slot = state.attn_slot[layer]?;
+    if state.long.is_some() {
+        // Lô kiểm nhiều token chưa có cho chuỗi dài.
+        return (ahead == 0).then_some(true);
+    }
     let n_pos = state.k_cache[slot].len() / 512 + ahead + 1;
     let shape = (cfg.n_q, cfg.n_kv, cfg.head_dim, cfg.hidden) == (16, 2, 256, 2048);
     if !shape || n_pos <= ATTN_SPLIT_POS || cfg.rope_dim > 256 {
@@ -96,6 +100,10 @@ fn relay_job<'a>(
         eps: cfg.eps,
         k_cache: &state.k_cache[slot],
         v_cache: &state.v_cache[slot],
+        put: state
+            .long
+            .is_some()
+            .then(|| super::long::put_of(state.tokens.len())),
     })
 }
 
@@ -106,6 +114,8 @@ struct PickState {
     raw: Vec<f32>,
     blocks: Vec<f32>,
     lanes: Vec<f32>,
+    /// Chuỗi dài thì các khoá ở trên để trống.
+    long: Option<super::long::LongPick>,
     /// Sau mỗi token của lượt: độ dài `blocks`, `lanes`, và nhóm 8 cuối của `lanes`.
     marks: Vec<(usize, usize, Vec<f32>)>,
 }
@@ -120,10 +130,20 @@ pub(crate) struct Picks {
 impl Picks {
     /// Lấy khoá indexer của các lớp trong `layers` ra khỏi `state`. Phải `put_back` sau token.
     pub(crate) fn take(state: &mut ExpState, layers: impl Iterator<Item = usize>) -> Self {
+        let have = state.tokens.len();
         let layers = layers
             .filter_map(|layer| {
                 let slot = state.attn_slot[layer]?;
+                let long = state.long.as_mut().map(|long| {
+                    let mut pool = std::mem::take(&mut long.pools[slot]);
+                    pool.put(have);
+                    super::long::LongPick {
+                        rows: std::mem::take(&mut long.slots[slot]),
+                        pool,
+                    }
+                });
                 Some(PickState {
+                    long,
                     layer,
                     slot,
                     raw: std::mem::take(&mut state.idx_k[slot]),
@@ -141,6 +161,11 @@ impl Picks {
 
     pub(crate) fn put_back(self, state: &mut ExpState) {
         for p in self.layers {
+            if let (Some(long), Some(pick)) = (&mut state.long, p.long) {
+                long.slots[p.slot] = pick.rows;
+                long.pools[p.slot] = pick.pool;
+                continue;
+            }
             state.idx_k[p.slot] = p.raw;
             state.idx_blk[p.slot] = p.blocks;
             state.idx_lanes[p.slot] = p.lanes;
@@ -174,14 +199,29 @@ impl Picks {
         };
         let tick = std::time::Instant::now();
         let (key, query) = sent.split_at(cfg.indexer_dim);
-        let keys = (&mut p.raw, &mut p.blocks, &mut p.lanes);
-        let picked = pick_positions(cfg, w, have + 1, keys, query, key);
+        let mut last = have;
+        let picked = if let Some(long) = &mut p.long {
+            last = llmk_consts::decoder::exp::long::LAST_SLOT;
+            let gone = || ExpError::Layout("thiếu hộp K/V của chuỗi dài".into());
+            port.fill_box(p.slot)
+                .ok_or_else(gone)
+                .and_then(|fill| long.pick(cfg, w, have + 1, (query, key), fill))
+        } else {
+            let keys = (&mut p.raw, &mut p.blocks, &mut p.lanes);
+            pick_positions(cfg, w, have + 1, keys, query, key)
+        };
         // Lỗi vẫn phải trả lời để card không đợi hết hạn.
         let (list, failed) = match picked {
             Ok(list) => (list, None),
             Err(err) => (Vec::new(), Some(err)),
         };
-        let sent = port.reply_pick(mailbox, have, list);
+        let sent = port.reply_pick(mailbox, last, list);
+        if p.long.is_some() {
+            return match failed {
+                Some(err) => Err(err),
+                None => sent.map(|()| true).map_err(ExpError::Layout),
+            };
+        }
         let tail = p.lanes.len().saturating_sub(128 * DOT_LANES);
         p.marks
             .push((p.blocks.len(), p.lanes.len(), p.lanes[tail..].to_vec()));

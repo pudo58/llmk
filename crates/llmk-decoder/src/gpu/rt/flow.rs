@@ -69,20 +69,25 @@ impl Runtime {
         };
         let q_norm = self.pinned_vec(job.q_norm)?;
         let k_norm = self.pinned_vec(job.k_norm)?;
-        self.relay_kv(job, 1)?;
-        self.dev
-            .attn_relay(&AttnRelay {
-                mats,
-                out,
-                pick,
-                x: job.x_dev,
-                q_norm,
-                k_norm,
-                table: job.table,
-                slot: job.slot,
-                eps: job.eps,
-            })
-            .map(Some)
+        match job.put {
+            Some(put) => self.dev.long_enter(job.slot, put)?,
+            None => self.relay_kv(job, 1)?,
+        }
+        let y = self.dev.attn_relay(&AttnRelay {
+            mats,
+            out,
+            pick,
+            x: job.x_dev,
+            q_norm,
+            k_norm,
+            table: job.table,
+            slot: job.slot,
+            eps: job.eps,
+        });
+        if job.put.is_some() {
+            self.dev.long_leave(job.slot);
+        }
+        y.map(Some)
     }
 
     /// Chế độ của token kế, sau khi KV đã đủ chỗ cho nó.

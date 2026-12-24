@@ -160,6 +160,7 @@ pub(crate) fn open_session(job: &mut Job) -> Result<DecodeSession, Stop> {
     let state = job.state.max(llmk_decoder::runtime_state_bytes(
         &index,
         u64::from(job.ctx),
+        job.gpu,
     ));
     let plan = plan_file(&index, job.ram, state).map_err(|err| Stop::Data(err.to_string()))?;
     if !plan.decision.can_run() {

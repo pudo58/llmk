@@ -268,7 +268,8 @@ impl MemOps for Device {
             .iter()
             .map(|&(ptr, _, _)| size(ptr))
             .sum::<usize>()
-            + size(self.res_own);
+            + size(self.res_own)
+            + self.long_ptrs().map(size).sum::<usize>();
         let scratch = [
             self.x,
             self.y,

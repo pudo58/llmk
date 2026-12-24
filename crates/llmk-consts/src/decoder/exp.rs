@@ -105,6 +105,44 @@ pub mod habit {
     pub const FADE_SLOW: f32 = 1.0 - 1.0 / 256.0;
 }
 
+pub mod long {
+    /// Chuỗi dài hơn mức này thì K/V giữ 8 bit trong RAM, card chỉ giữ phần đang dùng (`exp/long.rs`).
+    pub const LONG_MIN: usize = 16_384;
+
+    /// Số hàng mỗi khối bộ nhớ của `Rows`.
+    pub const BLOCK: usize = 1024;
+
+    /// Một hàng K/V 8 bit: K rồi V, mỗi thứ hai head 256.
+    pub const KV_ROW: usize = 1024;
+    pub const KV_HEADS: usize = 4;
+
+    /// Số khoá xếp cạnh nhau, và số byte của một nhóm.
+    pub const LANE: usize = 8;
+    pub const LANE_BYTES: usize = LANE * 128;
+
+    /// Số nhóm khoá quét một lượt cho cả nhóm hàng, vừa cache L2; và số hàng mỗi nhóm.
+    pub const TILE: usize = 128;
+    pub const TOGETHER: usize = 16;
+
+    /// Lấy mẫu một trên chừng này nhóm khoá để đoán ngưỡng điểm, và lấy dư chừng này lần.
+    pub const SAMPLE: usize = 16;
+    pub const SLACK: usize = 2;
+
+    /// Mỗi lớp giữ trên card chừng này hàng K/V: vòng cho token vừa viết, rồi phần chép lên khi cần.
+    pub const RING: usize = 512;
+    pub const POOL: usize = RING + 8192;
+
+    /// Vị trí cuối mà header của lõi attention chấp nhận, khi danh sách là ô thay vì vị trí.
+    pub const LAST_SLOT: usize = POOL - 1;
+
+    /// Vị trí không có trên card.
+    pub const NONE: u16 = u16::MAX;
+
+    /// Hàng nhiều nhất một token cần chép lên: 2.048 vị trí được chọn, khối cuối chưa đủ, và hàng của token
+    /// trước.
+    pub const FILL: usize = 2052;
+}
+
 pub mod plan {
     /// Mặc định thật của `LLMK_GPU_HC_MMA` (registry `llmk-env` chỉ để hiển thị):
     /// - `0`: giữ FP32 (`q4gemmr`/`q6gemm8`);

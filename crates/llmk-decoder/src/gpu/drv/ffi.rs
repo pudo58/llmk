@@ -274,6 +274,7 @@ impl Api {
             bulk: mem::Bulk::default(),
             kv_back: dense::KvBack::default(),
             relay: relay::Relay::default(),
+            long: long::LongCard::default(),
             lot: lot::Lot::default(),
             res: 0,
             res_cap: 0,
@@ -360,7 +361,9 @@ fn ptx_text() -> &'static str {
         "\n",
         include_str!("../host.ptx"),
         "\n",
-        include_str!("../sketch.ptx")
+        include_str!("../sketch.ptx"),
+        "\n",
+        include_str!("../long.ptx")
     )
 }
 

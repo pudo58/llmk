@@ -149,6 +149,7 @@ pub(crate) fn turn_free(home: TurnHome) {
 pub(crate) fn forget_kv() {
     if let Some(rt) = access().as_mut() {
         rt.dev.attn_kv_truncate(&[]);
+        rt.dev.long_forget();
     }
 }
 

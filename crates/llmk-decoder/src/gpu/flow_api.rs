@@ -115,6 +115,59 @@ impl RelayPort {
     pub(crate) fn late(&self) -> bool {
         match *self {}
     }
+
+    pub(crate) fn fill_box(&self, _: usize) -> Option<FillBox> {
+        match *self {}
+    }
+}
+
+#[cfg(any(windows, target_os = "linux"))]
+pub(crate) use super::drv::{FillBox, PackedRows};
+
+/// Nền không có card: không bao giờ có chuỗi dài.
+#[cfg(not(any(windows, target_os = "linux")))]
+pub(crate) type PackedRow<'a> = (&'a [i8], &'a [f32]);
+
+#[cfg(not(any(windows, target_os = "linux")))]
+pub(crate) struct PackedRows<'a> {
+    pub count: usize,
+    pub row: &'a (dyn Fn(usize) -> PackedRow<'a> + Sync),
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+#[derive(Clone, Copy)]
+pub(crate) enum FillBox {}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+impl FillBox {
+    pub(crate) fn write<'a>(
+        &self,
+        _: &[(u32, u32)],
+        _: impl Fn(usize) -> PackedRow<'a>,
+    ) -> Result<(), String> {
+        match *self {}
+    }
+}
+
+/// Xem `rt::long_ready`.
+#[cfg_attr(not(any(windows, target_os = "linux")), allow(unused_variables))]
+pub(crate) fn long_ready(slots: usize) -> Result<Option<u64>, GemvError> {
+    on_card!(rt::long_ready(slots), Ok(None))
+}
+
+/// Xem `rt::long_load`.
+#[cfg_attr(not(any(windows, target_os = "linux")), allow(unused_variables))]
+pub(crate) fn long_load(slot: usize, rows: PackedRows<'_>, more: usize) -> Result<(), GemvError> {
+    on_card!(
+        rt::long_load(slot, rows, more),
+        Err(GemvError::Device("nền này không có card".into()))
+    )
+}
+
+/// Hộp chép thêm K/V của lớp attention `slot`.
+#[cfg_attr(not(any(windows, target_os = "linux")), allow(unused_variables))]
+pub(crate) fn long_box(slot: usize) -> Option<FillBox> {
+    on_card!(rt::long_box(slot), None)
 }
 
 /// Bật tiếp sức cho token vừa `flow_begin`. `None` khi card không nhận.

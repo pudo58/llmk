@@ -19,3 +19,15 @@ fn a_prompt_goes_where_it_loses_least() {
     assert_eq!(at(&to(8, &[])), kept(8, Some(1), false));
     assert_eq!(fit(&[], &[], &[1, 2]), Fit::default());
 }
+
+#[test]
+fn the_shelf_drops_what_is_cheap_to_read_again() {
+    // Mốc giữa chỉ giữ khi mất nó thì phải đọc lại nhiều.
+    assert_eq!(worth(&[300, 330, 700]), [true, false, true]);
+    assert_eq!(worth(&[300, 24_576, 27_000]), [true, true, true]);
+    assert_eq!(worth(&[27_000]), [true]);
+    // Tài liệu 400.000 token đáng giữ hơn chat ngắn vừa dùng, còn hai chat bằng nhau thì bỏ cuộc cũ.
+    assert!(value(400_000, 5) > value(500, 0));
+    assert!(value(500, 3) < value(500, 0));
+    assert!(value(5_000, 30) < value(500, 0));
+}

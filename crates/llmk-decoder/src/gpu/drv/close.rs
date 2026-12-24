@@ -36,6 +36,7 @@ impl Drop for Device {
         }
         self.bulk_free();
         self.relay_free();
+        self.long_free();
         self.pick_free();
         self.lot_free();
         self.tape_free();

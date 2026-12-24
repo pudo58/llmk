@@ -22,7 +22,7 @@ Mở `http://127.0.0.1:8080` trong trình duyệt để chat ngay, không cần 
 | Cờ | Mặc định | Ý nghĩa |
 | --- | --- | --- |
 | `--port` | 8080 | Cổng. `0` để hệ điều hành chọn, đọc địa chỉ ở dòng in ra. |
-| `--ctx` | 8192 | Số token tối đa của cả hội thoại, gồm câu trả lời. |
+| `--ctx` | tự chọn | Số token tối đa của cả hội thoại, gồm câu trả lời. Tự chọn là 32.768, hoặc 8.192 khi chạy CPU hay máy không nạp hết được model. Qwen4 trên card nhận tới 400.000 ([ngữ cảnh dài](NGU_CANH_DAI.md)). |
 | `--thinking on\|off`, `--effort` | `on`, `high` | Dùng khi yêu cầu không nói gì về thinking. |
 
 Các cờ chọn card và RAM giống `serve`.
@@ -89,7 +89,7 @@ print(llm.chat.completions.create(model="llmk", messages=chat, tools=tools).choi
 - **`"stream": true`** gửi tên tool ngay khi biết, rồi gửi dần tham số. Giá trị kiểu chuỗi ra từng chữ, kiểu khác ra một lần khi đủ.
 - **Kiểu của tham số** theo `parameters.properties`. Model viết `5` thì tham số khai báo `integer` ra số, khai báo `string` hoặc không khai báo ra chuỗi. llmk không ép model theo đúng schema: thiếu tham số hay sai kiểu vẫn có thể xảy ra, bên gọi phải tự kiểm. `strict` được chuyển cho model nhưng không có tác dụng ràng buộc.
 - **Hết token giữa lời gọi** (`finish_reason` là `length`) thì JSON tham số bị cụt, như OpenAI.
-- Khai báo tool nằm ở đầu hội thoại và tính vào ngữ cảnh. Công cụ viết code hay gửi vài nghìn token khai báo, nên hãy mở `llmk api` với `--ctx` lớn hơn 8.192.
+- Khai báo tool nằm ở đầu hội thoại và tính vào ngữ cảnh. Công cụ viết code hay gửi vài nghìn token khai báo cùng nhiều file: hết chỗ thì mở `llmk api` với `--ctx` lớn hơn, ví dụ `--ctx 200000`.
 
 Chữ trong khai báo, tham số và kết quả tool luôn được mã hoá như văn bản thường, nên nội dung một file hay trang web không giả được thẻ điều khiển của model. Nó vẫn có thể viết lời dụ model làm việc khác, nên tool nào có hậu quả thì bên gọi phải hỏi người dùng trước khi chạy.
 
@@ -174,8 +174,8 @@ Làm vậy để không ai phải đợi người khác xong, chứ không làm 
 
 **Cuộc chat mới dùng lại phần đầu chung.** `system` và khai báo tool giống cuộc trước thì không phải đọc lại. Phần này phải dài từ 256 token.
 
-- **RAM.** Giữ tối đa 8 cuộc và 2 GB, mỗi cuộc khoảng 130–200 MB cộng 40–60 KB mỗi token. Cuộc lâu không dùng bị bỏ trước. Máy còn dưới 3 GB trống thì giữ ít hơn, dưới 1,5 GB thì bỏ hết.
-- **Tài liệu dài chen vào** thì các câu đang viết phải đợi đọc xong nó: 3.700 token khoảng 3,5 giây.
+- **RAM.** Giữ tối đa 8 cuộc và 6 GB. Mỗi cuộc khoảng 130–200 MB, cộng 40–60 KB mỗi token khi dưới 16.384 token, 11 KB khi dài hơn. Chật thì bỏ trước cuộc đọc lại nhanh nhất: ngắn, hoặc lâu không dùng. Máy còn dưới 2 GB trống thì giữ ít hơn, dưới 1,5 GB thì bỏ hết.
+- **Tài liệu dài chen vào** thì các câu đang viết phải đợi đọc xong nó: 3.700 token khoảng 3,5 giây, 100.000 token gần hai phút.
 - **Đọc trước** chỉ chạy khi không có câu nào đang viết.
 - `LLMK_DETERMINISTIC=1` thì làm lần lượt từng câu và không cất gì.
 

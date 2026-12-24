@@ -1,4 +1,5 @@
 use super::config::ExpConfig;
+use super::long::LongState;
 use llmk_consts::decoder::exp::state::LANES;
 
 pub struct ExpState {
@@ -20,6 +21,10 @@ pub struct ExpState {
     /// Bản sao K xếp làn cho attention CPU (L9): khối 8 vị trí, `[khối][kv][i][làn]`.
     pub k_lanes: Vec<Vec<f32>>,
     pub ple_hist: Vec<Vec<f32>>,
+    /// Chuỗi dài: K/V và khoá indexer nằm ở đây, sáu mảng tương ứng ở trên để trống.
+    pub(crate) long: Option<LongState>,
+    /// Số vị trí mỗi khối indexer.
+    pub(super) compress: usize,
 }
 
 impl ExpState {
@@ -74,7 +79,22 @@ impl ExpState {
             idx_blk,
             k_lanes,
             ple_hist,
+            long: None,
+            compress: cfg.compress.iter().copied().max().unwrap_or(0).max(1) as usize,
         }
+    }
+
+    /// Khoá thô của các vị trí chưa đủ một khối, từng lớp.
+    fn loose_keys(&self) -> Vec<Vec<f32>> {
+        if let Some(long) = &self.long {
+            return long.slots.iter().map(|slot| slot.raw.clone()).collect();
+        }
+        let len = self.tokens.len().max(1);
+        let loose = self.tokens.len() % self.compress;
+        self.idx_k
+            .iter()
+            .map(|keys| keys[keys.len() - keys.len() / len * loose..].to_vec())
+            .collect()
     }
 }
 
@@ -84,6 +104,8 @@ pub(super) struct StateMark {
     tokens: usize,
     attn: Vec<AttentionMark>,
     pub(super) ple_hist: Vec<Vec<f32>>,
+    /// Để lùi khi chuỗi đã thành chuỗi dài từ lúc đặt mốc. Chỉ có ở mốc đặt giữa hai lượt.
+    pub(super) loose: Vec<Vec<f32>>,
 }
 
 #[derive(Clone, Default)]
@@ -167,6 +189,7 @@ impl ExpState {
     pub(super) fn mark(&self) -> StateMark {
         let mut mark = StateMark::default();
         mark.prepare(self, 0);
+        mark.loose = self.loose_keys();
         mark
     }
 
@@ -175,6 +198,11 @@ impl ExpState {
         let mut out = Self::new(cfg);
         let head = |v: &Vec<f32>, n: usize| v[..n.min(v.len())].to_vec();
         out.tokens = self.tokens[..mark.tokens].to_vec();
+        if let Some(long) = &self.long {
+            let mut long = long.clone();
+            long.pools.iter_mut().for_each(|pool| pool.clear());
+            out.long = Some(long);
+        }
         for (s, m) in mark.attn.iter().enumerate() {
             let [k, v, idx_k, idx_blk, lanes, packed] = m.lengths;
             out.k_cache[s] = head(&self.k_cache[s], k);
@@ -190,7 +218,8 @@ impl ExpState {
 
     /// RAM của K/V và các khoá dẫn xuất.
     pub(super) fn bytes(&self) -> usize {
-        [
+        let long = self.long.as_ref().map_or(0, LongState::bytes);
+        let short: usize = [
             &self.k_cache,
             &self.v_cache,
             &self.idx_k,
@@ -201,12 +230,17 @@ impl ExpState {
         .into_iter()
         .flatten()
         .map(|v| v.capacity() * 4)
-        .sum()
+        .sum();
+        short + long
     }
 
     /// Bỏ đuôi chưa nhận. K/V và khoá khối chỉ nối thêm, làn K cuối phải xoá đuôi.
     pub(super) fn rewind(&mut self, mark: &StateMark, kv_dim: usize) {
         self.tokens.truncate(mark.tokens);
+        self.ple_hist.clone_from(&mark.ple_hist);
+        if let Some(long) = &mut self.long {
+            return long.truncate(mark.tokens, &mark.loose, self.compress);
+        }
         for (s, m) in mark.attn.iter().enumerate() {
             let [k, v, idx_k, idx_blk, lanes, packed] = m.lengths;
             self.k_cache[s].truncate(k);
@@ -233,6 +267,5 @@ impl ExpState {
                 }
             }
         }
-        self.ple_hist.clone_from(&mark.ple_hist);
     }
 }

@@ -67,6 +67,7 @@ pub(crate) fn run(job: Job, list: &Path, warm: bool) -> Result<(), Stop> {
     let state = job.state.max(llmk_decoder::runtime_state_bytes(
         &index,
         u64::from(job.ctx),
+        job.gpu,
     ));
     drop(index);
     let mut session = DecodeSession::open(&job.model, job.ram, state, job.gpu)

@@ -12,5 +12,8 @@ pub const NEW_FIXED: u32 = 128;
 /// Ngữ cảnh của `serve`, nơi chưa biết trước prompt.
 pub const SERVE_CTX: u32 = 8192;
 
+/// Ngữ cảnh của `serve` khi chạy bằng card và RAM vẫn nạp hết model ở mức này.
+pub const SERVE_WIDE: u32 = 32_768;
+
 /// Ngữ cảnh tự chọn làm tròn lên bội này.
 pub const CTX_STEP: u32 = 256;

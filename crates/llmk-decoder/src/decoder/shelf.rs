@@ -6,7 +6,7 @@
 use super::*;
 use crate::exp::habit::OpenAnswer;
 use crate::exp::{TurnMark, TurnSteps};
-use llmk_consts::decoder::decode::{SHELF_BYTES, SHELF_COUNT, SHELF_SPARE};
+use llmk_consts::decoder::decode::{LONG_GAP, SHELF_BYTES, SHELF_COUNT, SHELF_SPARE};
 
 pub(crate) struct Parked {
     seq: Sequence,
@@ -71,6 +71,19 @@ impl Sequence {
     }
 }
 
+/// Mốc giữa đáng giữ khi cất: mất nó thì phải đọc lại nhiều. Mốc đầu là phần chung với cuộc chat khác, mốc
+/// cuối để đọc lại câu trả lời, nên luôn giữ.
+fn worth(at: &[usize]) -> Vec<bool> {
+    (0..at.len())
+        .map(|i| i == 0 || i + 1 == at.len() || at[i] - at[i - 1] >= LONG_GAP)
+        .collect()
+}
+
+/// Cất tiếp `tokens` token, `age` lượt chưa dùng, thì lợi chừng nào.
+fn value(tokens: usize, age: u64) -> u64 {
+    tokens as u64 * 1000 / (age + 1)
+}
+
 impl Parked {
     fn bytes(&self) -> usize {
         let marks: usize = self.seq.turns.iter().map(TurnMark::bytes).sum();
@@ -97,17 +110,15 @@ impl Shelf {
         Some(self.live.swap_remove(at).1)
     }
 
-    /// Cất một cuộc chat đã xong. Chật thì bỏ cuộc lâu không dùng nhất.
+    /// Cất một cuộc chat đã xong. Chật thì bỏ dần cuộc rẻ nhất: ngắn, hoặc lâu không dùng.
     pub(crate) fn keep(&mut self, mut parked: Parked) {
         if !parked.seq.answered() {
             return;
         }
-        // Mốc giữa chỉ giúp khi sửa câu đang gõ. Mốc đầu là phần chung với cuộc chat khác, mốc cuối để đọc
-        // lại câu trả lời.
         let turns = &mut parked.seq.turns;
-        if turns.len() > 2 {
-            turns.drain(1..turns.len() - 1);
-        }
+        let at: Vec<usize> = turns.iter().map(TurnMark::tokens).collect();
+        let mut keep = worth(&at).into_iter();
+        turns.retain(|_| keep.next() == Some(true));
         self.clock += 1;
         parked.used = self.clock;
         self.idle.push(parked);
@@ -118,7 +129,8 @@ impl Shelf {
             if self.idle.len() <= SHELF_COUNT && held <= SHELF_BYTES && over == 0 {
                 return;
             }
-            let Some(old) = (0..self.idle.len()).min_by_key(|&i| self.idle[i].used) else {
+            let cost = |p: &Parked| value(p.seq.fed().len(), self.clock - p.used);
+            let Some(old) = (0..self.idle.len()).min_by_key(|&i| cost(&self.idle[i])) else {
                 return;
             };
             over = over.saturating_sub(self.idle.swap_remove(old).bytes());

@@ -177,8 +177,12 @@ pub(crate) fn attention_dense(
     let Some(rt) = slot.as_mut() else {
         return Ok(None);
     };
-    rt.attention_dense(plan, j)
-        .map_err(|e| GemvError::Device(e.msg))
+    let run = rt.attention_dense(plan, j);
+    if j.long {
+        // Vùng tạm dùng chung cho lớp kế.
+        rt.dev.long_leave(j.slot);
+    }
+    run.map_err(|e| GemvError::Device(e.msg))
 }
 
 pub(crate) fn attention_kv_take(k: &mut Vec<f32>, v: &mut Vec<f32>) -> Result<(), GemvError> {

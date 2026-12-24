@@ -24,6 +24,7 @@ A hybrid CPU + CUDA inference runtime for Qwen4 MoE and Qwen3.5/3.6 MoE, written
 - **No CUDA toolkit.** The GPU backend loads the CUDA Driver API at runtime, from `nvcuda.dll` on Windows and `libcuda.so.1` on Linux. All kernels are hand-written PTX embedded in the binary.
 - **Checked against the previous build.** On Qwen4 an optimization is accepted only when the logits dumps stay byte-identical to the previous build. The few that change rounding on purpose (FP16 Tensor Core HC in prefill, `LLMK_GPU_HC_MMA`) must first pass a KL gate.
 - **Zero dependencies.** The workspace has seven crates and nothing from crates.io: GGUF parsing, quantized GEMV, thread pool and CUDA bindings are all in-tree.
+- **Long documents.** Qwen4 reads up to 400,000 tokens on an 8 GB card with 32 GB of RAM (`--ctx 400000`). Past 16,384 tokens the KV cache moves to 8-bit rows in RAM, and the card holds only the blocks that attention picks ([how it works](docs/NGU_CANH_DAI.md), in Vietnamese).
 - **Low-RAM mode.** With a RAM budget below the model size, experts go through an LRU cache with Direct I/O and parallel SSD reads. With an 8 GiB budget it still decodes at 34.8 tok/s after a 399-token prompt.
 
 ## Supported models
@@ -113,8 +114,8 @@ llmk run    --model MODEL PROMPT [--ctx 4096] [--max-new 128] [--state 256MiB] [
 llmk bench  --model MODEL PROMPT [--ctx 4096] [--max-new 128] [--state 256MiB] [--json] [MACHINE]
 llmk bench  --model MODEL --gate-list FILE --ctx 4352 --max-new 32 --ram 24GiB [--gpu] [--gate-warm]
 llmk tune   --model MODEL PROMPT [--ctx 4096] [--max-new 128] [MACHINE] [--repeats 3] [--min-gain 3] [--try NAME=VALUE] [--tune-file FILE]
-llmk serve  --model MODEL [--ctx 8192] [--state 256MiB] [MACHINE]
-llmk api    --model MODEL [--port 8080] [--ctx 8192] [--thinking on|off] [--effort xhigh|high|low] [--state 256MiB] [MACHINE]
+llmk serve  --model MODEL [--ctx N] [--state 256MiB] [MACHINE]
+llmk api    --model MODEL [--port 8080] [--ctx N] [--thinking on|off] [--effort xhigh|high|low] [--state 256MiB] [MACHINE]
 ```
 
 Anything you leave out is chosen for the machine ([details](docs/TU_CHON_CAU_HINH.md), in Vietnamese). llmk uses the GPU if it can hold the model's resident weights, takes the smallest RAM budget that preloads every expert, falls back to an LRU cache when RAM is short, and sizes the context to the prompt. It prints its choices and warns when freeing RAM would help. If you set `--ram` to a number, add `--gpu` to use the card.
@@ -323,6 +324,7 @@ The defaults are the fastest measured configuration. The `LLMK_*` variables belo
 | `LLMK_GPU_MEM` | tắt | `1`: in dòng `LLMK_GPU_MEM` ở mỗi mốc pha (mở model, cấp vùng prefill, đỉnh prefill, sau prefill, sau làm nóng, sau decode, reset) gồm VRAM trống, phần llmk đang giữ và đỉnh của pha, chia theo trọng số, expert, trạng thái chuỗi, scratch và vùng tạm, cùng số slot, số lần cấp phát, RSS và RAM trống. Xem [D3](docs/D3.md). Không dùng khi đo tốc độ |
 | `LLMK_GPU_VRAM_LIMIT` | tắt | Hạn mức (MiB) cho tổng bộ nhớ device llmk được cấp, kể cả trọng số ghim. Vượt hạn mức thì lời cấp phát trả lỗi thiếu VRAM như driver. Dùng để thử đường thiếu VRAM và giữ cùng sức chứa khi A/B. Với `LLMK_DETERMINISTIC=1` đây là ngân sách cố định, vùng từ 1 MiB tính tròn trang 2 MiB |
 | `LLMK_HABIT` | cạnh model | [Nhớ thói quen](docs/THOI_QUEN.md): `llmk api` nhớ mỗi loại câu hỏi hay dùng expert nào trong `MODEL.llmk-habit`. Đặt đường dẫn khác để đổi chỗ lưu, `0` để tắt. |
+| `LLMK_LONG_CTX` | `16384` | Hội thoại dài hơn số token này thì giữ K/V ở 8 bit trong RAM, card chỉ giữ phần đang dùng ([ngữ cảnh dài](docs/NGU_CANH_DAI.md)). Chỉ có tác dụng khi chạy bằng card và model có indexer (Qwen4). |
 | `LLMK_SHARE` | bật | [Nhường máy](docs/NHUONG_MAY.md): `llmk api` trả bớt VRAM khi ứng dụng khác thiếu và RAM khi máy sắp hết, rồi lấy lại khi dư. Chỉ trên Windows. `0` để tắt. |
 | `LLMK_GPU_PIN_RAM` | auto | Ghim RAM chứa expert (`cuMemHostRegister`) để card đọc thẳng khi prefill, không qua bước CPU chép sang vùng đệm. Chỉ có tác dụng khi expert được nạp hết vào RAM (preload); chế độ LRU, thường gặp ở máy ít RAM, bỏ qua. `auto` ghim tối đa nửa RAM vật lý, và không ghim nếu lúc đó RAM trống dưới 2 GiB; phần không ghim Windows vẫn đẩy ra đĩa được khi ứng dụng khác cần. Đặt số GiB để chọn mức, `0` để tắt. RAM đã ghim không bị đẩy ra đĩa cho tới khi llmk thoát. Driver tự giới hạn tổng bộ nhớ ghim (khoảng 15 GiB trên máy 32 GB); phần vượt giới hạn chép như cũ. Logits không đổi. |
 | `LLMK_GPU_MOE_ROUTE_BATCH` | bật | Bước A2: prefill theo lô chạy router và shared expert của cả lô trên card. `0`: router từng token |
@@ -349,6 +351,7 @@ The defaults are the fastest measured configuration. The `LLMK_*` variables belo
   - [`docs/QWEN35_PREFILL.md`](docs/QWEN35_PREFILL.md): Qwen3.5/3.6 MoE on the GPU path
   - [`docs/REFACTOR_V3.md`](docs/REFACTOR_V3.md): code layout
   - [`docs/KE_HOACH_KERNEL_RUST.md`](docs/KE_HOACH_KERNEL_RUST.md) and [`docs/KE_HOACH_FORWARD.md`](docs/KE_HOACH_FORWARD.md)
+  - [`docs/NGU_CANH_DAI.md`](docs/NGU_CANH_DAI.md): long contexts
   - `docs/DINH_LY_*.md`: the cost theorems
 - **Archived:** the original C17/Linux/Qwen3 design, which no longer matches the code: `docs/THIET_KE_KERNEL_LINUX.md`, `docs/KE_HOACH_KERNEL_MOE_80B.md`, `docs/llm_kernel_ides.md`.
 - llama.cpp fixtures and baselines live in `ref/`.

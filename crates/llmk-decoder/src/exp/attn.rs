@@ -14,6 +14,9 @@ mod batch;
 pub(crate) use batch::*;
 mod flow;
 pub(crate) use flow::*;
+mod long;
+use long::long_step;
+pub(crate) use long::{lengthen, long_batch};
 mod relay;
 pub(crate) use relay::*;
 
@@ -147,6 +150,9 @@ pub fn step_dev_pre(
 ) -> Result<Option<u64>, ExpError> {
     let slot = state.attn_slot[layer]
         .ok_or_else(|| ExpError::Layout(format!("lớp {layer} không phải attention")))?;
+    if state.long.is_some() {
+        return long_step(session, cfg, state, slot, w, x_dev, inject, flow);
+    }
     let head = cfg.head_dim;
     let q_dim = cfg.n_q * head * 2;
     let kv_dim = cfg.n_kv * head;
@@ -251,6 +257,7 @@ pub fn step_dev_pre(
             direct,
             index,
             flow,
+            put: None,
         });
         if sparse && !matches!(result, Ok(Some(_))) {
             state.idx_k[slot].truncate(old_idx);
@@ -364,6 +371,9 @@ fn core(
     v: Vec<f32>,
     idx_raw: &[f32],
 ) -> Result<Vec<f32>, ExpError> {
+    if state.long.is_some() {
+        return Err(ExpError::Layout("chuỗi dài cần card".into()));
+    }
     let head = cfg.head_dim;
     let kv_dim = cfg.n_kv * head;
     let q_norm = &w.q_norm_f32;

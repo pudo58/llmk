@@ -1,3 +1,4 @@
+use llmk_consts::decoder::exp::long::{KV_HEADS, KV_ROW, LANE, LANE_BYTES, LONG_MIN};
 use llmk_core::{GgmlType, GgufIndex};
 
 use crate::moe::ggml_gemv_dtype;
@@ -80,7 +81,16 @@ impl ExpConfig {
         self.n_v * self.ssm_d
     }
 
-    pub fn state_bytes(&self, ctx: u64) -> u64 {
+    /// Model chạy được chuỗi dài (`exp/long.rs`): mỗi token chỉ nhìn các khối do indexer chọn.
+    pub(crate) fn long_shape(&self) -> bool {
+        let compress = self.compress.iter().copied().max().unwrap_or(0);
+        (self.n_q, self.n_kv, self.head_dim, self.hidden) == (16, 2, 256, 2048)
+            && (self.indexer_dim, self.indexer_heads) == (128, 4)
+            && compress > 1
+    }
+
+    /// RAM của trạng thái khi chuỗi dài `ctx`. `gpu`: chạy có card, chuỗi dài giữ K/V 8 bit.
+    pub fn state_bytes(&self, ctx: u64, gpu: bool) -> u64 {
         let linear = self.recurrent.iter().filter(|flag| **flag).count() as u64;
         let attn = self.n_layers as u64 - linear;
         let qkv = self.qkv_dim() as u64;
@@ -92,10 +102,20 @@ impl ExpConfig {
         let ple =
             self.ple_layers.len() as u64 * ple_steps * self.hc as u64 * self.hidden as u64 * 4;
         // K, V và bản K xếp làn (`ExpState::k_lanes`), cùng khoá indexer.
-        let kv = attn
-            * (self.n_kv as u64 * self.head_dim as u64 * 3 + self.indexer_dim as u64)
-            * ctx
-            * 4;
+        let short = |ctx: u64| {
+            let row = self.n_kv as u64 * self.head_dim as u64 * 3 + self.indexer_dim as u64;
+            attn * row * ctx * 4
+        };
+        let kv = if gpu && ctx > LONG_MIN as u64 && self.long_shape() {
+            let compress = self.compress.iter().copied().max().unwrap_or(1).max(1) as u64;
+            // Khoá khối: 128 byte và một hệ số cho mỗi `compress` vị trí.
+            let row = (KV_ROW + 4 * KV_HEADS) as u64 + (LANE_BYTES / LANE + 4) as u64 / compress;
+            let long = |ctx: u64| attn * row * ctx;
+            // Lúc chuyển từ dạng ngắn, hai dạng cùng nằm trong RAM.
+            long(ctx).max(short(LONG_MIN as u64) + long(LONG_MIN as u64))
+        } else {
+            short(ctx)
+        };
         ssm + ple + kv
     }
 
@@ -452,9 +472,9 @@ fn check_attn(index: &GgufIndex, cfg: &ExpConfig, layer: usize) -> Result<(), St
     Ok(())
 }
 
-pub fn runtime_state_bytes(index: &GgufIndex, ctx: u64) -> u64 {
+pub fn runtime_state_bytes(index: &GgufIndex, ctx: u64, gpu: bool) -> u64 {
     ExpConfig::load(index)
-        .map(|cfg| cfg.state_bytes(ctx))
+        .map(|cfg| cfg.state_bytes(ctx, gpu))
         .unwrap_or(0)
 }
 

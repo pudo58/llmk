@@ -20,7 +20,7 @@ fn names_the_missing_key() {
     let _ = std::fs::remove_file(&path);
     let err = ExpConfig::load(&index).unwrap_err();
     assert!(err.contains("qwen4exp.block_count"), "{err}");
-    assert_eq!(runtime_state_bytes(&index, 16), 0);
+    assert_eq!(runtime_state_bytes(&index, 16, true), 0);
 }
 
 #[test]
@@ -62,7 +62,7 @@ fn real_header_matches_qwen4exp() {
         .map(|(layer, _)| layer)
         .collect();
     assert_eq!(attn, vec![3, 7, 11, 15, 19, 23, 27, 31, 35, 39]);
-    assert!(cfg.state_bytes(4096) > 60 * 1024 * 1024);
+    assert!(cfg.state_bytes(4096, false) > 60 * 1024 * 1024);
 }
 
 /// Header `qwen35moe` thu nhỏ: 2 lớp (DeltaNet rồi attention), tensor f32 toàn 0.

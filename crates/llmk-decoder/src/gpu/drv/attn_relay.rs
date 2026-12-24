@@ -9,7 +9,7 @@ use std::ffi::c_void;
 use super::dense::{AttnRowMode, attention_metadata};
 use super::ops::*;
 use super::{DevMat, Device, GpuError, f32_bytes};
-use llmk_consts::decoder::gpu::drv::attn::ATTN_SPLIT_MAX;
+use llmk_consts::decoder::gpu::drv::attn::{ATTN_SPLIT_MAX, DENSE_MAX};
 use llmk_consts::decoder::gpu::drv::relay::{PICK_META, PICK_WORDS, RELAY_SPINS};
 use llmk_consts::decoder::gpu::kernel::{K_ATTN_PREP, K_KV_PUT, K_PICK_IN, K_PICK_OUT};
 
@@ -99,9 +99,14 @@ impl AttnRelayOps for Device {
                 512,
                 &mut args![slot, dst, seq, limit],
             )?;
+            if self.long_on() {
+                self.long_fill(j.slot, kc, vc)?;
+            }
             self.at(sel)
-        } else {
+        } else if have < DENSE_MAX {
             cell.head
+        } else {
+            return Err(GpuError::msg("chuỗi quá dài để nhìn mọi vị trí"));
         };
         self.attention_core_rows(
             1,

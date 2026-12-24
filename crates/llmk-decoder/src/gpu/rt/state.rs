@@ -144,6 +144,8 @@ impl Runtime {
             return Err(err);
         }
         self.gdn_cpu = false;
+        // Chuỗi mới bắt đầu ngắn: trả chỗ của chuỗi dài trước đó.
+        self.dev.long_free();
         prefill_room(self);
         if !keep_experts && let Err(err) = self.clear_experts() {
             self.broken = true;
@@ -235,6 +237,9 @@ impl Runtime {
         }
         let qn = self.pinned_vec(j.norms[0])?;
         let kn = self.pinned_vec(j.norms[1])?;
+        if j.long {
+            return self.dev.attention_dense(plan, j, &mats, qn, kn).map(Some);
+        }
         let need = j.keys.len() / 512 + j.selected.len();
         // Như decode: thiếu VRAM thì đẩy expert LRU. Về đường từng token chậm hơn nhiều lần.
         loop {
@@ -374,8 +379,11 @@ impl Runtime {
         let k_norm = self.pinned_vec(job.k_norm)?;
         let kv_dim = job.n_kv * job.head;
         let need = job.k_cache.len() / kv_dim.max(1) + 1;
+        if let Some(put) = job.put {
+            self.dev.long_enter(job.slot, put)?;
+        }
         // KV cache cần chỗ: thiếu VRAM thì đẩy expert LRU ra tới khi đủ.
-        loop {
+        while job.put.is_none() {
             match self.dev.attn_kv_reserve(job.slot, need, kv_dim, job.direct) {
                 Ok(()) => break,
                 Err(err) if err.code == CUDA_OOM => {
@@ -386,8 +394,10 @@ impl Runtime {
                 Err(err) => return Err(err),
             }
         }
-        self.dev
-            .attn_kv_sync(job.slot, job.k_cache, job.v_cache, kv_dim)?;
+        if job.put.is_none() {
+            self.dev
+                .attn_kv_sync(job.slot, job.k_cache, job.v_cache, kv_dim)?;
+        }
         let y = self.dev.attn_step(&mut super::super::drv::AttnLaunch {
             mats: [mats[0], mats[1], mats[2], mats[3]],
             out,
@@ -406,8 +416,11 @@ impl Runtime {
             direct: job.direct,
             index,
             flow: job.flow,
-        })?;
-        Ok(Some(y))
+        });
+        if job.put.is_some() {
+            self.dev.long_leave(job.slot);
+        }
+        y.map(Some)
     }
 
     /// L16: ghi nhận ô bảng expert đổi (chèn: con trỏ 3 phần; đuổi: 0).

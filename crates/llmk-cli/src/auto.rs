@@ -10,7 +10,7 @@ use llmk_decoder::{DecodeTiming, Finish, VramReport, vram_report};
 
 use crate::args::Job;
 use crate::error::Stop;
-use llmk_consts::cli::auto::{CTX_STEP, SERVE_CTX};
+use llmk_consts::cli::auto::{CTX_STEP, SERVE_CTX, SERVE_WIDE};
 use llmk_consts::cli::print::GIB;
 
 /// Số token của một lượt chạy: độ dài prompt và số token mới khi người dùng không đặt.
@@ -48,7 +48,7 @@ pub(crate) fn settle(job: &mut Job, turn: Option<Turn>) -> Result<(), Stop> {
         let index = llmk_core::open(&job.model).map_err(|err| Stop::Data(err.to_string()))?;
         let card = pick_card(job, &index);
         if job.auto.ram {
-            pick_budget(job, &index, card.as_ref())?;
+            pick_budget(job, &index, card.as_ref(), turn.is_none())?;
         }
     }
     Ok(())
@@ -103,16 +103,29 @@ fn card_line(report: &VramReport) -> String {
     format!("card {} ({total:.0} GiB), {experts}", report.name)
 }
 
-fn pick_budget(job: &mut Job, index: &GgufIndex, card: Option<&VramReport>) -> Result<(), Stop> {
+/// `open`: chưa biết prompt, nên ngữ cảnh tự chọn được rộng ra nếu máy còn chỗ.
+fn pick_budget(
+    job: &mut Job,
+    index: &GgufIndex,
+    card: Option<&VramReport>,
+    open: bool,
+) -> Result<(), Stop> {
     let fail = |err: llmk_core::PlanError| Stop::Data(err.to_string());
     let status = memory_status()
         .map_err(|err| Stop::Data(format!("không đọc được RAM của máy ({err}), hãy đặt --ram")))?;
-    let state = job
-        .state
-        .max(llmk_decoder::runtime_state_bytes(index, u64::from(job.ctx)));
-    let plan = llmk_core::plan_file(index, u64::MAX, state).map_err(fail)?;
-    let need = RamNeed::of(&plan, card.map_or(0, |card| card.pinned_bytes));
-    let got = pick_ram(&need, &Machine::from_status(&status)).map_err(fail)?;
+    let budget = |ctx: u32| {
+        let state = llmk_decoder::runtime_state_bytes(index, u64::from(ctx), job.gpu);
+        let plan = llmk_core::plan_file(index, u64::MAX, state.max(job.state)).map_err(fail)?;
+        let need = RamNeed::of(&plan, card.map_or(0, |card| card.pinned_bytes));
+        pick_ram(&need, &Machine::from_status(&status)).map_err(fail)
+    };
+    let mut got = budget(job.ctx)?;
+    if open && job.auto.ctx && job.gpu {
+        let wide = budget(SERVE_WIDE)?;
+        if wide.mode == ExpertMode::Preload {
+            (got, job.ctx) = (wide, SERVE_WIDE);
+        }
+    }
     job.ram = got.budget;
     eprintln!("llmk: tự chọn: {}, ngữ cảnh {}", ram_line(&got), job.ctx);
     if let Some(advice) = advice(&got) {

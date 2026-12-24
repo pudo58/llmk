@@ -45,6 +45,10 @@ impl ExpModel {
         if tokens.len() < 2 || !crate::gpu::gpu_on() || !self.plan.verify_chunk {
             return Ok(None);
         }
+        if self.lengthen(seq, tokens.len())? {
+            // Chuỗi dài chỉ có đường từng token.
+            return Ok(None);
+        }
         if let Some(done) = self.verify_lot(seq, session, embeds, tokens)? {
             return Ok(Some(done));
         }
@@ -100,6 +104,9 @@ impl ExpModel {
         tokens: &[u32],
     ) -> Result<bool, ExpError> {
         if tokens.len() < 2 || !crate::gpu::gpu_on() || !self.plan.verify_chunk {
+            return Ok(false);
+        }
+        if self.lengthen(seq, tokens.len())? {
             return Ok(false);
         }
         self.chunk_decode(seq, session, embeds, tokens, None)
@@ -219,6 +226,7 @@ impl ExpModel {
         if !host && unique > session.expert_cache().available() {
             return Ok(false);
         }
+        self.lengthen(seq, n)?;
         let weights = &self.weights;
         let bytes = self.plan.bytes.residual;
         // Đầu ra MoE của cả lô: `hidden` f32 mỗi token.

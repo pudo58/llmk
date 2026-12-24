@@ -4,7 +4,8 @@ use std::path::Path;
 
 use crate::decoder::{DecoderError, Dice, Draw, GreedyDecoder, MakeWay, Resume, Sampling, Swap};
 use llmk_consts::decoder::decode::{
-    MARK_GAP, PREFIX_MIN, STEP_MAX, VERIFY_AUTO, VERIFY_MAX, VERIFY_MIN_MATCH, VERIFY_MIN_STREAK,
+    LONG_GAP, MARK_GAP, PREFIX_MIN, STEP_MAX, VERIFY_AUTO, VERIFY_MAX, VERIFY_MIN_MATCH,
+    VERIFY_MIN_STREAK,
 };
 pub use llmk_consts::decoder::decode::{
     PREFILL_BATCH_DEFAULT, PREFILL_TAIL_DEFAULT, PREFILL_TAIL_SMALL_RAM,
@@ -303,6 +304,10 @@ fn feed(
                 timing.prefill_tokens += take as u32;
                 at += take;
                 last_batched = true;
+                let last = at < prompt.len() && prompt.len() - at <= batch;
+                if last && at >= dec.last_mark() + LONG_GAP {
+                    dec.mark_turn(false)?;
+                }
                 continue;
             }
             // Đường lô không chạy được (CPU, model khác): từng token như cũ.

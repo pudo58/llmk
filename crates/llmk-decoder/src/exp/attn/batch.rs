@@ -5,15 +5,22 @@ use super::*;
 /// K/V mới của một lớp attention đang đọc về host sau `dense_batch`: `n` hàng từ vị trí `base`.
 /// Phải gọi `finish` trước lớp attention kế và trước khi đọc KV của slot trên host.
 pub(crate) struct KvLate {
-    slot: usize,
-    base: usize,
-    n: usize,
+    pub(super) slot: usize,
+    pub(super) base: usize,
+    pub(super) n: usize,
 }
 
 impl KvLate {
     /// Đợi K/V rồi nối vào cache host. Gọi khi card đang có việc khác để chạy.
     pub(crate) fn finish(self, state: &mut ExpState) -> Result<(), ExpError> {
         let Self { slot, base, n } = self;
+        if let Some(long) = &mut state.long {
+            let mut kv = [Vec::with_capacity(n * 512), Vec::with_capacity(n * 512)];
+            let [k, v] = &mut kv;
+            crate::gpu::attention_kv_take(k, v)?;
+            long.slots[slot].push(k, v);
+            return Ok(());
+        }
         let (k, v) = (&mut state.k_cache[slot], &mut state.v_cache[slot]);
         if base == 0 && n >= 2048 {
             // Khi decode bắt đầu, không phải cấp lại ngay hai vùng này.
@@ -27,6 +34,23 @@ impl KvLate {
         }
         Ok(())
     }
+}
+
+/// Bảng RoPE phẳng của `n` vị trí từ `base`.
+pub(super) fn rope_rows(cfg: &ExpConfig, base: usize, n: usize) -> Vec<f32> {
+    let mut table = Vec::with_capacity(n * cfg.rope_dim.min(256));
+    for pos in base..base + n {
+        for (s, c) in imrope_table(
+            256,
+            pos as u32,
+            cfg.rope_dim,
+            cfg.rope_base,
+            cfg.rope_sections,
+        ) {
+            table.extend_from_slice(&[s, c]);
+        }
+    }
+    table
 }
 
 /// D1–D3: giữ phép chọn block chính xác trên host, gom projection và attention trên GPU. `inject`
@@ -91,26 +115,13 @@ pub(crate) fn dense_batch(
     let before = state.idx_blk[slot].len();
     state.idx_k[slot].extend_from_slice(&keys);
     let result = (|| -> Result<bool, ExpError> {
-        let make_table = || {
-            let mut table = Vec::with_capacity(n * cfg.rope_dim.min(256));
-            for pos in base..base + n {
-                for (s, c) in imrope_table(
-                    256,
-                    pos as u32,
-                    cfg.rope_dim,
-                    cfg.rope_base,
-                    cfg.rope_sections,
-                ) {
-                    table.extend_from_slice(&[s, c]);
-                }
-            }
-            table
-        };
         // Cùng ChunkRun nên n và cấu hình RoPE giống nhau ở mọi lớp: dựng bảng một lần.
         if rope.as_ref().is_some_and(|(pos, _)| *pos != base) {
             *rope = None;
         }
-        let table = &rope.get_or_insert_with(|| (base, make_table())).1;
+        let table = &rope
+            .get_or_insert_with(|| (base, rope_rows(cfg, base, n)))
+            .1;
         let weights = [w.proj[0], w.proj[1], w.proj[2], w.out].map(|m| m.bytes(session));
         let norms = [session.resident(w.q_norm), session.resident(w.k_norm)];
         // Hàng dưới `t0` không cần indexer chọn block: xếp các tile của chúng lên card trước,
@@ -131,6 +142,7 @@ pub(crate) fn dense_batch(
                     selected: &selected,
                     keys: &state.k_cache[slot],
                     values: &state.v_cache[slot],
+                    long: false,
                     fresh: true,
                     from: 0,
                     upto: t0,
@@ -209,6 +221,7 @@ pub(crate) fn dense_batch(
                 selected: &selected,
                 keys: &state.k_cache[slot],
                 values: &state.v_cache[slot],
+                long: false,
                 fresh: from.is_none(),
                 from: from.unwrap_or(0),
                 upto: n,

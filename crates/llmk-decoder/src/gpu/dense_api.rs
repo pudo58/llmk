@@ -37,6 +37,8 @@ pub(crate) struct DenseAttention<'a> {
     pub selected: &'a [Vec<u32>],
     pub keys: &'a [f32],
     pub values: &'a [f32],
+    /// K/V cũ đã được `long_load` đưa lên card, `keys` và `values` để trống.
+    pub long: bool,
     /// Lần gọi đầu của lớp: kiểm trọng số, cấp KV và bung trọng số chiếu.
     pub fresh: bool,
     /// Hàng bắt đầu, bội số cỡ tile (lấy từ kết quả lần gọi trước).

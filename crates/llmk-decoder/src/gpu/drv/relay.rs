@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicBool, Ordering, fence};
 use super::dense::attention_metadata;
 use super::ops::*;
 use super::{AttnRelay, Cell, Device, GpuError, f32_bytes};
+use llmk_consts::decoder::gpu::drv::attn::DENSE_MAX;
 use llmk_consts::decoder::gpu::drv::relay::{
     CELL_HEAD, CELL_ROW, CELL_ROWS, IN, IN_LATE, IN_Y, OUT_ROW, OUT_X, PICK_IN, PICK_IN_META,
     PICK_META, PICK_OUT, PICK_STRIDE, PICK_WORDS, RELAY_HIDDEN, RELAY_SPINS, STRIDE,
@@ -47,6 +48,9 @@ pub(crate) struct RelayPort {
     host: usize,
     layers: usize,
     seq: u32,
+    /// Hộp chép K/V của chuỗi dài, theo slot. Chỉ có `boxes` hộp đầu.
+    fill: Option<super::FillBox>,
+    boxes: usize,
 }
 
 impl RelayPort {
@@ -85,6 +89,13 @@ impl RelayPort {
             fence(Ordering::Release);
             std::ptr::write_volatile((at + IN) as *mut u32, self.seq);
         }
+    }
+
+    /// Hộp chép thêm K/V của slot, ghi trước `reply_pick`.
+    pub(crate) fn fill_box(&self, slot: usize) -> Option<super::FillBox> {
+        self.fill
+            .filter(|_| slot < self.boxes)
+            .map(|first| first.nth(slot))
     }
 
     /// Ô chọn khối của slot K/V `slot`, nằm sau các ô MoE.
@@ -216,6 +227,8 @@ impl RelayOps for Device {
             host: self.relay.host,
             layers: self.relay.layers,
             seq: self.relay.seq,
+            fill: self.long_box(0),
+            boxes: self.long_ptrs().count() - 1,
         })
     }
 
@@ -271,7 +284,10 @@ impl RelayOps for Device {
         if written[t] != Some(have) {
             let mut bytes = [0u8; CELL_ROW];
             bytes[..4].copy_from_slice(&(have as u32).to_le_bytes());
-            bytes[16..32].copy_from_slice(&AttnRelay::head(have)?);
+            // Chỉ lớp nhìn mọi vị trí mới đọc header. Chuỗi dài hơn mức lõi chịu được thì mọi lớp đều chọn khối.
+            if have < DENSE_MAX {
+                bytes[16..32].copy_from_slice(&AttnRelay::head(have)?);
+            }
             bytes[32..32 + table.len() * 4].copy_from_slice(f32_bytes(table));
             self.htod_bytes(cell.pos, &bytes)?;
             written[t] = Some(have);

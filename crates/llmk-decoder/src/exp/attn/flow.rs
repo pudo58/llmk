@@ -17,6 +17,10 @@ pub fn step_flow(
     let Some(slot) = state.attn_slot[layer] else {
         return Ok(None);
     };
+    if state.long.is_some() {
+        let mut inject = vec![0f32; cfg.hc];
+        return long_step(session, cfg, state, slot, w, x_dev, &mut inject, true);
+    }
     let n_pos = state.k_cache[slot].len() / (cfg.n_kv * cfg.head_dim).max(1) + 1;
     if !matches!(w.plan.select(n_pos, false), Dense | Pipeline) {
         return Ok(None);
@@ -41,6 +45,9 @@ pub fn push_new(cfg: &ExpConfig, state: &mut ExpState, slot: usize, row: &[f32])
     let kv_dim = cfg.n_kv * cfg.head_dim;
     let (k, rest) = row.split_at(kv_dim);
     let (v, idx) = rest.split_at(kv_dim);
+    if let Some(long) = &mut state.long {
+        return long.slots[slot].push(k, v);
+    }
     let at = state.k_cache[slot].len() / kv_dim.max(1);
     state.k_cache[slot].extend_from_slice(k);
     state.v_cache[slot].extend_from_slice(v);

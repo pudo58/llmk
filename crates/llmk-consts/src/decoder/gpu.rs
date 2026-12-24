@@ -99,6 +99,18 @@ pub mod drv {
 
         /// L12: số phần split-K tối đa.
         pub const ATTN_SPLIT_MAX: usize = 8;
+
+        /// Số vị trí tối đa mà lõi attention đọc được khi không chọn khối.
+        pub const DENSE_MAX: usize = ATTN_SPLIT_MAX * super::super::ATTN_MAX_POS;
+    }
+
+    pub mod long {
+        /// K rồi V của một vị trí trên card, f32.
+        pub const KV_BYTES: usize = 4096;
+
+        /// Số hàng mỗi hộp khi đưa cả lớp lên vùng tạm, và nấc lớn dần của vùng tạm.
+        pub const LOAD_ROWS: usize = 4096;
+        pub const STAGE_STEP: usize = 32 << 10;
     }
 
     pub mod dense {
@@ -410,7 +422,10 @@ pub mod kernel {
     pub const K_SKETCH_RANK: usize = 105;
     pub const K_SKETCH_LEAD: usize = 106;
 
-    pub const KERNEL_NAMES: [&CStr; 107] = [
+    /// Bung hàng K/V 8 bit (`long.ptx`).
+    pub const K_KV_FILL: usize = 107;
+
+    pub const KERNEL_NAMES: [&CStr; 108] = [
         c"gemv",
         c"dequant",
         c"q4gemv",
@@ -518,6 +533,7 @@ pub mod kernel {
         c"sketch_seeds",
         c"sketch_rank",
         c"sketch_lead",
+        c"kv_fill",
     ];
 }
 

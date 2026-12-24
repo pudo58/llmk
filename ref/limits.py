@@ -158,7 +158,7 @@ def scan_rust(path, rel, methods, consts):
                 methods.setdefault(key, []).append(toks[i + 1][1])
             pending = ("fn", None, attr_test)
             attr_test = False
-        elif kind == "id" and text == "const" and pending is None and toks[i - 1][1] != "*":
+        elif kind == "id" and text == "const" and pending is None and toks[i - 1][1] not in ("*", "<", ","):
             nxt = toks[i + 1][1]
             top = stack[-1][0] if stack else "mod"
             if nxt not in ("fn", "unsafe", "extern", "{") and top in ("mod", "impl") and not (

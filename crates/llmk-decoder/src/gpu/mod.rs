@@ -206,6 +206,9 @@ pub(crate) struct AttnJob<'a> {
     pub index: Option<(&'a [u8], PickBlocks<'a>)>,
     /// Token chạy liền: K/V mới và `inject` không về host ở bước này.
     pub flow: bool,
+    /// Chuỗi dài (`exp/long.rs`): K/V nằm trong vùng nhỏ của lớp, hàng mới ghi vào ô này. `index` trả ô thay
+    /// vì vị trí.
+    pub put: Option<usize>,
 }
 
 /// Attention của token tiếp sức, xem `Device::attn_relay`.
@@ -223,6 +226,8 @@ pub(crate) struct AttnRelayJob<'a> {
     pub eps: f32,
     pub k_cache: &'a [f32],
     pub v_cache: &'a [f32],
+    /// Xem `AttnJob::put`.
+    pub put: Option<usize>,
 }
 
 pub(crate) struct DeltaJob<'a> {
