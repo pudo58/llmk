@@ -45,29 +45,6 @@ fn reset_clears_recurrent_buffers_and_invalidates_kv() {
 }
 
 #[test]
-fn graph_replays_with_new_inputs_and_separate_destination() {
-    let Some(mut d) = open_or_skip() else { return };
-    let a = d.alloc(512).unwrap();
-    let b = d.alloc(512).unwrap();
-    for (i, ptr) in [a, a, b, b].into_iter().enumerate() {
-        let data = vec![i as f32 + 0.25; 128];
-        d.upload(ptr, f32_bytes(&data)).unwrap();
-        let mut key = [0; 15];
-        key[0] = ptr;
-        d.hc_graph(key, |dev| dev.launch_silu(ptr, 128)).unwrap();
-        let mut output = [0.; 128];
-        d.finish_into(ptr, &mut output).unwrap();
-        let expected = data[0] / (1. + (-data[0]).exp());
-        assert!(output.iter().all(|v| (v - expected).abs() < 1e-6));
-    }
-    if d.graph_stats().1 != 0 {
-        assert_eq!(d.graph_stats(), (2, 4));
-    }
-    d.free_ptr(a);
-    d.free_ptr(b);
-}
-
-#[test]
 fn ledger_tracks_live_peak_and_limit() {
     let Some(mut dev) = open_or_skip() else {
         return;
@@ -98,36 +75,6 @@ fn ledger_tracks_live_peak_and_limit() {
     let end = dev.mem_snapshot();
     assert_eq!(end.live, base.live);
     assert_eq!(end.allocs - end.frees, base.allocs - base.frees);
-}
-
-#[test]
-fn graph_cache_recovers_at_cap_and_skips_borrowed_residual() {
-    let Some(mut d) = open_or_skip() else { return };
-    let data = [0.5f32; 128];
-    d.res_write(&data).unwrap();
-    assert!(d.res_owned());
-    let lent = d.alloc(512).unwrap();
-    let own = d.res_swap(lent, 512).unwrap();
-    assert!(!d.res_owned());
-    d.res_swap(own.0, own.1).unwrap();
-    assert!(d.res_owned());
-
-    let ptr = d.alloc(512).unwrap();
-    d.upload(ptr, f32_bytes(&data)).unwrap();
-    for i in 0..300u64 {
-        let mut key = [0; 15];
-        key[0] = ptr;
-        key[1] = i;
-        d.hc_graph(key, |dev| dev.launch_silu(ptr, 128)).unwrap();
-    }
-    d.stream_sync().unwrap();
-    if d.graph_stats().1 != 0 {
-        // 256 khoá đầu chạm trần, khoá 257 xả cache rồi ghi tiếp 44 khoá còn lại.
-        assert_eq!(d.graph_resets(), 1);
-        assert_eq!(d.graph_stats(), (44, 300));
-    }
-    d.free_ptr(ptr);
-    d.free_ptr(lent);
 }
 
 #[test]

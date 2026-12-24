@@ -88,8 +88,8 @@ Kiểm tra: accept lệch 0/14, m5 trùng 12/12, `cargo test` 240 đạt / 0 l�
 | `PREFILL_GPU` | Lượt kiểm D5 (`MissOnCpu`) và chính sách `FIXED` của `llmk tune` dùng đường CPU. Có test (`verify.rs`). |
 | `ACT_F32` | Chế độ tham chiếu f32 so với llama.cpp, đo KL. `gpu_matches_cpu.rs` cần nó. |
 | `FORCE_SCALAR` | Kiểm đường scalar dùng trên ARM và CPU không có AVX2. |
-| `GPU_ROUTE`, `GPU_ATTN`, `GPU_ATTN_SPARSE`, `GPU_HC_BATCH` | Đường host cần cho chế độ CPU và model khác hình dạng. Tắt đổi logits (KL đến khoảng 4e-4), nên đây là công tắc chức năng, không phải đường lùi. |
-| `GPU_IDX_BATCH`, `GPU_DENSE_GEMM`, `GPU_MOE_ROUTE_BATCH`, `GPU_MOE_COMB_BATCH`, `GPU_MOE_MMA`, `GPU_DELTANET` | Prefill theo lô không trùng bit với prefill từng token (`docs/PREFILL_GPU.md`, KL đến khoảng 1e-3). Các cờ này chọn giữa hai cách tính, không chỉ giữa nhanh và chậm. Có thể gom thành một biến chế độ ở đợt sau. |
+| `GPU_ROUTE`, `GPU_ATTN`, `GPU_ATTN_SPARSE`, `GPU_HC_BATCH` (bỏ ở đợt 4) | Đường host cần cho chế độ CPU và model khác hình dạng. Tắt đổi logits (KL đến khoảng 4e-4), nên đây là công tắc chức năng, không phải đường lùi. |
+| `GPU_IDX_BATCH`, `GPU_DENSE_GEMM`, `GPU_MOE_ROUTE_BATCH`, `GPU_MOE_COMB_BATCH`, `GPU_MOE_MMA`, `GPU_DELTANET` (bỏ ở đợt 4) | Prefill theo lô không trùng bit với prefill từng token (`docs/PREFILL_GPU.md`, KL đến khoảng 1e-3). Các cờ này chọn giữa hai cách tính, không chỉ giữa nhanh và chậm. Có thể gom thành một biến chế độ ở đợt sau. |
 
 Phần lớn các cờ trong hàng cuối chỉ để so prefill theo lô với từng token. Gom chúng thành một biến, ví dụ `LLMK_PREFILL_MODE=batch|token`, sẽ bớt thêm 6 dòng README. Cần đọc kỹ hơn trước khi làm.
 
@@ -149,3 +149,29 @@ Kiểm tra: accept `LLMK_GPU_HC_MMA=0` lệch 0/14, m5 lệch 0/12, chạy trên
    - đợt 3: xem lại hàng cuối nhóm C và `GPU_EXPERT_LRU_INDEX`.
 
 Nguồn: phân loại đọc từ chỗ dùng trong code (agent đọc, tôi kiểm lại `K_RECUR`, `K_Q4M`, `warm_ram`), bảng README, `docs/PREFILL_1000.md`, `docs/PREFILL_1200.md`. Ngày lập: 16/12/2026, trên `main` `e307275`.
+
+## Đợt 4 đã làm (24/12/2026)
+
+Registry từ 63 còn 46 biến, bớt khoảng 4.800 dòng. Mặc định không đổi: mọi nhánh bỏ đi chỉ tới được qua biến môi trường.
+
+| Biến | Giờ là |
+|---|---|
+| `GPU_ROUTE`, `GPU_ATTN`, `GPU_ATTN_SPARSE`, `GPU_HC_BATCH`, `GPU_IDX_BATCH`, `GPU_DENSE_GEMM`, `GPU_DENSE_STAGE`, `GPU_DELTANET`, `GPU_MOE_ROUTE_BATCH`, `GPU_MOE_COMB_BATCH`, `GPU_MOE_MMA` | Có card thì luôn chạy đường nhanh. Card hoặc model không nhận thì từng lớp vẫn tự lùi như trước. |
+| `GPU_MOE_GROUP` | Hằng `GROUP_MAX = 3`. |
+| `MTP_PROBE`, `MTP_PROBE_DEPTH`, `MTP_PROBE_KV0` | Bỏ phép đo MTP trên CPU, kết quả ở [MTP.md](MTP.md). |
+| `VERIFY_ORACLE`, `VERIFY_WRONG` | Bỏ. Đây là token đoán giả để đo D5. |
+
+Mức bỏ:
+
+- `GPU_HC_MMA=6..8` (đối chứng FP32 đổi thứ tự cộng): bỏ `hc_reord.ptx` và script sinh. Số đo của chúng mà cổng KL dùng nằm ở `ref/fixtures/gate/kl_controls.json`. Còn `0` (FP32) và `5`.
+- `GPU_G3=3` (graph riêng cho HC): bỏ bộ nhớ graph trong `gpu/drv/graph.rs`. Biến thành cờ bật/tắt băng ghi.
+
+Kernel bỏ: `q4gemm8` (không còn ai gọi từ đợt 1), `q4gemm_sk`, `q6gemm_sk`. Chỉ số các kernel sau đó dời lên, còn 106 kernel.
+
+Script bỏ: `ref/prefill_check.ps1`, `ref/prefill_check.py` (thay bằng `ref/check.py`) và `ref/mtp_chain.py`.
+
+Lý do giữ 10 cờ prefill và attention ở nhóm C là để so đường theo lô với đường từng token. `LLMK_PREFILL_BATCH=1` làm được việc đó mà không cần thêm cờ nào: cả prompt đi đúng đường decode.
+
+Kiểm tra: `ref/check.py` ra `ĐẠT`, mọi mã băm trùng bản khoá. Lệnh này chỉ chạy Qwen4 trên card, nên đợt này so thêm 17 đường với bản trước, đều trùng từng byte: Qwen3.6 dài và ngắn, model thử router 128/4 và 256/8, ba model trên CPU, prefill từng token, lô 100 token, `GPU_FLOW=0`, trần VRAM 3,5 GB, prompt 30.000 token, và bốn lượt sinh 200 token có đoán trước. Mười lăm test trên model thật (D5, tiếp sức, reset, tiếp nối hội thoại, tài liệu lưu trên đĩa) đều đạt.
+
+Còn mở: các hằng chỉnh theo RTX 4060 nêu ở đợt 3 cần đo trên card lớn trước khi gộp.

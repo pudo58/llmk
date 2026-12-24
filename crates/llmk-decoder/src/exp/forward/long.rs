@@ -43,7 +43,6 @@ impl LongSteps for ExpModel {
         cfg.long_shape()
             && whole(&seq.state.idx_k, 128)
             && whole(&seq.state.k_cache, 512)
-            && seq.mtp.is_none()
             && crate::gpu::gpu_on()
             && self.weights.layers.iter().all(|lw| match &lw.block {
                 BlockWeights::Attn(w) => {

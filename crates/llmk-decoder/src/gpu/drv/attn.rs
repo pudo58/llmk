@@ -241,12 +241,7 @@ impl AttnOps for Device {
             .clamp(1, ATTN_SPLIT_MAX)
             .max(n_att.div_ceil(crate::gpu::ATTN_MAX_POS));
         let off_part = off_tab + r4(j.table.len().max(4));
-        // Chừa đủ 8 phần ngay từ đầu để không đổi con trỏ scratch đã đưa vào graph HC.
-        let reserved = if j.direct || g3_on() {
-            ATTN_SPLIT_MAX
-        } else {
-            splits
-        };
+        let reserved = if j.direct { ATTN_SPLIT_MAX } else { splits };
         let off_sel = off_part + j.n_q * reserved * 260;
         let off_gk = off_sel + r4(j.sel.len());
         let off_gv = off_gk + j.sel.len() * kv_dim;

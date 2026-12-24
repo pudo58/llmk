@@ -220,7 +220,6 @@ impl Api {
             }
         }
         Ok(Device {
-            graphs: graph::Graphs::default(),
             tape: tape::Tape::new(
                 KERNEL_NAMES
                     .iter()
@@ -339,8 +338,6 @@ fn ptx_text() -> &'static str {
         include_str!("../moe_group.ptx"),
         "\n",
         include_str!("../hc_split.ptx"),
-        "\n",
-        include_str!("../hc_reord.ptx"),
         "\n",
         include_str!("../rows.ptx"),
         "\n",

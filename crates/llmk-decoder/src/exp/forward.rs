@@ -50,8 +50,6 @@ pub(crate) struct ExpSequence {
     decode_cache: Option<super::copy_plan::DecodeCache>,
     /// Số token của chuỗi khi đọc xong prompt đang nạp (`LongSteps::plan_read`).
     pub(super) expect: usize,
-    /// `LLMK_MTP_PROBE`: trạng thái đo thử lớp MTP trên CPU.
-    pub(super) mtp: Option<Box<super::mtp_probe::MtpProbe>>,
 }
 
 /// D5: điểm phục hồi trước lượt kiểm và đầu ra HC cuối của từng vị trí trong lượt.
@@ -163,7 +161,6 @@ impl ExpModel {
             admission: Default::default(),
             verify: Default::default(),
             expect: 0,
-            mtp: None,
         }
     }
 
@@ -303,9 +300,6 @@ impl ExpModel {
                 super::ffn::moe_note(),
                 session.expert_cache_mut().take_stats().note(),
             );
-        }
-        if llmk_env::MTP_PROBE.on() {
-            super::mtp_probe::observe(self, seq, session, embed, token, &head.mixed)?;
         }
         Ok(head.mixed)
     }

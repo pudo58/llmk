@@ -16,9 +16,7 @@ impl ExpModel {
     ) -> Result<bool, ExpError> {
         let cfg = &self.cfg;
         // Bước 7: GEMV key/value PLE chỉ phụ thuộc token, nên cả lô gộp thành GEMM.
-        let ple_kv = if self.plan.ple_batch
-            && let Some(pw) = &lw.ple
-        {
+        let ple_kv = if let Some(pw) = &lw.ple {
             let tick = cx.profile.then(std::time::Instant::now);
             let kv = super::super::ple::batch_kv(session, cfg, pw, ples)?;
             if let Some(tick) = tick {
@@ -90,8 +88,7 @@ impl ExpModel {
         let mut qpre = 0u64;
         let d2w = match &lw.block {
             BlockWeights::Delta(w)
-                if self.plan.delta_batch
-                    && super::super::deltanet::chunk_ready(session, cfg, &seq.state, layer, w) =>
+                if super::super::deltanet::chunk_ready(session, cfg, &seq.state, layer, w) =>
             {
                 Some(w)
             }
@@ -107,7 +104,7 @@ impl ExpModel {
                 let ib = bab + (cx.n * cx.nba * 4) as u64;
                 // Bước 8: HC attention của cả lô trong vài launch (residual các token độc lập,
                 // PLE của lớp đã chạy trước vòng token).
-                let hc_done = if self.plan.hc_batch && (ple_done || lw.ple.is_none()) {
+                let hc_done = if ple_done || lw.ple.is_none() {
                     let tick = cx.profile.then(std::time::Instant::now);
                     let ok = crate::gpu::hc_batch(
                         &hc_job(session, cfg, &lw.hc_attn, true),
@@ -122,7 +119,7 @@ impl ExpModel {
                 } else {
                     false
                 };
-                if w.dense && hc_done && cx.dense.stage > 0 {
+                if w.dense && hc_done && cx.dense.on {
                     let tick = cx.profile.then(std::time::Instant::now);
                     let job = super::super::deltanet::chunk_job(
                         session, cfg, &seq.state, layer, w, cx.d2buf,
@@ -263,11 +260,7 @@ impl ExpModel {
             block_done,
         } = pass;
         let bw = cx.hc + cx.hidden;
-        let blk_hc = if !block_done
-            && d2.is_none()
-            && self.plan.hc_batch
-            && (ple_done || lw.ple.is_none())
-        {
+        let blk_hc = if !block_done && d2.is_none() && (ple_done || lw.ple.is_none()) {
             if cx.ffbuf == 0 {
                 cx.ffbuf = cx.tmp.alloc(cx.n * self.plan.bytes.hc_mix)?;
             }
@@ -286,7 +279,7 @@ impl ExpModel {
             false
         };
         let mut idx_pre: Option<(usize, super::super::attn::IdxPre)> = None;
-        if let (true, true, BlockWeights::Attn(w)) = (blk_hc, self.plan.idx_batch, &lw.block) {
+        if let (true, BlockWeights::Attn(w)) = (blk_hc, &lw.block) {
             let compress = w.plan.compress;
             let t0 = cfg.indexer_topk.saturating_sub(cx.base);
             if compress > 1 && t0 < cx.n {

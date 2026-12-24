@@ -121,10 +121,6 @@ pub(crate) trait MemOps {
     /// Đợi stream rồi đọc residual HC về host.
     fn res_read(&mut self, out: &mut [f32]) -> Result<(), GpuError>;
 
-    /// D3: residual đang dùng là vùng của device, không phải lát mượn của lô prefill.
-    /// CUDA Graph của HC chỉ ghi lại trên vùng này vì lát prefill đổi địa chỉ theo token.
-    fn res_owned(&self) -> bool;
-
     fn mem_snapshot(&mut self) -> DeviceMem;
 
     fn alloc_zero(&mut self, bytes: usize) -> Result<u64, GpuError>;
@@ -257,10 +253,6 @@ impl MemOps for Device {
         self.dtoh_bytes(f32_bytes_mut(out), self.res)
     }
 
-    fn res_owned(&self) -> bool {
-        self.res != 0 && self.res == self.res_own
-    }
-
     fn mem_snapshot(&mut self) -> DeviceMem {
         let size = |ptr: u64| self.mem.size_of(ptr);
         let sequence = self
@@ -293,7 +285,7 @@ impl MemOps for Device {
             sequence,
             scratch,
             pinned_host: self.stage_cap + self.copy_cap.iter().sum::<usize>() + self.rb_cap,
-            graphs: self.graph_stats().0,
+            graphs: self.tape_stats().0,
         }
     }
 
@@ -361,10 +353,6 @@ impl MemOps for Device {
     fn grow_scratch(&mut self, need: usize) -> Result<(), GpuError> {
         if need <= self.scratch_cap {
             return Ok(());
-        }
-        // Mọi graph HC đều đọc scratch, không thể tái sử dụng sau khi cấp lại.
-        if self.scratch != 0 {
-            self.release_graphs();
         }
         let old = self.scratch;
         self.scratch = 0;

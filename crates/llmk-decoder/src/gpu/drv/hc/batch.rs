@@ -21,7 +21,7 @@ pub(crate) trait HcBatchOps {
         rank: usize,
         eps: f32,
         out: (u64, usize, u64, usize),
-        mma: u8,
+        mma: bool,
     ) -> Result<(), GpuError>;
 
     /// R8: con trỏ `batch_tmp` đủ `need` byte. Vùng chỉ chứa trung gian của một lần gọi nên
@@ -55,7 +55,7 @@ pub(crate) trait HcBatchOps {
         &self,
         buf: u64,
         offs: [usize; 4],
-        alt: Option<HcAlt>,
+        lay: Option<HcMmaLayout>,
         res: &[u64],
         norm_dev: u64,
         down_up: (DevMat, DevMat),
@@ -105,7 +105,7 @@ impl HcBatchOps for Device {
         rank: usize,
         eps: f32,
         out: (u64, usize, u64, usize),
-        mma: u8,
+        mma: bool,
     ) -> Result<(), GpuError> {
         let width = hc.saturating_mul(hidden);
         let drows = rank + hc;
@@ -131,9 +131,6 @@ impl HcBatchOps for Device {
         let hcb_need = (off_mixed + hidden).saturating_mul(4);
         if hcb_need > self.hcb_cap {
             let old = self.hcb;
-            if old != 0 {
-                self.release_graphs();
-            }
             self.hcb = 0;
             self.hcb_cap = 0;
             self.free_ptr(old);
@@ -149,16 +146,12 @@ impl HcBatchOps for Device {
         let off_gate = off_pack + pad(chunk * rank);
         let total = off_gate + pad(chunk * width);
         let kinds = (down.kind, up.kind);
-        let alt = match mma {
-            6..=8 => hc_fp32_reord_ok(mma, (width, rank), kinds),
-            5 if !self.hc_fp32_only => {
-                hc_mma_layout(mma, total, chunk, (hc, width, rank), kinds).map(HcAlt::Mma)
-            }
-            _ => None,
-        };
-        let buf = match alt {
+        let lay = (mma && !self.hc_fp32_only)
+            .then(|| hc_mma_layout(total, chunk, (hc, width, rank), kinds))
+            .flatten();
+        let buf = match lay {
             // Để runtime đẩy expert trước. Lỗi drain/free đã qua no_retry.
-            Some(HcAlt::Mma(lay)) => self.reserve_batch_tmp(lay.total).map_err(|mut err| {
+            Some(lay) => self.reserve_batch_tmp(lay.total).map_err(|mut err| {
                 if err.code == CUDA_OOM {
                     err.kind = crate::gpu::GpuErrorKind::HcMmaOom;
                 }
@@ -172,7 +165,7 @@ impl HcBatchOps for Device {
         self.hc_batch_in(
             buf,
             [off_xn, off_y, off_pack, off_gate],
-            alt,
+            lay,
             res,
             norm_dev,
             (down, up),
@@ -181,9 +174,9 @@ impl HcBatchOps for Device {
             out,
         )
         .map_err(no_retry)?;
-        if alt.is_some() {
+        if lay.is_some() {
             super::super::HC_MMA_N.fetch_add(1, Relaxed);
-        } else if mma != 0 {
+        } else if mma {
             super::super::HC_MMA_FALLBACK.fetch_add(1, Relaxed);
         }
         Ok(())
@@ -269,7 +262,7 @@ impl HcBatchOps for Device {
         &self,
         buf: u64,
         offs: [usize; 4],
-        alt: Option<HcAlt>,
+        lay: Option<HcMmaLayout>,
         res: &[u64],
         norm_dev: u64,
         (down, up): (DevMat, DevMat),
@@ -281,7 +274,7 @@ impl HcBatchOps for Device {
         let drows = rank + hc;
         let scale = 1.0 / hc as f32;
         let [xn, y, pack, gate] = offs.map(|o| buf + o as u64);
-        let down_inj = if let Some(HcAlt::Mma(lay)) = alt {
+        let down_inj = if let Some(lay) = lay {
             self.expand_hc_split(up, buf + lay.off_w_up as u64, buf + lay.off_w_up_lo as u64)?;
             let down_rank = DevMat {
                 ptr: down.ptr,
@@ -332,8 +325,8 @@ impl HcBatchOps for Device {
                 self.enqueue_2d(self.kernels[K_HCB_RMS], hc as u32, m as u32, 256, &mut args)?;
             }
             let inj_ptr = inj_out + (t0 * inj_stride * 4) as u64;
-            match (alt, down_inj) {
-                (Some(HcAlt::Mma(lay)), Some(inj_mat)) => {
+            match (lay, down_inj) {
+                (Some(lay), Some(inj_mat)) => {
                     // `rank` hàng đầu của down chạy FP16 MMA hi+lo; `hc` hàng `inject` giữ FP32.
                     let w_down = buf + lay.off_w_down as u64;
                     let w_down_lo = buf + lay.off_w_down_lo as u64;
@@ -355,25 +348,6 @@ impl HcBatchOps for Device {
                     self.launch_hcb_ss(y, pack, inj_ptr, rank, rank, inj_stride, m * rank, scale)?;
                     self.launch_hcb_ss(y_inj, pack, inj_ptr, hc, 0, inj_stride, m * hc, scale)?;
                 }
-                (
-                    Some(HcAlt::Fp32Reord {
-                        down_cap: Some(cap),
-                    }),
-                    _,
-                ) => {
-                    // Chế độ 6/8: cả `drows = rank + hc` hàng (kể cả `inject`) dùng kernel FP32 đổi thứ tự cộng.
-                    self.launch_q2_reord(down, xn, y, m, cap)?;
-                    self.launch_hcb_ss(
-                        y,
-                        pack,
-                        inj_ptr,
-                        drows,
-                        rank,
-                        inj_stride,
-                        m * drows,
-                        scale,
-                    )?;
-                }
                 _ => {
                     self.launch_q2_multi(down, xn, y, m)?;
                     self.launch_hcb_ss(
@@ -388,8 +362,8 @@ impl HcBatchOps for Device {
                     )?;
                 }
             }
-            match alt {
-                Some(HcAlt::Mma(lay)) => {
+            match lay {
+                Some(lay) => {
                     // HC up chạy FP16 MMA tách hi+lo (3 MMA).
                     let w_up = buf + lay.off_w_up as u64;
                     let w_up_lo = buf + lay.off_w_up_lo as u64;
@@ -404,10 +378,6 @@ impl HcBatchOps for Device {
                         (m, width, rank),
                         None,
                     )?;
-                }
-                Some(HcAlt::Fp32Reord { .. }) => {
-                    // Chế độ 6/7/8: HC up dùng kernel FP32 đổi thứ tự cộng.
-                    self.launch_q2_reord(up, pack, gate, m, 8)?;
                 }
                 None => {
                     self.launch_q2_multi(up, pack, gate, m)?;

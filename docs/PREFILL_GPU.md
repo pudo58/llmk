@@ -44,10 +44,10 @@ cargo build --release
 cargo fmt --check
 cargo clippy --workspace --all-targets --release -- -D warnings
 cargo test --workspace --release
-pwsh -File ref/prefill_check.ps1 -Model $model -Ids $ids -DenseStage 7
+python -X utf8 ref/check.py
 ```
 
-Script chạy tuần tự từng token, mức 0 và hai lượt mức được chọn. Script so ID sinh thực tế, kiểm tra giá trị hữu hạn, top-1, max |Δlogit| và KL đến bước đầu tiên tách chuỗi. Ngưỡng mặc định cho KL tối đa là 0,0005. Kiểm tra trùng từng byte chỉ áp dụng cho hai lượt cùng cấu hình. Có thể thêm `-ExpertCap 2048` để giới hạn cache trong cả bốn lượt. Dùng cùng mức giới hạn khi đo hai bản.
+[KIEM_TRA.md](KIEM_TRA.md) ghi từng nhóm kiểm. Các số đo bên dưới lấy bằng `ref/prefill_check.ps1`, script cũ so từng token với mức 0 và mức 7; script này và `LLMK_GPU_DENSE_STAGE` đã bỏ ngày 24/12/2026. Muốn chạy từng token thì đặt `LLMK_PREFILL_BATCH=1`.
 
 Bật `LLMK_PROFILE=1` để kiểm tra `dense_delta`, `dense_attn`, `dense_window`, `gpu_resident` và `prefill_last_residual`. Mã residual chỉ phản ánh vector residual cuối prefill, không bao phủ toàn bộ KV và state. Khi đo tốc độ, tắt cả `LLMK_PROFILE` và `LLMK_GPU_KERNEL_PROFILE`.
 

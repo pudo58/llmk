@@ -8,7 +8,6 @@ impl Drop for Device {
         // Luồng chép trước còn ghi vào ô device: dừng nó trước khi đợi và trả mọi thứ khác.
         self.prefetch_shutdown();
         let _ = self.stream_sync();
-        self.release_graphs();
         // Trước khi huỷ stream chép: `unpin_hosts` đợi DMA còn đọc RAM đã ghim.
         self.unpin_hosts();
         if self.cstream != 0 {

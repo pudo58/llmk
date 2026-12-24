@@ -3,12 +3,11 @@ use super::*;
 #[test]
 fn miss_path_asks_room_last() {
     let never = || -> bool { panic!("không hỏi VRAM") };
-    assert_eq!(miss_path(false, 16, true, true, never), MissPath::Cpu);
-    assert_eq!(miss_path(true, 0, true, true, never), MissPath::Plain);
-    assert_eq!(miss_path(true, 16, false, true, never), MissPath::Plain);
-    assert_eq!(miss_path(true, 16, true, false, never), MissPath::Plain);
-    assert_eq!(miss_path(true, 16, true, true, || false), MissPath::Plain);
-    assert_eq!(miss_path(true, 16, true, true, || true), MissPath::Overlap);
+    assert_eq!(miss_path(false, 16, true, never), MissPath::Cpu);
+    assert_eq!(miss_path(true, 0, true, never), MissPath::Plain);
+    assert_eq!(miss_path(true, 16, false, never), MissPath::Plain);
+    assert_eq!(miss_path(true, 16, true, || false), MissPath::Plain);
+    assert_eq!(miss_path(true, 16, true, || true), MissPath::Overlap);
 }
 
 #[test]

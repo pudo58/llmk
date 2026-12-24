@@ -14,16 +14,11 @@ pub(super) struct PleStream<'w> {
 }
 
 impl<'w> PleStream<'w> {
-    /// `None` thì đi đường cũ: PLE không chạy theo lô, lô ngắn hơn số đoạn, lớp 1 không có
+    /// `None` thì đi đường cũ: lô ngắn hơn số đoạn, lớp 1 không có
     /// PLE, hoặc residual của lô không liền nhau.
-    pub(super) fn plan(
-        batch: bool,
-        layers: &'w [LayerWeights],
-        packed: Option<u64>,
-        n: usize,
-    ) -> Option<Self> {
+    pub(super) fn plan(layers: &'w [LayerWeights], packed: Option<u64>, n: usize) -> Option<Self> {
         let parts = llmk_consts::decoder::exp::forward::PLE_PARTS;
-        if !batch || n < parts {
+        if n < parts {
             return None;
         }
         let weights = layers.get(1)?.ple.as_ref()?;

@@ -318,7 +318,7 @@ pub(super) fn load_ffn(
         dtype_named(session, &name("ffn_down_exps.weight"))?,
     ];
     Ok(FfnWeights {
-        gpu_route: plan.gpu_route && super::plan::batched_experts(types),
+        gpu_route: plan.card_router() && super::plan::batched_experts(types),
         router: id(name("ffn_gate_inp.weight"))?,
         shared: [
             id(name("ffn_gate_shexp.weight"))?,

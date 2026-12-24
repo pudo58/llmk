@@ -1,4 +1,4 @@
-"""Kernel nhiều vector `q4gemm8`/`q6gemm8` cho `gen_gemv2.py`."""
+"""Kernel nhiều vector `q4gemm2`/`q6gemm2`/`q6gemm8` cho `gen_gemv2.py`."""
 
 
 # Bản nhiều vector (prefill theo lô): mỗi khối đọc một khối lượng tử một lần rồi nhân với

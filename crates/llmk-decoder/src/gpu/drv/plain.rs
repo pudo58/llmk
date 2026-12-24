@@ -103,10 +103,6 @@ fn plain_hcb(dev: &mut Device, hidden: usize) -> Result<(), GpuError> {
     let need = (MIXED_AT + hidden).saturating_mul(4);
     if need > dev.hcb_cap {
         let old = dev.hcb;
-        if old != 0 {
-            // G3: graph đã capture có thể giữ địa chỉ `hcb` cũ.
-            dev.release_graphs();
-        }
         dev.hcb = 0;
         dev.hcb_cap = 0;
         dev.free_ptr(old);

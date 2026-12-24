@@ -60,7 +60,7 @@ pub(super) struct ChunkRun<'a> {
     pub(super) verify: bool,
     /// `HostRows`: có lớp đã lùi về từng token nên heat thiếu lớp đó.
     pub(super) heat_partial: bool,
-    pub(super) hc_mma: u8,
+    pub(super) hc_mma: bool,
     pub(super) cap: usize,
     pub(super) keep_warm: bool,
     pub(super) slots: &'a [u64],
@@ -170,10 +170,7 @@ impl ExpModel {
                 table,
                 &seq.state.tokens,
                 tokens,
-                |n| {
-                    let batch = self.plan.ple_batch;
-                    super::ple_stream::PleStream::plan(batch, &weights.layers, packed, n)
-                },
+                |n| super::ple_stream::PleStream::plan(&weights.layers, packed, n),
             )?),
             None => None,
         };
@@ -228,7 +225,7 @@ impl ExpModel {
         // D5: đầu vào `proj` của DeltaNet, một hàng mỗi token, cho GEMM sau vòng token.
         let obuf = 0u64;
         let orow = cfg.n_v * cfg.ssm_d * 4;
-        let dense = self.plan.dense.batch(n);
+        let dense = crate::gpu::DenseBatch::new(n, self.plan.window);
         let dense_layers = [0usize; 2];
         let no_extra = vec![0; n];
         // Bước 1: tần suất (lớp, ID) trong `warm` token cuối: (số lần, vị trí gần nhất).
@@ -239,14 +236,14 @@ impl ExpModel {
         let _ = super::super::attn::take_core_ms();
         let verify = super::super::ffn::MissOnCpu::active();
         // `LLMK_GPU_HC_MMA` chỉ áp cho prefill theo lô; lượt kiểm/nạp lại decode giữ nguyên FP32.
-        let hc_mma = if verify { 0 } else { self.plan.hc_mma };
+        let hc_mma = !verify && self.plan.hc_mma;
         let cap = crate::gpu::expert_slots();
         let keep_warm = super::super::copy_plan::keep_warm(
             purpose == ChunkPurpose::BeforeWarm,
             warm,
             cap,
             cfg.experts,
-            self.plan.route_batch,
+            self.plan.card_router(),
             super::super::ffn::chunk_gpu_on,
             session.plan().file.decision.mode == llmk_core::ExpertMode::Preload,
         );
@@ -334,7 +331,7 @@ impl ExpModel {
         }
         cx.tmp.finish()?;
         drop(starts);
-        if cx.profile && cx.dense.stage > 0 {
+        if cx.profile && cx.dense.on {
             let fingerprint = seq
                 .state
                 .residual
@@ -362,7 +359,7 @@ impl ExpModel {
             let short = super::super::ffn::take_overlap_short();
             let n = cx.n;
             eprintln!(
-                "LLMK_PROFILE prefill_batch={n} ov_short_n={} ov_short_layers={} ple_ms={:.1} ple_gather_ms={:.1} ple_rows={} hc_ms={:.1} linear_ms={:.1} attn_ms={:.1} moe_ms={:.1} {} {} {} dense_ms={:.1} seq_ms={:.1} pcie_upload_ms={:.1} ov_cold_hold_ms={:.1} ov_cold_batch_ms={:.1} ov_hot_hold_ms={:.1} ov_mma_ms={:.1} attn_idx_ms={:.1} attn_cpu_ms={:.1} dense_stage={} dense_window={} dense_delta={} dense_attn={} {}",
+                "LLMK_PROFILE prefill_batch={n} ov_short_n={} ov_short_layers={} ple_ms={:.1} ple_gather_ms={:.1} ple_rows={} hc_ms={:.1} linear_ms={:.1} attn_ms={:.1} moe_ms={:.1} {} {} {} dense_ms={:.1} seq_ms={:.1} pcie_upload_ms={:.1} ov_cold_hold_ms={:.1} ov_cold_batch_ms={:.1} ov_hot_hold_ms={:.1} ov_mma_ms={:.1} attn_idx_ms={:.1} attn_cpu_ms={:.1} dense_window={} dense_delta={} dense_attn={} {}",
                 short[0],
                 short[1],
                 ms(cx.ple_t),
@@ -384,7 +381,6 @@ impl ExpModel {
                 ov[3],
                 attn_core.0,
                 attn_core.1,
-                cx.dense.stage,
                 cx.dense.window,
                 cx.dense_layers[0],
                 cx.dense_layers[1],
@@ -409,8 +405,8 @@ impl ExpModel {
         let weights = &self.weights;
         let (n, profile) = (cx.n, cx.profile);
         let (tokens, slots, bytes) = (cx.tokens, cx.slots, cx.bytes);
-        // Nạp sẵn chỉ có ở lịch router cố định (HostToken không trả danh sách ID cho heat).
-        let fixed = self.plan.prefill == super::super::plan::Prefill::Fixed;
+        // Nạp sẵn chỉ có ở lịch router cố định.
+        let fixed = self.plan.card_router();
         let ffns: Vec<_> = weights.layers.iter().map(|w| &w.ffn).collect();
         // Lớp 1 đã cộng PLE theo đoạn trong lúc gom hàng (`ple_stream`).
         let mut ple_pre = false;

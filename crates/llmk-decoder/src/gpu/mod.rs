@@ -356,27 +356,16 @@ pub(crate) type SharedMats = ();
 // Residual HC sống trên card (L1). Mỗi hàm chỉ có nghĩa khi `gpu_on()`; ngoài Windows
 // `res_write` trả `false` nên forward không bao giờ vào đường này.
 
-impl DenseOptions {
-    pub fn load() -> Self {
+impl DenseBatch {
+    pub fn new(n: usize, window: usize) -> Self {
         Self {
-            stage: dense_stage(),
-            window: llmk_env::GPU_DENSE_WINDOW
-                .parse::<usize>()
-                .unwrap_or(512)
-                .clamp(64, 4096),
-        }
-    }
-
-    pub fn batch(&self, n: usize) -> DenseBatch {
-        let stage = self.stage;
-        let window = self.window.min(n).next_multiple_of(64);
-        DenseBatch {
-            stage: if (16..=32768).contains(&n) { stage } else { 0 },
-            window,
+            on: (16..=32768).contains(&n),
+            window: window.min(n).next_multiple_of(64),
             ptr: 0,
         }
     }
 }
+
 impl Drop for DenseBatch {
     fn drop(&mut self) {
         #[cfg(any(windows, target_os = "linux"))]

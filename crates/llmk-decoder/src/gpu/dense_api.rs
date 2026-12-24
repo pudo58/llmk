@@ -2,27 +2,19 @@
 
 use super::*;
 
-/// Mức prefill dense: `0` tắt, còn lại là `7` (DeltaNet, attention, shared expert MMA và
-/// activation MoE gọn trên card).
-pub(crate) fn dense_stage() -> u8 {
-    static STAGE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
-    *STAGE.get_or_init(|| match llmk_env::GPU_DENSE_STAGE.parse::<u8>() {
-        Some(0) => 0,
-        _ => 7,
-    })
+/// Số token mỗi đoạn GEMM của lô, trong khoảng 64–4096.
+pub(crate) fn dense_window() -> usize {
+    let window = llmk_env::GPU_DENSE_WINDOW.parse::<usize>();
+    window.unwrap_or(512).clamp(64, 4096)
 }
 
 /// Workspace dùng chung cho các lớp, giải phóng trước khi làm nóng cache decode.
 #[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) struct DenseBatch {
-    pub stage: u8,
+    /// Lô đủ cỡ cho kernel dense và card còn chỗ cho vùng tạm.
+    pub on: bool,
     pub window: usize,
     pub(super) ptr: u64,
-}
-
-pub(crate) struct DenseOptions {
-    pub stage: u8,
-    pub window: usize,
 }
 
 #[cfg_attr(not(windows), allow(dead_code))]

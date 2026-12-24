@@ -45,7 +45,7 @@ impl CopyGuard {
     /// shared chỉ đọc trọng số resident. Khi router từ chối, bỏ mốc trước
     /// khi quay về đường từng token có thể đọc expert trong cache.
     pub(crate) fn before_shared(n: usize) -> Result<Self, ExpError> {
-        let early = n >= 1024 && chunk_gpu_on() && crate::gpu::dense_stage() > 0;
+        let early = n >= 1024 && chunk_gpu_on();
         if early {
             crate::gpu::copy_fence(true)?;
         }
@@ -75,7 +75,7 @@ pub(crate) fn chunk_cpu(
     layer: usize,
     w: &FfnWeights,
     toks: &[ChunkTok],
-    (dev_out, reused, fence): (bool, u64, Option<CopyGuard>),
+    (gbuf, fence): (u64, Option<CopyGuard>),
     admission: &mut Admission,
     cache: Option<&mut DecodeCache>,
 ) -> Result<ChunkMoe, ExpError> {
@@ -94,14 +94,6 @@ pub(crate) fn chunk_cpu(
         return Ok((vec![None; toks.len()], 0));
     }
     let budget = insert_budget();
-    let gpu_miss = chunk_gpu_on();
-    let gbuf = if reused != 0 {
-        reused
-    } else if gpu_miss {
-        crate::gpu::dev_alloc(toks.len() * hidden * 4)?
-    } else {
-        0
-    };
     let job = MissJob {
         toks,
         plans: &plans,
@@ -114,23 +106,18 @@ pub(crate) fn chunk_cpu(
         gbuf,
     };
     // M6: expert trượt RAM đọc song song trong lúc expert đã có được chép lên card.
-    let out = session.with_experts_stream(&unique, |stream| {
-        let flags = (dev_out, gpu_miss, budget, fence);
-        miss_layer(&job, stream, layer, &mut since, flags, admission, cache)
-    });
-    match out {
-        Ok(outs) if dev_out && gbuf != 0 => Ok((outs, gbuf)),
-        out => {
-            if gbuf != 0 && reused == 0 {
-                if out.is_err() {
-                    // R8: trên đường lỗi MMA đã xếp có thể còn ghi `gbuf`.
-                    crate::gpu::dev_settle();
-                }
-                crate::gpu::dev_free(gbuf);
-            }
-            Ok((out?, 0))
-        }
-    }
+    let outs = session.with_experts_stream(&unique, |stream| {
+        miss_layer(
+            &job,
+            stream,
+            layer,
+            &mut since,
+            (budget, fence),
+            admission,
+            cache,
+        )
+    })?;
+    Ok((outs, gbuf))
 }
 
 /// Expert trượt của từng token (`Routed::miss_slots`) và danh sách expert trượt riêng biệt
@@ -208,7 +195,7 @@ fn miss_layer(
     stream: &ExpertStream<'_>,
     layer: usize,
     since: &mut Instant,
-    (dev_out, gpu_miss, budget, fence): (bool, bool, usize, Option<CopyGuard>),
+    (budget, fence): (usize, Option<CopyGuard>),
     admission: &mut Admission,
     cache: Option<&mut DecodeCache>,
 ) -> Result<Vec<Option<Vec<f32>>>, SessionError> {
@@ -223,6 +210,7 @@ fn miss_layer(
         gbuf,
         ..
     } = *job;
+    let gpu_miss = gbuf != 0;
     let mut computed = 0u64;
     // Đường card cho expert trượt: chép mọi expert của lớp lên card một lần, giữ chúng tới khi
     // mọi token tính xong, rồi tính phần "trượt" của từng token trên card (cùng kernel với
@@ -235,9 +223,8 @@ fn miss_layer(
         grouped: vec![false; toks.len()],
     };
     // GEMM xếp trong vòng chỉ đọc expert đang giữ: copy không cần đợi chúng.
-    let fenced = gpu_miss && crate::gpu::dense_stage() > 0;
     let mut guard = fence.unwrap_or(CopyGuard(false));
-    if fenced && !guard.0 {
+    if gpu_miss && !guard.0 {
         crate::gpu::copy_fence(true).map_err(layout_err)?;
         guard.0 = true;
     }
@@ -248,7 +235,7 @@ fn miss_layer(
     let min = mma_min();
     let contiguous = x_contiguous(toks.iter().map(|tok| tok.xd), hidden * 4);
     // PREFILL_1000 mục 5: xem `upload_overlap`.
-    let path = miss_path(gpu_miss, min, contiguous, fenced, || {
+    let path = miss_path(gpu_miss, min, contiguous, || {
         crate::gpu::expert_room(unique.len(), part_lens.iter().sum())
     });
     let overlap = path == MissPath::Overlap;
@@ -278,19 +265,11 @@ fn miss_layer(
             crate::gpu::dev_zero(gbuf, toks.len() * hidden * 4).map_err(layout_err)?;
         }
     }
-    let mut on_dev = vec![false; toks.len()];
     if path == MissPath::Plain {
         let none = vec![false; toks.len()];
         card.grouped = cold_batch(job, &card.hot, &card.on_card, &none)?;
     }
-    let mut outs = token_outs(
-        job,
-        &blobs,
-        &card,
-        (gpu_miss, overlap),
-        &mut on_dev,
-        &mut computed,
-    )?;
+    let outs = token_outs(job, &blobs, &card, (gpu_miss, overlap), &mut computed)?;
     if !hot_jobs.is_empty() {
         let ran = crate::gpu::moe_mma(&hot_jobs, xbase, gbuf, hidden, intermediate)
             .map_err(layout_err)?;
@@ -302,16 +281,7 @@ fn miss_layer(
     }
     // Các kernel đọc expert đã xếp trên stream tính. Khi bỏ holds, lần ghi
     // đè slot kế phải qua copy_fence hoặc upload_queued sau các kernel này.
-    // Với dev_out, combine đọc gbuf trên cùng stream, không qua host.
-    if !dev_out && on_dev.iter().any(|&d| d) {
-        let mut all = vec![0f32; toks.len() * hidden];
-        crate::gpu::moe_routed_finish(gbuf, &mut all).map_err(layout_err)?;
-        for (t, out) in outs.iter_mut().enumerate() {
-            if on_dev[t] {
-                *out = Some(all[t * hidden..(t + 1) * hidden].to_vec());
-            }
-        }
-    }
+    // Combine đọc gbuf trên cùng stream, không qua host.
     drop(card);
     if layer_stats() {
         let hits: usize = toks.iter().map(|tok| tok.route(top_k).hit_count()).sum();

@@ -149,21 +149,6 @@ pub mod long {
     pub const FILL: usize = 2052;
 }
 
-pub mod plan {
-    /// Mặc định thật của `LLMK_GPU_HC_MMA` (registry `llmk-env` chỉ để hiển thị):
-    /// - `0`: giữ FP32 (`q4gemmr`/`q6gemm8`);
-    /// - `5`: HC up và `rank` hàng đầu HC down tách activation và trọng số FP16 hi+lo (3 MMA:
-    ///   `W_hi·x_hi + W_hi·x_lo + W_lo·x_hi`, down chia K), `hc` hàng inject FP32;
-    /// - `6`: đối chứng FP32 chỉ đổi thứ tự cộng cho cả HC up và toàn bộ `rank + hc` hàng HC down
-    ///   (`q4gemm_sk`/`q6gemm_sk`, split-K liền đoạn + đổi cây reduce, không FP16/MMA);
-    /// - `7`: như `6` nhưng chỉ HC up (down giữ `q4gemmr`/`q6gemm8`).
-    /// - 8 như 6, giới hạn HC down ở 4 đoạn K.
-    ///
-    /// Mặc định `5` từ 15/12/2026: qua cổng KL v2 (dải nhiễu FP32, `docs/PREFILL_1000.md` vòng 9) và
-    /// A/B docs_4000 có ghim +6,2% prefill (4/4 cặp). Giá trị khác 0 và 5–8 về mặc định.
-    pub const HC_MMA_DEFAULT: u8 = 5;
-}
-
 pub mod state {
     /// Số vị trí mỗi khối của `k_lanes` (xem `attn::push_lanes`).
     pub const LANES: usize = 8;

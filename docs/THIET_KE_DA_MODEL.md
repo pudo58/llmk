@@ -121,6 +121,7 @@ Kiểm bằng model thử cắt từ Qwen3.6 (`ref/sub/make_sub.py`: 8 lớp đ�
 **Còn mở:** 7c (đưa shared và cổng của `HostRows` lên card theo lô thay vì từng token) chỉ làm khi có model thật cần. Lỗi có sẵn của đường lô cũng áp vào hai lịch mới: lần cấp SSM đầu của DeltaNet hết VRAM thì báo lỗi thay vì về từng token.
 - **Patch 1:** bỏ `ExpConfig::plain()` và `enum Arch`. Thay bằng hai trường `residual` (`Hc`, `Single`) và `delta_gate` (`Sigmoid`, `Silu`), do bộ đọc từng model đặt. Indexer vốn đã theo dữ liệu (`indexer_dim`, `compress`, `Option<Indexer>`), nên không đổi. Còn một chỗ ghép ngầm do astra chỉ ra: `Residual::Single` chọn `load_plain`, mà `load_plain` đặt `ple: None`. Model một luồng có PLE sẽ cần tách chỗ này.
 - **Patch 0:** `exp/path_stats.rs` đếm token × lớp của prefill theo bốn đường khối (`delta_batch`, `delta_2pass`, `attn_batch`, `token`) cộng số token bị trả về chạy từng token. In bằng `LLMK_PLAN=1` lúc đóng model. Trên Qwen3.6 với `docs_4000`, 30 lớp DeltaNet đi `delta_batch`, 10 lớp attention đi `attn_batch`, không token nào rơi về từng token. Chưa đếm riêng `tails_done`, GEMM QKV hay lõi attention chạy trên host. Tách thêm khi cần.
+- **Dọn cờ đợt 4 (24/12/2026):** `exp/plan/flags.rs` và lịch `HostToken` đã bỏ. `ExecutionPlan::prefill` còn `Off`, `Fixed`, `HostRows`; các phép theo lô luôn chạy khi có card. FFN từng token chỉ còn là đường lùi của từng lớp trong `HostRows`.
 
 ## Việc còn mở
 

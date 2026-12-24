@@ -59,16 +59,10 @@ Ví dụ so mức 0 với mức 1 của G4. [decode_cache_check.py](../ref/decod
 ```powershell
 $model = 'C:/Users/ADMIN/models/Qwen4-35B-A3B-Q4_K_M.gguf'
 $ids = 'C:/Users/ADMIN/llmk-opt/ids_4000.txt'
-python -X utf8 ref/decode_cache_check.py --stage G4 --mode 1 --model $model --ids $ids --ram 24GiB --ctx 4352 --tokens 256 --pairs 3
+python -X utf8 ref/decode_cache_check.py --stage G4 --model $model --ids $ids --ram 24GiB --ctx 4352 --tokens 256 --pairs 3
 ```
 
-Đo tính đúng của prefill bằng [prefill_check.ps1](../ref/prefill_check.ps1). Script chạy từng token, Step B, stage 7 và lặp lại stage 7. Thêm `-KeepDir $newDir` để giữ dump và log. Thêm `-ExpertCap 2048 -SweepStages` để kiểm cả các stage trung gian.
-
-```powershell
-$model = 'C:/Users/ADMIN/models/Qwen4-35B-A3B-Q4_K_M.gguf'
-$ids = 'C:/Users/ADMIN/llmk-opt/ids_4000.txt'
-pwsh -File ref/prefill_check.ps1 -Model $model -Ids $ids -Ram 24GiB -Ctx 4352 -MaxNew 8 -DenseStage 7 -MaxKL 0.0005
-```
+Kiểm tính đúng của prefill bằng `python -X utf8 ref/check.py` ([KIEM_TRA.md](KIEM_TRA.md)). Lệnh cũ `ref/prefill_check.ps1` đã bỏ ngày 24/12/2026 cùng `LLMK_GPU_DENSE_STAGE`.
 
 ### 3. Đọc kết quả và quyết định
 

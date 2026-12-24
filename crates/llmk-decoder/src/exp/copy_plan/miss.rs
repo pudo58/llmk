@@ -15,12 +15,11 @@ pub(in crate::exp) fn miss_path(
     gpu_miss: bool,
     mma_min: usize,
     contiguous: bool,
-    fenced: bool,
     room: impl FnOnce() -> bool,
 ) -> MissPath {
     if !gpu_miss {
         MissPath::Cpu
-    } else if mma_min > 0 && contiguous && fenced && room() {
+    } else if mma_min > 0 && contiguous && room() {
         MissPath::Overlap
     } else {
         MissPath::Plain

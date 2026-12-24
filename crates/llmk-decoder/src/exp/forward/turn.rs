@@ -60,10 +60,6 @@ pub(crate) trait TurnSteps {
 
 impl TurnSteps for ExpModel {
     fn turn_mark(&self, seq: &ExpSequence) -> Result<Option<TurnMark>, ExpError> {
-        // Lớp đo thử MTP có trạng thái riêng, không lùi được.
-        if seq.mtp.is_some() {
-            return Ok(None);
-        }
         let mut kv = Vec::new();
         let home = crate::gpu::turn_save(&mut kv)?;
         let state = &seq.state;

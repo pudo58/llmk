@@ -430,13 +430,13 @@ pub(crate) fn hc_res(job: &HcResJob<'_>) -> Result<Option<u64>, GemvError> {
 }
 
 /// Bước 8: `HC_MIX` theo lô: residual token `t` ở `res[t]`; `out = (x, x_stride, inj,
-/// inj_stride)` (con trỏ device, bước theo f32). `mma`: `0` FP32, `1` HC up FP16 MMA,
-/// `2` HC up và `rank` hàng đầu HC down FP16 MMA. `false` khi không chạy được trên card.
+/// inj_stride)` (con trỏ device, bước theo f32). `mma`: HC up và `rank` hàng đầu của
+/// HC down chạy FP16 MMA hi+lo thay cho FP32. `false` khi không chạy được trên card.
 pub(crate) fn hc_batch(
     job: &HcResJob<'_>,
     res: &[u64],
     out: (u64, usize, u64, usize),
-    mma: u8,
+    mma: bool,
 ) -> Result<bool, GemvError> {
     #[cfg(any(windows, target_os = "linux"))]
     {

@@ -281,7 +281,7 @@ fn hc_mma_oom_is_retryable_only_before_launch_and_fallback_expires() {
             256,
             1e-6,
             (out, 64, out + 512, 4),
-            5,
+            true,
         )
     };
     // Đủ chỗ cho HC FP32, thiếu vùng giải lượng tử MMA.

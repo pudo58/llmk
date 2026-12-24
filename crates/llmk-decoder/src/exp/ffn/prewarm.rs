@@ -12,9 +12,9 @@
 use super::*;
 use llmk_consts::decoder::exp::ffn::{AHEAD_LAYERS, PREWARM_CAP_ABOVE, PREWARM_MAX};
 
-/// Cùng điều kiện với chép trước PF48: lô prefill lớn, đường DMA có mốc cố định.
+/// Cùng điều kiện với chép trước PF48: lô prefill lớn, expert trượt tính trên card.
 pub(crate) fn prewarm_on(n: usize) -> bool {
-    super::super::copy_plan::fixed_copy(n, chunk_gpu_on, crate::gpu::dense_stage)
+    super::super::copy_plan::fixed_copy(n, chunk_gpu_on)
 }
 
 /// `load_ahead` chạy được: thêm điều kiện cache card chứa cùng lúc lớp đang tính, các lớp nạp

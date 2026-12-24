@@ -174,9 +174,7 @@ impl Talks for DecodeSession {
     }
 
     fn can_alternate(&self) -> bool {
-        !llmk_env::DETERMINISTIC.on()
-            && !llmk_env::MTP_PROBE.on()
-            && self.dec.model.moe_shape().is_some()
+        !llmk_env::DETERMINISTIC.on() && self.dec.model.moe_shape().is_some()
     }
 }
 

@@ -5,20 +5,10 @@ fn key(layer: u32, expert: u32) -> ExpertKey {
 }
 
 #[test]
-fn fixed_copy_short_circuits_in_order() {
-    let mut asked = 0;
-    assert!(!fixed_copy(
-        1023,
-        || {
-            asked += 1;
-            true
-        },
-        || 7
-    ));
-    assert_eq!(asked, 0);
-    assert!(!fixed_copy(1024, || false, || panic!("không đọc stage")));
-    assert!(!fixed_copy(1024, || true, || 0));
-    assert!(fixed_copy(1024, || true, || 7));
+fn fixed_copy_needs_a_long_batch_and_card_experts() {
+    assert!(!fixed_copy(1023, || panic!("lô ngắn không hỏi card")));
+    assert!(!fixed_copy(1024, || false));
+    assert!(fixed_copy(1024, || true));
 }
 
 #[test]

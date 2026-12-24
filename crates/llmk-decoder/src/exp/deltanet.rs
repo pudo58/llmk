@@ -194,11 +194,6 @@ pub fn step_dev(
     .map_err(ExpError::from)
 }
 
-/// DeltaNet hai lượt cho prefill theo lô. `LLMK_GPU_DELTANET=0` tắt.
-pub fn chunk_on() -> bool {
-    llmk_env::GPU_DELTANET.on()
-}
-
 pub(super) fn chunk_job<'a>(
     session: &'a Session,
     cfg: &ExpConfig,

@@ -1,4 +1,4 @@
-//! Bố cục và lựa chọn kernel của HC theo lô (FP16 MMA, FP32 đổi thứ tự cộng).
+//! Bố cục vùng tạm của HC theo lô khi chạy FP16 MMA.
 
 use super::*;
 
@@ -10,7 +10,7 @@ pub(super) fn hc_down_splits(width: usize, rank: usize) -> usize {
     }
 }
 
-/// Bố cục mở rộng trong `batch_tmp` cho `LLMK_GPU_HC_MMA=5`: trọng số up và down (trừ `hc` hàng
+/// Bố cục mở rộng trong `batch_tmp` khi HC chạy FP16 MMA: trọng số up và down (trừ `hc` hàng
 /// inject) giải lượng tử một lần cho cả lô thành FP16 hi+lo; `x16`, `x16_lo` và `part` (split-K)
 /// dùng lại cho từng khối `HC_BATCH_TILE`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -27,15 +27,11 @@ pub(crate) struct HcMmaLayout {
 }
 
 pub(super) fn hc_mma_layout(
-    mode: u8,
     base_total: usize,
     chunk: usize,
     (hc, width, rank): (usize, usize, usize),
     (down_kind, up_kind): (DevKind, DevKind),
 ) -> Option<HcMmaLayout> {
-    if mode != 5 {
-        return None;
-    }
     // `mma_proj_acc` / `mma_proj_splitk`: M <= 32768, K chia hết 256, N chia hết 64.
     // `dequant_split`: số phần tử chia hết 256 và số khối vừa u32.
     if chunk == 0
@@ -108,38 +104,6 @@ pub(super) fn hc_mma_layout(
         off_x16_lo,
         off_part,
         total: cur,
-    })
-}
-
-/// Đường thực thi thay thế cho `LLMK_GPU_HC_MMA` (5 FP16 MMA hi+lo; 6..=8 đối chứng FP32 chỉ đổi
-/// thứ tự cộng).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum HcAlt {
-    Mma(HcMmaLayout),
-    Fp32Reord { down_cap: Option<u32> },
-}
-
-pub(super) fn hc_fp32_reord_ok(
-    mode: u8,
-    (width, rank): (usize, usize),
-    (down_kind, up_kind): (DevKind, DevKind),
-) -> Option<HcAlt> {
-    if !matches!(mode, 6..=8) {
-        return None;
-    }
-    let down = mode != 7;
-    if rank == 0 || !rank.is_multiple_of(256) || !matches!(up_kind, DevKind::Q4 | DevKind::Q6) {
-        return None;
-    }
-    if down
-        && (width == 0
-            || !width.is_multiple_of(256)
-            || !matches!(down_kind, DevKind::Q4 | DevKind::Q6))
-    {
-        return None;
-    }
-    Some(HcAlt::Fp32Reord {
-        down_cap: down.then_some(if mode == 8 { 4 } else { 8 }),
     })
 }
 

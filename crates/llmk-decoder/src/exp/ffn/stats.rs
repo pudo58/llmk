@@ -92,21 +92,6 @@ pub(crate) fn group_note() -> String {
     )
 }
 
-/// R11: `LLMK_GPU_MOE_GROUP` số expert nóng tối đa mỗi nhóm (2..=3); `0`/`1` tắt.
-pub(super) fn moe_group_size() -> usize {
-    use std::sync::OnceLock;
-    static SIZE: OnceLock<usize> = OnceLock::new();
-    *SIZE.get_or_init(|| group_size(llmk_env::GPU_MOE_GROUP.parse::<usize>()))
-}
-
-/// Cỡ nhóm từ giá trị đã phân tích. `parse` trả `None` khi chưa đặt (giá trị mặc định trong
-/// registry chỉ để hiển thị), nên mặc định thật nằm ở đây: `GROUP_MAX`.
-pub(super) fn group_size(parsed: Option<usize>) -> usize {
-    parsed
-        .unwrap_or(crate::gpu::GROUP_MAX)
-        .min(crate::gpu::GROUP_MAX)
-}
-
 pub(crate) fn take_overlap_short() -> [u64; 2] {
     std::array::from_fn(|i| OVERLAP_SHORT[i].swap(0, Ordering::Relaxed))
 }

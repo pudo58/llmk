@@ -197,10 +197,6 @@ impl HcOps for Device {
         let need = (off_mixed + hidden).saturating_mul(4);
         if need > self.hcb_cap {
             let old = self.hcb;
-            if old != 0 {
-                // G3: graph đã capture có thể giữ địa chỉ `hcb` cũ.
-                self.release_graphs();
-            }
             self.hcb = 0;
             self.hcb_cap = 0;
             self.free_ptr(old);
@@ -213,51 +209,25 @@ impl HcOps for Device {
         let gate = self.at(width);
         let y = self.hcb;
         let mixed = self.hcb + (off_mixed.saturating_mul(4) as u64);
-        let launch = |dev: &Device| -> Result<(), GpuError> {
-            match fused {
-                Some((src, extra, gain, _, _)) => {
-                    dev.launch_comb_rms(src, extra, gain, norm_dev, xn, hidden, hc, eps)?
-                }
-                None => dev.launch_rms(dev.res, norm_dev, xn, hidden, hc, eps)?,
+        match fused {
+            Some((src, extra, gain, _, _)) => {
+                self.launch_comb_rms(src, extra, gain, norm_dev, xn, hidden, hc, eps)?
             }
-            let scale = 1.0 / hc as f32;
-            // L8: GEMV down Q4_K/Q6_K mang luôn epilogue scale+silu (bớt 1 launch mỗi HC).
-            if matches!(down.kind, DevKind::Q4 | DevKind::Q6)
-                && xn.is_multiple_of(16)
-                && down.cols.is_multiple_of(256)
-            {
-                dev.launch_q2_ss(down, xn, y, split_for(down.cols), rank, scale)?;
-            } else {
-                dev.launch_kind(down, xn, y)?;
-                dev.launch_scale_silu(y, down_rows, rank, scale)?;
-            }
-            dev.launch_kind(up, y, gate)?;
-            dev.launch_mix_sig(xn, gate, mixed, hidden, hc, scale)?;
-            Ok(())
-        };
-        if g3_on() && self.res_owned() {
-            let (src, extra, gain, _, _) = fused.unwrap_or_default();
-            let key = [
-                self.res,
-                xn,
-                y,
-                norm_dev,
-                down.ptr,
-                up.ptr,
-                src,
-                extra,
-                gain,
-                hc as u64,
-                hidden as u64,
-                rank as u64,
-                down.kind as u64,
-                up.kind as u64,
-                u64::from(eps.to_bits()) | ((with_inject as u64) << 32),
-            ];
-            self.hc_graph(key, launch)?;
-        } else {
-            launch(self)?;
+            None => self.launch_rms(self.res, norm_dev, xn, hidden, hc, eps)?,
         }
+        let scale = 1.0 / hc as f32;
+        // L8: GEMV down Q4_K/Q6_K mang luôn epilogue scale+silu (bớt 1 launch mỗi HC).
+        if matches!(down.kind, DevKind::Q4 | DevKind::Q6)
+            && xn.is_multiple_of(16)
+            && down.cols.is_multiple_of(256)
+        {
+            self.launch_q2_ss(down, xn, y, split_for(down.cols), rank, scale)?;
+        } else {
+            self.launch_kind(down, xn, y)?;
+            self.launch_scale_silu(y, down_rows, rank, scale)?;
+        }
+        self.launch_kind(up, y, gate)?;
+        self.launch_mix_sig(xn, gate, mixed, hidden, hc, scale)?;
         self.hc_shape = (off_mixed, rank, if with_inject { hc } else { 0 }, hidden);
         Ok(mixed)
     }

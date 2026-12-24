@@ -31,7 +31,7 @@ pub(crate) trait MoeBatchOps {
     /// `ROUTE_BATCH_TILE` token. `x` là `[n, hidden]` (mixed của HC, căn 16 byte). Mỗi khối:
     /// GEMV router từng token (`gemv_rows`, cùng phép cộng với `gemv`), `moe_route_b` (cùng
     /// softmax/top-8/gain với `moe_route`, mọi expert routed báo trượt), GEMM gate/up của
-    /// shared (`q4gemm8`/`q6gemm8`), SwiGLU, GEMM down thẳng vào `ys` (`[n, hidden]`), rồi
+    /// shared (`q4gemmr`/`q6gemm8`), SwiGLU, GEMM down thẳng vào `ys` (`[n, hidden]`), rồi
     /// `moe_gain_b` nhân gain tại chỗ. Với SHARED_DMA, shared có thể còn chạy khi
     /// trả rbs. ys và batch_tmp chỉ được dùng tiếp theo thứ tự stream tính.
     #[allow(clippy::too_many_arguments)]
@@ -152,8 +152,7 @@ impl MoeBatchOps for Device {
         let off_h = off_u + pad(tile * inter * 4);
         let off_rb = off_h + pad(tile * inter * 4);
         let total = off_rb + n * 128;
-        let mma =
-            (hidden, inter) == (2048, 512) && n >= 16 && super::super::super::dense_stage() > 0;
+        let mma = (hidden, inter) == (2048, 512) && n >= 16;
         let extra = if mma {
             3 * hidden * inter * 2 + tile.next_multiple_of(16) * (hidden + inter) * 2
         } else {

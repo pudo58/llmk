@@ -2,7 +2,7 @@
 
 Đường chạy Windows dùng CUDA Driver API của máy. Chọn chế độ bằng `LLMK_GPU_G3` trước khi khởi động tiến trình.
 
-**Từ 23/12/2026** token tiếp sức không dùng graph riêng cho HC nữa mà gói cả token bằng [băng ghi](DECODE_FLOW.md#băng-ghi-cả-token-trong-vài-cuda-graph), bật mặc định; `LLMK_GPU_G3=0` tắt nó. Bảng và số đo dưới đây là của đường thường.
+**Tài liệu này là kết quả đo cũ.** Từ 23/12/2026 token tiếp sức gói cả token bằng [băng ghi](DECODE_FLOW.md#băng-ghi-cả-token-trong-vài-cuda-graph), bật mặc định; `LLMK_GPU_G3=0` tắt nó. Graph riêng cho HC mô tả dưới đây (`LLMK_GPU_G3=3`) chưa bao giờ nhanh hơn ổn định, nên đã bỏ ngày 24/12/2026. Code nằm ở commit `ccc989a`. `delta_fused` vẫn dùng trong đường tiếp sức.
 
 | Mức | HC | DeltaNet |
 |---|---|---|

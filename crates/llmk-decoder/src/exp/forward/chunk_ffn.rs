@@ -21,28 +21,24 @@ impl ExpModel {
         let mut routed = Vec::with_capacity(cx.n);
         // Router CPU cho cả lô (model khác 256/8); card không nhận thì lớp này đi từng token.
         let mut route_h = false;
-        match self.plan.prefill {
-            Prefill::HostToken => return self.chunk_ffn_token(cx, seq, session, layer),
-            Prefill::HostRows => {
-                // Đường trượt theo lô giữ mọi expert riêng biệt của lớp cùng lúc trong cache RAM;
-                // không chắc đủ ô thì đi từng token (mỗi lần chỉ giữ k ô).
-                let unique = cfg.experts.min(cx.n.saturating_mul(cfg.top_k));
-                let rows = if unique <= session.expert_cache().available() {
-                    self.chunk_rows_host(cx, session, layer, lw)?
-                } else {
-                    None
-                };
-                match rows {
-                    Some(toks) => routed = toks,
-                    None => {
-                        // Lớp này không ghi heat: bỏ danh sách làm nóng cuối lô thay vì để thiếu lớp.
-                        cx.heat_partial = true;
-                        return self.chunk_ffn_token(cx, seq, session, layer);
-                    }
+        if self.plan.prefill == Prefill::HostRows {
+            // Đường trượt theo lô giữ mọi expert riêng biệt của lớp cùng lúc trong cache RAM;
+            // không chắc đủ ô thì đi từng token (mỗi lần chỉ giữ k ô).
+            let unique = cfg.experts.min(cx.n.saturating_mul(cfg.top_k));
+            let rows = if unique <= session.expert_cache().available() {
+                self.chunk_rows_host(cx, session, layer, lw)?
+            } else {
+                None
+            };
+            match rows {
+                Some(toks) => routed = toks,
+                None => {
+                    // Lớp này không ghi heat: bỏ danh sách làm nóng cuối lô thay vì để thiếu lớp.
+                    cx.heat_partial = true;
+                    return self.chunk_ffn_token(cx, seq, session, layer);
                 }
-                route_h = true;
             }
-            Prefill::Off | Prefill::Fixed => {}
+            route_h = true;
         }
         // Bước 8: HC trước FFN của cả lô trong vài launch. Token `t` ghi [inject | mixed]
         // liền nhau ở `ffbuf`, chép vào chỗ của HC thường để router đọc như cũ.
@@ -52,7 +48,7 @@ impl ExpModel {
         // D5: router theo lô báo mọi expert là trượt (đúng với prefill cache nguội). Lượt
         // kiểm chạy trên cache đã nóng nên đi đường từng token: expert trúng tính trên card
         // cùng shared như decode, chỉ expert trượt về CPU.
-        if !route_h && self.plan.route_batch && !super::super::ffn::MissOnCpu::active() {
+        if !route_h && !super::super::ffn::MissOnCpu::active() {
             if cx.xbuf == 0 {
                 cx.xbuf = cx.tmp.alloc(cx.n * self.plan.bytes.hidden)?;
                 cx.injbuf = cx.tmp.alloc((cx.n * cx.hc).next_multiple_of(4) * 4)?;
@@ -101,7 +97,7 @@ impl ExpModel {
         // D5: lượt kiểm chạy router và expert trúng của cả lô trong một lượt xếp lệnh:
         // HC theo lô ghi thẳng `x` cho router, đầu ra vào thẳng `ys`.
         let mut route_m = false;
-        if !route_h && !route_b && cx.verify && self.plan.hc_batch {
+        if !route_h && !route_b && cx.verify {
             if cx.xbuf == 0 {
                 cx.xbuf = cx.tmp.alloc(cx.n * self.plan.bytes.hidden)?;
                 cx.injbuf = cx.tmp.alloc((cx.n * cx.hc).next_multiple_of(4) * 4)?;
@@ -115,7 +111,7 @@ impl ExpModel {
                 &hc_job(session, cfg, &lw.hc_ffn, true),
                 cx.slots,
                 (cx.xbuf, cx.hidden, cx.injbuf, cx.hc),
-                0,
+                false,
             )?;
             if let Some(tick) = tick {
                 cx.hc_t += tick.elapsed();
@@ -148,24 +144,19 @@ impl ExpModel {
         }
         if !route_h && !route_b && !route_m {
             let ffw = cx.hc + cx.hidden;
-            let ffn_hc = if self.plan.hc_batch {
-                if cx.ffbuf == 0 {
-                    cx.ffbuf = cx.tmp.alloc(cx.n * self.plan.bytes.hc_mix)?;
-                }
-                let tick = cx.profile.then(std::time::Instant::now);
-                let ok = crate::gpu::hc_batch(
-                    &hc_job(session, cfg, &lw.hc_ffn, true),
-                    cx.slots,
-                    (cx.ffbuf + (cx.hc * 4) as u64, ffw, cx.ffbuf, ffw),
-                    cx.hc_mma,
-                )?;
-                if let Some(tick) = tick {
-                    cx.hc_t += tick.elapsed();
-                }
-                ok
-            } else {
-                false
-            };
+            if cx.ffbuf == 0 {
+                cx.ffbuf = cx.tmp.alloc(cx.n * self.plan.bytes.hc_mix)?;
+            }
+            let tick = cx.profile.then(std::time::Instant::now);
+            let ffn_hc = crate::gpu::hc_batch(
+                &hc_job(session, cfg, &lw.hc_ffn, true),
+                cx.slots,
+                (cx.ffbuf + (cx.hc * 4) as u64, ffw, cx.ffbuf, ffw),
+                cx.hc_mma,
+            )?;
+            if let Some(tick) = tick {
+                cx.hc_t += tick.elapsed();
+            }
             for t in 0..cx.n {
                 crate::gpu::res_swap(cx.slots[t], cx.bytes)?;
                 let tick = cx.profile.then(std::time::Instant::now);
@@ -241,7 +232,7 @@ impl ExpModel {
                     .record(layer, t, cfg.n_layers, tok.route(cfg.top_k).ids());
             }
         }
-        if cx.gbuf == 0 && self.plan.combine_batch && super::super::ffn::chunk_gpu_on() {
+        if cx.gbuf == 0 && super::super::ffn::chunk_gpu_on() {
             cx.gbuf = cx.tmp.alloc(cx.n * self.plan.bytes.hidden)?;
         }
         // Expert nạp thẳng cho lớp này: mọi kernel xếp sau đợi DMA của chúng.
@@ -252,7 +243,7 @@ impl ExpModel {
             layer,
             &lw.ffn,
             &routed,
-            (self.plan.combine_batch, cx.gbuf, fence),
+            (cx.gbuf, fence),
             &mut seq.admission,
             // D5: lượt kiểm chạy trên cache đã nóng, giữ chính sách chèn của decode (G1).
             seq.decode_cache.as_mut().filter(|_| cx.verify),
@@ -286,9 +277,6 @@ impl ExpModel {
             if run.is_err() {
                 // R8: lỗi có thể xảy ra trước lần đợi card của combine; kernel còn đọc `cbuf`.
                 crate::gpu::dev_settle();
-            }
-            if cx.gbuf == 0 {
-                crate::gpu::dev_free(cbuf);
             }
             run?;
         } else if route_m {
@@ -399,9 +387,9 @@ impl ExpModel {
         Ok(toks)
     }
 
-    /// Lịch `HostToken`: FFN từng token như decode (`step_dev`: router chiếu trên card, chọn
-    /// trên CPU, shared và expert đã có trên card, expert trượt trên CPU), combine ngay trước
-    /// token kế vì scratch HC và đầu ra bị ghi đè. Kết thúc ở slot của token cuối.
+    /// Lớp mà card không nhận router cả lô: FFN từng token như decode (`step_dev`: router chiếu
+    /// trên card, chọn trên CPU, shared và expert đã có trên card, expert trượt trên CPU), combine
+    /// ngay trước token kế vì scratch HC và đầu ra bị ghi đè. Kết thúc ở slot của token cuối.
     fn chunk_ffn_token(
         &self,
         cx: &mut ChunkRun<'_>,

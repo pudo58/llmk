@@ -328,10 +328,6 @@ impl FlowOps for Device {
             return Ok(());
         }
         let old = self.comb;
-        if old != 0 {
-            // G3: graph đã capture có thể giữ địa chỉ `comb` cũ.
-            self.release_graphs();
-        }
         self.comb = 0;
         self.comb_cap = 0;
         self.free_ptr(old);

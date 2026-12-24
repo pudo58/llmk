@@ -4,14 +4,9 @@
 
 use llmk_core::ExpertKey;
 
-/// Lô prefill đủ lớn và đường DMA có mốc cố định: điều kiện chung của PF48 và nạp sẵn. Các
-/// điều kiện sau chỉ đọc khi điều kiện trước đúng.
-pub(in crate::exp) fn fixed_copy(
-    n: usize,
-    gpu_miss: impl FnOnce() -> bool,
-    stage: impl FnOnce() -> u8,
-) -> bool {
-    n >= 1024 && gpu_miss() && stage() > 0
+/// Lô prefill đủ lớn và expert trượt tính trên card: điều kiện chung của PF48 và nạp sẵn.
+pub(in crate::exp) fn fixed_copy(n: usize, gpu_miss: impl FnOnce() -> bool) -> bool {
+    n >= 1024 && gpu_miss()
 }
 
 /// Khoá PF48 của `layer` theo ID tăng: card chưa có (hỏi trước) và RAM đã có, tối đa `max`.

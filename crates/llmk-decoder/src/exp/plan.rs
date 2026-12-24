@@ -1,14 +1,31 @@
 //! Quyết định cố định theo model. Vị trí, độ dài lô, cache và con trỏ device thuộc runtime.
 use super::config::ExpConfig;
+use super::ffn;
 use super::weights::{BlockWeights, Weights};
-use super::{deltanet, ffn};
-use crate::gpu::{ATTN_MAX_POS, DenseOptions};
-pub use llmk_consts::decoder::exp::plan::HC_MMA_DEFAULT;
+use crate::gpu::ATTN_MAX_POS;
 use llmk_consts::decoder::gpu::drv::attn::ATTN_SPLIT_MAX;
 
-mod flags;
-pub use flags::Prefill;
-use flags::{Toggles, batch_flags};
+/// Lịch prefill theo lô. `Fixed`: router 256/8 trên card (A2, many, M3). `HostRows`: router khác
+/// hình dạng; chiếu router cả lô một lần trên card, chọn trên CPU, rồi đi đường expert trượt
+/// theo lô. Lớp nào card không nhận thì FFN của lớp đó đi từng token (`chunk_ffn_token`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Prefill {
+    Off,
+    Fixed,
+    HostRows,
+}
+
+impl Prefill {
+    /// `shape8`: router đúng 256 expert chọn 8 theo luật `softmax_norm`, thứ duy nhất kernel
+    /// router trên card nhận.
+    fn of(gpu: bool, shape8: bool) -> Self {
+        match (gpu, shape8) {
+            (false, _) => Self::Off,
+            (_, true) => Self::Fixed,
+            _ => Self::HostRows,
+        }
+    }
+}
 
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
 pub enum AttentionKernel {
@@ -20,8 +37,8 @@ pub enum AttentionKernel {
 }
 
 impl AttentionKernel {
-    fn sparse(enabled: bool, direct_shape: bool) -> Self {
-        match (enabled, direct_shape) {
+    fn sparse(dense: bool, direct_shape: bool) -> Self {
+        match (dense, direct_shape) {
             (false, _) => Self::HostSparse,
             (_, false) => Self::Gather,
             _ => Self::Pipeline,
@@ -79,50 +96,27 @@ pub struct Workspace {
     pub hc_mix: usize,
 }
 
-/// Chế độ HC theo lô: `0` FP32, `5` FP16 MMA hi+lo, `6..=8` đối chứng FP32 đổi thứ tự cộng.
-/// Giá trị khác dùng mặc định.
-pub(crate) fn hc_mma_mode_from(parsed: Option<u8>) -> u8 {
-    parsed
-        .filter(|v| matches!(v, 0 | 5..=8))
-        .unwrap_or(HC_MMA_DEFAULT)
+/// `LLMK_GPU_HC_MMA`: HC theo lô chạy FP16 MMA hi+lo, trừ khi đặt `0` (FP32).
+fn hc_mma_from(parsed: Option<u8>) -> bool {
+    parsed != Some(0)
 }
 
 pub struct ExecutionPlan {
     pub gpu: bool,
-    attention: bool,
-    sparse: bool,
-    pub gpu_route: bool,
     pub prefill: Prefill,
-    pub verify_chunk: bool,
-    pub hc_batch: bool,
-    pub hc_mma: u8,
-    pub idx_batch: bool,
-    pub ple_batch: bool,
-    pub delta_batch: bool,
-    pub route_batch: bool,
-    pub combine_batch: bool,
-    pub dense: DenseOptions,
+    pub hc_mma: bool,
+    /// Số token tối đa mỗi đoạn GEMM trong một lô (`LLMK_GPU_DENSE_WINDOW`).
+    pub window: usize,
     pub bytes: Workspace,
 }
 
 impl ExecutionPlan {
     pub fn load(cfg: &ExpConfig, gpu: bool) -> Self {
-        let f = batch_flags(gpu, ffn::router_shape8(cfg), Toggles::read());
         Self {
             gpu,
-            gpu_route: f.gpu_route,
-            prefill: f.prefill,
-            verify_chunk: f.verify_chunk,
-            hc_batch: f.hc_batch,
-            hc_mma: f.hc_mma,
-            attention: gpu && llmk_env::GPU_ATTN.on(),
-            sparse: llmk_env::GPU_ATTN_SPARSE.on(),
-            idx_batch: f.idx_batch,
-            ple_batch: f.ple_batch,
-            delta_batch: f.delta_batch,
-            route_batch: f.route_batch,
-            combine_batch: f.combine_batch,
-            dense: DenseOptions::load(),
+            prefill: Prefill::of(gpu, ffn::router_shape8(cfg)),
+            hc_mma: gpu && hc_mma_from(llmk_env::GPU_HC_MMA.parse()),
+            window: crate::gpu::dense_window(),
             bytes: Workspace {
                 residual: cfg.hc * cfg.hidden * 4,
                 hidden: cfg.hidden * 4,
@@ -130,6 +124,11 @@ impl ExecutionPlan {
                 hc_mix: (cfg.hc + cfg.hidden) * 4,
             },
         }
+    }
+
+    /// Router 256/8 chọn expert trên card. Lượt kiểm nhiều token (D5) chỉ có trên đường này.
+    pub fn card_router(&self) -> bool {
+        self.prefill == Prefill::Fixed
     }
 
     pub fn dense_delta(&self, cfg: &ExpConfig, types: [llmk_cpu::GemvDType; 3]) -> bool {
@@ -142,9 +141,7 @@ impl ExecutionPlan {
             cfg.qkv_dim() + cfg.z_dim(),
             cfg.hidden,
         );
-        self.delta_batch
-            && self.hc_batch
-            && self.dense.stage > 0
+        self.gpu
             && shape == crate::gpu::DENSE_DELTA_SHAPE
             // Q8_0 (`qwen35moe`) giữ byte Q8_0 trên card, `expand_dense` giải ra FP16.
             && types.iter().all(|ty| matches!(ty, Q4K | Q6K | Q8_0))
@@ -152,7 +149,7 @@ impl ExecutionPlan {
 
     pub fn attention(&self, cfg: &ExpConfig, layer: usize) -> AttentionPlan {
         let compress = cfg.compress.get(layer).copied().unwrap_or(0).max(0) as usize;
-        let dense = self.attention && cfg.head_dim == 256;
+        let dense = self.gpu && cfg.head_dim == 256;
         let special = (
             cfg.n_q,
             cfg.n_kv,
@@ -162,7 +159,7 @@ impl ExecutionPlan {
             cfg.indexer_topk,
         ) == (16, 2, 256, 128, 4, 2048)
             && compress <= 256;
-        let sparse = AttentionKernel::sparse(dense && self.sparse, special);
+        let sparse = AttentionKernel::sparse(dense, special);
         let full = cfg.indexer_dim == 0
             && compress <= 1
             && (cfg.n_q, cfg.n_kv, cfg.head_dim) == (16, 2, 256);
@@ -170,11 +167,7 @@ impl ExecutionPlan {
             compress,
             topk: cfg.indexer_topk,
             dense,
-            batch: self.idx_batch
-                && self.dense.stage > 0
-                && dense
-                && (special || full)
-                && cfg.hidden == 2048,
+            batch: dense && (special || full) && cfg.hidden == 2048,
             sparse,
             full,
         }
@@ -183,25 +176,9 @@ impl ExecutionPlan {
     pub fn report(&self, weights: &Weights) {
         let b = &self.bytes;
         eprintln!(
-            "LLMK_PLAN gpu={} prefill_batch={} stage={} window={} hc_batch={} hc_mma={} idx_batch={} route_batch={} combine_batch={} verify={}",
-            self.gpu,
-            self.prefill != Prefill::Off,
-            self.dense.stage,
-            self.dense.window,
-            self.hc_batch,
-            self.hc_mma,
-            self.idx_batch,
-            self.route_batch,
-            self.combine_batch,
-            self.verify_chunk
+            "LLMK_PLAN gpu={} prefill={:?} window={} hc_mma={}",
+            self.gpu, self.prefill, self.window, self.hc_mma
         );
-        match self.prefill {
-            Prefill::HostToken => eprintln!("LLMK_PLAN prefill_schedule=host_token ffn=step_dev"),
-            Prefill::HostRows => eprintln!(
-                "LLMK_PLAN prefill_schedule=host_rows ffn=router_rows+host_pick+miss>step_dev"
-            ),
-            Prefill::Off | Prefill::Fixed => {}
-        }
         eprintln!(
             "LLMK_PLAN bytes_per_token residual={} hidden={} prefill_delta={} prefill_hc_mix={}",
             b.residual, b.hidden, b.delta, b.hc_mix
@@ -214,7 +191,7 @@ impl ExecutionPlan {
         for (i, l) in weights.layers.iter().enumerate() {
             let (prefill, decode, ty) = match &l.block {
                 BlockWeights::Delta(w) => (
-                    if !self.delta_batch || !w.device {
+                    if !w.device {
                         "token"
                     } else if w.dense {
                         "dense_delta>delta_chunk>token"
@@ -242,7 +219,7 @@ impl ExecutionPlan {
             };
             let ple = if l.ple.is_none() {
                 "off"
-            } else if self.ple_batch {
+            } else if self.gpu {
                 "gemm>gemv"
             } else {
                 "gemv"
@@ -322,21 +299,22 @@ mod tests {
     }
 
     #[test]
-    fn hc_mma_mode_defaults_to_five_and_matches_registry() {
-        assert_eq!(super::HC_MMA_DEFAULT, 5);
-        assert_eq!(super::hc_mma_mode_from(None), 5);
-        assert_eq!(super::hc_mma_mode_from(Some(0)), 0);
-        for gone in 1..=4 {
-            assert_eq!(super::hc_mma_mode_from(Some(gone)), 5);
+    fn hc_mma_is_on_unless_zero() {
+        for on in [None, Some(1), Some(5)] {
+            assert!(super::hc_mma_from(on));
         }
-        assert_eq!(super::hc_mma_mode_from(Some(5)), 5);
-        assert_eq!(super::hc_mma_mode_from(Some(6)), 6);
-        assert_eq!(super::hc_mma_mode_from(Some(7)), 7);
-        assert_eq!(super::hc_mma_mode_from(Some(8)), 8);
-        assert_eq!(super::hc_mma_mode_from(Some(9)), 5);
-        assert_eq!(
-            llmk_env::GPU_HC_MMA.default.parse::<u8>().ok(),
-            Some(super::hc_mma_mode_from(None))
-        );
+        assert!(!super::hc_mma_from(Some(0)));
+        assert!(super::hc_mma_from(
+            llmk_env::GPU_HC_MMA.default.parse().ok()
+        ));
+    }
+
+    #[test]
+    fn schedule_follows_card_and_router_shape() {
+        use super::Prefill;
+        assert_eq!(Prefill::of(true, true), Prefill::Fixed);
+        assert_eq!(Prefill::of(true, false), Prefill::HostRows);
+        assert_eq!(Prefill::of(false, true), Prefill::Off);
+        assert_eq!(Prefill::of(false, false), Prefill::Off);
     }
 }

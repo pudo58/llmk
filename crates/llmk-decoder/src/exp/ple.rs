@@ -234,7 +234,7 @@ pub(crate) fn token_kv(
 pub type PleKv = (Vec<f32>, Vec<f32>);
 
 /// Bước 7: key/value PLE (`ple_key`, `ple_value`) của cả lô prefill trong hai GEMM trên
-/// card (`q4gemm8`/`q6gemm8`, từng vector trùng bit với GEMV). `None` khi thiếu PLE của
+/// card (`q4gemmr`/`q6gemm8`, từng vector trùng bit với GEMV). `None` khi thiếu PLE của
 /// token nào đó hoặc ma trận không ở card (caller dùng `apply` từng token).
 pub fn batch_kv(
     session: &Session,

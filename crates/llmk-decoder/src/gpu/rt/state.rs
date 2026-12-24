@@ -191,7 +191,7 @@ impl Runtime {
                         plan.window = (plan.window / 2).next_multiple_of(64);
                     }
                     Err(e) if e.code == CUDA_OOM => {
-                        plan.stage = 0;
+                        plan.on = false;
                         return Ok(false);
                     }
                     Err(e) => return Err(e),

@@ -174,7 +174,7 @@ fn settings_follow_the_registry() {
     assert!(check_setting("LLMK_VERIFY", "14").is_ok());
     assert!(check_setting("LLMK_VERIFY", "").is_err());
     assert!(check_setting("LLMK_VERIFY", "abc").is_err());
-    assert!(check_setting("LLMK_GPU_ROUTE", "2").is_err());
+    assert!(check_setting("LLMK_TIMING", "2").is_err());
     assert!(check_setting(&ghost(), "1").is_err());
 }
 

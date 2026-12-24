@@ -64,7 +64,7 @@ pub(crate) trait GemvRowsOps {
     ) -> Result<(), GpuError>;
 
     /// Bước 7: `ys[i] = mats[i] · xs` cho `m = xs.len() / cols` vector host (Q4_K/Q6_K,
-    /// `q4gemm8`/`q6gemm8`), đợi card rồi đọc kết quả. Buffer riêng, giải phóng trước khi trả.
+    /// `q4gemmr`/`q6gemm8`), đợi card rồi đọc kết quả. Buffer riêng, giải phóng trước khi trả.
     fn gemm_host(
         &mut self,
         mats: &[DevMat],
@@ -81,22 +81,10 @@ pub(crate) trait GemvRowsOps {
         ys: &mut [&mut [f32]],
     ) -> Result<(), GpuError>;
 
-    /// Q4_K/Q6_K nhân `m` vector một lần (`q4gemm8`/`q6gemm8`): x `[m, cols]`, y `[m, rows]`.
+    /// Q4_K/Q6_K nhân `m` vector một lần (`q4gemmr`/`q6gemm8`): x `[m, cols]`, y `[m, rows]`.
     /// Mỗi khối lượng tử đọc một lần cho 8 vector (2 vector khi `m` ≤ 2); từng vector trùng từng bit
     /// với `launch_q2`.
     fn launch_q2_multi(&self, mat: DevMat, x: u64, y: u64, m: usize) -> Result<(), GpuError>;
-
-    /// Đối chứng FP32 chỉ đổi thứ tự cộng (`q4gemm_sk`/`q6gemm_sk`, `hc_reord.ptx`) cho
-    /// `LLMK_GPU_HC_MMA=6/7/8`: giải lượng tử Q4_K/Q6_K và tích khối-làn nguyên bản như
-    /// `q4gemm8`/`q6gemm8`, chỉ đổi phân đoạn split-K liền nhau và thứ tự cộng reduce.
-    fn launch_q2_reord(
-        &self,
-        mat: DevMat,
-        x: u64,
-        y: u64,
-        m: usize,
-        split_cap: u32,
-    ) -> Result<(), GpuError>;
 
     fn launch_q2(&self, mat: DevMat, x: u64, y: u64, split: u32) -> Result<(), GpuError>;
 }
@@ -323,7 +311,6 @@ impl GemvRowsOps for Device {
         let mut off = 0u64;
         for (mat, y) in mats.iter().zip(ys.iter()) {
             if matches!(mat.kind, DevKind::F16 | DevKind::F32 | DevKind::Q8)
-                && super::super::super::dense_stage() >= 5
                 && m <= 65535
                 && u32::try_from(stride * m).is_ok()
                 && u32::try_from(y.len()).is_ok()
@@ -412,7 +399,7 @@ impl GemvRowsOps for Device {
         ) else {
             return Err(GpuError::msg("GEMM v2 quá lớn"));
         };
-        // Mục 3: Q4_K đi `q4gemmr` (mỗi warp 4 hàng), cùng bit với `q4gemm8`.
+        // Mục 3: Q4_K đi `q4gemmr` (mỗi warp 4 hàng).
         // Lô 1–2 vector: khối 2 vector (`q4gemm2`/`q6gemm2`), cùng bit, ít thanh ghi hơn.
         let small = m <= 2;
         let (func, rows_per_block) = match (mat.kind, small) {
@@ -448,61 +435,6 @@ impl GemvRowsOps for Device {
             rows.div_ceil(rows_per_block),
             count.div_ceil(tile),
             128,
-            &mut args,
-        )
-    }
-
-    fn launch_q2_reord(
-        &self,
-        mat: DevMat,
-        x: u64,
-        y: u64,
-        m: usize,
-        split_cap: u32,
-    ) -> Result<(), GpuError> {
-        if mat.cols == 0 || !mat.cols.is_multiple_of(256) || !x.is_multiple_of(16) {
-            return Err(GpuError::msg(
-                "GEMM FP32 reord: cột hoặc căn x không hợp lệ",
-            ));
-        }
-        let (Ok(rows), Ok(cols), Ok(count)) = (
-            u32::try_from(mat.rows),
-            u32::try_from(mat.cols),
-            u32::try_from(m),
-        ) else {
-            return Err(GpuError::msg("GEMM FP32 reord quá lớn"));
-        };
-        let (func, block_threads) = match mat.kind {
-            DevKind::Q4 => (self.kernels[K_Q4_SK], 256u32),
-            DevKind::Q6 => (self.kernels[K_Q6_SK], 128u32),
-            _ => return Err(GpuError::msg("GEMM FP32 reord chỉ nhận Q4_K/Q6_K")),
-        };
-        if self.kprof.is_some() {
-            self.kshape.set((rows, cols, count, mat_bytes(&mat)));
-        }
-        let split = hc_fp32_splits(mat.cols).min(split_cap);
-        let mut pw = mat.ptr;
-        let mut px = x;
-        let mut py = y;
-        let mut pcols = cols;
-        let mut prows = rows;
-        let mut psplit = split;
-        let mut pm = count;
-        let mut args = [
-            std::ptr::addr_of_mut!(pw).cast::<c_void>(),
-            std::ptr::addr_of_mut!(px).cast::<c_void>(),
-            std::ptr::addr_of_mut!(py).cast::<c_void>(),
-            std::ptr::addr_of_mut!(pcols).cast::<c_void>(),
-            std::ptr::addr_of_mut!(prows).cast::<c_void>(),
-            std::ptr::addr_of_mut!(psplit).cast::<c_void>(),
-            std::ptr::addr_of_mut!(pm).cast::<c_void>(),
-        ];
-        let rows_per_block = 8 / split;
-        self.enqueue_2d(
-            func,
-            rows.div_ceil(rows_per_block),
-            count.div_ceil(MULTI_TILE),
-            block_threads,
             &mut args,
         )
     }

@@ -128,7 +128,7 @@ pub(crate) fn profile_note() -> String {
         ARENA_RECLAIM_KEYS.swap(0, Relaxed),
         ARENA_BYPASS.swap(0, Relaxed),
     );
-    let (graphs, replays) = slot.as_ref().map_or((0, 0), |rt| rt.dev.graph_stats());
+    let (graphs, replays) = slot.as_ref().map_or((0, 0), |rt| rt.dev.tape_stats());
     let kprof = slot
         .as_mut()
         .and_then(|rt| rt.dev.kprof_flush().ok())

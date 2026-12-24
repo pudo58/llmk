@@ -45,46 +45,15 @@ pub(crate) use host_rows::*;
 mod router;
 pub(crate) use router::*;
 
-/// L16: `LLMK_GPU_ROUTE=0` tắt chọn expert trên card (về đường host của L12).
-pub(crate) fn gpu_route_on() -> bool {
-    use std::sync::OnceLock;
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| llmk_env::GPU_ROUTE.on())
-}
-
-#[cfg(test)]
-mod group_size_tests;
 #[cfg(test)]
 mod routed_tests;
 
-/// Bước A2: `LLMK_GPU_MOE_ROUTE_BATCH` (mặc định bật): router + shared expert của cả lô prefill
-/// chạy theo lô trên card thay cho vòng `chunk_route` từng token. `0` về đường từng token.
-pub(crate) fn route_batch_on() -> bool {
-    use std::sync::OnceLock;
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| llmk_env::GPU_MOE_ROUTE_BATCH.on())
-}
-
-/// Bước A: `LLMK_GPU_MOE_COMB_BATCH` (mặc định bật): combine MoE vào residual của cả lô prefill
-/// trong một launch, đầu ra expert trượt dùng thẳng trên card. `0` về combine từng token.
-pub(crate) fn comb_batch_on() -> bool {
-    use std::sync::OnceLock;
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| llmk_env::GPU_MOE_COMB_BATCH.on())
-}
-
-/// Bước B: `LLMK_GPU_MOE_MMA` (mặc định bật; `0` về đường từng token của Bước A2) và
-/// `LLMK_GPU_MOE_MMA_MIN` (mặc định 16, đo trên RTX 4060): expert trượt có từ ngần ấy token của lô chạy GEMM FP16
-/// Tensor Core trên card. 0 là tắt.
+/// Bước B: expert trượt có từ `LLMK_GPU_MOE_MMA_MIN` token của lô (mặc định 16, đo trên RTX 4060)
+/// chạy GEMM FP16 Tensor Core trên card. 0 là tắt.
 fn mma_min() -> usize {
     use std::sync::OnceLock;
     static MIN: OnceLock<usize> = OnceLock::new();
-    *MIN.get_or_init(|| {
-        if !llmk_env::GPU_MOE_MMA.on() {
-            return 0;
-        }
-        llmk_env::GPU_MOE_MMA_MIN.parse().unwrap_or(16)
-    })
+    *MIN.get_or_init(|| llmk_env::GPU_MOE_MMA_MIN.parse().unwrap_or(16))
 }
 
 /// `LLMK_PREFILL_GPU` (mặc định bật): prefill theo lô tính expert trượt trên card.

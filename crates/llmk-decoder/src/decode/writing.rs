@@ -73,7 +73,7 @@ impl Writing {
         } else {
             0
         };
-        let spec = Speculation::for_turn(request, dec.config().vocab, auto)?;
+        let spec = Speculation::for_turn(request, auto);
         let routes = if fed {
             crate::exp::RouteTrace::open(request.use_gpu)?
         } else {

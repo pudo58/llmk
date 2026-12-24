@@ -11,7 +11,6 @@ pub(crate) mod habit;
 mod hc;
 mod long;
 pub(crate) mod math;
-mod mtp_probe;
 mod path_stats;
 mod plan;
 mod ple;

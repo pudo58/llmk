@@ -302,13 +302,9 @@ impl GdnOps for Device {
         // SAFETY: event do ensure_readback tạo.
         self.check(unsafe { (self.api.event_record)(self.rb_event as *mut c_void, stream) })?;
         self.launch_kind(qkv, xp, self.y)?;
-        if g3_on() && (channels, k, n_qk) == (8192, 4, 16) {
-            self.delta_fused(self.y, hist, conv_ptr, eps)?;
-        } else {
-            self.launch_dwconv(self.y, hist, conv_ptr, self.y, channels, k)?;
-            self.launch_silu(self.y, channels)?;
-            self.launch_l2(self.y, n_qk.saturating_mul(2), eps)?;
-        }
+        self.launch_dwconv(self.y, hist, conv_ptr, self.y, channels, k)?;
+        self.launch_silu(self.y, channels)?;
+        self.launch_l2(self.y, n_qk.saturating_mul(2), eps)?;
         // SAFETY: event vừa ghi trên stream này.
         self.event_wait(self.rb_event)?;
         // SAFETY: DtoH trước event đã xong; rb_host đủ `ba_bytes + inj_len * 4` byte.

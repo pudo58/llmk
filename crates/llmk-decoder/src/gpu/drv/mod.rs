@@ -33,14 +33,7 @@ pub(crate) use tests::open_or_skip;
 /// `LLMK_GPU_G3=0` tắt băng ghi: token tiếp sức chạy từng kernel.
 fn tape_allowed() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| llmk_env::GPU_G3.parse::<u8>() != Some(0))
-}
-
-/// `LLMK_GPU_G3=3`: ngoài tiếp sức, decode gộp convolution, SiLU, L2 của DeltaNet và chạy HC bằng
-/// CUDA Graph.
-fn g3_on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| llmk_env::GPU_G3.parse::<u8>() == Some(3))
+    *ON.get_or_init(|| llmk_env::GPU_G3.on())
 }
 
 use std::cell::Cell;
@@ -105,11 +98,11 @@ use llmk_consts::decoder::gpu::kernel::{
     K_MMA_GU, K_MMA_GU_GRP_T32, K_MMA_GU_GRP_T64, K_MMA_GU_T32, K_MMA_GU_T64, K_MMA_PROJ_ACC_T64,
     K_MMA_PROJ_SPLITK, K_MMA_PROJ_SPLITK_T64, K_MMA_PROJ_T64, K_MMA_PROJ_T128, K_MMA_SPLITK_REDUCE,
     K_MOE, K_MOE_GAIN_B, K_MOE_MIX_SEG, K_MOE_ROUTE, K_MOE_ROUTE_B, K_MOE_ROUTE_N, K_PART_ROWS,
-    K_PART_ROWS8, K_PART_ROWS8_FAST, K_PREP_ROWS, K_Q4, K_Q4_SK, K_Q4M2, K_Q4R, K_Q4V2, K_Q4V2B,
-    K_Q4V2SS, K_Q6, K_Q6_SK, K_Q6M, K_Q6M2, K_Q6V2, K_Q6V2B, K_Q6V2SS, K_Q8_TILE, K_Q8DEQ,
-    K_Q8GEMV, K_Q8GEMV_ROWS, K_RECUR_FAST, K_RMS, K_RMS_GATE, K_RMS_GATE_SILU, K_SCALE, K_SILU,
-    K_SKETCH_EXACT, K_SKETCH_LEAD, K_SKETCH_RANK, K_SKETCH_SCAN, K_SKETCH_SEED, K_SKETCH_SEEDS,
-    K_SWIGLU, K_TILE_F16, K_TILE_F32, KERNEL_NAMES,
+    K_PART_ROWS8, K_PART_ROWS8_FAST, K_PREP_ROWS, K_Q4, K_Q4M2, K_Q4R, K_Q4V2, K_Q4V2B, K_Q4V2SS,
+    K_Q6, K_Q6M, K_Q6M2, K_Q6V2, K_Q6V2B, K_Q6V2SS, K_Q8_TILE, K_Q8DEQ, K_Q8GEMV, K_Q8GEMV_ROWS,
+    K_RECUR_FAST, K_RMS, K_RMS_GATE, K_RMS_GATE_SILU, K_SCALE, K_SILU, K_SKETCH_EXACT,
+    K_SKETCH_LEAD, K_SKETCH_RANK, K_SKETCH_SCAN, K_SKETCH_SEED, K_SKETCH_SEEDS, K_SWIGLU,
+    K_TILE_F16, K_TILE_F32, KERNEL_NAMES,
 };
 /// Kernel cũ chỉ còn làm chuẩn so bit trong test.
 #[cfg(test)]
@@ -141,7 +134,6 @@ pub(crate) struct DevMat {
 
 pub(crate) struct Device {
     api: Api,
-    graphs: graph::Graphs,
     /// Lệnh của token tiếp sức đang gom để chạy bằng graph.
     tape: tape::Tape,
     ctx: usize,
@@ -358,8 +350,6 @@ pub(crate) fn settle_sequence(dev: &mut Device) -> Result<(), GpuError> {
     dev.drain()?;
     dev.free_seen.set(None);
     dev.hc_fp32_only = false;
-    // A new prefill may assign different residual and scratch addresses.
-    dev.release_graphs();
     dev.fence_frozen.set(false);
     dev.route_defer.set(0);
     dev.copies_pending.set(false);

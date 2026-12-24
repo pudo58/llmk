@@ -131,7 +131,7 @@ pub(crate) fn hc_batch(
     job: &super::super::HcResJob<'_>,
     res: &[u64],
     out: (u64, usize, u64, usize),
-    mma: u8,
+    mma: bool,
 ) -> Result<bool, GemvError> {
     let mut slot = access();
     let Some(rt) = slot.as_mut() else {

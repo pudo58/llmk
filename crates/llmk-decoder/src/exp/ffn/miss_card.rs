@@ -78,7 +78,7 @@ pub(super) fn upload_overlap(
     Ok(())
 }
 
-/// R11: expert nóng theo nhóm tối đa `moe_group_size()` expert. Giữ (và cấp `mma`) theo đúng
+/// R11: expert nóng theo nhóm tối đa `GROUP_MAX` expert. Giữ (và cấp `mma`) theo đúng
 /// thứ tự cũ; nhóm xếp khi đủ cỡ, khi thêm expert sẽ vượt `GROUP_ROWS` hàng, trước một expert
 /// chạy đường cũ, và ở cuối. Thứ tự cộng vào `gbuf` không đổi.
 fn hot_groups(
@@ -90,27 +90,21 @@ fn hot_groups(
     xbase: u64,
 ) -> Result<(), SessionError> {
     let (hidden, intermediate) = (job.hidden, job.intermediate);
-    let size = moe_group_size();
     let mut at = vec![0usize; job.unique.len()];
-    let space = if size > 1 {
-        let mut ids = Vec::new();
-        let mut ws = Vec::new();
-        for (index, (list, w)) in lists.iter().enumerate() {
-            if cand[index] {
-                at[index] = ids.len();
-                ids.extend_from_slice(list);
-                ws.extend_from_slice(w);
-            }
+    let mut ids = Vec::new();
+    let mut ws = Vec::new();
+    for (index, (list, w)) in lists.iter().enumerate() {
+        if cand[index] {
+            at[index] = ids.len();
+            ids.extend_from_slice(list);
+            ws.extend_from_slice(w);
         }
-        let space = crate::gpu::moe_group_begin(&ids, &ws, job.toks.len(), hidden, intermediate)
-            .map_err(layout_err)?;
-        if space.is_none() {
-            GROUP_N[GROUP_SKIP].fetch_add(1, Ordering::Relaxed);
-        }
-        space
-    } else {
-        None
-    };
+    }
+    let space = crate::gpu::moe_group_begin(&ids, &ws, job.toks.len(), hidden, intermediate)
+        .map_err(layout_err)?;
+    if space.is_none() {
+        GROUP_N[GROUP_SKIP].fetch_add(1, Ordering::Relaxed);
+    }
     let mut pending: Vec<(ExpertKey, usize, usize)> = Vec::new();
     for (index, (list, wts)) in lists.into_iter().enumerate() {
         if !cand[index] {
@@ -134,7 +128,7 @@ fn hot_groups(
                 group_flush(job, space, &mut pending, xbase)?;
             }
             pending.push((job.unique[index], at[index], list.len()));
-            if pending.len() >= size {
+            if pending.len() >= crate::gpu::GROUP_MAX {
                 group_flush(job, space, &mut pending, xbase)?;
             }
         } else {
@@ -210,15 +204,14 @@ pub(super) fn upload_plain(
     Ok(())
 }
 
-/// Đầu ra phần trượt của từng token: `Some(rỗng)` khi đã nằm ở hàng của token trong `gbuf`
-/// (`on_dev`), `Some(v)` khi tính trên host, `None` khi token không có expert trượt.
+/// Đầu ra phần trượt của từng token: `Some(rỗng)` khi đã nằm ở hàng của token trong `gbuf`,
+/// `Some(v)` khi tính trên host, `None` khi token không có expert trượt.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn token_outs(
     job: &MissJob<'_>,
     blobs: &[&[u8]],
     card: &CardState,
     (gpu_miss, overlap): (bool, bool),
-    on_dev: &mut [bool],
     computed: &mut u64,
 ) -> Result<Vec<Option<Vec<f32>>>, SessionError> {
     let (hidden, intermediate) = (job.hidden, job.intermediate);
@@ -230,7 +223,6 @@ pub(super) fn token_outs(
         };
         let all_on_card = at.iter().all(|&index| card.on_card[index]);
         if card.grouped[t] && all_on_card {
-            on_dev[t] = true;
             outs.push(Some(Vec::new()));
             continue;
         }
@@ -238,7 +230,6 @@ pub(super) fn token_outs(
             // Bước B: expert nóng đã xếp vào `gbuf` qua `moe_mma`; ở đây chỉ expert nguội.
             let cold: Vec<usize> = (0..at.len()).filter(|&pos| !card.hot[at[pos]]).collect();
             if cold.is_empty() {
-                on_dev[t] = true;
                 outs.push(Some(Vec::new()));
                 continue;
             }
@@ -262,7 +253,6 @@ pub(super) fn token_outs(
             if let Some(ptr) = queued {
                 crate::gpu::dev_copy(job.gbuf + (t * hidden * 4) as u64, ptr, hidden * 4)
                     .map_err(layout_err)?;
-                on_dev[t] = true;
                 outs.push(Some(Vec::new()));
                 continue;
             }

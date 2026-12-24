@@ -42,7 +42,7 @@ impl ExpModel {
         embeds: &[Vec<f32>],
         tokens: &[u32],
     ) -> Result<Option<Verified>, ExpError> {
-        if tokens.len() < 2 || !crate::gpu::gpu_on() || !self.plan.verify_chunk {
+        if tokens.len() < 2 || !crate::gpu::gpu_on() || !self.plan.card_router() {
             return Ok(None);
         }
         if self.lengthen(seq, tokens.len())? {
@@ -58,8 +58,7 @@ impl ExpModel {
                 if !super::super::deltanet::chunk_ready(session, &self.cfg, &seq.state, layer, w))
         });
         // Lô dense từ 16 hàng dùng kernel khác, không có điểm dừng từng hàng.
-        let save =
-            !host && self.plan.delta_batch && n <= llmk_consts::decoder::decode::VERIFY_MAX + 1;
+        let save = !host && n <= llmk_consts::decoder::decode::VERIFY_MAX + 1;
         let buf = &mut seq.verify;
         let Some(prefix) = crate::gpu::seq_save(if save { n - 1 } else { 0 }, &mut buf.dev_kv)?
         else {
@@ -103,7 +102,7 @@ impl ExpModel {
         embeds: &[Vec<f32>],
         tokens: &[u32],
     ) -> Result<bool, ExpError> {
-        if tokens.len() < 2 || !crate::gpu::gpu_on() || !self.plan.verify_chunk {
+        if tokens.len() < 2 || !crate::gpu::gpu_on() || !self.plan.card_router() {
             return Ok(false);
         }
         if self.lengthen(seq, tokens.len())? {
@@ -206,12 +205,12 @@ impl ExpModel {
         let n = tokens.len();
         // Lượt kiểm (Decode) chỉ có trên đường router 256/8 cố định. Lịch router CPU còn chặn lô
         // vượt cỡ lưới kernel HC/combine theo lô, trước khi đổi residual.
-        let host = matches!(self.plan.prefill, Prefill::HostToken | Prefill::HostRows);
+        let host = self.plan.prefill == Prefill::HostRows;
         let grid = n <= 65_535
             && n.checked_mul(self.cfg.hc * self.cfg.hidden)
                 .is_some_and(|v| v <= u32::MAX as usize);
         let off = match purpose {
-            ChunkPurpose::Decode => !self.plan.verify_chunk,
+            ChunkPurpose::Decode => !self.plan.card_router(),
             _ => self.plan.prefill == Prefill::Off || (host && !grid),
         };
         if n < 2 || embeds.len() != n || !crate::gpu::gpu_on() || off {
@@ -221,7 +220,7 @@ impl ExpModel {
             return Err(ExpError::Layout("embedding không khớp hidden".into()));
         }
         // MoE theo lô giữ mọi expert của một lớp trong RAM cùng lúc; đi từng token chỉ giữ k ô.
-        // `HostRows` tự xét ở từng lớp, `HostToken` đã đi từng token.
+        // `HostRows` tự xét ở từng lớp.
         let unique = self.cfg.experts.min(n.saturating_mul(self.cfg.top_k));
         if !host && unique > session.expert_cache().available() {
             return Ok(false);
@@ -309,7 +308,7 @@ impl ExpModel {
             seq.warm_keys.clone_from(order);
         }
         // G1 chỉ hiểu router 256/8 (ID 8 bit, ngưỡng theo 8 ô): lịch router CPU không dùng.
-        seq.decode_cache = if matches!(self.plan.prefill, Prefill::HostToken | Prefill::HostRows) {
+        seq.decode_cache = if self.plan.prefill == Prefill::HostRows {
             None
         } else {
             super::super::copy_plan::DecodeCache::configured(

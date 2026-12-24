@@ -4,7 +4,7 @@ from gemv2_multi import load_xm
 
 
 # PREFILL_1000 muc 3: Q4_K nhieu vector, moi warp R hang x T vector (R*T = 32).
-# Cung anh xa lan -> cot va cung chuoi phep tinh cho tung (hang, vector) nhu q4gemv2/q4gemm8:
+# Cung anh xa lan -> cot va cung chuoi phep tinh cho tung (hang, vector) nhu q4gemv2/q4gemm2:
 # sq la chuoi fma tu 0, sx la chuoi add tu 0, acc += t0*sq0, t1*sx0, t2*sq1, t3*sx1 theo khoi b.
 # Khac: x nap mot lan cho R hang, sx tinh mot lan cho R hang (cung gia tri), va 32 dau ra cua warp
 # cong qua cac lan bang butterfly chuyen vi. Moi buoc ghep dung cac cap lan cua cay shfl.down

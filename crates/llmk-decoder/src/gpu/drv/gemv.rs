@@ -17,21 +17,6 @@ pub(super) fn split_for(cols: usize) -> u32 {
     }
 }
 
-/// Số đoạn split-K liền nhau cho đối chứng FP32 đổi thứ tự cộng (`q4gemm_sk`/`q6gemm_sk`):
-/// chia `nblocks` thành `S ∈ {1, 2, 4, 8}` đoạn liên tiếp (`S = 8` cho K = 8192).
-pub(super) fn hc_fp32_splits(cols: usize) -> u32 {
-    let nblocks = cols / 256;
-    if nblocks >= 8 {
-        8
-    } else if nblocks >= 4 {
-        4
-    } else if nblocks >= 2 {
-        2
-    } else {
-        1
-    }
-}
-
 /// Một nhóm GEMV chạy chung: `tab` là bảng con trỏ trên device khi gom được.
 pub(crate) struct Batch {
     pub(super) members: Vec<usize>,

@@ -1,6 +1,6 @@
 # MTP: lớp đoán token có sẵn của Qwen4
 
-**21/12/2026.** Lớp MTP `blk.40` của Qwen4 đoán đúng greedy của model chính **81,7%** số bước khi model tự sinh (300 bước sau prompt 400 ID). Đó là mức đủ để thử dùng nó làm nguồn token đoán cho [D5](D5.md) trên văn bản thường, chỗ đoán n-gram không giúp được. Đường chạy thật trên card đã thử ngày 23/12/2026 và không nhanh hơn trên RTX 4060, nên không merge ([kết quả](#thử-trên-card-23122026-không-merge)). Trong repo chỉ có bản đo trên CPU (`LLMK_MTP_PROBE=1`).
+**21/12/2026.** Lớp MTP `blk.40` của Qwen4 đoán đúng greedy của model chính **81,7%** số bước khi model tự sinh (300 bước sau prompt 400 ID). Đó là mức đủ để thử dùng nó làm nguồn token đoán cho [D5](D5.md) trên văn bản thường, chỗ đoán n-gram không giúp được. Đường chạy thật trên card đã thử ngày 23/12/2026 và không nhanh hơn trên RTX 4060, nên không merge ([kết quả](#thử-trên-card-23122026-không-merge)). Bản đo trên CPU (`LLMK_MTP_PROBE=1`) đã bỏ khỏi repo ngày 24/12/2026; code nằm ở commit `ccc989a`, file `exp/mtp_probe.rs` và `ref/mtp_chain.py`.
 
 ## Lớp 40 gồm gì
 

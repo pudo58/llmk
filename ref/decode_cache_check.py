@@ -1,4 +1,4 @@
-"""So hai binary hoặc hai mức G1/G3/G4/FLOW, kiểm từng ID. Cài psutil để ghi tải CPU/RAM."""
+"""So hai binary hoặc mức 0 và 1 của G1/G3/G4/FLOW, kiểm từng ID. Cài psutil để ghi tải CPU/RAM."""
 import argparse
 import hashlib
 import json
@@ -128,11 +128,10 @@ def main():
     ap.add_argument("--deterministic", action="store_true",
                     help="LLMK_DETERMINISTIC=1 cho cả hai bên (docs/TAT_DINH.md)")
     ap.add_argument("--stage", choices=("G1", "G3", "G4", "FLOW"))
-    ap.add_argument("--mode", type=int, choices=(1, 3))
     ap.add_argument("--pairs", type=int, default=1)
     args = ap.parse_args()
-    if args.candidate and (args.stage or args.mode or args.logs):
-        ap.error("--candidate cần --ids và không đổi stage/mode")
+    if args.candidate and (args.stage or args.logs):
+        ap.error("--candidate cần --ids và không đổi stage")
     if args.cpu and (not args.candidate or args.cap is not None or args.profile):
         ap.error("--cpu cần --candidate và không dùng --cap hoặc --profile")
     if args.logits and not (args.candidate and args.out_dir
@@ -142,10 +141,6 @@ def main():
         ap.error("--out-dir chỉ dùng khi chạy bench")
     if not args.candidate and not args.logs:
         args.stage = args.stage or "G1"
-    if args.mode is None and args.stage:
-        args.mode = {"G1": 1, "G3": 3, "G4": 1, "FLOW": 1}[args.stage]
-    if args.mode != {"G1": 1, "G3": 3, "G4": 1, "FLOW": 1}.get(args.stage, args.mode):
-        ap.error("G1, G4 và FLOW chỉ có mức 1, G3 chỉ còn mức 3")
     if args.stage == "G4" and args.profile:
         ap.error("G4 requires full-speed decode without --profile")
     if args.ids and not args.model:
@@ -166,7 +161,7 @@ def main():
     for pair in range(args.pairs):
         results = {}
         for i in ([0, 1] if pair % 2 == 0 else [1, 0]):
-            mode = args.mode if i else 0
+            mode = i
             text = (args.logs[i].read_text(encoding="utf-8-sig") if args.logs
                     else bench(args, mode, pair, i))
             ids, speed, rows = parse(text, args.tokens)

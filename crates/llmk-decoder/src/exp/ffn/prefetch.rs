@@ -6,9 +6,9 @@
 
 use super::*;
 
-/// Lô prefill đủ lớn, đi đường DMA có mốc cố định, và cache card đủ chỗ cho vài lớp.
+/// Lô prefill đủ lớn, expert trượt tính trên card, và cache card đủ chỗ cho vài lớp.
 pub(crate) fn prefetch_on(cfg: &ExpConfig, n: usize, w: &FfnWeights) -> bool {
-    super::super::copy_plan::fixed_copy(n, chunk_gpu_on, crate::gpu::dense_stage)
+    super::super::copy_plan::fixed_copy(n, chunk_gpu_on)
         && crate::gpu::expert_room(4 * cfg.experts, w.part_lens.iter().sum())
 }
 

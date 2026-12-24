@@ -143,37 +143,20 @@ vars! {
     PREFILL_WARM = Int, "128";
     PREFILL_GPU = On, "bật";
     // GPU
-    GPU_ROUTE = On, "bật";
-    GPU_ATTN = On, "bật";
     GPU_PLE_READ = Int, "48";
-    GPU_ATTN_SPARSE = On, "bật";
-    GPU_DELTANET = On, "bật";
-    GPU_HC_BATCH = On, "bật";
     GPU_HC_MMA = Int, "5";
-    GPU_IDX_BATCH = On, "bật";
-    GPU_DENSE_GEMM = On, "bật";
-    GPU_DENSE_STAGE = Int, "7";
     GPU_DENSE_WINDOW = Int, "512";
-    GPU_MOE_ROUTE_BATCH = On, "bật";
-    GPU_MOE_COMB_BATCH = On, "bật";
-    GPU_MOE_MMA = On, "bật";
     GPU_MOE_MMA_MIN = Int, "16";
-    GPU_MOE_GROUP = Int, "3";
     GPU_EXPERT_CAP = Int, "auto";
     GPU_INSERT = Int, "2";
     GPU_ADMIT = Int, "16";
     GPU_G1 = Int, "auto";
-    GPU_G3 = Int, "1";
+    GPU_G3 = On, "bật";
     GPU_G4 = Int, "2";
     GPU_FLOW = Int, "auto";
     RELAY_STALL = Int, "tắt";
     VERIFY = Int, "auto";
-    VERIFY_ORACLE = Text, "";
-    VERIFY_WRONG = Int, "tắt";
     ROUTE_TRACE = Text, "";
-    MTP_PROBE = Off, "tắt";
-    MTP_PROBE_DEPTH = Int, "1";
-    MTP_PROBE_KV0 = Off, "tắt";
     GPU_KERNEL_PROFILE = Off, "tắt";
     GPU_MEM = Off, "tắt";
     GPU_VRAM_LIMIT = Int, "tắt";
@@ -268,15 +251,15 @@ mod tests {
         assert!(!ROUTE_TRACE.is_user_set());
         assert!(set_tuned(&ROUTE_TRACE, "b.txt"));
         assert_eq!(ROUTE_TRACE.raw().as_deref(), Some("b.txt"));
-        assert!(!set_tuned(&GPU_ROUTE, "bật"), "giá trị sai kiểu bị từ chối");
-        assert!(GPU_ROUTE.on());
+        assert!(!set_tuned(&PREFILL_GPU, "bật"), "sai kiểu bị từ chối");
+        assert!(PREFILL_GPU.on());
     }
 
     #[test]
     fn value_problems_follow_kind() {
-        assert!(GPU_ROUTE.problem("0").is_none());
-        assert!(GPU_ROUTE.problem(" 1 ").is_none());
-        assert!(GPU_ROUTE.problem("off").is_some());
+        assert!(PREFILL_GPU.problem("0").is_none());
+        assert!(PREFILL_GPU.problem(" 1 ").is_none());
+        assert!(PREFILL_GPU.problem("off").is_some());
         assert!(PAR_READ.problem("8").is_none());
         assert!(PAR_READ.problem("abc").is_some());
         assert!(PAR_READ.problem("-1").is_some());

@@ -12,80 +12,22 @@ pub(super) struct Speculation {
     pub(super) drafted: u32,
     pub(super) accepted: u32,
     pub(super) rejected: u32,
-    oracle: Option<Oracle>,
-}
-
-struct Oracle {
-    ids: Vec<u32>,
-    prompt_len: usize,
-    wrong: Option<usize>,
-    vocab: usize,
-}
-
-impl Oracle {
-    /// Chỉ đếm số ID đã sinh, kể cả khi tiền tố khác chuỗi tham chiếu.
-    fn draft(&self, generated: usize, cap: usize) -> Vec<u32> {
-        let rest = self.ids.get(generated..).unwrap_or_default();
-        let mut ids = rest[..cap.min(rest.len())].to_vec();
-        if let Some(id) = self.wrong.and_then(|j| ids.get_mut(j)) {
-            *id = ((*id as usize + 1) % self.vocab) as u32;
-        }
-        ids
-    }
 }
 
 impl Speculation {
     /// `auto` là độ rộng khi người dùng không đặt `LLMK_VERIFY`.
-    pub(super) fn for_turn(
-        turn: &Turn<'_>,
-        vocab: usize,
-        auto: usize,
-    ) -> Result<Self, DecodeError> {
+    pub(super) fn for_turn(turn: &Turn<'_>, auto: usize) -> Self {
         // Dump cần đúng một hàng logits mỗi token sinh ra; lượt kiểm ghi cả hàng của token bị loại.
         if turn.forced.is_some() || !turn.use_gpu || llmk_env::LOGITS_DUMP.is_set() {
-            return Ok(Self::new(0));
+            return Self::new(0);
         }
-        let width = llmk_env::VERIFY
-            .parse::<usize>()
-            .unwrap_or(auto)
-            .min(VERIFY_MAX);
-        let mut spec = Self::new(width);
-        if width > 0
-            && let Some(path) = llmk_env::VERIFY_ORACLE.os()
-        {
-            let path = Path::new(&path);
-            let text = std::fs::read_to_string(path)
-                .map_err(|err| DecoderError::Layout(format!("{}: {err}", path.display())))?;
-            let ids = text
-                .trim_start_matches('\u{feff}')
-                .split_whitespace()
-                .map(|s| {
-                    s.parse::<u32>()
-                        .map_err(|_| DecoderError::Layout(format!("ID oracle không hợp lệ: {s}")))
-                })
-                .collect::<Result<Vec<_>, _>>()?;
-            check_vocab(&ids, vocab, "oracle")?;
-            let wrong = llmk_env::VERIFY_WRONG.parse();
-            if llmk_env::VERIFY_WRONG.is_set() && (wrong.is_none() || vocab < 2) {
-                return Err(DecoderError::Layout(
-                    "LLMK_VERIFY_WRONG cần chỉ số không âm và vocab ≥ 2".into(),
-                )
-                .into());
-            }
-            spec.oracle = Some(Oracle {
-                ids,
-                prompt_len: turn.ids.len(),
-                wrong,
-                vocab,
-            });
-        }
-        Ok(spec)
+        let width = llmk_env::VERIFY.parse::<usize>().unwrap_or(auto);
+        Self::new(width.min(VERIFY_MAX))
     }
 
     fn new(width: usize) -> Self {
         Self {
             width,
-            oracle: None,
             streak: 0,
             passes: 0,
             drafted: 0,
@@ -99,9 +41,6 @@ impl Speculation {
         if cap == 0 {
             return Vec::new();
         }
-        if let Some(oracle) = &self.oracle {
-            return oracle.draft(history.len() - oracle.prompt_len, cap);
-        }
         if self.streak < VERIFY_MIN_STREAK {
             return Vec::new();
         }
@@ -110,7 +49,7 @@ impl Speculation {
 
     /// Token `next` vừa sinh bằng một bước thường sau `history`.
     pub(super) fn observe(&mut self, history: &[u32], next: u32) {
-        if self.width == 0 || self.oracle.is_some() {
+        if self.width == 0 {
             return;
         }
         if predict_many(history, 1, VERIFY_MIN_MATCH) == [next] {
@@ -241,26 +180,4 @@ fn draft_matches_longest_recent_suffix() {
     assert_eq!(predict(&[1, 1, 1]), Some(1));
     assert_eq!(predict(&[1, 2, 3, 4, 2, 3, 5, 1, 2, 3]), Some(4));
     assert_eq!(predict(&[1, 2, 3, 1, 2, 4, 1, 2]), Some(4));
-}
-
-#[test]
-fn oracle_uses_generated_position_even_after_divergence() {
-    let mut spec = Speculation::new(3);
-    spec.oracle = Some(Oracle {
-        ids: vec![2, 3, 9, 5],
-        prompt_len: 2,
-        wrong: None,
-        vocab: 10,
-    });
-    assert_eq!(spec.draft(&[7, 8], 9), [2, 3, 9]);
-    assert_eq!(spec.draft(&[7, 8], 0), []);
-    assert_eq!(spec.draft(&[7, 8, 0], 1), [3]);
-    assert_eq!(spec.draft(&[7, 8, 0, 1], 4), [9, 5]);
-    spec.oracle.as_mut().unwrap().wrong = Some(1);
-    assert_eq!(spec.draft(&[7, 8, 0], 3), [3, 0, 5]);
-    assert_eq!(spec.draft(&[7, 8, 0], 1), [3]);
-    assert_eq!(spec.draft(&[7, 8, 0, 1], 2), [9, 6]);
-    spec.streak = VERIFY_MIN_STREAK;
-    assert!(spec.draft(&[1; 6], 3).is_empty());
-    assert!(spec.draft(&[1; 50], 3).is_empty());
 }
