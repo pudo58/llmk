@@ -2,8 +2,8 @@
 // Trang chat của `llmk api`. Chữ của model chỉ đi vào trang qua textContent, không bao giờ qua HTML.
 
 const $ = (id) => document.getElementById(id);
-const [log, empty, form, box, send, think, tone, room] =
-  ["log", "empty", "form", "box", "send", "think", "tone", "room"].map($);
+const [log, empty, form, box, send, think, tone, room, hint] =
+  ["log", "empty", "form", "box", "send", "think", "tone", "room", "hint"].map($);
 const SAVED = "llmk-chat";
 const count = new Intl.NumberFormat("vi-VN");
 
@@ -265,7 +265,92 @@ function describe(model) {
   ].join("\n");
 }
 
+/** Phần chung của yêu cầu trả lời và yêu cầu đọc trước: phải giống hệt nhau thì mới dùng lại được. */
+async function conversation(chat) {
+  if (!about) {
+    const model = await ready;
+    about = model ? describe(model) : "";
+    $("model").title = about;
+  }
+  const system = about ? [{ role: "system", content: about }] : [];
+  return {
+    messages: [...system, ...chat.map(({ role, content }) => ({ role, content }))],
+    enable_thinking: think.checked,
+  };
+}
+
+async function post(path, body, signal) {
+  const reply = await fetch(path, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    signal,
+    body: JSON.stringify(body),
+  });
+  if (!reply.ok) {
+    const { error } = await reply.json();
+    throw Object.assign(new Error(WHY[error.code] ?? error.message), { code: error.code });
+  }
+  return reply;
+}
+
+// ---- Đọc trước câu đang gõ ----
+
+const HINT = hint.textContent;
+/** Đủ dài để người dùng thấy được là llmk đang đọc. */
+const LONG = 1500;
+let reading = null;
+let seen = null;
+let timer = 0;
+
+/** Câu đang gõ vừa đổi: đọc trước sau `wait` mili giây không đổi thêm. */
+function readSoon(wait) {
+  clearTimeout(timer);
+  timer = setTimeout(readAhead, wait);
+}
+
+function stopReading() {
+  clearTimeout(timer);
+  reading?.abort();
+  reading = null;
+  seen = null;
+  say("");
+}
+
+function say(text, bad) {
+  hint.textContent = text || HINT;
+  hint.classList.toggle("bad", Boolean(bad));
+}
+
+/** Gửi câu đang gõ cho llmk đọc sẵn. Máy chủ tự bỏ từ cuối còn dở, và giữ phần đã đọc khi bị ngắt. */
+async function readAhead() {
+  const text = box.value.trimStart();
+  let end = text.length;
+  while (end && !/\s/.test(text[end - 1])) end -= 1;
+  // Chỉ từ cuối còn đang gõ thay đổi thì không có gì mới để đọc.
+  const settled = `${think.checked} ${text.slice(0, end)}`;
+  if (running || settled === seen) return;
+  seen = settled;
+  reading?.abort();
+  const mine = (reading = new AbortController());
+  const long = text.length > LONG;
+  say(long ? "Đang đọc trước..." : "");
+  try {
+    const body = await conversation([...turns, { role: "user", content: text }]);
+    const { usage, read_tokens } = await (await post("/v1/chat/read_ahead", body, mine.signal)).json();
+    if (mine !== reading) return;
+    showRoom(usage.prompt_tokens);
+    const left = usage.prompt_tokens - usage.prompt_tokens_details.cached_tokens - read_tokens;
+    say(long && left < 100 ? "Đã đọc trước, gửi là trả lời ngay" : "");
+  } catch (err) {
+    if (mine !== reading) return;
+    seen = null;
+    // Lỗi khác thì bấm Gửi sẽ thấy.
+    say(err.code === "context_length_exceeded" ? "Nội dung này dài hơn giới hạn hội thoại" : "", true);
+  }
+}
+
 async function ask(question) {
+  stopReading();
   // "Chat mới" thay `turns` bằng mảng khác; lượt đang dở vẫn ghi vào mảng cũ rồi bỏ.
   const chat = turns;
   chat.push({ role: "user", content: question });
@@ -303,29 +388,14 @@ async function ask(question) {
   }, 1000);
 
   try {
-    if (!about) {
-      const model = await ready;
-      about = model ? describe(model) : "";
-      $("model").title = about;
-    }
-    const system = about ? [{ role: "system", content: about }] : [];
-    const reply = await fetch("/v1/chat/completions", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      signal: running.signal,
-      body: JSON.stringify({
-        messages: [...system, ...chat.map(({ role, content }) => ({ role, content }))],
-        stream: true,
-        stream_options: { include_usage: true },
-        enable_thinking: think.checked,
-        temperature: Number(tone.value),
-        language_lock: true,
-      }),
-    });
-    if (!reply.ok) {
-      const { error } = await reply.json();
-      throw new Error(WHY[error.code] ?? error.message);
-    }
+    const body = {
+      ...(await conversation(chat)),
+      stream: true,
+      stream_options: { include_usage: true },
+      temperature: Number(tone.value),
+      language_lock: true,
+    };
+    const reply = await post("/v1/chat/completions", body, running.signal);
     for await (const part of events(reply.body)) {
       if (part.error) throw new Error(part.error.message);
       usage = part.usage ?? usage;
@@ -371,6 +441,9 @@ async function ask(question) {
   paint(false);
   showRoom(turn.used);
   save();
+  // Đọc luôn câu trả lời vừa xong (phần suy nghĩ không nằm trong hội thoại nên phải đọc lại) và phần
+  // người dùng đã gõ trong lúc đợi.
+  readSoon(0);
 }
 
 function grow() {
@@ -392,18 +465,28 @@ form.addEventListener("submit", (event) => {
   grow();
   ask(question);
 });
-box.addEventListener("input", grow);
+let typed = 0;
+box.addEventListener("input", () => {
+  grow();
+  // Dán cả đoạn thì đọc ngay, đang gõ thì đợi một nhịp.
+  readSoon(Math.abs(box.value.length - typed) > 50 ? 0 : 250);
+  typed = box.value.length;
+});
 box.addEventListener("keydown", (event) => {
   // Đang gõ dở bằng bộ gõ thì Enter là của bộ gõ.
   if (event.key !== "Enter" || event.shiftKey || event.isComposing) return;
   event.preventDefault();
   if (!running) form.requestSubmit();
 });
-think.addEventListener("change", save);
+think.addEventListener("change", () => {
+  save();
+  if (box.value) readSoon(0);
+});
 tone.addEventListener("change", save);
 $("fresh").addEventListener("click", () => {
   if (turns.length && !confirm("Xoá hội thoại này và bắt đầu lại?")) return;
   running?.abort();
+  stopReading();
   turns = [];
   about = "";
   redraw();

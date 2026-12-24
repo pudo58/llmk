@@ -7,6 +7,7 @@ mod copy_plan;
 mod deltanet;
 mod ffn;
 mod forward;
+pub(crate) mod habit;
 mod hc;
 pub(crate) mod math;
 mod mtp_probe;
@@ -23,7 +24,8 @@ pub use config::runtime_state_bytes;
 pub(crate) use deltanet::gdn;
 pub(crate) use ffn::{RouteTrace, moe_layers_take};
 pub(crate) use forward::{
-    ExpModel, ExpSequence, RamView, TurnMark, TurnSteps, profile_drain, relay_late, warm_experts,
+    ExpModel, ExpSequence, RamView, TurnMark, TurnSteps, moe_shape, profile_drain, relay_late,
+    warm_experts,
 };
 #[cfg(test)]
 pub(crate) use math::sigmoid;

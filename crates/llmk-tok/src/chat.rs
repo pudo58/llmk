@@ -123,6 +123,12 @@ impl Tokenizer {
         Ok(ids.iter().rposition(|&id| id == think).unwrap_or(ids.len()))
     }
 
+    /// Số token của `ids` (từ `chat_messages`) tới trước lượt cuối cùng được mở.
+    pub fn last_turn(&self, ids: &[u32]) -> Result<usize, TokError> {
+        let start = special_id(self, IM_START)?;
+        Ok(ids.iter().rposition(|&id| id == start).unwrap_or(0))
+    }
+
     pub fn thinking_boundary(&self) -> Result<ThinkingBoundary, TokError> {
         let kind = self.chat_kind()?;
         Ok(ThinkingBoundary {

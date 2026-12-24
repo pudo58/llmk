@@ -134,6 +134,7 @@ textarea {
 .tools input { width: 16px; height: 16px; accent-color: var(--accent); }
 .tools select { padding: 4px 6px; border: 1px solid var(--line); border-radius: 6px; background: var(--panel); color: var(--ink); font: inherit; }
 .hint { flex: 1; color: var(--soft); text-align: right; }
+.hint.bad { color: var(--bad); }
 #send { min-width: 84px; border-color: var(--accent); background: var(--accent); color: var(--accent-ink); font-weight: 600; }
 #send.stop { background: none; color: var(--bad); border-color: var(--bad); }
 @media (max-width: 640px) {

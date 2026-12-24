@@ -4,6 +4,7 @@
 //! GET  /                        trang chat (`api/page/`)
 //! GET  /v1/models
 //! POST /v1/chat/completions     cả câu một lần, hoặc gửi dần khi `"stream": true`
+//! POST /v1/chat/read_ahead      đọc trước câu đang gõ (`api/ahead.rs`)
 //! GET  /health
 //! ```
 //!
@@ -13,6 +14,7 @@
 //! Xem `docs/API.md`.
 
 use std::net::{Ipv4Addr, Ipv6Addr, TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
@@ -26,6 +28,7 @@ use crate::args::Job;
 use crate::error::Stop;
 use crate::{serve, text};
 
+mod ahead;
 mod history;
 mod http;
 mod json;
@@ -47,11 +50,15 @@ enum Event {
         reasoning: String,
     },
     Done(Finish, Usage),
+    /// Đọc trước xong: hội thoại dài bao nhiêu, và số token vừa đọc.
+    Read(Usage, usize),
     Failed(Refusal),
 }
 
 struct Work {
     chat: ChatRequest,
+    /// Chỉ đọc trước, không trả lời.
+    ahead: bool,
     out: Sender<Event>,
     /// Bên gọi đã đi.
     gone: Arc<AtomicBool>,
@@ -65,6 +72,8 @@ struct Hub {
     device: String,
     created: u64,
     work: Sender<Work>,
+    /// Số việc đã gửi mà luồng chính chưa nhận.
+    waiting: AtomicUsize,
     open: AtomicUsize,
     served: AtomicUsize,
 }
@@ -101,6 +110,7 @@ pub(crate) fn api(mut job: Job, port: u16, thinking: Thinking) -> Result<(), Sto
         device: session.card_name().unwrap_or_else(|| "CPU".into()),
         created: now(),
         work,
+        waiting: AtomicUsize::new(0),
         open: AtomicUsize::new(0),
         served: AtomicUsize::new(0),
     });
@@ -116,10 +126,16 @@ pub(crate) fn api(mut job: Job, port: u16, thinking: Thinking) -> Result<(), Sto
         hub.model
     );
     session.share_machine();
+    if let Some(path) = habit_path(&job.model) {
+        session.learn(&path);
+    }
     let mut settled = false;
     let mut history = History::default();
     while let Some(work) = serve::next_job(&jobs, &mut session, &mut settled)? {
-        answer(&mut session, &tok, &mut history, (job.ctx, thinking), work);
+        hub.waiting.fetch_sub(1, Ordering::Relaxed);
+        let defaults = (job.ctx, thinking);
+        answer(&mut session, &tok, &mut history, defaults, work, &hub);
+        session.save_habit();
         if session.needs_reopen() {
             return Err(Stop::Data(
                 "GPU hỏng sau lỗi đồng bộ, hãy chạy lại llmk api".into(),
@@ -129,6 +145,19 @@ pub(crate) fn api(mut job: Job, port: u16, thinking: Thinking) -> Result<(), Sto
     Ok(())
 }
 
+/// `MODEL.llmk-habit` cạnh model, hoặc nơi `LLMK_HABIT` chỉ. `None` khi `LLMK_HABIT=0`.
+fn habit_path(model: &Path) -> Option<PathBuf> {
+    match llmk_env::HABIT.os() {
+        Some(value) if value == "0" => None,
+        Some(value) if !value.is_empty() => Some(value.into()),
+        _ => {
+            let mut name = model.as_os_str().to_owned();
+            name.push(".llmk-habit");
+            Some(name.into())
+        }
+    }
+}
+
 /// Chạy một yêu cầu trên luồng chính. Lỗi báo cho bên gọi, máy chủ chạy tiếp.
 fn answer(
     session: &mut DecodeSession,
@@ -136,14 +165,41 @@ fn answer(
     history: &mut History,
     defaults: (u32, Thinking),
     work: Work,
+    hub: &Hub,
 ) {
-    let Work { chat, out, gone } = work;
+    let Work {
+        chat,
+        ahead,
+        out,
+        gone,
+    } = work;
     if gone.load(Ordering::Relaxed) {
         return;
     }
-    let done = generate(session, tok, history, defaults, chat, &out, &gone);
+    let done = if ahead {
+        let stop = || gone.load(Ordering::Relaxed) || hub.waiting.load(Ordering::Relaxed) > 0;
+        ahead::read(session, tok, history, defaults, &chat, &stop)
+    } else {
+        generate(session, tok, history, defaults, chat, &out, &gone)
+    };
     // Bên gọi đã đi thì không ai nhận, bỏ qua.
     let _ = out.send(done.unwrap_or_else(Event::Failed));
+}
+
+/// Số token còn chỗ trong ngữ cảnh sau hội thoại dài `len`.
+fn fits(len: usize, ctx: u32) -> Result<usize, Refusal> {
+    let room = (ctx as usize).saturating_sub(len);
+    if room == 0 {
+        let mut refusal = Refusal::new(
+            400,
+            format!(
+                "hội thoại dài {len} token, ngữ cảnh chỉ {ctx}; chạy lại llmk api với --ctx lớn hơn"
+            ),
+        );
+        refusal.code = Some("context_length_exceeded");
+        return Err(refusal);
+    }
+    Ok(room)
 }
 
 fn generate(
@@ -161,18 +217,7 @@ fn generate(
     let ids = tok.chat_messages(&messages, thinking).map_err(bad)?;
     let ids = history.adopt(tok, ids);
     let mark = tok.answer_start(&ids).map_err(bad)?;
-    let room = (ctx as usize).saturating_sub(ids.len());
-    if room == 0 {
-        let mut refusal = Refusal::new(
-            400,
-            format!(
-                "hội thoại dài {} token, ngữ cảnh chỉ {ctx}; chạy lại llmk api với --ctx lớn hơn",
-                ids.len()
-            ),
-        );
-        refusal.code = Some("context_length_exceeded");
-        return Err(refusal);
-    }
+    let room = fits(ids.len(), ctx)?;
     // Token cuối sinh ra không cần chỗ trong ngữ cảnh.
     let room = u32::try_from(room + 1).unwrap_or(u32::MAX);
     let max_new = chat.max_new.map_or(room, |n| n.min(room));
@@ -309,15 +354,69 @@ fn handle(stream: &TcpStream, hub: &Hub) -> Result<(), Refusal> {
             Ok(())
         }
         ("POST", "/chat/completions") => chat(stream, hub, &request, origin),
-        (_, "/models" | "/health" | "/" | "/page.css" | "/page.js" | "/chat/completions") => {
-            Err(Refusal::new(405, "đường dẫn này không nhận phương thức đó"))
-        }
+        ("POST", "/chat/read_ahead") => read_ahead(stream, hub, &request, origin),
+        (
+            _,
+            "/models" | "/health" | "/" | "/page.css" | "/page.js" | "/chat/completions"
+            | "/chat/read_ahead",
+        ) => Err(Refusal::new(405, "đường dẫn này không nhận phương thức đó")),
         _ => Err(Refusal::new(404, format!("không có {}", request.path))),
     };
     if let Err(refusal) = done {
         refuse(stream, &refusal, origin);
     }
     Ok(())
+}
+
+fn stopped() -> Refusal {
+    Refusal::new(503, "llmk đang dừng")
+}
+
+fn read_chat(request: &Request) -> Result<ChatRequest, Refusal> {
+    let kind = request.header("content-type").unwrap_or_default();
+    if !kind.trim_start().starts_with("application/json") {
+        return Err(Refusal::new(415, "cần Content-Type: application/json"));
+    }
+    ChatRequest::parse(&request.body)
+}
+
+/// Giao một việc cho luồng chính. Trả nơi nhận tin và cờ báo bên gọi đã đi.
+fn submit(
+    hub: &Hub,
+    chat: ChatRequest,
+    ahead: bool,
+) -> Result<(Receiver<Event>, Arc<AtomicBool>), Refusal> {
+    let (out, events) = mpsc::channel();
+    let gone = Arc::new(AtomicBool::new(false));
+    let work = Work {
+        chat,
+        ahead,
+        out,
+        gone: gone.clone(),
+    };
+    // Tăng trước khi gửi: luồng chính trừ ngay khi nhận.
+    hub.waiting.fetch_add(1, Ordering::Relaxed);
+    hub.work.send(work).map_err(|_| stopped())?;
+    Ok((events, gone))
+}
+
+/// `Err` khi chưa gửi gì cho bên gọi.
+fn read_ahead(
+    stream: &TcpStream,
+    hub: &Hub,
+    request: &Request,
+    origin: Option<&str>,
+) -> Result<(), Refusal> {
+    let (events, gone) = submit(hub, read_chat(request)?, true)?;
+    match wait(stream, &events, &gone) {
+        Some(Event::Read(usage, read)) => {
+            send_json(stream, 200, origin, &reply::read_ahead(usage, read));
+            Ok(())
+        }
+        Some(Event::Failed(refusal)) => Err(refusal),
+        _ if gone.load(Ordering::Relaxed) => Ok(()),
+        _ => Err(stopped()),
+    }
 }
 
 /// `Err` khi chưa gửi gì cho bên gọi.
@@ -327,21 +426,9 @@ fn chat(
     request: &Request,
     origin: Option<&str>,
 ) -> Result<(), Refusal> {
-    let kind = request.header("content-type").unwrap_or_default();
-    if !kind.trim_start().starts_with("application/json") {
-        return Err(Refusal::new(415, "cần Content-Type: application/json"));
-    }
-    let chat = ChatRequest::parse(&request.body)?;
+    let chat = read_chat(request)?;
     let (streamed, usage_wanted) = (chat.stream, chat.usage);
-    let (out, events) = mpsc::channel();
-    let gone = Arc::new(AtomicBool::new(false));
-    let work = Work {
-        chat,
-        out,
-        gone: gone.clone(),
-    };
-    let stopped = || Refusal::new(503, "llmk đang dừng");
-    hub.work.send(work).map_err(|_| stopped())?;
+    let (events, gone) = submit(hub, chat, false)?;
     let reply = Reply {
         id: format!(
             "chatcmpl-{:x}-{}",
@@ -382,7 +469,7 @@ fn chat(
                     send(&format!("data: {}\n\n", reply::error(&refusal)), "");
                     false
                 }
-                Some(Event::Started) => true,
+                Some(Event::Started | Event::Read(..)) => true,
                 None => false,
             };
         }
@@ -404,7 +491,7 @@ fn chat(
                 return Ok(());
             }
             Some(Event::Failed(refusal)) => return Err(refusal),
-            Some(Event::Started) => {}
+            Some(Event::Started | Event::Read(..)) => {}
             None if gone.load(Ordering::Relaxed) => return Ok(()),
             None => return Err(stopped()),
         }

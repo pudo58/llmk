@@ -349,6 +349,7 @@ impl ExpModel {
         let lists = if cx.heat_partial {
             Default::default()
         } else {
+            super::super::habit::batch(cx.n - cx.warm_from, cx.heat.counts());
             cx.heat.finish(cx.cap)
         };
         seq.warm_keys = lists.keys;

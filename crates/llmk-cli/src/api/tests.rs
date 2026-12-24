@@ -292,7 +292,7 @@ fn an_old_answer_keeps_the_tokens_the_model_generated() {
 }
 
 /// Một cặp socket: gửi `raw`, đóng chiều gửi, đọc hết câu trả lời.
-fn exchange(hub: &Arc<Hub>, raw: &[u8]) -> String {
+pub(super) fn exchange(hub: &Arc<Hub>, raw: &[u8]) -> String {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     let at = listener.local_addr().unwrap();
     std::thread::scope(|scope| {
@@ -311,7 +311,7 @@ fn exchange(hub: &Arc<Hub>, raw: &[u8]) -> String {
     })
 }
 
-fn hub() -> (Arc<Hub>, Receiver<Work>) {
+pub(super) fn hub() -> (Arc<Hub>, Receiver<Work>) {
     let (work, jobs) = mpsc::channel();
     let hub = Hub {
         model: "m\"x".into(),
@@ -319,6 +319,7 @@ fn hub() -> (Arc<Hub>, Receiver<Work>) {
         device: "Card 4060".into(),
         created: 7,
         work,
+        waiting: AtomicUsize::new(0),
         open: AtomicUsize::new(0),
         served: AtomicUsize::new(0),
     };
@@ -326,8 +327,12 @@ fn hub() -> (Arc<Hub>, Receiver<Work>) {
 }
 
 fn post(extra: &str, body: &str) -> Vec<u8> {
+    post_to("/v1/chat/completions", extra, body)
+}
+
+pub(super) fn post_to(path: &str, extra: &str, body: &str) -> Vec<u8> {
     format!(
-        "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost:80\r\n{extra}Content-Length: {}\r\n\r\n{body}",
+        "POST {path} HTTP/1.1\r\nHost: localhost:80\r\n{extra}Content-Length: {}\r\n\r\n{body}",
         body.len()
     )
     .into_bytes()
@@ -444,7 +449,7 @@ fn broken_requests_get_an_error_not_a_hang() {
 }
 
 /// Luồng chính giả: trả sẵn các sự kiện cho từng yêu cầu.
-fn play(jobs: Receiver<Work>, events: impl Fn(&Work) -> Vec<Event> + Send + 'static) {
+pub(super) fn play(jobs: Receiver<Work>, events: impl Fn(&Work) -> Vec<Event> + Send + 'static) {
     std::thread::spawn(move || {
         for work in jobs {
             for event in events(&work) {

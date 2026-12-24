@@ -96,7 +96,6 @@ impl Runtime {
                 .ckpt
                 .iter()
                 .flatten()
-                .chain(&self.turn)
                 .map(|&ptr| size(ptr))
                 .sum::<u64>();
         let d = self.dev.mem_snapshot();

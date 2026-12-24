@@ -51,6 +51,10 @@ impl Heat {
         ranked[skip..].iter().map(|&(k, _)| k).collect()
     }
 
+    pub(in crate::exp) fn counts(&self) -> impl Iterator<Item = (ExpertKey, u32)> {
+        self.map.iter().map(|(&key, &(count, _))| (key, count))
+    }
+
     /// Kết lô: lấy hết số đếm, trả danh sách cho cache card và cache RAM.
     pub(in crate::exp) fn finish(&mut self, cap: usize) -> WarmLists {
         let mut hot: Vec<(ExpertKey, (u32, usize))> =
@@ -83,6 +87,16 @@ pub(in crate::exp) fn keep_warm(
     preload: bool,
 ) -> bool {
     before_warm && window > 0 && cap > experts && route_batch && gpu_miss() && preload
+}
+
+/// Xếp `keys` theo thứ tự nguội tới nóng của `order`. Khoá `order` không có thì đứng đầu, giữ thứ tự cũ.
+pub(in crate::exp) fn follow(keys: &mut [ExpertKey], order: &[ExpertKey]) {
+    let place: std::collections::HashMap<_, _> = order
+        .iter()
+        .enumerate()
+        .map(|(i, key)| (key, i + 1))
+        .collect();
+    keys.sort_by_key(|key| place.get(key).copied().unwrap_or(0));
 }
 
 /// Đuôi nóng nhất vừa `fit` ô card (`fit` ≤ `keys.len()`).

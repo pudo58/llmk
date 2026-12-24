@@ -19,6 +19,14 @@ pub const SOCKET_TIMEOUT: Duration = Duration::from_secs(30);
 /// Trong lúc chưa có chữ mới, cứ chừng này lại xem bên gọi còn đó không.
 pub const ALIVE_CHECK: Duration = Duration::from_millis(250);
 
+/// Câu đang gõ không có khoảng trắng nào trong chừng này ký tự cuối (chữ Hán, địa chỉ dài) thì phần đọc
+/// trước chỉ chừa lại `AHEAD_LOOSE` ký tự cuối.
+pub const AHEAD_WORD: usize = 64;
+pub const AHEAD_LOOSE: usize = 16;
+
+/// Đọc trước từ chừng này token thì in một dòng ra cửa sổ lệnh.
+pub const AHEAD_REPORT: u32 = 256;
+
 /// Số lớp mảng và object lồng nhau tối đa của JSON.
 pub const JSON_DEPTH: usize = 64;
 

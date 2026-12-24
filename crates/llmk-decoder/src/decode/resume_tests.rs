@@ -74,6 +74,46 @@ fn resumed_turns_cross_the_sparse_boundary() {
     check(2030);
 }
 
+/// Đọc trước từng đoạn, sửa câu đang gõ, rồi hỏi: logits phải trùng với đọc một lần, và chỉ phải đọc lại từ
+/// mốc gần nhất.
+#[test]
+#[ignore = "LLMK_GGUF, thêm LLMK_TEST_GPU để chạy card (docs/API.md)"]
+fn reading_ahead_matches_a_full_read() {
+    let ids = prompt(200);
+    let mut case = Case::open();
+    let ahead = |case: &mut Case, ids: &[u32], turn: usize, stop: &dyn Fn() -> bool| {
+        let timing = case.session.read_ahead(ids, turn, ctx(), stop).unwrap();
+        (timing.kept_tokens, timing.prefill_tokens)
+    };
+    let go = || false;
+    let turn = 10;
+    // Dán 100 token, gõ thêm từng ít một. Mốc nằm ở 10, 100 và 140.
+    assert_eq!(ahead(&mut case, &ids[..100], turn, &go), (0, 100));
+    assert_eq!(ahead(&mut case, &ids[..120], turn, &go), (100, 20));
+    assert_eq!(ahead(&mut case, &ids[..140], turn, &go), (120, 20));
+    assert_eq!(ahead(&mut case, &ids[..150], turn, &go), (140, 10));
+    // Đã đọc hết, hoặc bị ngắt ngay: không đọc gì và không mất gì.
+    assert_eq!(ahead(&mut case, &ids[..150], turn, &go), (150, 0));
+    assert_eq!(ahead(&mut case, &ids, turn, &|| true), (150, 0));
+    // Sửa ở token 145 thì lùi về 140, sửa ở 105 thì về 100, sửa ở 50 thì về đầu câu.
+    let edited = |at: usize| [&ids[..at], &ids[at + 1..180]].concat();
+    for (at, mark) in [(145, 140), (105, 100), (50, 10)] {
+        let ids = edited(at);
+        assert_eq!(ahead(&mut case, &ids, turn, &go).0, mark, "{at}");
+    }
+    // Câu gửi thật luôn dài hơn phần đọc trước: ít nhất là các thẻ mở lượt trả lời.
+    let read = edited(50);
+    let last = [&read[..], &ids[190..]].concat();
+    let (_, kept) = case.ask(&last, last.len() - 1, 1);
+    assert_eq!(kept as usize, read.len());
+    let got = case.logits(7);
+    if !case.gpu {
+        case.forget();
+        case.ask(&last, last.len() - 1, 1);
+        assert!(case.logits(7) == got, "đọc trước lệch với đọc một lần");
+    }
+}
+
 fn check(len: usize) {
     let base = prompt(len + 20);
     let (first, more) = base.split_at(len);

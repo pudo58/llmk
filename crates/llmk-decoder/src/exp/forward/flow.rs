@@ -168,6 +168,11 @@ impl ExpModel {
     }
 }
 
+/// Số lớp và số expert mỗi lớp.
+pub(crate) fn moe_shape(model: &ExpModel) -> (usize, usize) {
+    (model.cfg.n_layers, model.cfg.experts)
+}
+
 /// Chép `keys` (từ nguội tới nóng) lên card từ RAM. Trả số expert đã chép.
 pub(crate) fn warm_experts(
     model: &ExpModel,

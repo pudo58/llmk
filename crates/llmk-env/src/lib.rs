@@ -178,6 +178,7 @@ vars! {
     GPU_MEM = Off, "tắt";
     GPU_VRAM_LIMIT = Int, "tắt";
     SHARE = On, "bật";
+    HABIT = Text, "cạnh model";
     GPU_PIN_RAM = Int, "auto";
     GPU_PREFETCH_RING = Int, "4";
     GPU_PREFETCH_MAX = Int, "128";

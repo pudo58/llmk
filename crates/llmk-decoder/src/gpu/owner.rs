@@ -80,12 +80,14 @@ impl Owner {
     }
 
     /// Xem `Runtime::next_turn`.
-    pub(crate) fn next_turn(&mut self) -> Result<(), String> {
+    pub(crate) fn next_turn(&mut self, batch: bool) -> Result<(), String> {
+        #[cfg(not(any(windows, target_os = "linux")))]
+        let _ = batch;
         #[cfg(any(windows, target_os = "linux"))]
         self.runtime
             .as_mut()
             .expect("attached")
-            .next_turn()
+            .next_turn(batch)
             .map_err(|e| e.to_string())?;
         Ok(())
     }

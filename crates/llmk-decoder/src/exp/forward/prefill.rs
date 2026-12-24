@@ -282,11 +282,24 @@ impl ExpModel {
     /// Bước 1: sau lô prefill cuối (không chạy đuôi từng token), chép expert hay dùng nhất
     /// trong `LLMK_PREFILL_WARM` token cuối lên card, nóng nhất vào sau cùng (đầu MRU). Chỉ
     /// lấy expert đã có trong RAM. Đường CPU và GPU có thể làm tròn khác nhau.
+    ///
+    /// Có câu hỏi cũ giống câu này thì xếp lại theo expert mà câu trả lời cũ đã dùng, và decode nhận chúng
+    /// sớm hơn expert khác. `ahead`: đang rảnh (đọc trước), chép sẵn luôn cả những expert đó.
     pub fn prefill_warm(
         &self,
         seq: &mut ExpSequence,
         session: &mut Session,
+        ahead: bool,
     ) -> Result<(), ExpError> {
+        let known = (crate::gpu::gpu_on() && !self.on_card())
+            .then(|| super::super::habit::rank(ahead))
+            .flatten();
+        if ahead {
+            let Some(order) = &known else {
+                return Ok(());
+            };
+            seq.warm_keys.clone_from(order);
+        }
         // G1 chỉ hiểu router 256/8 (ID 8 bit, ngưỡng theo 8 ô): lịch router CPU không dùng.
         seq.decode_cache = if matches!(self.plan.prefill, Prefill::HostToken | Prefill::HostRows) {
             None
@@ -313,7 +326,17 @@ impl ExpModel {
         // Card chỉ giữ expert nóng nhất của cửa sổ cuối, vừa sức chứa decode: decode không phụ
         // thuộc thời điểm chép của prefill.
         let fit = crate::gpu::settle_decode(&keys, self.cfg.n_layers * self.cfg.experts)?;
-        let hot = super::super::copy_plan::hot_tail(&keys, fit);
+        // Xếp lại sau khi đã chọn: cùng những expert đó nên không phải chép thêm.
+        let mut hot = super::super::copy_plan::hot_tail(&keys, fit).to_vec();
+        if let Some(order) = &known {
+            super::super::copy_plan::follow(&mut hot, order);
+            if let Some(cache) = &mut seq.decode_cache {
+                // Rộng hơn sức chứa một chút: phần đầu danh sách có thể không dùng tới.
+                let likely = (fit + fit / 4).min(order.len());
+                cache.expect(super::super::copy_plan::hot_tail(order, likely));
+            }
+        }
+        let hot = &hot[..];
         let ram_read = super::super::ffn::warm_ram(session, &all)?;
         let ram_ms = tick.elapsed().as_secs_f64() * 1000.0;
         let (up, touched, skipped) = super::super::ffn::warm(session, &self.cfg, &ffns, hot)?;

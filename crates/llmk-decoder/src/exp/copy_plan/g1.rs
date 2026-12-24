@@ -1,9 +1,11 @@
 //! G1: admission cho decode top-8. Chỉ thay vị trí lưu expert.
 //! Router thật vẫn quyết định đủ 8 ID và trọng số của mỗi lớp.
 
-use llmk_consts::decoder::exp::copy_plan::g1::HISTORY;
+use llmk_consts::decoder::exp::copy_plan::g1::{HISTORY, LIKELY_WINDOW};
 
 struct Layer {
+    /// Expert được đoán là câu trả lời sẽ dùng (`exp/habit.rs`): nhận từ lần trượt thứ hai.
+    likely: [bool; 256],
     // Hai lần trượt mới nhất cho mỗi ID. Đồng hồ bắt đầu sau HISTORY.
     missed: [[u64; 2]; 256],
     recent: u32,
@@ -13,6 +15,7 @@ struct Layer {
 impl Default for Layer {
     fn default() -> Self {
         Self {
+            likely: [false; 256],
             missed: [[0; 2]; 256],
             recent: 0,
             repeats: 0,
@@ -24,6 +27,10 @@ impl Layer {
     // Ba lần trượt trong một cửa sổ. Lớp ít tái sử dụng expert
     // phải có ba lần gần nhau hơn để lấy chỗ của expert đã nóng.
     fn eligible(&self, id: usize, now: u64) -> bool {
+        let [last, _] = self.missed[id];
+        if self.likely[id] && last != 0 && now - last <= LIKELY_WINDOW {
+            return true;
+        }
         let window = if self.recent >= 8 && 8 * self.repeats < self.recent {
             8
         } else {
@@ -83,6 +90,14 @@ impl DecodeCache {
             token: HISTORY as u64,
             journal: Vec::new(),
             verifying: false,
+        }
+    }
+
+    pub fn expect(&mut self, keys: &[llmk_core::ExpertKey]) {
+        for key in keys {
+            if let Some(layer) = self.layers.get_mut(key.layer as usize) {
+                layer.likely[key.expert as usize & 255] = true;
+            }
         }
     }
 
@@ -194,6 +209,24 @@ mod tests {
         c.begin_token();
         assert!(!c.miss(0, 255, true));
         assert!(!c.miss(1, 255, true));
+    }
+
+    #[test]
+    fn an_expected_expert_is_taken_at_its_second_miss() {
+        let mut c = DecodeCache::new(2);
+        c.expect(&[llmk_core::ExpertKey {
+            layer: 1,
+            expert: 9,
+        }]);
+        c.begin_token();
+        assert!(!c.miss(0, 9, true) && !c.miss(1, 9, true) && !c.miss(1, 8, true));
+        for _ in 0..20 {
+            c.begin_token();
+        }
+        assert!(!c.miss(0, 9, true) && !c.miss(1, 8, true));
+        assert!(c.miss(1, 9, true));
+        // Vừa nhận xong thì đếm lại từ đầu.
+        assert!(!c.miss(1, 9, true));
     }
 
     #[test]

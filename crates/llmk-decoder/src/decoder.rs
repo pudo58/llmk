@@ -222,8 +222,10 @@ impl DecoderRuntime {
 struct Sequence {
     tokens_seen: u32,
     exp: Option<ExpSequence>,
-    /// Mốc cuối câu hỏi gần nhất (`Resume::mark_turn`). Đặt lại chuỗi là bỏ luôn mốc.
-    turn: Option<crate::exp::TurnMark>,
+    /// Các mốc quay về được, vị trí tăng dần (`Resume::mark_turn`). Đặt lại chuỗi là bỏ hết mốc.
+    turns: Vec<crate::exp::TurnMark>,
+    /// Lô prefill vừa rồi bị dừng trước `prefill_warm`: card chưa có expert cho decode.
+    cold: bool,
 }
 
 pub(crate) struct DecoderModel {
@@ -242,11 +244,17 @@ pub(crate) struct DecoderModel {
 }
 
 impl DecoderModel {
+    /// Số lớp và số expert mỗi lớp.
+    pub(crate) fn moe_shape(&self) -> Option<(usize, usize)> {
+        self.exp.as_ref().map(crate::exp::moe_shape)
+    }
+
     fn sequence(&self) -> Sequence {
         Sequence {
             tokens_seen: 0,
             exp: self.exp.as_ref().map(ExpModel::sequence),
-            turn: None,
+            turns: Vec::new(),
+            cold: false,
         }
     }
 }
@@ -420,6 +428,7 @@ impl GreedyDecoder {
             group.moe_scratch.fill(0.);
         }
         self.sequence = self.model.sequence();
+        crate::exp::habit::restore(&[]);
         Ok(())
     }
 

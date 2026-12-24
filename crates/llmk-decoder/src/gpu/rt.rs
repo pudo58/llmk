@@ -250,8 +250,6 @@ pub(crate) struct Runtime {
     shrunk: bool,
     /// D5: mỗi hàng giữ S và conv của mọi lớp. Đường replay chỉ dùng ô đầu.
     ckpt: Vec<[u64; 2]>,
-    /// Bản lưu S và conv ở cuối câu hỏi gần nhất (`turn_save`).
-    turn: [u64; 2],
     /// R8: khối VRAM chứa expert. `None` khi cỡ catalog khác slot: cấp từng expert như R7.
     arena: Option<Arena>,
     /// R8: chép expert lỗi và đợi card cũng lỗi. Ô đích có thể còn DMA dở nên không cấp lại;
@@ -294,7 +292,6 @@ impl Runtime {
             etab_late: Vec::new(),
             shrunk: false,
             ckpt: Vec::new(),
-            turn: [0; 2],
             arena: None,
             broken: false,
             lost: Vec::new(),
@@ -443,7 +440,7 @@ impl Drop for Runtime {
             .chain(self.vecs.values().copied())
             .chain(std::iter::once(self.ssm))
             .chain([self.conv, self.etab])
-            .chain(self.ckpt.iter().flatten().chain(&self.turn).copied())
+            .chain(self.ckpt.iter().flatten().copied())
             .collect();
         for ptr in ptrs {
             self.dev.free_ptr(ptr);

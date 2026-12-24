@@ -11,6 +11,7 @@ pub struct DecodeSession {
     pub(super) used: bool,
     /// Chuỗi đang giữ là của một lượt `run_next` chạy xong không lỗi.
     pub(super) whole: bool,
+    pub(super) habit: Option<habit::HabitFile>,
 }
 
 impl DecodeSession {
@@ -25,6 +26,7 @@ impl DecodeSession {
             use_gpu,
             used: false,
             whole: false,
+            habit: None,
         })
     }
 
@@ -74,11 +76,7 @@ impl DecodeSession {
             return Ok((Vec::new(), DecodeTiming::default()));
         };
         check_ctx(ids, ctx)?;
-        if std::mem::take(&mut self.whole) {
-            self.dec.resume(prompt)?;
-        } else {
-            self.begin(true)?;
-        }
+        self.follow(prompt)?;
         let turn = Turn {
             forced: None,
             dump: None,
@@ -90,8 +88,56 @@ impl DecodeSession {
             sampling,
         };
         let done = run_on(&mut self.dec, &turn, 0.0, watch)?;
+        self.note_answer(done.1.gen_tokens);
         self.whole = true;
         Ok(done)
+    }
+
+    /// Đọc trước `ids`, phần đầu của một prompt sẽ tới sau, để `run_next` chỉ còn đọc phần cuối. `turn`
+    /// là số token của `ids` tới trước câu đang gõ: sửa câu đó thì lùi về đây. Dừng giữa chừng vẫn giữ
+    /// phần đã đọc. Chế độ tất định không giữ gì giữa hai yêu cầu nên không đọc.
+    pub fn read_ahead(
+        &mut self,
+        ids: &[u32],
+        turn: usize,
+        ctx: u32,
+        stop: &dyn Fn() -> bool,
+    ) -> Result<DecodeTiming, DecodeError> {
+        let mut timing = DecodeTiming::default();
+        if ids.is_empty() || llmk_env::DETERMINISTIC.on() {
+            return Ok(timing);
+        }
+        check_ctx(ids, ctx)?;
+        self.follow(ids)?;
+        timing.kept_tokens = self.dec.tokens_seen();
+        let tick = std::time::Instant::now();
+        let ctx = ctx as usize;
+        let mut whole = true;
+        for part in [&ids[..turn.min(ids.len())], ids] {
+            whole = whole && feed(&mut self.dec, part, ctx, false, stop, &mut timing)?;
+            let at = self.dec.tokens_seen() as usize;
+            if at == turn || at >= self.dec.last_mark() + MARK_GAP {
+                self.dec.mark_turn()?;
+            }
+        }
+        if !whole {
+            timing.finish = Finish::Stopped;
+        } else if timing.prefill_tokens > 0 {
+            self.dec.warm_ahead()?;
+        }
+        timing.prefill_secs = tick.elapsed().as_secs_f64();
+        self.whole = true;
+        Ok(timing)
+    }
+
+    /// Đưa chuỗi về phần đầu của `prompt` còn giữ được, hoặc về rỗng.
+    fn follow(&mut self, prompt: &[u32]) -> Result<(), DecodeError> {
+        if std::mem::take(&mut self.whole) {
+            self.dec.resume(prompt)?;
+            Ok(())
+        } else {
+            self.begin(true)
+        }
     }
 
     /// Đợi model nạp hết vào RAM rồi ghim. Không gọi thì mỗi yêu cầu tự đợi phần nó cần.
@@ -135,6 +181,11 @@ impl DecodeSession {
 
     pub fn shares(&self) -> bool {
         self.dec.runtime.shares()
+    }
+
+    /// Đang nhường nhiều VRAM hoặc RAM cho ứng dụng khác.
+    pub fn lending(&self) -> bool {
+        self.dec.runtime.lending()
     }
 
     pub fn make_way(&mut self) -> Result<(), DecodeError> {

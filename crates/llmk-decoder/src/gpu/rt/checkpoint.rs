@@ -83,60 +83,50 @@ pub(crate) fn seq_restore(row: usize, kv: &[usize]) -> Result<(), GemvError> {
     Ok(())
 }
 
-/// Lưu trạng thái cộng dồn vào vùng riêng, sống qua nhiều lượt (vùng của lượt kiểm bị ghi đè liên
-/// tục). `None` khi thiếu VRAM.
-pub(crate) fn turn_save(kv: &mut Vec<usize>) -> Result<Option<TurnHome>, GemvError> {
+/// Chép trạng thái cộng dồn về RAM, sống qua nhiều lượt (vùng của lượt kiểm bị ghi đè liên tục).
+pub(crate) fn turn_save(kv: &mut Vec<usize>) -> Result<TurnHome, GemvError> {
     let mut slot = access();
     let Some(rt) = slot.as_mut() else {
-        return Ok(Some(TurnHome::Host));
+        return Ok(TurnHome::Host);
     };
     rt.dev.attn_kv_lens(kv);
-    if home(rt) == TurnHome::Host {
-        return Ok(Some(TurnHome::Host));
+    if !on_card(rt) {
+        return Ok(TurnHome::Host);
     }
-    let mut run = || -> Result<Option<TurnHome>, GpuError> {
-        for (at, (src, bytes)) in rt.recurrent().into_iter().enumerate() {
-            if bytes == 0 {
-                continue;
-            }
-            if rt.turn[at] == 0 {
-                rt.turn[at] = match rt.dev.alloc(bytes) {
-                    Ok(ptr) => ptr,
-                    Err(err) if err.code == CUDA_OOM => return Ok(None),
-                    Err(err) => return Err(err),
-                };
-            }
-            rt.dev.dtod(rt.turn[at], src, bytes)?;
-        }
-        Ok(Some(TurnHome::Card))
-    };
-    run().map_err(|err| GemvError::Device(err.msg))
+    let mut saved = Vec::new();
+    for (src, bytes) in rt.recurrent() {
+        let mut copy = vec![0; bytes];
+        rt.dev
+            .download_staged(src, &mut copy)
+            .map_err(|err| GemvError::Device(err.msg))?;
+        saved.push(copy);
+    }
+    Ok(TurnHome::Card(saved))
 }
 
-/// Đưa card về bản của `turn_save`. `false`: trạng thái không còn ở chỗ cũ nên bản lưu không dùng
+/// Đưa chuỗi về bản của `turn_save`. `false`: trạng thái không còn ở chỗ cũ nên bản lưu không dùng
 /// được, chưa đổi gì.
-pub(crate) fn turn_restore(at: TurnHome, kv: &[usize]) -> Result<bool, GemvError> {
+pub(crate) fn turn_restore(home: &TurnHome, kv: &[usize]) -> Result<bool, GemvError> {
     let mut slot = access();
     let Some(rt) = slot.as_mut() else {
-        return Ok(at == TurnHome::Host);
+        return Ok(matches!(home, TurnHome::Host));
     };
-    let buffers = rt.recurrent();
-    if home(rt) != at {
-        return Ok(false);
-    }
-    if at == TurnHome::Card {
-        if rt
-            .turn
-            .iter()
-            .zip(buffers)
-            .any(|(&src, (_, bytes))| src == 0 && bytes != 0)
-        {
-            return Ok(false);
-        }
-        for (src, (dst, bytes)) in rt.turn.into_iter().zip(buffers) {
-            if bytes != 0 {
+    match home {
+        TurnHome::Host if on_card(rt) => return Ok(false),
+        TurnHome::Host => {}
+        TurnHome::Card(saved) => {
+            let buffers = rt.recurrent();
+            if !on_card(rt)
+                || saved
+                    .iter()
+                    .zip(buffers)
+                    .any(|(copy, (_, bytes))| copy.len() != bytes)
+            {
+                return Ok(false);
+            }
+            for (copy, (dst, _)) in saved.iter().zip(buffers) {
                 rt.dev
-                    .dtod(dst, src, bytes)
+                    .upload(dst, copy)
                     .map_err(|err| GemvError::Device(err.msg))?;
             }
         }
@@ -145,13 +135,9 @@ pub(crate) fn turn_restore(at: TurnHome, kv: &[usize]) -> Result<bool, GemvError
     Ok(true)
 }
 
-/// Trạng thái DeltaNet của chuỗi đang ở đâu.
-fn home(rt: &Runtime) -> TurnHome {
-    if rt.ssm == 0 || rt.gdn_cpu {
-        TurnHome::Host
-    } else {
-        TurnHome::Card
-    }
+/// Trạng thái DeltaNet của chuỗi đang nằm trên card.
+fn on_card(rt: &Runtime) -> bool {
+    rt.ssm != 0 && !rt.gdn_cpu
 }
 
 /// Lượt prefill mới dùng lại sức chứa của prefill.
@@ -165,14 +151,17 @@ pub(super) fn prefill_room(rt: &mut Runtime) {
 }
 
 impl Runtime {
-    /// Như `reset` nhưng giữ chuỗi: lượt prefill kế nối tiếp nó.
-    pub(crate) fn next_turn(&mut self) -> Result<(), GpuError> {
+    /// Như `reset` nhưng giữ chuỗi: sau khi lùi về mốc, và trước lô prefill (`batch`) nối tiếp một chuỗi
+    /// đã decode.
+    pub(crate) fn next_turn(&mut self, batch: bool) -> Result<(), GpuError> {
         self.ensure_healthy()?;
         if let Err(err) = super::super::drv::settle_sequence(&mut self.dev) {
             self.broken = true;
             return Err(err);
         }
-        prefill_room(self);
+        if batch {
+            prefill_room(self);
+        }
         Ok(())
     }
 }

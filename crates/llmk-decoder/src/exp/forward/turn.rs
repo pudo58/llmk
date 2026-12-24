@@ -1,4 +1,4 @@
-//! Mốc cuối câu hỏi: câu hỏi sau của cùng hội thoại quay về đây thay vì đọc lại từ đầu.
+//! Mốc trong hội thoại: yêu cầu sau quay về đây thay vì đọc lại từ đầu.
 
 use super::super::state::StateMark;
 use super::*;
@@ -12,6 +12,8 @@ pub(crate) struct TurnMark {
     kv: Vec<usize>,
     /// Trạng thái DeltaNet khi nó nằm ở host.
     ssm: Option<[Vec<Vec<f32>>; 2]>,
+    /// Dấu vết router lúc đặt mốc (`exp/habit.rs`).
+    trace: Vec<f32>,
 }
 
 impl TurnMark {
@@ -22,7 +24,7 @@ impl TurnMark {
 }
 
 pub(crate) trait TurnSteps {
-    /// Đặt mốc ở vị trí hiện tại. `None` khi thiếu VRAM để lưu.
+    /// Đặt mốc ở vị trí hiện tại. `None` khi chuỗi không lùi được.
     fn turn_mark(&self, seq: &ExpSequence) -> Result<Option<TurnMark>, ExpError>;
 
     /// Lùi chuỗi về mốc. `false`: mốc không còn dùng được, chưa đổi gì.
@@ -36,20 +38,21 @@ impl TurnSteps for ExpModel {
             return Ok(None);
         }
         let mut kv = Vec::new();
-        let Some(home) = crate::gpu::turn_save(&mut kv)? else {
-            return Ok(None);
-        };
+        let home = crate::gpu::turn_save(&mut kv)?;
         let state = &seq.state;
         Ok(Some(TurnMark {
             state: state.mark(),
+            ssm: matches!(home, TurnHome::Host)
+                .then(|| [state.ssm_s.clone(), state.ssm_conv.clone()]),
             home,
             kv,
-            ssm: (home == TurnHome::Host).then(|| [state.ssm_s.clone(), state.ssm_conv.clone()]),
+            trace: super::super::habit::save(),
         }))
     }
 
     fn turn_back(&self, seq: &mut ExpSequence, mark: &TurnMark) -> Result<bool, ExpError> {
-        if mark.tokens() > seq.state.tokens.len() || !crate::gpu::turn_restore(mark.home, &mark.kv)?
+        if mark.tokens() > seq.state.tokens.len()
+            || !crate::gpu::turn_restore(&mark.home, &mark.kv)?
         {
             return Ok(false);
         }
@@ -57,6 +60,7 @@ impl TurnSteps for ExpModel {
             seq.state.ssm_s.clone_from(s);
             seq.state.ssm_conv.clone_from(conv);
         }
+        super::super::habit::restore(&mark.trace);
         seq.state
             .rewind(&mark.state, self.cfg.n_kv * self.cfg.head_dim);
         Ok(true)

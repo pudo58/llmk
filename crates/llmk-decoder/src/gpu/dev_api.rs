@@ -190,15 +190,15 @@ pub(crate) fn seq_slot(t: usize, layer: usize, slots: usize) -> Result<(), GemvE
     }
 }
 
-/// Nơi giữ trạng thái cộng dồn của chuỗi lúc lưu mốc.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Nơi trạng thái cộng dồn của chuỗi đang ở lúc lưu mốc.
 pub(crate) enum TurnHome {
-    Card,
+    /// Trên card, kèm bản chép về RAM.
+    Card(Vec<Vec<u8>>),
     Host,
 }
 
 /// Xem `rt::turn_save`.
-pub(crate) fn turn_save(kv: &mut Vec<usize>) -> Result<Option<TurnHome>, GemvError> {
+pub(crate) fn turn_save(kv: &mut Vec<usize>) -> Result<TurnHome, GemvError> {
     #[cfg(any(windows, target_os = "linux"))]
     {
         rt::turn_save(kv)
@@ -206,12 +206,12 @@ pub(crate) fn turn_save(kv: &mut Vec<usize>) -> Result<Option<TurnHome>, GemvErr
     #[cfg(not(any(windows, target_os = "linux")))]
     {
         let _ = kv;
-        Ok(Some(TurnHome::Host))
+        Ok(TurnHome::Host)
     }
 }
 
 /// Xem `rt::turn_restore`.
-pub(crate) fn turn_restore(home: TurnHome, kv: &[usize]) -> Result<bool, GemvError> {
+pub(crate) fn turn_restore(home: &TurnHome, kv: &[usize]) -> Result<bool, GemvError> {
     #[cfg(any(windows, target_os = "linux"))]
     {
         rt::turn_restore(home, kv)
@@ -219,7 +219,7 @@ pub(crate) fn turn_restore(home: TurnHome, kv: &[usize]) -> Result<bool, GemvErr
     #[cfg(not(any(windows, target_os = "linux")))]
     {
         let _ = kv;
-        Ok(home == TurnHome::Host)
+        Ok(matches!(home, TurnHome::Host))
     }
 }
 

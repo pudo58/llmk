@@ -62,7 +62,7 @@ impl GreedyDecoder {
     pub fn prefill_warm(&mut self) -> Result<(), DecoderError> {
         self.run(|model, seq| {
             if let (Some(exp), Some(state)) = (&model.exp, &mut seq.exp) {
-                exp.prefill_warm(state, &mut model.session)
+                exp.prefill_warm(state, &mut model.session, false)
                     .map_err(|err| DecoderError::Layout(err.to_string()))?;
             }
             Ok(())

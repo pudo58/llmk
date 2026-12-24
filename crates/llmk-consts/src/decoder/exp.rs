@@ -5,6 +5,9 @@ pub mod attn {
 pub mod copy_plan {
     pub mod g1 {
         pub const HISTORY: usize = 16;
+
+        /// Expert được đoán là sẽ dùng chỉ cần hai lần trượt trong chừng này token.
+        pub const LIKELY_WINDOW: u64 = 32;
     }
 }
 
@@ -60,6 +63,39 @@ pub mod forward {
     /// PLE lớp 1 của lô gom song song chia thành chừng này đoạn: đoạn sau đang gom thì PLE của
     /// đoạn trước đã tính.
     pub const PLE_PARTS: usize = 4;
+}
+
+pub mod habit {
+    /// Đầu file `MODEL.llmk-habit`.
+    pub const MAGIC: &[u8] = b"LLMKHAB1";
+
+    /// Số loại câu hỏi được nhớ, mỗi loại 20 KB với model 40 lớp 256 expert.
+    pub const NOTES: usize = 64;
+
+    /// Số note giống nhất cùng góp ý cho một câu hỏi.
+    pub const NEAR: usize = 3;
+
+    /// Note kém note giống nhất 0,05 thì chỉ còn khoảng một phần ba sức nặng.
+    pub const SHARP: f32 = 20.0;
+
+    /// Phần của chính câu hỏi trong thứ tự làm nóng là `1 - TRUST * độ giống`, không dưới `OWN_MIN`. Mô
+    /// phỏng trên 24 câu trả lời thật: câu cùng chủ đề giống nhau 0,45 tới 0,86, câu khác chủ đề dưới 0,42.
+    pub const TRUST: f32 = 1.4;
+    pub const OWN_MIN: f32 = 0.15;
+
+    /// Từ mức này mới chép sẵn expert lúc rảnh.
+    pub const SURE: f32 = 0.42;
+
+    /// Câu hỏi và câu trả lời cùng giống hơn mức này thì gộp vào note cũ thay vì thêm note mới. Đo như
+    /// trên: hai câu trả lời cùng chủ đề giống nhau 0,79 tới 0,91, khác chủ đề cao nhất 0,80.
+    pub const SAME_ASK: f32 = 0.5;
+    pub const SAME_ANSWER: f32 = 0.85;
+
+    /// Câu trả lời ngắn hơn chừng này token không đủ để học.
+    pub const ANSWER_MIN: u32 = 64;
+
+    /// Phần còn lại của dấu vết sau mỗi token: 64 token trước còn hơn một phần ba.
+    pub const FADE: f32 = 1.0 - 1.0 / 64.0;
 }
 
 pub mod plan {

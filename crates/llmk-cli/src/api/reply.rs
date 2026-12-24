@@ -107,6 +107,14 @@ impl Reply<'_> {
     }
 }
 
+/// Câu trả lời của `read_ahead`: `read` token vừa đọc thêm.
+pub(super) fn read_ahead(usage: Usage, read: usize) -> String {
+    format!(
+        r#"{{"object":"chat.read_ahead","read_tokens":{read},"usage":{}}}"#,
+        usage.json()
+    )
+}
+
 pub(super) fn error(refusal: &Refusal) -> String {
     let kind = if refusal.status < 500 {
         "invalid_request_error"

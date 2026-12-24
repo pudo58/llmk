@@ -180,6 +180,16 @@ impl DecoderRuntime {
     pub(crate) fn shares(&self) -> bool {
         self.share.is_some()
     }
+
+    /// Đang trả lại nhiều chỗ, như lúc có game. Vài trăm MB cho cửa sổ của ứng dụng khác thì không tính.
+    pub(crate) fn lending(&self) -> bool {
+        /// Khoảng 0,9 GB.
+        const MANY: usize = 512;
+        self.share
+            .as_ref()
+            .is_some_and(|share| share.policy.lent && share.refill.len() >= MANY)
+            || self.load.as_ref().is_some_and(|load| load.giving())
+    }
 }
 
 /// Nhường máy giữa hai token, hai lô prefill, và lúc rảnh.

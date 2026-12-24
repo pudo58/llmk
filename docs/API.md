@@ -16,6 +16,7 @@ Mở `http://127.0.0.1:8080` trong trình duyệt để chat ngay, không cần 
 - Góc trên bên phải là số token của hội thoại trên giới hạn `--ctx`. Gần đầy thì bấm Chat mới.
 - Hội thoại đang mở được lưu trong trình duyệt nên tải lại trang vẫn còn. Trang chỉ giữ một hội thoại, Chat mới sẽ xoá nó.
 - Trang không gửi lại phần suy nghĩ của các câu cũ, để hội thoại đỡ tốn chỗ.
+- Đang gõ hay vừa dán tài liệu thì llmk đọc trước, xem [Đọc trước lúc gõ](#đọc-trước-lúc-gõ). Dòng cạnh nút Gửi báo khi đọc xong đoạn dài, hoặc khi nội dung đã vượt giới hạn hội thoại.
 - Model không tự biết mình chạy ở đâu, nên trang gửi kèm một đoạn `system` ở đầu mỗi hội thoại: đang chạy bằng llmk, tên file model, card, `--ctx` và ngày hôm nay. Rê chuột lên tên model để xem nguyên văn. Đoạn này khoảng 170 token, đọc một lần ở câu đầu và giữ nguyên tới khi bấm Chat mới. Bên gọi API trực tiếp thì llmk không thêm gì.
 
 | Cờ | Mặc định | Ý nghĩa |
@@ -53,6 +54,7 @@ for part in llm.chat.completions.create(
 | Đường dẫn | Việc |
 | --- | --- |
 | `POST /v1/chat/completions` | Trả lời hội thoại, cả câu một lần hoặc gửi dần (`"stream": true`). |
+| `POST /v1/chat/read_ahead` | Đọc trước câu đang gõ, không trả lời. Đường dẫn riêng của llmk. |
 | `GET /v1/models` | Tên model đang mở, `max_model_len` là giới hạn của một hội thoại, `device` là tên card hoặc `CPU`. |
 | `GET /` | Trang chat. |
 | `GET /health` | `{"status":"ok"}`. |
@@ -100,6 +102,34 @@ Siết `top_p` xuống 0,8 không thay được khoá: vẫn còn 3–4 chỗ. K
 
 Mở game hay ứng dụng nặng trong lúc llmk đang chạy thì llmk tự trả bớt VRAM và RAM, trả lời chậm hơn nhưng không khựng, rồi lấy lại khi ứng dụng kia xong. Cửa sổ lệnh in một dòng mỗi lần nhường. Xem [Nhường máy](NHUONG_MAY.md); tắt bằng `LLMK_SHARE=0`.
 
+Máy chủ cũng nhớ mỗi loại câu hỏi hay dùng expert nào để lần sau trả lời nhanh hơn, xem [Nhớ thói quen](THOI_QUEN.md).
+
+## Đọc trước lúc gõ
+
+Model phải đọc hết câu hỏi rồi mới viết được chữ đầu tiên. Trang chat gửi phần đã gõ cho llmk đọc trong lúc bạn còn đang gõ, nên lúc bấm Gửi chỉ còn vài token. Thời gian tới chữ đầu, đo trên RTX 4060 với trang chat và script qua API:
+
+| | Không đọc trước | Đọc trước |
+| --- | ---: | ---: |
+| Tài liệu 3.900 token kèm câu hỏi | 3,1 s | 0,2 s |
+| Câu hỏi ngắn | 0,45 s | 0,15 s |
+| Câu hỏi nối tiếp, bật suy nghĩ | 0,96 s | 0,24 s |
+| Dán 7.600 token rồi bấm Gửi sau 0,3 s | 6,9 s | 6,3 s |
+
+Bên gọi khác dùng được bằng cách gửi `POST /v1/chat/read_ahead` với đúng `messages` và chế độ suy nghĩ của yêu cầu sắp gửi, câu cuối là phần đã gõ. Câu trả lời:
+
+```json
+{"object":"chat.read_ahead","read_tokens":3910,"usage":{"prompt_tokens":3934,"completion_tokens":0,"total_tokens":3934,"prompt_tokens_details":{"cached_tokens":23}}}
+```
+
+`prompt_tokens` là độ dài hội thoại nếu gửi ngay. Dài quá ngữ cảnh thì trả lỗi `context_length_exceeded`, như khi gửi thật.
+
+- **Đọc tới đâu.** Từ cuối còn đang gõ dở nên chỉ đọc tới trước khoảng trắng cuối cùng, và chỉ những token không đổi khi gõ tiếp (`api/ahead.rs`). Yêu cầu thật luôn so lại từng token với phần đã đọc, nên đọc trước sai cũng chỉ tốn công, không đổi câu trả lời.
+- **Sửa câu.** llmk giữ tối đa bốn mốc quay về: trước câu đang gõ, cuối đoạn dài vừa đọc, và cách nhau ít nhất 32 token. Sửa ở đâu thì đọc lại từ mốc ngay trước đó. Mỗi mốc tốn khoảng 66 MB RAM.
+- **Nhường đường.** Có yêu cầu khác tới thì ngừng đọc ở cuối lô đang chạy (một lô 4.096 token mất khoảng 3 giây) và giữ phần đã đọc. Đang nhường nhiều VRAM hay RAM cho ứng dụng khác thì không đọc trước.
+- **Vài token thì đọc từng token.** Nối tiếp từ 32 token trở xuống không đi đường prefill theo lô: lô ngắn mất khoảng 0,3–0,5 giây và đổi expert đang nằm trên card.
+
+Đọc trước dùng chung phần giữ hội thoại ở dưới nên `LLMK_DETERMINISTIC=1` cũng tắt nó. `reading_ahead_matches_a_full_read`: chạy CPU thì logits sau khi đọc trước từng đoạn, sửa ba lần rồi hỏi trùng từng bit với đọc một lần.
+
 ## Giữ hội thoại
 
 Yêu cầu sau của cùng hội thoại chỉ phải đọc phần mới. Đo trên RTX 4060, tài liệu 3.500 token rồi ba câu hỏi nối tiếp, thời gian tới chữ đầu tiên:
@@ -112,14 +142,14 @@ Yêu cầu sau của cùng hội thoại chỉ phải đọc phần mới. Đo t
 
 `usage.prompt_tokens_details.cached_tokens` cho biết số token được giữ.
 
-Máy chủ giữ hai điểm của yêu cầu ngay trước (`DecodeSession::run_next`):
+Yêu cầu sau nối tiếp được từ hai chỗ (`DecodeSession::run_next`):
 
 - **Cuối câu trả lời.** Hội thoại mới nối tiếp đúng các token đã đọc và đã sinh thì chạy tiếp luôn. Bên gọi gửi lại câu trả lời dưới dạng chữ, mã hoá lại có thể ra dãy token khác, nên khi chữ giống nhau thì `api/history.rs` dùng lại dãy đã sinh.
 - **Cuối câu hỏi.** Câu trả lời trong hội thoại mới khác câu đã sinh, thường vì phần suy nghĩ đã bị bỏ, thì quay về đây và chỉ đọc lại câu trả lời.
 
 Không khớp cả hai thì đọc từ đầu: hội thoại khác, sửa một câu hỏi cũ, hoặc đổi chế độ suy nghĩ (Qwen4 ghi chế độ đó ở đầu prompt). Giao diện nào xen yêu cầu khác vào giữa, ví dụ để đặt tên hội thoại, cũng làm mất phần đang giữ.
 
-DeltaNet cộng dồn trạng thái qua từng token nên không cắt lùi về chỗ bất kỳ như K/V được. Vì vậy điểm cuối câu hỏi phải lưu sẵn một bản trạng thái trên card (`rt::turn_save`) và mốc K/V trên host (`StateMark`).
+DeltaNet cộng dồn trạng thái qua từng token nên không cắt lùi về chỗ bất kỳ như K/V được. Vì vậy mỗi mốc phải chép sẵn một bản trạng thái về RAM (`rt::turn_save`) cùng độ dài K/V (`StateMark`). Quá bốn mốc thì bỏ mốc mà mất đi phải đọc lại ít nhất (`Resume::mark_turn`).
 
 Phần giữ lại do lượt sinh tính ra, làm tròn khác với đường prefill, nên câu trả lời có thể khác chút ít so với đọc lại từ đầu. `serve` không giữ hội thoại: ở đó mỗi yêu cầu vẫn độc lập ([D7](D7.md)). `LLMK_DETERMINISTIC=1` cũng tắt việc giữ.
 

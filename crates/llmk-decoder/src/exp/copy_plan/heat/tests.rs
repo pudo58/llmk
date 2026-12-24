@@ -25,6 +25,13 @@ fn candidates_leave_one_layer_and_break_ties_like_warm() {
 }
 
 #[test]
+fn follow_sorts_by_the_given_order_and_puts_strangers_first() {
+    let mut keys = [key(0, 1), key(0, 2), key(0, 3), key(0, 4)];
+    follow(&mut keys, &[key(0, 4), key(1, 1), key(0, 1)]);
+    assert_eq!(keys, [key(0, 2), key(0, 3), key(0, 4), key(0, 1)]);
+}
+
+#[test]
 fn record_counts_every_id_and_keeps_the_latest_position() {
     let mut h = Heat::default();
     h.record(1, 0, 4, &[3, 7]);

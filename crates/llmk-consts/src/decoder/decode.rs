@@ -11,6 +11,17 @@ pub const PREFILL_TAIL_DEFAULT: usize = 0;
 /// expert, vd. 8 GiB): ở đó đuôi từng token để lại thứ tự LRU RAM tốt hơn cho decode.
 pub const PREFILL_TAIL_SMALL_RAM: usize = 128;
 
+/// Nối tiếp hội thoại mà còn chừng này token hay ít hơn thì đọc từng token như lúc viết, thay vì một lô:
+/// lô ngắn tốn gần bằng lô dài và đổi expert đang nằm trên card.
+pub const STEP_MAX: usize = 32;
+
+/// Số mốc quay về được của một hội thoại (`Resume::mark_turn`), mỗi mốc giữ một bản trạng thái DeltaNet
+/// trong RAM.
+pub const TURN_MARKS: usize = 4;
+
+/// Đọc trước được chừng này token kể từ mốc cuối thì đặt mốc mới.
+pub const MARK_GAP: usize = 32;
+
 /// D5: số token đoán tối đa mỗi lượt. Lượt 16 token trở lên đi đường dense FP16 của prefill,
 /// nên giữ lô dưới ngưỡng đó để lượt kiểm dùng đúng các kernel của decode.
 pub const VERIFY_MAX: usize = 14;

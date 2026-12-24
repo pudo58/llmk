@@ -16,6 +16,7 @@ thread_local! {
 pub(crate) struct RouteTrace(BufWriter<File>);
 
 pub(crate) fn trace_route(row: usize, layer: usize, route: Routed<'_>) {
+    super::super::habit::step(layer, route.ids());
     ROWS.with_borrow_mut(|slot| {
         if let Some(rows) = slot {
             // Replay có thể đổi cờ trúng. Giữ số liệu của lượt kiểm đầu tiên.

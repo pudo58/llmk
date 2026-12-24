@@ -3,11 +3,14 @@ use std::fs::File;
 use std::path::Path;
 
 use crate::decoder::{DecoderError, Dice, Draw, GreedyDecoder, MakeWay, Resume, Sampling};
+use llmk_consts::decoder::decode::{
+    MARK_GAP, STEP_MAX, VERIFY_AUTO, VERIFY_MAX, VERIFY_MIN_MATCH, VERIFY_MIN_STREAK,
+};
 pub use llmk_consts::decoder::decode::{
     PREFILL_BATCH_DEFAULT, PREFILL_TAIL_DEFAULT, PREFILL_TAIL_SMALL_RAM,
 };
-use llmk_consts::decoder::decode::{VERIFY_AUTO, VERIFY_MAX, VERIFY_MIN_MATCH, VERIFY_MIN_STREAK};
 
+mod habit;
 mod session;
 pub use session::DecodeSession;
 mod speculation;
@@ -250,7 +253,7 @@ struct Turn<'a> {
 }
 
 /// Nạp phần `prompt` mà chuỗi chưa có. `single`: từng token một, không đụng tới expert đang nằm trên
-/// card. Trả `false` khi `stop` yêu cầu dừng.
+/// card; nối tiếp vài token (`STEP_MAX`) cũng vậy. Trả `false` khi `stop` yêu cầu dừng.
 fn feed(
     dec: &mut GreedyDecoder,
     prompt: &[u32],
@@ -259,7 +262,9 @@ fn feed(
     stop: &dyn Fn() -> bool,
     timing: &mut DecodeTiming,
 ) -> Result<bool, DecodeError> {
-    let mut batch = if single { 1 } else { prefill_batch() };
+    let mut at = dec.tokens_seen() as usize;
+    let few = at > 0 && prompt.len().saturating_sub(at) <= STEP_MAX;
+    let mut batch = if single || few { 1 } else { prefill_batch() };
     let tail = prefill_tail_for(dec);
     // Đuôi prompt nạp từng token: cache RAM/VRAM về lại thứ tự "theo token" trước decode.
     let batched_end = if batch > 1 {
@@ -267,10 +272,18 @@ fn feed(
     } else {
         0
     };
-    let mut at = dec.tokens_seen() as usize;
+    if at > 0 && at < prompt.len() {
+        if batch > 1 {
+            *dec.cold() = false;
+            dec.open_batch()?;
+        } else if std::mem::take(dec.cold()) {
+            dec.prefill_warm()?;
+        }
+    }
     let mut last_batched = false;
     while at < prompt.len() {
         if stop() {
+            *dec.cold() |= last_batched;
             return Ok(false);
         }
         dec.make_way()?;
@@ -298,6 +311,7 @@ fn feed(
         last_batched = false;
     }
     if last_batched {
+        *dec.cold() = false;
         dec.prefill_warm()?;
     }
     Ok(true)
@@ -345,6 +359,7 @@ fn run_on(
         }
         dec.gpu_memory_report("prefill_done");
     }
+    crate::exp::habit::ask();
     // D4: bộ đếm MoE theo lớp chỉ tính phần decode.
     let layers = dec.config().block_count as usize;
     let _ = crate::exp::moe_layers_take(layers);
