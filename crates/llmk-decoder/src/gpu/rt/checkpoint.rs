@@ -93,15 +93,15 @@ pub(crate) fn turn_save(kv: &mut Vec<usize>) -> Result<TurnHome, GemvError> {
     if !on_card(rt) {
         return Ok(TurnHome::Host);
     }
-    let mut saved = Vec::new();
-    for (src, bytes) in rt.recurrent() {
-        let mut copy = vec![0; bytes];
+    let mut saved = std::mem::take(&mut rt.spare);
+    saved.resize_with(2, Vec::new);
+    for ((src, bytes), copy) in rt.recurrent().into_iter().zip(&mut saved) {
+        copy.resize(bytes, 0);
         rt.dev
-            .download_staged(src, &mut copy)
+            .download_staged(src, copy)
             .map_err(|err| GemvError::Device(err.msg))?;
-        saved.push(copy);
     }
-    Ok(TurnHome::Card(saved))
+    Ok(TurnHome::Card(std::sync::Arc::new(saved)))
 }
 
 /// Đưa chuỗi về bản của `turn_save`. `false`: trạng thái không còn ở chỗ cũ nên bản lưu không dùng
@@ -133,6 +133,23 @@ pub(crate) fn turn_restore(home: &TurnHome, kv: &[usize]) -> Result<bool, GemvEr
     }
     rt.dev.attn_kv_truncate(kv);
     Ok(true)
+}
+
+/// Trả vùng RAM của một bản lưu không còn ai dùng.
+pub(crate) fn turn_free(home: TurnHome) {
+    if let TurnHome::Card(saved) = home
+        && let Some(saved) = std::sync::Arc::into_inner(saved)
+        && let Some(rt) = access().as_mut()
+    {
+        rt.spare = saved;
+    }
+}
+
+/// Xem `gpu::forget_kv`.
+pub(crate) fn forget_kv() {
+    if let Some(rt) = access().as_mut() {
+        rt.dev.attn_kv_truncate(&[]);
+    }
 }
 
 /// Trạng thái DeltaNet của chuỗi đang nằm trên card.

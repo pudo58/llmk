@@ -60,6 +60,8 @@ fn history_keeps_every_turn_and_its_thinking() {
     // Lượt đầu giữ nguyên tiền tố của prompt một lượt, tới thẻ mở thinking.
     assert!(ids.starts_with(&one));
     assert_eq!(tok.answer_start(&one).unwrap(), one.len() - 1);
+    let asked = tok.first_question(&ids).unwrap();
+    assert_eq!(ids[asked..asked + 4], [261, 257, 10, u32::from(b'A')]);
     let off = super::build(&tok, Qwen4, &turns, Thinking::Off, &[]).unwrap();
     assert_eq!(tok.answer_start(&off).unwrap(), off.len() - 2);
     let mut rest = vec![u32::from(b'R'), 263];

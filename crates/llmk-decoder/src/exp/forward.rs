@@ -114,6 +114,11 @@ impl ExpSequence {
     pub(crate) fn tokens(&self) -> &[u32] {
         &self.state.tokens
     }
+
+    /// RAM của K/V.
+    pub(crate) fn bytes(&self) -> usize {
+        self.state.bytes()
+    }
 }
 
 impl ExpModel {

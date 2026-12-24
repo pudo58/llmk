@@ -2,9 +2,9 @@ use std::fmt;
 use std::fs::File;
 use std::path::Path;
 
-use crate::decoder::{DecoderError, Dice, Draw, GreedyDecoder, MakeWay, Resume, Sampling};
+use crate::decoder::{DecoderError, Dice, Draw, GreedyDecoder, MakeWay, Resume, Sampling, Swap};
 use llmk_consts::decoder::decode::{
-    MARK_GAP, STEP_MAX, VERIFY_AUTO, VERIFY_MAX, VERIFY_MIN_MATCH, VERIFY_MIN_STREAK,
+    MARK_GAP, PREFIX_MIN, STEP_MAX, VERIFY_AUTO, VERIFY_MAX, VERIFY_MIN_MATCH, VERIFY_MIN_STREAK,
 };
 pub use llmk_consts::decoder::decode::{
     PREFILL_BATCH_DEFAULT, PREFILL_TAIL_DEFAULT, PREFILL_TAIL_SMALL_RAM,
@@ -15,8 +15,12 @@ mod session;
 pub use session::DecodeSession;
 mod speculation;
 use speculation::*;
+mod talk;
+pub use talk::{Marks, Talk, Talks};
 mod watch;
 pub use watch::{Finish, Watch};
+mod writing;
+use writing::Writing;
 
 pub struct DecodeRequest<'a> {
     pub model: &'a Path,
@@ -163,7 +167,7 @@ pub fn decode_watched(
         ctx: request.ctx,
         max_new: request.max_new,
         use_gpu: request.use_gpu,
-        mark: None,
+        marks: Marks::default(),
         sampling: None,
     };
     run_on(&mut dec, &turn, load_secs, watch)
@@ -246,8 +250,7 @@ struct Turn<'a> {
     ctx: u32,
     max_new: u32,
     use_gpu: bool,
-    /// Đặt mốc sau chừng này token của prompt để yêu cầu sau quay về được.
-    mark: Option<usize>,
+    marks: Marks,
     /// `None`: luôn lấy token điểm cao nhất.
     sampling: Option<Sampling>,
 }
@@ -321,187 +324,11 @@ fn run_on(
     dec: &mut GreedyDecoder,
     request: &Turn<'_>,
     load_secs: f64,
-    watch: Watch<'_>,
+    mut watch: Watch<'_>,
 ) -> Result<(Vec<u32>, DecodeTiming), DecodeError> {
-    let Watch { stop, token } = watch;
-    let ctx = usize::try_from(request.ctx).unwrap_or(usize::MAX);
-    let mut timing = DecodeTiming {
-        loading: dec.runtime.loading(),
-        kept_tokens: dec.tokens_seen(),
-        ..DecodeTiming::default()
-    };
-    let trace = llmk_env::TIMING.on();
-    let mut steps = Vec::new();
-    let mut out = request.ids.to_vec();
-    if llmk_env::PROFILE.on() {
-        dec.begin_prefill_profile();
-    }
-    let tick = std::time::Instant::now();
-    if out.len() > 1 {
-        let prompt = &out[..out.len() - 1];
-        let mark = request
-            .mark
-            .filter(|&at| at > timing.kept_tokens as usize && at <= prompt.len());
-        let fed = match mark {
-            Some(at) => {
-                feed(dec, &prompt[..at], ctx, false, stop, &mut timing)? && {
-                    dec.mark_turn()?;
-                    // Vài token mở lượt trả lời.
-                    feed(dec, prompt, ctx, true, stop, &mut timing)?
-                }
-            }
-            None => feed(dec, prompt, ctx, false, stop, &mut timing)?,
-        };
-        if !fed {
-            timing.finish = Finish::Stopped;
-            timing.prefill_secs = tick.elapsed().as_secs_f64();
-            return Ok((out, timing));
-        }
-        dec.gpu_memory_report("prefill_done");
-    }
-    crate::exp::habit::ask();
-    // D4: bộ đếm MoE theo lớp chỉ tính phần decode.
-    let layers = dec.config().block_count as usize;
-    let _ = crate::exp::moe_layers_take(layers);
-    timing.prefill_secs = tick.elapsed().as_secs_f64();
-    let auto = if dec.runtime.prefers_drafts(&dec.model) {
-        VERIFY_AUTO
-    } else {
-        0
-    };
-    let mut spec = Speculation::for_turn(request, dec.config().vocab, auto)?;
-    let mut routes = crate::exp::RouteTrace::open(request.use_gpu)?;
-    let tick = std::time::Instant::now();
-    let mut cur = *out.last().expect("ids không rỗng");
-    #[cfg(any(windows, target_os = "linux"))]
-    let g4 = if request.forced.is_none()
-        && request.sampling.is_none()
-        && request.use_gpu
-        && !llmk_env::LOGITS_DUMP.is_set()
-        && !llmk_env::PROFILE.on()
-    {
-        u8::from(llmk_env::GPU_G4.parse::<u64>().unwrap_or(1) != 0)
-    } else {
-        0
-    };
-    'turn: while timing.gen_tokens < request.max_new {
-        let seen = dec.tokens_seen() as usize;
-        if seen >= ctx {
-            timing.finish = Finish::Ctx;
-            break;
-        }
-        if stop() {
-            timing.finish = Finish::Stopped;
-            break;
-        }
-        dec.make_way()?;
-        // D5: một lượt nạp `1 + draft` token và sinh từng ấy token, nên phải vừa cả phần
-        // context còn lại lẫn số token còn được sinh.
-        let room = (ctx - seen).min((request.max_new - timing.gen_tokens) as usize);
-        let draft = spec.draft(&out, room - 1);
-        let dice = request.sampling.map(|how| Dice { how, at: out.len() });
-        if !draft.is_empty() {
-            let ids = dec.verify_draft(cur, &draft, dice)?;
-            if let Some(log) = &mut routes {
-                log.commit(timing.gen_tokens, ids.len())?;
-            }
-            spec.note(draft.len(), ids.len() - 1);
-            for id in ids {
-                out.push(id);
-                cur = id;
-                timing.gen_tokens += 1;
-                if trace {
-                    steps.push(tick.elapsed().as_secs_f64());
-                }
-                if !token(id) {
-                    timing.finish = Finish::End;
-                    break 'turn;
-                }
-            }
-            continue;
-        }
-        #[cfg(any(windows, target_os = "linux"))]
-        let fast = if g4 > 0 {
-            Some(dec.generate_g4(cur)?)
-        } else {
-            None
-        };
-        #[cfg(not(any(windows, target_os = "linux")))]
-        let fast: Option<u32> = None;
-        let next = match fast {
-            Some(id) => id,
-            None if dice.is_some() => dec.draw_next(cur, dice)?,
-            None => dec
-                .step_with_dump(cur, true, request.dump)?
-                .expect("generate phải trả token"),
-        };
-        let next = select_next(request.forced, timing.gen_tokens, next);
-        if let Some(log) = &mut routes {
-            log.commit(timing.gen_tokens, 1)?;
-        }
-        spec.observe(&out, next);
-        out.push(next);
-        cur = next;
-        timing.gen_tokens += 1;
-        if trace {
-            steps.push(tick.elapsed().as_secs_f64());
-        }
-        if !token(next) {
-            timing.finish = Finish::End;
-            break;
-        }
-    }
-    timing.gen_secs = tick.elapsed().as_secs_f64();
-    if let Some(log) = routes {
-        log.finish()?;
-    }
-    dec.gpu_memory_report("decode_done");
-    if llmk_env::PROFILE.on() && timing.gen_tokens > 0 {
-        // D4: trung bình mỗi token của từng lớp. `cpu` là expert trượt thật (tính trên CPU),
-        // `copy` là expert chép lên card để dùng về sau; hai số độc lập.
-        let per = f64::from(timing.gen_tokens);
-        for (layer, row) in crate::exp::moe_layers_take(layers).iter().enumerate() {
-            if row.iter().all(|&v| v == 0) {
-                continue;
-            }
-            eprintln!(
-                "LLMK_PROFILE moe_layer={layer} gpu_hit={:.2} cpu={:.2} copy={:.2} cpu_ms={:.3} copy_ms={:.3}",
-                row[0] as f64 / per,
-                row[1] as f64 / per,
-                row[2] as f64 / per,
-                row[3] as f64 / per / 1000.0,
-                row[4] as f64 / per / 1000.0
-            );
-        }
-    }
-    if let Some(&first) = steps.first() {
-        // TTFT includes model open and prefill. Percentiles exclude the first token.
-        eprintln!(
-            "LLMK_TIMING load_ms={:.3} prefill_ms={:.3} first_ms={:.3} ttft_ms={:.3}",
-            load_secs * 1000.,
-            timing.prefill_secs * 1000.,
-            first * 1000.,
-            (load_secs + timing.prefill_secs + first) * 1000.
-        );
-        if steps.len() > 1 {
-            let mut ms: Vec<_> = steps.windows(2).map(|p| (p[1] - p[0]) * 1000.).collect();
-            ms.sort_unstable_by(f64::total_cmp);
-            let percentile = |p: usize| ms[(p * ms.len()).div_ceil(100) - 1];
-            eprintln!(
-                "LLMK_TIMING rest={} p50_ms={:.3} p95_ms={:.3}",
-                ms.len(),
-                percentile(50),
-                percentile(95)
-            );
-        }
-    }
-    if spec.width > 0 && (trace || llmk_env::VERIFY.is_set()) {
-        eprintln!(
-            "LLMK_VERIFY={} passes={} drafted={} accepted={} partial_passes={}",
-            spec.width, spec.passes, spec.drafted, spec.accepted, spec.rejected
-        );
-    }
-    Ok((out, timing))
+    let mut writing = Writing::begin(dec, request, watch.stop)?;
+    writing.run(dec, request, &mut watch, u32::MAX)?;
+    writing.end(dec, load_secs)
 }
 
 #[cfg(test)]

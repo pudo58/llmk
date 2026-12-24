@@ -1,17 +1,22 @@
 //! `DecodeSession`: một model đã mở phục vụ nhiều yêu cầu.
 
 use super::*;
+use llmk_consts::decoder::exp::habit::GUESS_MIN;
 
 /// D7: một model đã mở phục vụ lần lượt nhiều yêu cầu. Mỗi yêu cầu bắt đầu từ chuỗi rỗng:
 /// `reset` trả KV, trạng thái DeltaNet và các bộ đếm theo chuỗi, còn trọng số và cache expert
 /// được giữ cho yêu cầu sau. Chỉ một chuỗi chạy tại một thời điểm.
 pub struct DecodeSession {
     pub(super) dec: GreedyDecoder,
-    use_gpu: bool,
+    pub(super) use_gpu: bool,
     pub(super) used: bool,
     /// Chuỗi đang giữ là của một lượt `run_next` chạy xong không lỗi.
     pub(super) whole: bool,
     pub(super) habit: Option<habit::HabitFile>,
+    /// Câu trả lời dở mà chuỗi của nó đang nằm trong decoder.
+    pub(super) active: Option<u64>,
+    /// Số `Talk` đã mở.
+    pub(super) talks: u64,
 }
 
 impl DecodeSession {
@@ -27,6 +32,8 @@ impl DecodeSession {
             used: false,
             whole: false,
             habit: None,
+            active: None,
+            talks: 0,
         })
     }
 
@@ -51,18 +58,14 @@ impl DecodeSession {
             ctx,
             max_new,
             use_gpu: self.use_gpu,
-            mark: None,
+            marks: Marks::default(),
             sampling: None,
         };
         run_on(&mut self.dec, &turn, 0.0, watch)
     }
 
-    /// Như `run`, nhưng giữ lại phần đầu của `ids` đã nạp ở yêu cầu trước và chỉ đọc phần mới
-    /// (`DecodeTiming::kept_tokens`). `mark` là số token của `ids` tới hết câu hỏi: yêu cầu sau khác
-    /// ở phần trả lời thì vẫn quay về được chỗ đó. `sampling` là `None` thì luôn lấy token điểm cao nhất.
-    ///
-    /// Phần giữ lại có thể do lượt sinh tính ra thay vì prefill, hai đường làm tròn khác nhau, nên kết
-    /// quả có thể lệch chút ít so với `run`.
+    /// Như `run`, nhưng nối tiếp cuộc chat trước (`open_talk`) và viết một mạch tới xong. `mark` là số token
+    /// của `ids` tới hết câu hỏi.
     pub fn run_next(
         &mut self,
         ids: &[u32],
@@ -72,25 +75,13 @@ impl DecodeSession {
         sampling: Option<Sampling>,
         watch: Watch<'_>,
     ) -> Result<(Vec<u32>, DecodeTiming), DecodeError> {
-        let Some((_, prompt)) = ids.split_last() else {
-            return Ok((Vec::new(), DecodeTiming::default()));
+        let marks = Marks {
+            question: mark,
+            ..Marks::default()
         };
-        check_ctx(ids, ctx)?;
-        self.follow(prompt)?;
-        let turn = Turn {
-            forced: None,
-            dump: None,
-            ids,
-            ctx,
-            max_new,
-            use_gpu: self.use_gpu,
-            mark: Some(mark),
-            sampling,
-        };
-        let done = run_on(&mut self.dec, &turn, 0.0, watch)?;
-        self.note_answer(done.1.gen_tokens);
-        self.whole = true;
-        Ok(done)
+        let mut talk = self.open_talk(ids, marks, ctx, max_new, sampling, watch.stop)?;
+        self.write(&mut talk, watch, u32::MAX)?;
+        self.close(talk)
     }
 
     /// Đọc trước `ids`, phần đầu của một prompt sẽ tới sau, để `run_next` chỉ còn đọc phần cuối. `turn`
@@ -117,12 +108,12 @@ impl DecodeSession {
             whole = whole && feed(&mut self.dec, part, ctx, false, stop, &mut timing)?;
             let at = self.dec.tokens_seen() as usize;
             if at == turn || at >= self.dec.last_mark() + MARK_GAP {
-                self.dec.mark_turn()?;
+                self.dec.mark_turn(false)?;
             }
         }
         if !whole {
             timing.finish = Finish::Stopped;
-        } else if timing.prefill_tokens > 0 {
+        } else if timing.prefill_tokens > 0 && ids.len() >= turn + GUESS_MIN {
             self.dec.warm_ahead()?;
         }
         timing.prefill_secs = tick.elapsed().as_secs_f64();
@@ -131,9 +122,13 @@ impl DecodeSession {
     }
 
     /// Đưa chuỗi về phần đầu của `prompt` còn giữ được, hoặc về rỗng.
-    fn follow(&mut self, prompt: &[u32]) -> Result<(), DecodeError> {
-        if std::mem::take(&mut self.whole) {
-            self.dec.resume(prompt)?;
+    pub(super) fn follow(&mut self, prompt: &[u32]) -> Result<(), DecodeError> {
+        if self.active.is_some() {
+            talk::set_aside(self)?;
+        }
+        let whole = std::mem::take(&mut self.whole);
+        if whole || !self.dec.shelf.is_empty() {
+            self.dec.resume(prompt, whole)?;
             Ok(())
         } else {
             self.begin(true)
@@ -204,6 +199,7 @@ impl DecodeSession {
 
     fn begin(&mut self, keep_experts: bool) -> Result<(), DecodeError> {
         self.whole = false;
+        self.active = None;
         if self.used {
             self.dec.reset_with_cache(keep_experts)?;
         }
@@ -234,7 +230,7 @@ impl DecodeSession {
                 max_new,
                 forced: Some(forced),
                 dump: Some(file),
-                mark: None,
+                marks: Marks::default(),
                 sampling: None,
                 use_gpu: self.use_gpu,
             };

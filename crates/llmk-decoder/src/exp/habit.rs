@@ -8,7 +8,8 @@
 use std::cell::RefCell;
 
 use llmk_consts::decoder::exp::habit::{
-    ANSWER_MIN, FADE, MAGIC, NEAR, NOTES, OWN_MIN, SAME_ANSWER, SAME_ASK, SHARP, SURE, TRUST,
+    ANSWER_MIN, FADE, FADE_SLOW, LATELY, MAGIC, NEAR, NOTES, OWN_MIN, SAME_ANSWER, SAME_ASK, SHARP,
+    SURE, TRUST,
 };
 use llmk_core::ExpertKey;
 
@@ -27,6 +28,9 @@ pub(crate) struct Habit {
     /// Số lần chọn gần đây, mỗi token mờ đi một phần `FADE`. Giá trị thật là `recent / gain`.
     recent: Vec<f32>,
     gain: f32,
+    /// Như `recent` nhưng mờ chậm hơn và không lùi theo hội thoại: gần đúng với những gì card đang giữ.
+    lately: Vec<f32>,
+    lately_gain: f32,
     /// Dấu vết của câu hỏi đang trả lời, và số lần chọn từ lúc bắt đầu trả lời.
     open: Option<(Vec<u8>, Vec<u32>)>,
 }
@@ -44,6 +48,17 @@ fn spread(counts: &[u8], rare: &[f32]) -> Vec<f32> {
 fn cosine(a: &[f32], b: &[f32]) -> f32 {
     let dot = |a: &[f32], b: &[f32]| a.iter().zip(b).map(|(x, y)| x * y).sum::<f32>();
     dot(a, b) / (dot(a, a) * dot(b, b)).sqrt().max(1e-9)
+}
+
+/// Làm mờ mọi số đếm đi `keep` mũ `n`, bằng cách cho số đếm mới nặng hơn.
+fn fade(counts: &mut [f32], gain: &mut f32, keep: f32, n: usize) {
+    *gain /= keep.powi(n.min(1 << 10) as i32);
+    if *gain > 1e18 {
+        for value in counts {
+            *value /= *gain;
+        }
+        *gain = 1.0;
+    }
 }
 
 fn total(counts: &[u8]) -> f32 {
@@ -68,19 +83,16 @@ impl Habit {
             clock: 0,
             recent: vec![0.0; layers * experts],
             gain: 1.0,
+            lately: vec![0.0; layers * experts],
+            lately_gain: 1.0,
             open: None,
         }
     }
 
     /// `n` token vừa trôi qua.
     fn pass(&mut self, n: usize) {
-        self.gain /= FADE.powi(n.min(1 << 10) as i32);
-        if self.gain > 1e18 {
-            for value in &mut self.recent {
-                *value /= self.gain;
-            }
-            self.gain = 1.0;
-        }
+        fade(&mut self.recent, &mut self.gain, FADE, n);
+        fade(&mut self.lately, &mut self.lately_gain, FADE_SLOW, n);
     }
 
     /// Router của một token ở `layer`.
@@ -92,6 +104,7 @@ impl Habit {
             let at = layer * self.experts + id as usize;
             if let Some(slot) = self.recent.get_mut(at) {
                 *slot += self.gain;
+                self.lately[at] += self.lately_gain;
                 if let Some((_, answer)) = &mut self.open {
                     answer[at] += 1;
                 }
@@ -106,6 +119,7 @@ impl Habit {
             let at = key.layer as usize * self.experts + key.expert as usize;
             if let Some(slot) = self.recent.get_mut(at) {
                 *slot += self.gain * count as f32;
+                self.lately[at] += self.lately_gain * count as f32;
             }
         }
     }
@@ -119,9 +133,11 @@ impl Habit {
 
     /// Độ giống của `ask` với từng note, 0 tới 1.
     fn scores(&self, ask: &[u8]) -> Vec<f32> {
+        // Đếm cả câu đang hỏi: expert mà mọi câu đều dùng vì chung mẫu chat phải gần như không tính, kể cả khi
+        // mới có một note.
         let mut seen = vec![0u32; ask.len()];
-        for note in &self.notes {
-            for (slot, &n) in seen.iter_mut().zip(&note.ask) {
+        for counts in self.notes.iter().map(|note| &note.ask[..]).chain([ask]) {
+            for (slot, &n) in seen.iter_mut().zip(counts) {
                 *slot += u32::from(n > 0);
             }
         }
@@ -156,14 +172,19 @@ impl Habit {
             .map(|&i| ((scores[i] - best) * SHARP).exp())
             .collect();
         let sum: f32 = weights.iter().sum();
+        // Phần vừa dùng ở câu trước: câu kế hay cùng chủ đề, và chúng đang nằm sẵn trên card.
+        let lately = self.lately.iter().sum::<f32>().max(1e-9);
         let share = own / total(&ask);
         let mut heat: Vec<f32> = ask.iter().map(|&n| f32::from(n) * share).collect();
         for (&i, weight) in near.iter().zip(&weights) {
             let note = &self.notes[i];
-            let share = (1.0 - own) * weight / sum / total(&note.answer);
+            let share = (1.0 - own) * (1.0 - LATELY) * weight / sum / total(&note.answer);
             for (slot, &n) in heat.iter_mut().zip(&note.answer) {
                 *slot += share * f32::from(n);
             }
+        }
+        for (slot, value) in heat.iter_mut().zip(&self.lately) {
+            *slot += (1.0 - own) * LATELY * value / lately;
         }
         let mut order: Vec<usize> = (0..heat.len()).filter(|&i| heat[i] > 0.0).collect();
         order.sort_by(|&a, &b| heat[a].total_cmp(&heat[b]));
@@ -270,6 +291,10 @@ impl Habit {
     }
 }
 
+/// Xem `pause_answer`.
+#[derive(Default)]
+pub(crate) struct OpenAnswer(Option<(Vec<u8>, Vec<u32>)>);
+
 thread_local! {
     /// Router, prefill và vòng sinh token đều chạy trên luồng giữ model.
     static HABIT: RefCell<Option<Habit>> = const { RefCell::new(None) };
@@ -326,6 +351,15 @@ pub(crate) fn restore(trace: &[f32]) {
 /// Đọc xong câu hỏi, bắt đầu trả lời.
 pub(crate) fn ask() {
     with(|habit| habit.open = Some((habit.trace(), vec![0; habit.recent.len()])));
+}
+
+/// Lấy ra phần đang đếm của câu trả lời dở, để `resume_answer` khi chuỗi của nó chạy tiếp.
+pub(crate) fn pause_answer() -> OpenAnswer {
+    OpenAnswer(with(|habit| habit.open.take()).flatten())
+}
+
+pub(crate) fn resume_answer(open: OpenAnswer) {
+    with(|habit| habit.open = open.0);
 }
 
 /// Trả lời xong `tokens` token. Trả nội dung file cần lưu khi học được điều mới.

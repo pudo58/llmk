@@ -1,6 +1,7 @@
 //! Yêu cầu `POST /v1/chat/completions` theo định dạng của OpenAI.
 
 use std::hash::{BuildHasher, RandomState};
+use std::sync::Arc;
 
 use llmk_consts::tok::script;
 use llmk_decoder::Sampling;
@@ -19,7 +20,7 @@ pub(super) struct ChatRequest {
     pub max_new: Option<u32>,
     pub stop: Vec<String>,
     pub choice: Choice,
-    pub tools: Tools,
+    pub tools: Arc<Tools>,
     pub stream: bool,
     /// Gửi số token ở đoạn cuối của luồng.
     pub usage: bool,
@@ -166,7 +167,7 @@ impl ChatRequest {
                 .filter(|s| !s.is_empty())
                 .collect(),
             choice: Choice::read(&json)?,
-            tools,
+            tools: Arc::new(tools),
             stream: field(&json, "stream", "true hoặc false", Json::bool)?.unwrap_or(false),
             usage: usage.unwrap_or(false),
         })

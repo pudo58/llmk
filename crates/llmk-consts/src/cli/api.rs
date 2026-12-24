@@ -8,6 +8,17 @@ pub const PORT: u16 = 8080;
 /// Số kết nối cùng lúc, kể cả yêu cầu đang xếp hàng.
 pub const MAX_CONNECTIONS: usize = 32;
 
+/// Số câu trả lời viết cùng lúc. Nhiều hơn thì xếp hàng.
+pub const MAX_LIVE: usize = 4;
+
+/// Số token mỗi câu trả lời viết trước khi nhường lượt cho câu khác, và số token giữa hai lần xem có yêu cầu mới
+/// khi chỉ có một câu.
+pub const BEAT: u32 = 24;
+pub const BEAT_ALONE: u32 = 8;
+
+/// Số câu trả lời gần đây được nhớ nguyên dãy token (`api/history.rs`).
+pub const ANSWERS: usize = 16;
+
 /// Dòng đầu và các header của một yêu cầu.
 pub const MAX_HEAD: usize = 64 << 10;
 

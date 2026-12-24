@@ -289,8 +289,16 @@ fn an_old_answer_keeps_the_tokens_the_model_generated() {
     assert_eq!(history.adopt(&tok, next(&[256, 65])), next(&[256, 65]));
     let other = vec![1, 3, 256, 257, 7];
     assert_eq!(history.adopt(&tok, other.clone()), other);
-    history.keep(vec![1, 2, 65, 66], 2);
-    assert_eq!(history.adopt(&tok, next(&[256])), next(&[256]));
+    let mut stopped = History::default();
+    stopped.keep(vec![1, 2, 65, 66], 2);
+    assert_eq!(stopped.adopt(&tok, next(&[256])), next(&[256]));
+    // Cuộc chat khác chen vào giữa thì vẫn nhận ra câu trả lời cũ hơn.
+    history.keep(vec![9, 65, 66, 257], 1);
+    assert_eq!(history.adopt(&tok, next(&[256])), next(&[65, 66]));
+    assert_eq!(
+        history.adopt(&tok, vec![9, 256, 257, 7]),
+        [9, 65, 66, 257, 7]
+    );
 }
 
 /// Một cặp socket: gửi `raw`, đóng chiều gửi, đọc hết câu trả lời.

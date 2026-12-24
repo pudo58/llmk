@@ -250,6 +250,8 @@ pub(crate) struct Runtime {
     shrunk: bool,
     /// D5: mỗi hàng giữ S và conv của mọi lớp. Đường replay chỉ dùng ô đầu.
     ckpt: Vec<[u64; 2]>,
+    /// Vùng RAM của một bản lưu vừa dùng xong, cho `turn_save` kế: cấp mới 66 MB tốn cả chục ms.
+    spare: Vec<Vec<u8>>,
     /// R8: khối VRAM chứa expert. `None` khi cỡ catalog khác slot: cấp từng expert như R7.
     arena: Option<Arena>,
     /// R8: chép expert lỗi và đợi card cũng lỗi. Ô đích có thể còn DMA dở nên không cấp lại;
@@ -292,6 +294,7 @@ impl Runtime {
             etab_late: Vec::new(),
             shrunk: false,
             ckpt: Vec::new(),
+            spare: Vec::new(),
             arena: None,
             broken: false,
             lost: Vec::new(),

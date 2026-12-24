@@ -79,14 +79,14 @@ impl ExpState {
 }
 
 /// Mốc của một hàng. Các lớp chạy lần lượt nên ghi từng slot ngay khi xong hàng.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct StateMark {
     tokens: usize,
     attn: Vec<AttentionMark>,
     pub(super) ple_hist: Vec<Vec<f32>>,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct AttentionMark {
     lengths: [usize; 6],
     // pack_indexer có thể bổ sung khoá vào nhóm cuối dù độ dài chưa đổi.
@@ -168,6 +168,40 @@ impl ExpState {
         let mut mark = StateMark::default();
         mark.prepare(self, 0);
         mark
+    }
+
+    /// Bản sao của phần tới `mark`. DeltaNet để trống: bên gọi lấy từ bản lưu của mốc.
+    pub(super) fn prefix(&self, mark: &StateMark, cfg: &ExpConfig) -> Self {
+        let mut out = Self::new(cfg);
+        let head = |v: &Vec<f32>, n: usize| v[..n.min(v.len())].to_vec();
+        out.tokens = self.tokens[..mark.tokens].to_vec();
+        for (s, m) in mark.attn.iter().enumerate() {
+            let [k, v, idx_k, idx_blk, lanes, packed] = m.lengths;
+            out.k_cache[s] = head(&self.k_cache[s], k);
+            out.v_cache[s] = head(&self.v_cache[s], v);
+            out.idx_k[s] = head(&self.idx_k[s], idx_k);
+            out.idx_blk[s] = head(&self.idx_blk[s], idx_blk);
+            out.k_lanes[s] = head(&self.k_lanes[s], lanes);
+            out.idx_lanes[s] = head(&self.idx_lanes[s], packed);
+        }
+        out.rewind(mark, cfg.n_kv * cfg.head_dim);
+        out
+    }
+
+    /// RAM của K/V và các khoá dẫn xuất.
+    pub(super) fn bytes(&self) -> usize {
+        [
+            &self.k_cache,
+            &self.v_cache,
+            &self.idx_k,
+            &self.idx_blk,
+            &self.idx_lanes,
+            &self.k_lanes,
+        ]
+        .into_iter()
+        .flatten()
+        .map(|v| v.capacity() * 4)
+        .sum()
     }
 
     /// Bỏ đuôi chưa nhận. K/V và khoá khối chỉ nối thêm, làn K cuối phải xoá đuôi.

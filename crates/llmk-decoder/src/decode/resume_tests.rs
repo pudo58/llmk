@@ -32,6 +32,14 @@ impl Case {
         Self { session, gpu }
     }
 
+    /// Chính sách expert cố định nên hai lần chạy phải trùng bit.
+    fn exact(&self) -> bool {
+        !self.gpu
+            || llmk_env::GPU_INSERT.raw().as_deref() == Some("0")
+                && !llmk_env::PREFILL_GPU.on()
+                && llmk_env::PREFILL_WARM.raw().as_deref() == Some("0")
+    }
+
     /// Yêu cầu kế đọc lại từ đầu.
     fn forget(&mut self) {
         self.session.whole = false;
@@ -114,16 +122,109 @@ fn reading_ahead_matches_a_full_read() {
     }
 }
 
+/// Hai cuộc chat xen kẽ, một cuộc mới chung phần đầu, rồi quay lại từng cuộc: lần nào cũng giữ được phần đã
+/// đọc, và logits trùng với đọc một mạch.
+#[test]
+#[ignore = "LLMK_GGUF, thêm LLMK_TEST_GPU để chạy card (docs/API.md)"]
+fn conversations_survive_each_other() {
+    let ids = prompt(400);
+    let head = &ids[..PREFIX_MIN];
+    let talk = |from: usize| [head, &ids[from..from + 20]].concat();
+    let mut case = Case::open();
+    let ask = |case: &mut Case, ids: &[u32]| {
+        let marks = Marks {
+            prefix: PREFIX_MIN,
+            question: ids.len() - 2,
+        };
+        let mut talk = (case.session)
+            .open_talk(ids, marks, ctx(), 8, None, &|| false)
+            .unwrap();
+        let watch = Watch {
+            stop: &|| false,
+            token: &mut |_| true,
+        };
+        assert!(case.session.write(&mut talk, watch, u32::MAX).unwrap());
+        let (all, timing) = case.session.close(talk).unwrap();
+        (all, timing.kept_tokens as usize)
+    };
+    let (a, kept) = ask(&mut case, &talk(300));
+    assert_eq!(kept, 0);
+    // Cuộc thứ hai chung phần đầu: sao từ mốc, không đụng cuộc thứ nhất.
+    let (b, kept) = ask(&mut case, &talk(330));
+    assert_eq!(kept, PREFIX_MIN);
+    // Cuộc không chung gì.
+    let odd = &ids[350..390];
+    let (c, kept) = ask(&mut case, odd);
+    assert_eq!(kept, 0);
+    // Quay lại từng cuộc: giữ mọi token trừ token cuối vừa sinh.
+    for old in [&a, &b, &c, &a] {
+        let next = [&old[..], &ids[5..9]].concat();
+        let (_, kept) = ask(&mut case, &next);
+        assert!(kept >= old.len() - 1, "{kept} {}", old.len());
+    }
+    let next = [&b[..], &ids[5..9]].concat();
+    let (all, kept) = ask(&mut case, &next);
+    assert!(kept >= b.len() - 1);
+    // CPU: chuỗi đã qua cất, sao và lấy lại cho đúng logits của chuỗi đọc một mạch.
+    if !case.gpu {
+        let got = case.logits(7);
+        case.session.dec.shelf.clear();
+        case.forget();
+        let fed = &all[..all.len() - 1];
+        assert_eq!(case.ask(fed, fed.len() - 1, 1).1, 0);
+        assert!(case.logits(7) == got, "lệch với đọc một mạch");
+    }
+}
+
+/// Hai câu trả lời viết xen kẽ từng nhịp phải giống hệt khi viết riêng từng câu.
+#[test]
+#[ignore = "LLMK_GGUF, thêm LLMK_TEST_GPU để chạy card (docs/API.md)"]
+fn interleaved_answers_match_answers_written_alone() {
+    let ids = prompt(400);
+    let prompts = [&ids[..60], &ids[100..140], &ids[200..290]];
+    let mut case = Case::open();
+    let exact = case.exact();
+    let marks = |ids: &[u32]| Marks {
+        prefix: 0,
+        question: ids.len() - 2,
+    };
+    let mut alone = Vec::new();
+    for ids in prompts {
+        case.session.dec.shelf.clear();
+        case.forget();
+        alone.push(case.ask(ids, ids.len() - 2, 30).0);
+    }
+    case.session.dec.shelf.clear();
+    case.forget();
+    let mut talks: Vec<_> = prompts
+        .iter()
+        .map(|ids| {
+            let open = (case.session).open_talk(ids, marks(ids), ctx(), 30, None, &|| false);
+            (open.unwrap(), false)
+        })
+        .collect();
+    while talks.iter().any(|(_, done)| !done) {
+        for (talk, done) in &mut talks {
+            let watch = Watch {
+                stop: &|| false,
+                token: &mut |_| true,
+            };
+            *done = case.session.write(talk, watch, 7).unwrap();
+        }
+    }
+    for (i, (talk, _)) in talks.into_iter().enumerate() {
+        let (all, timing) = case.session.close(talk).unwrap();
+        assert_eq!(timing.gen_tokens, 30);
+        if exact {
+            assert_eq!(all[prompts[i].len()..], alone[i], "câu {i}");
+        }
+    }
+}
+
 fn check(len: usize) {
     let base = prompt(len + 20);
     let (first, more) = base.split_at(len);
     let mark = first.len() - 2;
-    let exact = |case: &Case| {
-        !case.gpu
-            || llmk_env::GPU_INSERT.raw().as_deref() == Some("0")
-                && !llmk_env::PREFILL_GPU.on()
-                && llmk_env::PREFILL_WARM.raw().as_deref() == Some("0")
-    };
     let mut case = Case::open();
     let (answer, kept) = case.ask(first, mark, 24);
     assert_eq!((answer.len(), kept), (24, 0));
@@ -137,7 +238,7 @@ fn check(len: usize) {
     // Câu trả lời bị đổi: quay về mốc. Mốc đặt ở lượt trước đã bị lượt này thay, nên phải hỏi lại.
     case.forget();
     let (again, _) = case.ask(first, mark, 24);
-    if exact(&case) {
+    if case.exact() {
         assert_eq!(again, answer);
     }
     let edited = [&first[..mark], more].concat();
@@ -151,7 +252,7 @@ fn check(len: usize) {
     let (_, kept) = case.ask(&edited, edited.len() - 1, 1);
     assert_eq!(kept as usize, mark);
     let clean = case.logits(7);
-    if exact(&case) {
+    if case.exact() {
         assert!(back == clean, "lùi về mốc lệch");
     }
 

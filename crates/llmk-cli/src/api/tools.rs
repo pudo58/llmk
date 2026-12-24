@@ -13,6 +13,8 @@
 //! `CallReader` đổi dần nó thành tên và JSON tham số của OpenAI. llmk không chạy tool và không ép model theo
 //! đúng schema: bên gọi tự kiểm tham số.
 
+use std::sync::Arc;
+
 use llmk_consts::tok::chat::{FUNCTION, FUNCTION_END, PARAMETER, PARAMETER_END};
 
 use super::http::Refusal;
@@ -194,20 +196,21 @@ enum At {
 
 /// Đọc dần chữ giữa hai thẻ `<tool_call>`.
 #[derive(Debug)]
-pub(super) struct CallReader<'a> {
-    tools: &'a Tools,
-    params: Option<&'a Json>,
+pub(super) struct CallReader {
+    tools: Arc<Tools>,
+    /// Chỉ số của tool đang gọi trong `tools`.
+    spec: Option<usize>,
     at: At,
     /// Đã có tham số nào chưa.
     some: bool,
     held: String,
 }
 
-impl<'a> CallReader<'a> {
-    pub fn new(tools: &'a Tools) -> Self {
+impl CallReader {
+    pub fn new(tools: Arc<Tools>) -> Self {
         Self {
             tools,
-            params: None,
+            spec: None,
             at: At::Name,
             some: false,
             held: String::new(),
@@ -234,8 +237,7 @@ impl<'a> CallReader<'a> {
                     .trim_start_matches('=')
                     .trim()
                     .to_string();
-                let spec = self.tools.specs.iter().find(|spec| spec.name == name);
-                self.params = spec.map(|spec| &spec.params);
+                self.spec = self.tools.specs.iter().position(|spec| spec.name == name);
                 self.held.drain(..=end);
                 self.at = At::Between;
                 out.extend([Piece::Open(name), Piece::Args("{".into())]);
@@ -253,7 +255,8 @@ impl<'a> CallReader<'a> {
                     };
                     let name = self.held[PARAMETER.len()..end].trim();
                     let comma = if self.some { ", " } else { "" };
-                    let kind = kind(self.params.unwrap_or(&Json::Null), name);
+                    let params = self.spec.map(|at| &self.tools.specs[at].params);
+                    let kind = kind(params.unwrap_or(&Json::Null), name);
                     let mark = if kind == Kind::Text { "\"" } else { "" };
                     out.push(Piece::Args(format!("{comma}{}: {mark}", quote(name))));
                     self.some = true;

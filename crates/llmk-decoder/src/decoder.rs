@@ -25,6 +25,7 @@ mod late;
 mod resume;
 mod sample;
 mod share;
+mod shelf;
 pub(crate) use generate::Draw;
 pub use head::*;
 use late::LateRetry;
@@ -32,6 +33,8 @@ pub(crate) use resume::Resume;
 pub(crate) use sample::Dice;
 pub use sample::Sampling;
 pub(crate) use share::MakeWay;
+use shelf::Shelf;
+pub(crate) use shelf::Swap;
 
 #[derive(Debug)]
 pub enum DecoderError {
@@ -148,6 +151,7 @@ pub struct GreedyDecoder {
     pub(crate) runtime: DecoderRuntime,
     pub(crate) model: DecoderModel,
     sequence: Sequence,
+    pub(crate) shelf: Shelf,
 }
 
 pub(crate) struct DecoderRuntime {
@@ -402,6 +406,7 @@ impl GreedyDecoder {
             },
             sequence: dec.sequence(),
             model: dec,
+            shelf: Shelf::default(),
         })
     }
 

@@ -13,8 +13,8 @@ fn tools(fields: &str) -> Result<Tools, String> {
 }
 
 /// Đọc `text` theo từng mẩu `step` ký tự. Trả tên, JSON tham số, và chữ không phải lời gọi.
-fn read(tools: &Tools, text: &str, step: usize) -> (Vec<String>, String, Option<String>) {
-    let mut call = CallReader::new(tools);
+fn read(tools: &Arc<Tools>, text: &str, step: usize) -> (Vec<String>, String, Option<String>) {
+    let mut call = CallReader::new(tools.clone());
     let mut out = Vec::new();
     let chars: Vec<char> = text.chars().collect();
     for part in chars.chunks(step) {
@@ -73,7 +73,7 @@ fn declarations_are_written_like_the_template_does() {
 
 #[test]
 fn calls_become_json_however_the_text_is_split() {
-    let tools = tools("").unwrap();
+    let tools = Arc::new(tools("").unwrap());
     let text = "\n<function=đặt_lịch>\n<parameter=tên>\nHọp \"nhóm\"\n\n<b>\n</parameter>\n\
         <parameter=phút>\n30\n</parameter>\n<parameter=nhắc>\nTrue\n</parameter>\n\
         <parameter=khách>\n[\"An\", \"Bình\"]\n</parameter>\n<parameter=ghi>\nnull\n</parameter>\n\
@@ -93,7 +93,7 @@ fn calls_become_json_however_the_text_is_split() {
 
 #[test]
 fn sloppy_calls_still_give_valid_json() {
-    let tools = tools("").unwrap();
+    let tools = Arc::new(tools("").unwrap());
     for (text, name, args) in [
         ("\n<function=giờ>\n</function>\n", "giờ", "{}"),
         // Viết liền một dòng.

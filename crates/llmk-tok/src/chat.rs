@@ -158,6 +158,13 @@ impl Tokenizer {
         Ok(ids.iter().rposition(|&id| id == think).unwrap_or(ids.len()))
     }
 
+    /// Số token của `ids` (từ `chat_messages`) tới trước câu hỏi đầu tiên: phần `system` và khai báo tool,
+    /// thường giống nhau giữa các cuộc chat.
+    pub fn first_question(&self, ids: &[u32]) -> Result<usize, TokError> {
+        let open = [special_id(self, IM_START)?, normal_id(self, USER)?];
+        Ok(ids.windows(2).position(|pair| pair == open).unwrap_or(0))
+    }
+
     /// Số token của `ids` (từ `chat_messages`) tới trước lượt cuối cùng được mở.
     pub fn last_turn(&self, ids: &[u32]) -> Result<usize, TokError> {
         let start = special_id(self, IM_START)?;

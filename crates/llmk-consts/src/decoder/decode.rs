@@ -19,6 +19,21 @@ pub const STEP_MAX: usize = 32;
 /// trong RAM.
 pub const TURN_MARKS: usize = 4;
 
+/// Số cuộc chat đã xong được cất trong RAM, và tổng RAM chúng được dùng. Mỗi cuộc tốn khoảng 130–200 MB, cộng
+/// 40–60 KB mỗi token.
+pub const SHELF_COUNT: usize = 8;
+pub const SHELF_BYTES: usize = 2 << 30;
+
+/// RAM trống của máy ít hơn mức này thì phải trả bớt.
+pub const RAM_LOW: u64 = 1536 << 20;
+
+/// RAM trống của máy phải còn chừng này sau khi cất.
+pub const SHELF_SPARE: u64 = 3 << 30;
+
+/// Phần đầu chung (`system` và khai báo tool) dài từ chừng này token thì đáng đặt mốc riêng, để cuộc chat mới
+/// không phải đọc lại.
+pub const PREFIX_MIN: usize = 256;
+
 /// Đọc trước được chừng này token kể từ mốc cuối thì đặt mốc mới.
 pub const MARK_GAP: usize = 32;
 

@@ -191,9 +191,10 @@ pub(crate) fn seq_slot(t: usize, layer: usize, slots: usize) -> Result<(), GemvE
 }
 
 /// Nơi trạng thái cộng dồn của chuỗi đang ở lúc lưu mốc.
+#[derive(Clone)]
 pub(crate) enum TurnHome {
     /// Trên card, kèm bản chép về RAM.
-    Card(Vec<Vec<u8>>),
+    Card(std::sync::Arc<Vec<Vec<u8>>>),
     Host,
 }
 
@@ -221,6 +222,20 @@ pub(crate) fn turn_restore(home: &TurnHome, kv: &[usize]) -> Result<bool, GemvEr
         let _ = kv;
         Ok(matches!(home, TurnHome::Host))
     }
+}
+
+/// Xem `rt::turn_free`.
+pub(crate) fn turn_free(home: TurnHome) {
+    #[cfg(any(windows, target_os = "linux"))]
+    rt::turn_free(home);
+    #[cfg(not(any(windows, target_os = "linux")))]
+    drop(home);
+}
+
+/// Chuỗi trong decoder vừa bị thay: K/V trên card không còn là của nó, lần dùng kế chép lại từ RAM.
+pub(crate) fn forget_kv() {
+    #[cfg(any(windows, target_os = "linux"))]
+    rt::forget_kv();
 }
 
 /// D5: xem `rt::seq_restore`.

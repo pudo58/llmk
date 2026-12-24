@@ -6,6 +6,8 @@ use std::time::Duration;
 
 use llmk_core::{ExpertKey, VramDemand, VramRivals, memory_status, process_name};
 
+use llmk_consts::decoder::decode::RAM_LOW;
+
 use super::{DecoderError, DecoderRuntime, GreedyDecoder};
 
 /// Số đo gần nhất của luồng theo dõi.
@@ -97,7 +99,7 @@ impl Policy {
     }
 }
 
-/// Nhường RAM khi máy sắp hết. Ít hơn `LOW` thì Windows bắt đầu đẩy ứng dụng ra đĩa.
+/// Nhường RAM khi máy sắp hết. Ít hơn `RAM_LOW` thì Windows bắt đầu đẩy ứng dụng ra đĩa.
 #[derive(Default)]
 struct RamPolicy {
     calm: u32,
@@ -107,12 +109,11 @@ impl RamPolicy {
     /// `free` là RAM trống của máy. `gone` là số byte expert không nằm trong RAM khi đang nhường, `None`
     /// khi không nhường.
     fn next(&mut self, free: u64, gone: Option<u64>) -> Step {
-        const LOW: u64 = 1536 << 20;
         const GOAL: u64 = 4 << 30;
         /// Lấy lại xong vẫn phải còn chừng này.
         const SPARE: u64 = 3 << 30;
         const CALM: u32 = 20;
-        if free < LOW {
+        if free < RAM_LOW {
             self.calm = 0;
             return Step::Give(GOAL - free);
         }
@@ -222,6 +223,10 @@ impl MakeWay for GreedyDecoder {
     }
 
     fn share_ram(&mut self, free: u64) -> Result<(), DecoderError> {
+        // Cuộc chat cũ trả được ngay và chỉ tốn công đọc lại, nên bỏ trước expert.
+        if free < RAM_LOW && self.shelf.clear() > 0 {
+            return Ok(());
+        }
         let runtime = &mut self.runtime;
         let (Some(share), Some(gpu), Some(load)) =
             (&mut runtime.share, &mut runtime.gpu, &mut runtime.load)

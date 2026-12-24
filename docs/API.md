@@ -97,7 +97,7 @@ Chữ trong khai báo, tham số và kết quả tool luôn được mã hoá nh
 
 ## Giới hạn
 
-- **Một yêu cầu một lúc.** Yêu cầu khác xếp hàng, tối đa 32 kết nối. Bên gọi đóng kết nối thì lượt sinh dừng và tới yêu cầu kế.
+- **Bốn câu trả lời cùng lúc.** Yêu cầu thứ năm trở đi xếp hàng, tối đa 32 kết nối. Bên gọi đóng kết nối thì câu trả lời đó dừng. Xem [Nhiều cuộc chat](#nhiều-cuộc-chat).
 - **Hai mẫu chat.** Qwen4 giữ phần suy nghĩ của mọi lượt nếu bên gọi gửi lại `reasoning_content`. Qwen3.6 bỏ phần suy nghĩ trước câu hỏi cuối, và chỉ nhận `system` ở đầu hội thoại. Model có mẫu khác thì `llmk api` báo lỗi lúc mở.
 - **Chỉ trong máy.** Máy chủ nghe ở 127.0.0.1 và ::1, không có mật khẩu và không có HTTPS. Đừng chuyển tiếp cổng này ra mạng.
 
@@ -158,6 +158,31 @@ Bên gọi khác dùng được bằng cách gửi `POST /v1/chat/read_ahead` v�
 
 Đọc trước dùng chung phần giữ hội thoại ở dưới nên `LLMK_DETERMINISTIC=1` cũng tắt nó. `reading_ahead_matches_a_full_read`: chạy CPU thì logits sau khi đọc trước từng đoạn, sửa ba lần rồi hỏi trùng từng bit với đọc một lần.
 
+## Nhiều cuộc chat
+
+Nhiều cửa sổ hay nhiều công cụ cùng gọi thì các câu trả lời được viết xen kẽ, mỗi câu 24 token một lượt. Đo trên RTX 4060, câu ngắn, không có tài liệu:
+
+| Số câu cùng viết | Mỗi câu | Tổng | Chỗ ngắt dài nhất |
+| ---: | ---: | ---: | ---: |
+| 1 | 73 token/s | 73 token/s | 0,03 s |
+| 2 | 32–34 token/s | 66 token/s | 0,4 s |
+| 4 | 14–15 token/s | 55 token/s | 1,4 s |
+
+Làm vậy để không ai phải đợi người khác xong, chứ không làm tổng nhanh hơn. Card chỉ giữ được một phần tư số expert, và hai câu khác chủ đề cần những expert khác nhau.
+
+**Chuyển qua lại không phải đọc lại.** Cuộc chat đã xong được cất trong RAM. Hai cuộc chat xen kẽ, mỗi cuộc một tài liệu khoảng 2.500 token: câu đầu chờ 2,4 giây, các câu sau 0,4 giây, kể cả khi có yêu cầu lạ chen giữa như đặt tên hội thoại.
+
+**Cuộc chat mới dùng lại phần đầu chung.** `system` và khai báo tool giống cuộc trước thì không phải đọc lại. Phần này phải dài từ 256 token.
+
+- **RAM.** Giữ tối đa 8 cuộc và 2 GB, mỗi cuộc khoảng 130–200 MB cộng 40–60 KB mỗi token. Cuộc lâu không dùng bị bỏ trước. Máy còn dưới 3 GB trống thì giữ ít hơn, dưới 1,5 GB thì bỏ hết.
+- **Tài liệu dài chen vào** thì các câu đang viết phải đợi đọc xong nó: 3.700 token khoảng 3,5 giây.
+- **Đọc trước** chỉ chạy khi không có câu nào đang viết.
+- `LLMK_DETERMINISTIC=1` thì làm lần lượt từng câu và không cất gì.
+
+Decoder chỉ có một chuỗi trên card. Đổi sang chuỗi khác là chép trạng thái DeltaNet (66 MB) về RAM và chép của chuỗi kia lên, khoảng 20 ms; K/V luôn có bản đầy đủ trong RAM nên chỉ cần chép lên (`decoder/shelf.rs`). Vòng sinh token chạy được từng nhịp (`decode/writing.rs`, `decode/talk.rs`), và `Desk` trong `api.rs` chia lượt.
+
+**Kiểm tra.** `interleaved_answers_match_answers_written_alone`: ba câu viết xen kẽ 7 token một lượt trùng từng token với khi viết riêng. `conversations_survive_each_other`: cất, sao phần đầu rồi lấy lại thì logits trùng từng bit với đọc một mạch (chạy CPU). Ngoài ra đã thử sáu bên gọi hỏi, đọc trước và bỏ ngang ngẫu nhiên, mỗi cuộc nhớ một con số riêng: không cuộc nào lẫn số của cuộc khác.
+
 ## Giữ hội thoại
 
 Yêu cầu sau của cùng hội thoại chỉ phải đọc phần mới. Đo trên RTX 4060, tài liệu 3.500 token rồi ba câu hỏi nối tiếp, thời gian tới chữ đầu tiên:
@@ -175,7 +200,7 @@ Yêu cầu sau nối tiếp được từ hai chỗ (`DecodeSession::run_next`):
 - **Cuối câu trả lời.** Hội thoại mới nối tiếp đúng các token đã đọc và đã sinh thì chạy tiếp luôn. Bên gọi gửi lại câu trả lời dưới dạng chữ, mã hoá lại có thể ra dãy token khác, nên khi chữ giống nhau thì `api/history.rs` dùng lại dãy đã sinh.
 - **Cuối câu hỏi.** Câu trả lời trong hội thoại mới khác câu đã sinh, thường vì phần suy nghĩ đã bị bỏ, thì quay về đây và chỉ đọc lại câu trả lời.
 
-Không khớp cả hai thì đọc từ đầu: hội thoại khác, sửa một câu hỏi cũ, hoặc đổi chế độ suy nghĩ (Qwen4 ghi chế độ đó ở đầu prompt). Giao diện nào xen yêu cầu khác vào giữa, ví dụ để đặt tên hội thoại, cũng làm mất phần đang giữ.
+Không khớp cả hai thì tìm trong các [cuộc chat đang cất](#nhiều-cuộc-chat), rồi mới đọc từ đầu. Sửa một câu hỏi cũ, hoặc đổi chế độ suy nghĩ (Qwen4 ghi chế độ đó ở đầu prompt), thì phải đọc lại từ chỗ đó.
 
 DeltaNet cộng dồn trạng thái qua từng token nên không cắt lùi về chỗ bất kỳ như K/V được. Vì vậy mỗi mốc phải chép sẵn một bản trạng thái về RAM (`rt::turn_save`) cùng độ dài K/V (`StateMark`). Quá bốn mốc thì bỏ mốc mà mất đi phải đọc lại ít nhất (`Resume::mark_turn`).
 

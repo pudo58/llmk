@@ -8,11 +8,12 @@
 //! GET  /health
 //! ```
 //!
-//! Mỗi kết nối có một luồng lo phần HTTP. Luồng chính giữ model và làm lần lượt từng yêu cầu. Yêu cầu
-//! nào cũng gửi cả hội thoại; phần đầu trùng với yêu cầu ngay trước thì không phải đọc lại
-//! (`DecodeSession::run_next`). Bên gọi đóng kết nối thì lượt sinh dừng.
+//! Mỗi kết nối có một luồng lo phần HTTP. Luồng chính giữ model và cho các câu trả lời viết xen kẽ từng nhịp
+//! (`Desk`). Yêu cầu nào cũng gửi cả hội thoại; phần đầu trùng với một cuộc chat trước thì không phải đọc lại
+//! (`DecodeSession::open_talk`). Bên gọi đóng kết nối thì lượt sinh dừng.
 //! Xem `docs/API.md`.
 
+use std::collections::VecDeque;
 use std::net::{Ipv4Addr, Ipv6Addr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -20,8 +21,8 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use llmk_consts::cli::api::{ALIVE_CHECK, MAX_CONNECTIONS};
-use llmk_decoder::{DecodeSession, Finish};
+use llmk_consts::cli::api::{ALIVE_CHECK, BEAT, BEAT_ALONE, MAX_CONNECTIONS, MAX_LIVE};
+use llmk_decoder::{DecodeSession, Finish, Talks};
 use llmk_tok::{Thinking, Tokenizer};
 
 use crate::args::Job;
@@ -36,6 +37,7 @@ mod json;
 mod reply;
 mod request;
 mod tools;
+use answer::Live;
 use history::History;
 use http::{Refusal, Request};
 use reply::{Reply, Usage};
@@ -136,19 +138,127 @@ pub(crate) fn api(mut job: Job, port: u16, thinking: Thinking) -> Result<(), Sto
         session.learn(&path);
     }
     let mut settled = false;
-    let mut history = History::default();
-    while let Some(work) = serve::next_job(&jobs, &mut session, &mut settled)? {
-        hub.waiting.fetch_sub(1, Ordering::Relaxed);
-        let defaults = (job.ctx, thinking);
-        answer(&mut session, &tok, &mut history, defaults, work, &hub);
-        session.save_habit();
-        if session.needs_reopen() {
+    let mut desk = Desk {
+        session,
+        tok: &tok,
+        history: History::default(),
+        defaults: (job.ctx, thinking),
+        hub: &hub,
+        live: VecDeque::new(),
+    };
+    loop {
+        if desk.live.is_empty() {
+            desk.session.save_habit();
+            match serve::next_job(&jobs, &mut desk.session, &mut settled)? {
+                Some(work) => desk.take(work),
+                None => return Ok(()),
+            }
+        }
+        let most = if desk.session.can_alternate() {
+            MAX_LIVE
+        } else {
+            1
+        };
+        while desk.live.len() < most
+            && let Ok(work) = jobs.try_recv()
+        {
+            desk.take(work);
+        }
+        desk.beat();
+        if desk.session.needs_reopen() {
             return Err(Stop::Data(
                 "GPU hỏng sau lỗi đồng bộ, hãy chạy lại llmk api".into(),
             ));
         }
     }
-    Ok(())
+}
+
+/// Việc của luồng chính: giữ model, và cho các câu trả lời đang viết chạy xen kẽ.
+struct Desk<'a> {
+    session: DecodeSession,
+    tok: &'a Tokenizer,
+    history: History,
+    defaults: (u32, Thinking),
+    hub: &'a Hub,
+    /// Câu tới lượt viết ở đầu.
+    live: VecDeque<Live<'a>>,
+}
+
+impl Desk<'_> {
+    /// Nhận một việc. Lỗi báo cho bên gọi, máy chủ chạy tiếp.
+    fn take(&mut self, work: Work) {
+        self.hub.waiting.fetch_sub(1, Ordering::Relaxed);
+        let Work {
+            chat,
+            ahead,
+            out,
+            gone,
+        } = work;
+        if gone.load(Ordering::Relaxed) {
+            return;
+        }
+        // Bên gọi đã đi thì không ai nhận, bỏ qua.
+        if ahead {
+            let waiting = &self.hub.waiting;
+            // Có câu đang viết thì không đọc trước: việc đó làm nó khựng lại.
+            let busy = !self.live.is_empty();
+            let stop =
+                || busy || gone.load(Ordering::Relaxed) || waiting.load(Ordering::Relaxed) > 0;
+            let read = ahead::read(
+                &mut self.session,
+                self.tok,
+                &self.history,
+                self.defaults,
+                &chat,
+                &stop,
+            );
+            let _ = out.send(read.unwrap_or_else(Event::Failed));
+            return;
+        }
+        let back = out.clone();
+        let live = Live::open(
+            &mut self.session,
+            self.tok,
+            &self.history,
+            self.defaults,
+            chat,
+            out,
+            gone,
+        );
+        match live {
+            // Câu mới viết trước: bên gọi đang đợi chữ đầu tiên.
+            Ok(live) => self.live.push_front(live),
+            Err(refusal) => {
+                let _ = back.send(Event::Failed(refusal));
+            }
+        }
+    }
+
+    /// Cho câu ở đầu viết một nhịp rồi nhường lượt.
+    fn beat(&mut self) {
+        let Some(mut live) = self.live.pop_front() else {
+            return;
+        };
+        let quota = if self.live.is_empty() {
+            BEAT_ALONE
+        } else {
+            BEAT
+        };
+        let out = live.out();
+        let done = match live.gone() {
+            true => Ok(true),
+            false => live.beat(&mut self.session, quota),
+        };
+        let last = match done {
+            Ok(false) => return self.live.push_back(live),
+            Ok(true) => live.close(&mut self.session, &mut self.history),
+            Err(refusal) => {
+                live.drop_talk(&mut self.session);
+                Err(refusal)
+            }
+        };
+        let _ = out.send(last.unwrap_or_else(Event::Failed));
+    }
 }
 
 /// `MODEL.llmk-habit` cạnh model, hoặc nơi `LLMK_HABIT` chỉ. `None` khi `LLMK_HABIT=0`.
@@ -162,34 +272,6 @@ fn habit_path(model: &Path) -> Option<PathBuf> {
             Some(name.into())
         }
     }
-}
-
-/// Chạy một yêu cầu trên luồng chính. Lỗi báo cho bên gọi, máy chủ chạy tiếp.
-fn answer(
-    session: &mut DecodeSession,
-    tok: &Tokenizer,
-    history: &mut History,
-    defaults: (u32, Thinking),
-    work: Work,
-    hub: &Hub,
-) {
-    let Work {
-        chat,
-        ahead,
-        out,
-        gone,
-    } = work;
-    if gone.load(Ordering::Relaxed) {
-        return;
-    }
-    let done = if ahead {
-        let stop = || gone.load(Ordering::Relaxed) || hub.waiting.load(Ordering::Relaxed) > 0;
-        ahead::read(session, tok, history, defaults, &chat, &stop)
-    } else {
-        answer::generate(session, tok, history, defaults, &chat, &out, &gone)
-    };
-    // Bên gọi đã đi thì không ai nhận, bỏ qua.
-    let _ = out.send(done.unwrap_or_else(Event::Failed));
 }
 
 /// Số token còn chỗ trong ngữ cảnh sau hội thoại dài `len`.
