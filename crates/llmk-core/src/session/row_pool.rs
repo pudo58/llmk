@@ -3,7 +3,7 @@
 //! Mỗi luồng giữ một handle riêng: handle đồng bộ của Windows xếp hàng các lần đọc trên cùng
 //! handle. Luồng tạo một lần rồi dùng lại, vì trong tiến trình đã nạp driver CUDA, tạo một luồng
 //! tốn cỡ 100 µs (mọi DLL nhận thông báo luồng mới): decode chỉ thiếu khoảng 14 hàng mỗi token,
-//! tạo 14 luồng mỗi token tốn ngang đọc tuần tự (đo 14/12/2026, docs/D3.md mục PLE).
+//! tạo 14 luồng mỗi token tốn ngang đọc tuần tự (đo 14/12/2026, commit `ddd56b2`, docs/D3.md).
 //!
 //! Luồng luôn đọc qua page cache, kể cả khi cache expert LRU đọc không đệm: đo 14/12/2026,
 //! trong tiến trình đã mở phiên, 16 handle không đệm đọc hàng 88 byte ngẫu nhiên chỉ đạt khoảng

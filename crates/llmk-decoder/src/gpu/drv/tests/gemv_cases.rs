@@ -51,7 +51,7 @@ fn dequant_q4_and_q6_match_cpu_f16_bits() {
     });
 }
 
-/// Mục 4 PLAN_V3: `htod_bytes` phải cho caller sửa hoặc thả nguồn ngay khi trả về, giữ thứ tự
+/// `htod_bytes` phải cho caller sửa hoặc thả nguồn ngay khi trả về, giữ thứ tự
 /// các lần ghi cùng đích, và chịu được nguồn rỗng, sát biên, đúng biên, lớn hơn cả vùng đệm.
 #[test]
 fn htod_bytes_owns_its_source() {

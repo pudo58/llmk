@@ -8,7 +8,7 @@
     python -X utf8 ref/check.py --data             chỉ kiểm dữ liệu chuẩn, không cần card (CI)
 
 Mã băm logits chỉ dùng được trên cùng loại card và CPU (ref/fixtures/gate/hashes.json). Máy khác: dựng `main`
-rồi so bằng `--old`, hoặc `--save --exe BẢN_MAIN` một lần để có mã cho máy đó. Chi tiết: docs/KIEM_TRA.md.
+rồi so bằng `--old`, hoặc `--save --exe BẢN_MAIN` một lần để có mã cho máy đó. Chi tiết: docs/DEVELOPER.vi.md.
 """
 import argparse
 import json

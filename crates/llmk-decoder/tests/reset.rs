@@ -83,7 +83,7 @@ fn reset_block_group_preserves_session() {
 
 #[cfg(any(windows, target_os = "linux"))]
 #[test]
-#[ignore = "LLMK_GGUF, CUDA, LLMK_DETERMINISTIC=1 (see docs/TAT_DINH.md)"]
+#[ignore = "LLMK_GGUF, CUDA, LLMK_DETERMINISTIC=1"]
 fn reset_qwen_gpu_matches_fresh() {
     let model = PathBuf::from(llmk_env::GGUF.os().unwrap());
     let open = || GreedyDecoder::open_mode(&model, 8 << 30, 0, true).unwrap();
@@ -122,7 +122,7 @@ fn reset_qwen_gpu_matches_fresh() {
 /// tăng dần, không để lại vùng tạm và không vượt sức chứa expert.
 #[cfg(any(windows, target_os = "linux"))]
 #[test]
-#[ignore = "LLMK_GGUF, CUDA (see docs/D3.md)"]
+#[ignore = "LLMK_GGUF, CUDA"]
 fn reset_cycles_keep_gpu_memory_bounded() {
     let model = PathBuf::from(llmk_env::GGUF.os().unwrap());
     let parse = |text: &str| {
@@ -200,7 +200,7 @@ fn reset_cycles_keep_gpu_memory_bounded() {
 /// decoder mở mới và không giữ thêm bộ nhớ ngoài KV đã lớn hơn.
 #[cfg(any(windows, target_os = "linux"))]
 #[test]
-#[ignore = "LLMK_GGUF, CUDA, LLMK_DETERMINISTIC=1 (see docs/TAT_DINH.md)"]
+#[ignore = "LLMK_GGUF, CUDA, LLMK_DETERMINISTIC=1"]
 fn reset_cycles_cross_kv_boundaries() {
     let model = PathBuf::from(llmk_env::GGUF.os().unwrap());
     let open = || GreedyDecoder::open_mode(&model, 8 << 30, 0, true).unwrap();

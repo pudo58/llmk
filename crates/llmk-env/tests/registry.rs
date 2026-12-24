@@ -1,4 +1,4 @@
-//! Giữ registry, mã nguồn và README khớp nhau.
+//! Giữ registry, mã nguồn và bảng biến trong docs/GUIDE khớp nhau.
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
@@ -81,20 +81,22 @@ fn only_llmk_env_reads_the_environment() {
 }
 
 #[test]
-fn readme_table_matches_registry() {
-    let readme = std::fs::read_to_string(root().join("README.md")).unwrap();
-    let documented = names(&readme);
-    for var in llmk_env::VARS {
-        assert!(
-            readme.contains(&format!("`{}`", var.name)),
-            "{} chưa có trong bảng README",
-            var.name
-        );
-    }
-    for name in documented {
-        assert!(
-            llmk_env::find(&name).is_some(),
-            "README nhắc {name} nhưng llmk-env không có"
-        );
+fn guides_list_every_variable_and_nothing_else() {
+    for file in ["GUIDE.md", "GUIDE.vi.md", "GUIDE.zh-CN.md"] {
+        let guide = std::fs::read_to_string(root().join("docs").join(file)).unwrap();
+        for var in llmk_env::VARS {
+            let rows = guide
+                .lines()
+                .filter(|line| line.starts_with("| `LLMK_"))
+                .filter(|line| line.contains(&format!("`{}`", var.name)))
+                .count();
+            assert_eq!(rows, 1, "{}: {rows} dòng trong bảng của {file}", var.name);
+        }
+        for name in names(&guide) {
+            assert!(
+                llmk_env::find(&name).is_some(),
+                "{file} nhắc {name} nhưng llmk-env không có"
+            );
+        }
     }
 }

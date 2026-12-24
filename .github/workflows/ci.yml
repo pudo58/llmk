@@ -35,10 +35,10 @@ jobs:
         run: |
           python ref/gen_tok_unicode.py
           git diff --exit-code -- crates/llmk-consts/src/tok/unicode.rs
-      - name: Kiểm tra giới hạn file, method, hằng số và env (docs/REFACTOR_V3.md)
+      - name: Kiểm tra giới hạn file, method, hằng số và env (CLAUDE.md)
         if: runner.os == 'Linux'
         run: python -X utf8 ref/limits.py
-      - name: Dữ liệu chuẩn của ref/check.py còn đủ (docs/KIEM_TRA.md)
+      - name: Dữ liệu chuẩn của ref/check.py còn đủ (docs/DEVELOPER.vi.md)
         if: runner.os == 'Linux'
         run: python -X utf8 ref/check.py --data
       - name: test

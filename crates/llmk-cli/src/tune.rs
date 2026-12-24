@@ -1,7 +1,7 @@
 //! D6: `llmk tune` đo vài cấu hình `LLMK_*` trên máy này bằng chính lệnh `bench`, chỉ giữ cấu
 //! hình sinh đúng ID và thắng ổn định, rồi lưu theo card, driver, model và trần RAM.
 //! `llmk run|bench --tuned` đọc lại file đó. Biến người dùng đã đặt luôn thắng giá trị tune.
-//! Xem `docs/D6.md`.
+//! Xem `docs/GUIDE.vi.md`.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;

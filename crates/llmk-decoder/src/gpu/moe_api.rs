@@ -32,7 +32,7 @@ pub(crate) fn expert_slots() -> usize {
     }
 }
 
-/// Mục 4 PLAN_V3: so bảng expert trên card với bảng host. `Ok(số ô có expert)`.
+/// So bảng expert trên card với bảng host. `Ok(số ô có expert)`.
 pub(crate) fn etab_check() -> Result<usize, String> {
     #[cfg(any(windows, target_os = "linux"))]
     {

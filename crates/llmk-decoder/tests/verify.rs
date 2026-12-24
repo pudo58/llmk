@@ -136,7 +136,7 @@ impl Reference {
     }
 }
 
-/// Đủ cả ba điều kiện của chính sách expert cố định (docs/D5.md); thiếu biến nào thì in ra.
+/// Đủ cả ba điều kiện của chính sách expert cố định (nơi tính mỗi expert không đổi giữa hai lượt); thiếu biến nào thì in ra.
 fn fixed_policy() -> bool {
     let missing: Vec<&str> = [
         (
@@ -183,7 +183,7 @@ fn reference(prompt: &[u32], steps: usize) -> Reference {
 
 /// Prompt ngắn (attention dense): từng tình huống chạy riêng từ cùng một điểm đầu.
 #[test]
-#[ignore = "LLMK_GGUF, CUDA (see docs/D5.md)"]
+#[ignore = "LLMK_GGUF, CUDA, LLMK_GPU_INSERT=0 LLMK_PREFILL_GPU=0 LLMK_PREFILL_WARM=0"]
 fn verified_decode_matches_single_steps() {
     let (mut dec, fixed) = open(0);
     let prompt: Vec<u32> = include_str!("../../../ref/fixtures/d0/vi.txt")
@@ -237,7 +237,7 @@ fn verified_decode_matches_single_steps() {
 /// Context dài: các lượt kiểm nối nhau trên một chuỗi, gồm lượt vắt qua mốc 2.048 vị trí
 /// (attention chuyển từ dense sang sparse, indexer bắt đầu có khoá) và lượt bị khôi phục ở đó.
 #[test]
-#[ignore = "LLMK_GGUF, CUDA (see docs/D5.md)"]
+#[ignore = "LLMK_GGUF, CUDA, LLMK_GPU_INSERT=0 LLMK_PREFILL_GPU=0 LLMK_PREFILL_WARM=0"]
 fn verified_decode_crosses_sparse_boundary() {
     let base = fixture();
     for len in [2_044usize, 2_100] {
@@ -284,10 +284,7 @@ const CHAIN_STEPS: usize = 280;
 /// chạy thật (đường dự phòng chỉ trả một token).
 fn chain(boundary: usize) {
     // Kiểm trước khi prefill: ở mốc 32.768 một lần prefill mất khoảng 17 phút.
-    assert!(
-        fixed_policy(),
-        "test chuỗi cần chính sách expert cố định (docs/D5.md)"
-    );
+    assert!(fixed_policy(), "test chuỗi cần chính sách expert cố định");
     let head = boundary - 6;
     let prompt: Vec<u32> = fixture().into_iter().cycle().take(head + 1).collect();
     let r = reference(&prompt, CHAIN_STEPS);
@@ -326,14 +323,14 @@ fn chain(boundary: usize) {
 
 /// Mốc 4.096/4.097: KV trên card tăng nấc trong lượt kiểm rồi bị cuộn lại. Khoảng 5 phút.
 #[test]
-#[ignore = "LLMK_GGUF, CUDA (see docs/D5.md)"]
+#[ignore = "LLMK_GGUF, CUDA, LLMK_GPU_INSERT=0 LLMK_PREFILL_GPU=0 LLMK_PREFILL_WARM=0"]
 fn verified_decode_chain_crosses_4096() {
     chain(4_096);
 }
 
 /// Như trên ở mốc 32.768. Chính sách cố định prefill trên CPU, nên khoảng 35 phút.
 #[test]
-#[ignore = "LLMK_GGUF, CUDA, khoảng 35 phút (see docs/D5.md)"]
+#[ignore = "LLMK_GGUF, CUDA, khoảng 35 phút, LLMK_GPU_INSERT=0 LLMK_PREFILL_GPU=0 LLMK_PREFILL_WARM=0"]
 fn verified_decode_chain_crosses_32768() {
     chain(32_768);
 }

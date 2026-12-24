@@ -460,7 +460,7 @@ impl GreedyDecoder {
     }
 
     /// D3: in dòng `LLMK_GPU_MEM` cho mốc `phase` khi bật `LLMK_GPU_MEM=1`.
-    /// Mục 4 PLAN_V3, cho test: so bảng expert trên card với bảng host của runtime. `None` khi
+    /// Cho test: so bảng expert trên card với bảng host của runtime. `None` khi
     /// chạy CPU; `Some(Ok(n))` khi khớp, `n` là số expert đang có trên card.
     #[doc(hidden)]
     pub fn gpu_expert_table_check(&mut self) -> Option<Result<usize, String>> {

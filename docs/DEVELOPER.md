@@ -1,0 +1,361 @@
+# llmk for developers
+
+**English** · [Tiếng Việt](DEVELOPER.vi.md) · [简体中文](DEVELOPER.zh-CN.md)
+
+How llmk works inside, what you must preserve when you change it, how to check a change, and what has already been tried without success. To use llmk, read [GUIDE.md](GUIDE.md).
+
+- [Where to start reading](#where-to-start-reading)
+- [Architecture](#architecture)
+- [Models](#models)
+- [Reading a prompt](#reading-a-prompt)
+- [Writing a token](#writing-a-token)
+- [Conversations, long documents and sharing](#conversations-long-documents-and-sharing)
+- [What to preserve](#what-to-preserve)
+- [Checking a change](#checking-a-change)
+- [Measuring speed](#measuring-speed)
+- [Adding a model](#adding-a-model)
+- [Tokenizer and chat](#tokenizer-and-chat)
+- [Estimating speed](#estimating-speed)
+- [Measurements](#measurements)
+- [Tried and dropped](#tried-and-dropped)
+- [Open work](#open-work)
+- [Origins and old documents](#origins-and-old-documents)
+
+Unless noted, numbers come from an RTX 4060 8 GB, i5-13400F, 32 GB DDR4-2666 and Windows 11 with `Qwen4-35B-A3B-Q4_K_M.gguf`. `docs_4000` is a prompt of 4,000 tokens of ordinary text.
+
+## Where to start reading
+
+| To change | Read first |
+| --- | --- |
+| Commands and flags | `llmk-cli/src/args.rs`, `main.rs` |
+| API and chat page | `llmk-cli/src/api.rs`, `api/answer.rs`, `api/page/` |
+| Batched prompt reading | `llmk-decoder/src/exp/forward/chunk.rs`, then `chunk_layer.rs` |
+| One written token | `llmk-decoder/src/exp/forward/step.rs`, `relay.rs` |
+| Which experts live on the card | `llmk-decoder/src/exp/copy_plan/`, `gpu/rt/cache.rs` |
+| GPU kernels | `llmk-decoder/src/gpu/gen_*.py`, `gpu/drv/` |
+| Whether a tensor lives in RAM, VRAM or on SSD | `llmk-core/src/plan/` |
+| Reading the model file | `llmk-core/src/gguf/`, `session/`, `cache/` |
+
+The code rules enforced by CI are in [CLAUDE.md](../CLAUDE.md) (in Vietnamese). Run `python -X utf8 ref/check.py` before you call a change done.
+
+## Architecture
+
+Seven crates, nothing from crates.io:
+
+| Crate | Role |
+| --- | --- |
+| `llmk-env` | The only place that reads `LLMK_*` variables |
+| `llmk-consts` | Every module-level constant and the names of the 106 kernels |
+| `llmk-core` | GGUF, planner, RAM cache, disk reads, `Session`, bandwidth probe |
+| `llmk-tok` | Tokenizer and chat |
+| `llmk-cpu` | Quantized GEMV, thread pool |
+| `llmk-decoder` | Model graph, generation loop, CUDA backend with embedded PTX |
+| `llmk-cli` | The `llmk` command, API and chat page |
+
+**Opening a model** (`decoder.rs`)
+
+1. Read the GGUF. `ModelSpec` identifies the architecture before tensors are classified.
+2. The planner places every tensor. If all experts fit in RAM they are all loaded (Preload). Otherwise llmk keeps some in an LRU cache and reads the SSD on demand. If even the resident part does not fit, the model is refused.
+3. `ExpModel::load` checks shapes and picks the path of each layer (`exp/plan.rs`).
+4. A background thread starts loading experts, the card receives the resident weights, and RAM is pinned. llmk can answer from this point on.
+
+**Who owns what**
+
+- `GreedyDecoder` owns the card runtime, the model, the running sequence and the shelf of parked sequences. Field order matters: CUDA resources must be dropped before the RAM they point to.
+- `Session` owns the GGUF index, the plan, the expert cache in RAM and the embedding row cache.
+- `gpu::rt::Runtime` owns the `Device`, the expert cache on the card and the DeltaNet state. A process has one decoder on the card, and only card 0 is used.
+- `exp/copy_plan/` only decides which experts are copied; `ffn` and `forward` handle slots, DMA and order.
+
+**Fast opening.** `LazyExperts` reserves a place for every expert before its bytes arrive; whoever needs an expert waits for exactly that one. `ExpertLoad` serves urgent reads (someone is waiting) before background ones. Four reader threads reach the SSD's limit of 3.3–3.5 GB/s; one thread gets about 1. With free RAM of at least 2.5 times the bytes to read, reads go through the page cache, otherwise unbuffered in large runs. On Windows, small unbuffered reads are very slow while the file is mapped, so experts someone is waiting for always use the page cache.
+
+## Models
+
+**Qwen4-35B-A3B** (`qwen4exp`): 40 layers, hidden size 2,048, vocabulary 248,320. The residual has 4 streams (HC). 30 layers are DeltaNet; layers 3, 7, …, 39 are attention. Every layer has a MoE that picks 8 of 256 experts plus one shared expert. The n-gram PLE table is used only in layer 1.
+
+Order within a layer: PLE if present → HC → DeltaNet or attention → combine → HC → MoE → combine. After the last layer come the output HC and the LM head.
+
+Details that are easy to get wrong:
+
+- **HC.** RMSNorm per stream. `down` yields 256 + 4 numbers, all scaled by 1/4; the last 4 are the inject values. SiLU applies only to the first 256. `up` goes through a sigmoid, multiplies the normalized `x`, and the 4 streams are summed and scaled by 1/4. Combine: `R[s] += y · 2 · sigmoid(inject[s])`.
+- **DeltaNet.** 16 q/k heads, 32 v heads, `d` = 128. Causal conv → SiLU → L2 for q and k; v is not normalized. The z gate skips the conv. v head `h` uses q/k head `h % 16`. `S *= exp(g)`, then `S += k · (v − S·k) · beta`; read S after the update and divide by √d. L2 is `1/√(sum + eps)`; RMSNorm uses the mean.
+- **Attention.** 16 q heads, 2 k/v heads, size 256. `attn_q` interleaves q and gate per head. RMSNorm q and k before RoPE, and RoPE covers only the first 64 dimensions. Multiply by the sigmoid of the gate before the output projection.
+- **Indexer.** Up to 2,048 positions everything is visible. Beyond that each token sees the 512 best blocks of 4 positions plus the unfinished tail. A block key is the mean of raw keys → RMSNorm → RoPE at the block's first position. Ties go to the smaller id.
+- **MoE.** f32 softmax, ties to the smaller id, the 8 weights renormalized and summed by rank. The CPU adds experts and then the shared one; the card adds shared and on-card experts and then the CPU's part. The two paths are therefore not bit-identical.
+- **PLE.** Hashes the token n-gram; once an EOS is met, all older tokens count as EOS.
+- **MTP.** Layer `blk.40` is skipped when opening.
+
+**Qwen3.5/3.6** (`qwen35moe`) runs through the same code as HC with one stream and no mixing, without PLE or indexer, and with a SiLU gate in DeltaNet. Its dense Q8_0 weights stay Q8_0 on the card. Attention sees every position, on the card up to 16,384.
+
+## Reading a prompt
+
+A whole batch (4,096 tokens by default) passes through one layer before moving to the next. The code is in `exp/forward/`:
+
+| File | Contents |
+| --- | --- |
+| `prefill.rs` | Entry point, residual for the batch, warming the cache at the end |
+| `chunk.rs` | Runs the layers in order |
+| `chunk_run.rs` | `ChunkRun`: scratch space and helpers shared by every step |
+| `chunk_layer.rs` | `LayerRun`: one layer; PLE and the first DeltaNet pass |
+| `chunk_attn.rs`, `chunk_block.rs` | Batched attention; the token-by-token path |
+| `chunk_route.rs`, `chunk_ffn.rs` | Router; missing experts, combine, copying ahead |
+
+**Start of a batch.** From 2,048 tokens, 48 threads read the PLE rows in the background while the card runs layer 0. Layer 1's PLE runs on the card in 4 parts, each as soon as its rows arrive.
+
+**Within a layer**
+
+1. **HC** for 256 tokens at a time, in FP16 on Tensor Cores. Activations and weights are split into a high and a low part and multiplied as `hi·hi + lo·hi + hi·lo`, which keeps the error close to FP32.
+2. **DeltaNet** in windows of 512 tokens: projection, conv, L2, the recurrent part, output projection.
+3. **Attention.** Rows within the first 2,048 positions do not need the indexer, so they go to the card first while the CPU picks blocks for the rest.
+4. **Router and shared expert** for the whole batch. The router runs on the card and treats every expert as missing.
+5. **Experts.** Experts with fewer than 16 tokens run first and overwrite the token's row. Experts with 16 or more run as FP16 GEMM in groups of up to 3 and are added afterwards in a fixed order. The card computes one expert while the next is being copied.
+
+**Copying ahead.** At the end of layer L a helper thread copies the experts of layers L+1 and L+2 into the card's cache, over the oldest experts but keeping those used at the end of the prompt. This needs the last batch of the prompt, at least 1,024 tokens, a 256/8 router, all experts in RAM and at least 1,024 slots on the card. Otherwise up to 128 experts of the next layer are copied into a separate area.
+
+**End of the batch.** The card's cache shrinks to the size used for writing, then receives the experts used most in the last 128 tokens.
+
+**Pinned RAM** is registered with CUDA so the card can read it directly. The driver stops at about 15 GiB on a 32 GB machine; the rest is copied through a buffer.
+
+## Writing a token
+
+A token runs through all layers in one go; the card does not stop between layers to wait for the CPU:
+
+1. At the start, the KV cache grows in steps of 256 positions. If VRAM is short, experts are evicted here and never in the middle of a token.
+2. The host queues the commands of all 40 layers. The router runs on the card and writes its result to a mailbox in pinned RAM.
+3. **Relay.** The card computes the shared expert and the experts it holds. Meanwhile a CPU thread computes the missing ones and answers through the mailbox, and the card adds them in.
+4. **Tape** (`gpu/drv/tape.rs`). A sequence of commands runs one by one the first time, is recorded as a CUDA Graph the second time, and is replayed from then on if every argument matches byte for byte.
+5. **Choosing the token on the card.** Every LM head row is scored roughly with a 2-bit sketch (129 MB instead of 417), then the rows that could still win are scored exactly. The bound is statistical, at 10 standard deviations; the largest deviation measured was 7.9 over 18 million scores.
+6. At the end, KV rows are appended in RAM and llmk decides which missing experts to copy to the card.
+
+The relay needs all experts in RAM and a 256/8 router. Without them the card waits for the CPU at every layer.
+
+**Expert cache.** An 8 GB card holds about a quarter of the experts. A token uses 320, of which about 50 are missing on average. An expert is copied after its third miss within 16 tokens, at most 2 per layer and token. Over 24 answers: `ms per token = 10.9 + 0.063 × missing experts`.
+
+**Guessing several tokens.** When the model is copying part of its context, llmk guesses up to 6 tokens from n-grams and checks them in one pass. It only guesses after a 16-token suffix match and 12 correct guesses in a row, because a wrong guess costs more than a normal step. On a mistake the state returns to the last correct token from checkpoints on the card.
+
+**If the CPU stalls** for more than about a second, the card gives up, llmk reloads the sequence and turns the relay off until the model is closed.
+
+## Conversations, long documents and sharing
+
+**Keeping conversations.** DeltaNet accumulates state, so it cannot be cut back to an arbitrary point. llmk keeps up to 4 marks per sequence, 66 MB each, and returns to the nearest one. The shelf (`decoder/shelf.rs`) holds up to 8 sequences in 6 GB; switching takes about 20 ms. Parallel answers are written in turns of 24 tokens.
+
+**Long documents.** Past 16,384 tokens the KV cache moves to 8 bits in RAM (about 10.7 KB per token) and the card keeps only the 8,704 rows per layer that attention is looking at. While reading, the `pick_scan` kernel scores blocks with integers, so it matches the CPU bit for bit. Batches are larger (8,192 or 12,288 tokens) to spread the cost of copying experts. The extra error from 8 bits is on the same level as the default FP16 prefill. Documents of 32,768 tokens or more are written to disk in checksummed 4 MB blocks (`decoder/books.rs`). Reading 400,000 tokens in one minute is impossible on an RTX 4060: the multiplications alone need 77 seconds at the theoretical peak.
+
+**Sharing the machine** (`decoder/share.rs`). Windows lets programs allocate more VRAM than exists and silently moves some of it to RAM. llmk reads performance counters every half second to see who is short, evicts its oldest experts between two tokens, and takes them back after 5 quiet seconds. When less than 1.5 GB of RAM is free it gives experts back to Windows until 4 GB is free.
+
+**Learning habits** (`exp/habit.rs`). The trace of a question is how often each expert was chosen. If a new question resembles an old note (cosine similarity, rarer experts weigh more), the experts of the old answer are copied first. In simulation, missing experts per token fell from 47.6 to 37.4.
+
+**Repeatable runs** (`gpu/drv/mem/budget.rs`). Every "how much is free" question is answered from llmk's own ledger with a fixed budget, total VRAM minus 1.25 GiB.
+
+## What to preserve
+
+**Order on the card**
+
+- Copying an expert must wait for kernels already queued; kernels that read an expert must wait for its copy. Any command that touches the stream must flush the tape first (`tape_flush`).
+- Experts with few tokens overwrite first, experts with many tokens add afterwards. Swapping them loses the added part.
+- The expert table does not change during a token.
+- A copy from ordinary RAM may not have finished reading when the call returns: use `htod_bytes`.
+- Small copies inside a batch go through the `host_copy` kernel, because the PCIe copy engine is a single queue and they would wait behind the experts.
+- CUDA rejects a copy that spans two allocations, even when they are adjacent.
+
+**Running out of VRAM**
+
+- Retry only if the error happened before any launch. After that wrap it in `no_retry`, or the residual is added twice.
+- On Windows `cuMemAlloc` still succeeds when VRAM is full and the new area ends up in RAM, 6–30 times slower. Make room before allocating.
+- `cuMemFree` waits for all DMA, and `cuMemGetInfo` blocks the host.
+
+**State and rounding**
+
+- Falling back is only valid while no state has been written. After that, report an error.
+- If the CPU fails in the middle of a token it must still answer the mailbox, or the card waits forever; Windows resets the driver after 2 seconds.
+- A check pass holds at most 15 tokens. From 16 it would use prefill's FP16 kernels and give different numbers.
+- Changing only the order of additions changes the last digits. Platforms other than Windows compute `exp` and `ln` in f64, because glibc is off by 1 ulp for about 0.7% of values.
+
+**Kernels.** PTX is generated by the Python script next to it; edit the script and rerun it. CI compares the result byte for byte. After changing `moe_route`, rerun `gen_route_n.py` as well. PTX must be ASCII, comments included. A new kernel takes the next index in `llmk_consts::decoder::gpu::kernel`. The target is `sm_80`, so an Ampere or newer card is required.
+
+## Checking a change
+
+```bash
+python -X utf8 ref/check.py
+```
+
+It must print `ĐẠT` ("passed"). It needs a card, the Qwen4 model and about 24 GB of free RAM; stop any running `llmk` first.
+
+| Group | What it checks | Time |
+| --- | --- | ---: |
+| `code` | formatting, code limits, PTX matches its scripts, clippy, ARM build | 20 s |
+| `unit` | `cargo test`, kernels on the card included | 45 s |
+| `chat` | keeping, rewinding, saving and interleaving conversations on the real model | 3 min |
+| `prompts` | 12 texts, 32 forced steps, logits identical byte for byte | 2 min |
+| `loading` | the same while the model is still loading | 2 min |
+| `configs` | 14 combinations of RAM, VRAM and pinning | 5 min |
+| `kl` | deviation from FP32, runs only when named | 17 min |
+
+Pick groups by name, as in `ref/check.py code unit`, and texts with `--only docs,rust`. Without a card, run `code` and say what was not checked. GitHub CI also covers only the parts that need no card.
+
+**Results.** `trùng` means identical to the bit. `KHÁC` ("different") usually means a real bug: a wrong order of additions, reading an area before it is written, or the wrong kernel. The comparison is very sensitive: changing a factor of `2.0` to `2.0000002` is caught.
+
+**Changing the last digits on purpose** requires the `kl` group. Four FP32 variants that differ only in the order of additions show how much noise is unavoidable, and a new build may not deviate more than that: at most 60 steps over the ceiling, 4 texts over the mean, 8 new top-token errors. **Do not relax these.** The current build already uses 54.5 / 3.0 / 7.0. Once it passes, store the new hashes with `--save --exe PASSING_BUILD` and record the KL numbers in the patch.
+
+**Other machines.** Hashes are tied to the card and CPU. On a machine without hashes, compare with a build of `main`: `ref/check.py prompts configs --old llmk-main.exe`.
+
+**Not covered automatically:** Qwen3.6, CPU runs, routers other than 256/8, and the GPU on Linux. If you change shared code, compare these by hand. `ref/sub/make_sub.py` cuts small models for testing.
+
+Tests that need the real model are `#[ignore]`, and the reason string names the variables to set. The forced-sequence test against llama.cpp needs `ref/fixtures/greedy_128_ids.txt`, which you create by following [ref/LLAMACPP_BASELINE.md](../ref/LLAMACPP_BASELINE.md).
+
+## Measuring speed
+
+- Interleave the two builds and report medians and ranges, not the best run. Two single runs can differ by a few percent.
+- Use `docs_4000` for ordinary text. Repetitive prompts look better because they are easy to guess and miss fewer experts.
+- Compare writing speed only when both sides produce the same tokens. Different text uses different experts.
+- Check free RAM first. Low RAM once dragged writing down to 7–12 tokens/s.
+- Do not compile while measuring, keep `LLMK_PROFILE` and `LLMK_GPU_KERNEL_PROFILE` off, and do not publish numbers from deterministic mode.
+
+**Why greedy output can branch.** The CPU and the card round differently, by up to about 0.00016 in a logit. When an expert is computed in a different place the logits change, and where two tokens are nearly tied the answer takes another path. Another app holding 20 MiB of VRAM before the model opens is enough. For bit-exact comparisons use `LLMK_DETERMINISTIC=1`.
+
+## Adding a model
+
+1. Add the architecture to `llmk-core/src/spec.rs`. If tensors have unfamiliar names, extend the classification.
+2. Write a config reader like `exp/config/qwen35.rs` that checks every shape.
+3. Map tensor names in `exp/weights.rs`.
+4. Add the tokenizer type and chat template to `llmk-tok`.
+5. Write kernels only for new operations, and as new kernels: do not edit ones another model uses.
+
+**Constraints.** Every layer is a MoE with a gated shared expert, 1–8 experts are chosen, the card holds at most 256 experts and 64 layers, and there is a separate `output.weight`.
+
+**The fast path needs** a router that picks 8 of 256; gate, up and down in Q4_K or Q6_K; and the DeltaNet and attention sizes listed above. Other routers still run on the card, but the CPU picks the experts and several tokens are not guessed at once.
+
+**Checking.** `LLMK_PLAN=1` prints the path of each layer and how many tokens took each path; falling off the expected batch path is a failure even if the logits are right. Compare the CPU with llama.cpp on a forced sequence first, then the card with the CPU. Try odd batch sizes, both sides of position 2,048, warm and cold caches, and a rerun after reset.
+
+## Tokenizer and chat
+
+- Byte-level BPE for `gpt2` GGUF files with `pre` set to `qwen4` or `qwen35`. Splitting is hand-written; the Unicode tables come from `ref/gen_tok_unicode.py`.
+- `qwen4` looks up the whole piece in the vocabulary first and merges only if it is missing; `qwen35` always merges.
+- Two chat templates are hard-coded and recognized by a hash of the template in the file. llmk does not run Jinja: partial support would produce wrong prompts silently. An unknown template is an error.
+- Qwen3.6 drops reasoning from before the last question and accepts `system` only at the start.
+- NFC normalization and images are not supported.
+- 115 splitting cases run in CI. 498 cases taken from `llama-tokenize` need the model files.
+
+## Estimating speed
+
+`llmk plan` works from measured RAM and SSD speed and does not model the card. `W` is resident bytes read per token, `N` table bytes, `A` = 320 expert uses per token, `E` bytes per expert, `M` RAM misses.
+
+| Formula | Meaning |
+| --- | --- |
+| `S = W + N + A·E` | Bytes that must be read per token. No arrangement reduces this |
+| `T ≥ max(S/B_ram, (N + M·E)/B_ssd)` | Lower bound, if SSD reads overlap computation completely |
+| `T = S/B_ram + (N + M·E)/B_ssd` | Read the SSD, then compute. Use this for budgets |
+| `T = (W + (A−M)·E)/B_ram + (N + M·E)/B_ssd` | Compute directly on the bytes just read |
+
+The code is in `llmk-core/src/plan/perf.rs`. Practical conclusions:
+
+- Only an expert kept whole removes its read in the worst case. LRU helps on average only.
+- To be sure of avoiding `G` block reads per token you must pin `G + (n−k)·⌈G/k⌉` blocks, with `n` experts per layer and `k` chosen (`plan/theorem.rs`).
+- If everything fits in RAM, loading everything is best.
+- At equal bandwidth, speed is inversely proportional to bytes per weight.
+- The limits apply per pass, so checking several tokens per pass can beat the per-token limit.
+
+On the card: the RTX 4060 has 272 GB/s of VRAM bandwidth on paper and large GEMVs reach 160–195. PCIe 4.0 x8 reaches 12–13 GB/s. Each time the host waits for the card costs about 25 µs.
+
+## Measurements
+
+| Task | Speed | Conditions |
+| --- | ---: | --- |
+| Reading `docs_4000` | 1,320 tokens/s (1,305–1,327) | 8 runs, 2026-12-24, `--ram 22GiB`, RAM pinned |
+| Writing after `docs_4000` | 61.7 tokens/s (59.2–62.1) | 4 runs, 160 tokens |
+| Writing after a 500-token prompt | 63.7 tokens/s (62.4–65.2) | 4 runs, 200 tokens |
+| Writing repetitive text | 122–123 tokens/s | 2 runs, 256 tokens, thanks to guessing |
+| Qwen3.6, reading `docs_4000` | 1,317 tokens/s | 3 pairs, 2026-12-17 |
+| RTX 4090, Linux, reading `docs_4000` | 2,570 tokens/s | 2026-12-23 |
+| RTX 4090, Linux, writing | 156–179 tokens/s | card holds every expert, before the LM head sketch |
+
+**Largest gains in reading.** Each row is its own session; do not chain them.
+
+| Change | From | To |
+| --- | ---: | ---: |
+| Batched dense computation | 99 | 316 |
+| Gathering PLE rows per batch, parallel reads | 209 | 292 |
+| Batched residual, HC and attention, copies overlapping computation | 290 | 389 |
+| Pinned RAM | 382 | 431 |
+| Copying the next layer's experts ahead | 786 | 863 |
+| Copying two layers ahead, small copies off the PCIe engine | 1,068 | 1,307 |
+
+**Largest gains in writing**
+
+| Change | Result |
+| --- | --- |
+| Residual, attention and expert choice moved to the card (12 December) | 31 → 46 tokens/s |
+| CPU and card working in relay within a token | ×1.07–1.17 |
+| Guessing several tokens, repetitive text | 44 → 83, then 121–124 with relay checks |
+| LM head sketch and filling the card's idle gaps | ×1.04–1.08 |
+
+Against llama.cpp b13171 on the same machine and file, measured on 12 December: 45.9 against 29.1 tokens/s when writing after a 400-token prompt. Full tables are in the [README](../README.md#detailed-benchmarks).
+
+## Tried and dropped
+
+Read this before trying a new idea. Numbers are tokens/s unless noted.
+
+**Copying and keeping experts**
+
+| Idea | Result | Why |
+| --- | --- | --- |
+| Predicting the next layer's experts while writing | 43.1 against 43.4 | Only 8 of 41 early copies were useful |
+| Predicting experts to load them into L3 | 39–47 against 47–49 | Covered 66% of misses but competed for RAM bandwidth |
+| Admitting more experts, LRU, frequency-based policies | within noise | Misses are already near the floor for the card's capacity |
+| Larger card cache, 1,664 → 2,432 slots | about +2% | |
+| Copying ahead on the existing copy stream | 759 → 716 | Occupied the copy engine when the card needed it |
+| Copying 3–4 layers or more than 128 experts ahead | no gain | Hot experts had to be copied again |
+| Running whichever expert arrives first | 4.17 against 4.12 s | The wait only moved elsewhere |
+| Other orders for pinning RAM (four variants) | −1.3% to under +1% | Same |
+| Locking the RAM that could not be pinned | 45–48 against 49–50 | Used up free RAM without a gain |
+| LRU index on the card | reading +1.5%, repetitive writing −1.6% | |
+
+**Guessing tokens**
+
+| Idea | Result | Why |
+| --- | --- | --- |
+| Qwen4's MTP layer on the card | 58.7 → 55.7 (Q&A), 58.6 → 46.2 (stories) | 45–84% of guesses were right, but a two-token pass costs 1.9 normal steps: neighbouring tokens share few experts |
+| Looser guessing rules | ×0.64–0.92 on ordinary text | A wrong guess costs more than a right one saves |
+| Computing every expert of a check pass on the CPU | 22 against 49 | |
+| Grouping tokens by expert in a check pass | 41.5 → 41.2 ms | A missing expert is usually used by one token |
+
+**Kernels and scheduling**
+
+| Idea | Result | Why |
+| --- | --- | --- |
+| A separate CUDA Graph for HC | +5%, +1%, −8% at three lengths | Replaced by the whole-token tape |
+| Pinned staging buffer for small copies | 44.2 → 36.2 | |
+| Splitting kernels over two streams | no gain | |
+| `cuStreamQuery` to push commands early | same as baseline | |
+| Unrolling the GEMV loop | under 0.1 ms per token | GEMV is no longer on the critical path |
+| FP16 HC without the low part | failed the KL gate | |
+| FP16 accumulation in DeltaNet and attention projections | saved 41 ms, hit the error ceiling | |
+| 1-bit LM head sketch | 54,000–101,000 rows to rescore | 1.7 times the error |
+
+**CPU and disk**
+
+| Idea | Result | Why |
+| --- | --- | --- |
+| Pinning CPU threads to cores | ×0.76–1.00 | Competes with the thread that drives the card |
+| More CPU threads | 8 equals 12, much slower from 14 | RAM bandwidth is used up |
+| Unbuffered reads of PLE rows | 105–120 against 11 µs per row | |
+| Reading PLE rows with mmap | 290 against 250 ms | |
+| More than 48 PLE reader threads | no gain | |
+
+**Deliberately not done:** running the template's Jinja; converting all dense weights to one type (costs VRAM or changes results); retrying on another path after state has been written; relaxing the KL limits; modelling the design on another engine.
+
+## Open work
+
+- One CPU stall turns the relay off until the model is closed. Worth fixing for a long-running `llmk api`.
+- Several tokens are not guessed at once in conversations over 16,384 tokens.
+- In prompts of several batches, only the last batch copies two layers ahead.
+- On the relay path `LLMK_PROFILE` prints only `relay_ms`, so `ref/decode_cache_check.py --profile` may fail to parse it. Inferred from the code, not run.
+- Constants tuned on the RTX 4060 (PLE reader threads, window size, experts copied ahead) have not been measured on larger cards.
+- Not measured: the current prompt reader on Linux, unbuffered opening on a spinning disk, Qwen3.6 after 17 December.
+- Cards before Ampere, several cards, tools for Qwen3.6, images, NFC, models with ordinary FFN layers.
+- The `llmk tune` key does not include `--ctx`.
+
+## Origins and old documents
+
+llmk began as an idea for an LLM-only kernel on Linux, written in C and inspired by [llm.asm](https://github.com/alesha-pro/llm.asm): speed equals RAM bandwidth divided by the bytes read per token, so read fewer bytes, use all the bandwidth, or handle several tokens per pass. The Rust version kept the main ideas: experts read from SSD, a planner for the memory tiers, checking several tokens per pass, an OpenAI-style API. The self-booting kernel, the custom NVMe driver, Vulkan and the 80B model were never built.
+
+On 24 December 2026, 50 logs and plans were merged into these two pages. The originals, in Vietnamese, with every run and the reason behind each decision, remain at commit `ddd56b2`: [browse on GitHub](https://github.com/pudo58/llmk/tree/ddd56b2/docs), or `git show ddd56b2:docs/PREFILL_1200.md`.

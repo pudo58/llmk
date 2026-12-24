@@ -89,7 +89,7 @@ pub(crate) fn gather_take() -> (f64, u64) {
 
 /// Vector PLE (`heads × head_dim`) của từng token trong `tokens`; token thứ i đứng sau
 /// `before` và `tokens[..i]`. Mọi hàng của cả lô đi qua một lần `gather_rows`: mỗi hàng
-/// phân biệt đọc một lần, hàng thiếu đọc song song (docs/MO_HINH_HIEU_NANG.md mục 1.3).
+/// phân biệt đọc một lần, hàng thiếu đọc song song.
 /// Byte giống hệt gom từng token.
 pub fn gather_many(
     session: &mut Session,

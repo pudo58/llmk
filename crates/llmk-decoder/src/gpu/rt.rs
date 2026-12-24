@@ -405,7 +405,7 @@ pub(crate) fn lookup_shared(
     Some((gate, up, down))
 }
 
-/// Mục 4 PLAN_V3: đọc bảng expert trên card và so với bảng `experts` của host.
+/// Đọc bảng expert trên card và so với bảng `experts` của host.
 pub(crate) fn etab_check() -> Result<usize, String> {
     let mut slot = access();
     let rt = slot.as_mut().ok_or("card chưa mở")?;

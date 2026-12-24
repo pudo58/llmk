@@ -440,7 +440,7 @@ impl Runtime {
         self.etab_pending.push((cell, entry));
     }
 
-    /// Mục 4 PLAN_V3: mỗi ô của bảng trên card phải trỏ đúng expert host đang giữ ở đó, hoặc 0
+    /// Mỗi ô của bảng trên card phải trỏ đúng expert host đang giữ ở đó, hoặc 0
     /// khi host không giữ. Ô còn chờ ghi (`etab_pending`, ghi ở lần MoE kế) thì giá trị chờ
     /// cuối cùng phải khớp host, còn giá trị trên card chưa xét. Trả số ô có expert.
     pub(super) fn etab_check(&mut self) -> Result<usize, String> {

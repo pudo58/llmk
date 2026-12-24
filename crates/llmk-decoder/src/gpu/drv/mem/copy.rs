@@ -72,7 +72,7 @@ pub(crate) trait CopyOps {
     ///
     /// Vùng đệm là bộ nhớ thường, không ghim: bản dùng vùng ghim (`cuMemAllocHost`) cho cùng
     /// logits nhưng decode chậm khoảng 18% trên RTX 4060 (khoảng 140 lần chép nhỏ mỗi token), còn
-    /// bộ nhớ thường thì ngang bản cũ (docs/PLAN_V3.md, mục 4).
+    /// bộ nhớ thường thì ngang bản cũ.
     fn htod_bytes(&self, dst: u64, src: &[u8]) -> Result<(), GpuError>;
 
     /// `(địa chỉ, dung lượng)` của vùng đệm `htod_bytes`, cấp lần đầu cần dùng.

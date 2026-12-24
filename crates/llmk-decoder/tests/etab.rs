@@ -1,9 +1,9 @@
-//! Mục 4 PLAN_V3: bảng expert trên card (L16, GPU chọn expert) phải luôn khớp bảng host của
+//! Bảng expert trên card (L16, GPU chọn expert) phải luôn khớp bảng host của
 //! runtime: qua prefill, làm nóng cache, chèn, đuổi, dùng lại slot, lượt kiểm nhiều token có
 //! cuộn lại, sau `reset` và khi mở lại decoder. Ô trỏ sai thì card nhân với trọng số của expert khác mà
 //! không báo lỗi, nên test so từng ô sau mỗi bước.
 //!
-//! Chạy dưới nhiều cấu hình (docs/PLAN_V3.md mục 4): mặc định (VRAM đầy thì đuổi),
+//! Chạy dưới nhiều cấu hình: mặc định (VRAM đầy thì đuổi),
 //! `LLMK_GPU_EXPERT_CAP=64` (đuổi và dùng lại slot liên tục), và
 //! `LLMK_GPU_VRAM_LIMIT` (thiếu VRAM thật trong lúc prefill và decode).
 #![cfg(any(windows, target_os = "linux"))]
@@ -46,7 +46,7 @@ fn prefill(dec: &mut GreedyDecoder, prompt: &[u32]) {
 }
 
 #[test]
-#[ignore = "LLMK_GGUF, CUDA (see docs/PLAN_V3.md mục 4)"]
+#[ignore = "LLMK_GGUF, CUDA"]
 fn expert_table_matches_host() {
     let model = PathBuf::from(llmk_env::GGUF.os().expect("LLMK_GGUF"));
     let prompt = fixture();

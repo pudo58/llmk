@@ -1,0 +1,361 @@
+# Tài liệu cho người phát triển llmk
+
+[English](DEVELOPER.md) · **Tiếng Việt** · [简体中文](DEVELOPER.zh-CN.md)
+
+Trang này nói llmk chạy thế nào bên trong, sửa thì phải giữ gì, kiểm ra sao, và những gì đã thử mà không ăn thua. Cách dùng nằm ở [GUIDE.vi.md](GUIDE.vi.md).
+
+- [Bắt đầu đọc từ đâu](#bắt-đầu-đọc-từ-đâu)
+- [Kiến trúc](#kiến-trúc)
+- [Model](#model)
+- [Đọc prompt](#đọc-prompt)
+- [Viết token](#viết-token)
+- [Hội thoại, tài liệu dài và nhường máy](#hội-thoại-tài-liệu-dài-và-nhường-máy)
+- [Điều phải giữ khi sửa](#điều-phải-giữ-khi-sửa)
+- [Kiểm một thay đổi](#kiểm-một-thay-đổi)
+- [Đo tốc độ](#đo-tốc-độ)
+- [Thêm model mới](#thêm-model-mới)
+- [Tokenizer và chat](#tokenizer-và-chat)
+- [Ước lượng tốc độ](#ước-lượng-tốc-độ)
+- [Số đo](#số-đo)
+- [Đã thử và bỏ](#đã-thử-và-bỏ)
+- [Việc còn mở](#việc-còn-mở)
+- [Nguồn gốc và tài liệu cũ](#nguồn-gốc-và-tài-liệu-cũ)
+
+Trừ khi ghi khác, số đo lấy trên RTX 4060 8 GB, i5-13400F, 32 GB DDR4-2666, Windows 11, `Qwen4-35B-A3B-Q4_K_M.gguf`. Tên như `docs_4000` là prompt văn bản thường 4.000 token.
+
+## Bắt đầu đọc từ đâu
+
+| Muốn sửa | Đọc trước |
+| --- | --- |
+| Lệnh và cờ | `llmk-cli/src/args.rs`, `main.rs` |
+| API và trang chat | `llmk-cli/src/api.rs`, `api/answer.rs`, `api/page/` |
+| Đọc prompt theo lô | `llmk-decoder/src/exp/forward/chunk.rs` rồi `chunk_layer.rs` |
+| Một token khi viết | `llmk-decoder/src/exp/forward/step.rs`, `relay.rs` |
+| Expert nào nằm trên card | `llmk-decoder/src/exp/copy_plan/`, `gpu/rt/cache.rs` |
+| Kernel card | `llmk-decoder/src/gpu/gen_*.py`, `gpu/drv/` |
+| Tensor nằm ở RAM, VRAM hay SSD | `llmk-core/src/plan/` |
+| Đọc file model | `llmk-core/src/gguf/`, `session/`, `cache/` |
+
+Quy tắc code mà CI kiểm nằm ở [CLAUDE.md](../CLAUDE.md). Trước khi báo xong thì chạy `python -X utf8 ref/check.py`.
+
+## Kiến trúc
+
+Bảy crate, không dùng gì từ crates.io:
+
+| Crate | Vai trò |
+| --- | --- |
+| `llmk-env` | Nơi duy nhất đọc biến `LLMK_*` |
+| `llmk-consts` | Mọi hằng số cấp module và tên 106 kernel |
+| `llmk-core` | GGUF, planner, cache RAM, đọc đĩa, `Session`, đo băng thông |
+| `llmk-tok` | Tokenizer và chat |
+| `llmk-cpu` | GEMV lượng tử, pool luồng |
+| `llmk-decoder` | Đồ thị model, vòng sinh, backend CUDA với PTX nhúng |
+| `llmk-cli` | Lệnh `llmk`, API, trang chat |
+
+**Mở model** (`decoder.rs`)
+
+1. Đọc GGUF. `ModelSpec` xác định kiến trúc trước khi phân loại tensor.
+2. Planner chọn chỗ cho từng tensor. Vừa RAM thì nạp hết expert (Preload). Không vừa thì giữ một phần theo LRU và đọc SSD khi cần. Phần thường trú không vừa thì từ chối mở.
+3. `ExpModel::load` kiểm kích thước và chọn đường chạy cho từng lớp (`exp/plan.rs`).
+4. Luồng nền bắt đầu nạp expert, card nhận trọng số thường trú, RAM được ghim. llmk trả lời được ngay từ lúc này.
+
+**Ai giữ gì**
+
+- `GreedyDecoder` giữ runtime card, model, chuỗi đang chạy và kệ các chuỗi đang cất. Thứ tự khai báo có ý nghĩa: tài nguyên CUDA phải huỷ trước vùng RAM nó trỏ tới.
+- `Session` giữ index GGUF, kế hoạch, cache expert trong RAM và cache hàng embedding.
+- `gpu::rt::Runtime` giữ `Device`, cache expert trên card và trạng thái DeltaNet. Mỗi tiến trình chỉ có một decoder dùng card, và chỉ dùng card 0.
+- `exp/copy_plan/` chỉ quyết định expert nào được chép; `ffn` và `forward` lo giữ ô, DMA và thứ tự.
+
+**Mở nhanh.** `LazyExperts` cấp sẵn chỗ cho mọi expert dù byte chưa có; ai lấy một expert thì đợi đúng expert đó. `ExpertLoad` làm việc gấp (expert đang có người đợi) trước việc nền. Bốn luồng đọc đã chạm trần của SSD (3,3–3,5 GB/s), một luồng chỉ khoảng 1 GB/s. RAM trống từ 2,5 lần số byte cần đọc thì đọc qua page cache, không thì đọc không đệm từng cụm lớn. Trên Windows, đọc nhỏ không đệm chậm hẳn khi file đang được ánh xạ, nên expert có người đợi luôn đi qua page cache.
+
+## Model
+
+**Qwen4-35B-A3B** (`qwen4exp`): 40 lớp, hidden 2.048, từ vựng 248.320. Residual có 4 luồng (HC). 30 lớp DeltaNet, và attention ở lớp 3, 7, …, 39. Mỗi lớp có MoE 256 expert chọn 8 cộng một shared expert. Bảng PLE n-gram chỉ dùng ở lớp 1.
+
+Thứ tự một lớp: PLE nếu có → HC → DeltaNet hoặc attention → combine → HC → MoE → combine. Sau lớp cuối là HC đầu ra rồi LM head.
+
+Chi tiết dễ sai khi cài lại:
+
+- **HC.** RMSNorm từng luồng. `down` ra 256 + 4 số, tất cả nhân 1/4; 4 số cuối là inject. SiLU chỉ trên 256 số đầu. `up` qua sigmoid nhân với `x` đã norm, cộng 4 luồng rồi nhân 1/4. Combine: `R[s] += y · 2 · sigmoid(inject[s])`.
+- **DeltaNet.** 16 head q/k, 32 head v, `d` = 128. Conv nhân quả → SiLU → L2 cho q và k, không chuẩn hoá v. Cổng z không qua conv. Head v thứ `h` dùng q/k `h % 16`. `S *= exp(g)`, rồi `S += k · (v − S·k) · beta`; đọc S sau khi cập nhật và chia √d. L2 là `1/√(tổng + eps)`, RMSNorm dùng trung bình.
+- **Attention.** 16 head q, 2 head k/v, chiều 256. `attn_q` xen kẽ q và cổng theo từng head. RMSNorm q, k rồi mới RoPE, và RoPE chỉ trên 64 chiều đầu. Nhân sigmoid của cổng trước khi chiếu ra.
+- **Indexer.** Tới 2.048 vị trí thì nhìn tất cả. Quá mốc đó mỗi token nhìn 512 khối 4 vị trí có điểm cao nhất, cộng phần đuôi chưa đủ khối. Khoá khối là trung bình khoá thô → RMSNorm → RoPE tại vị trí đầu khối. Điểm bằng nhau thì lấy ID nhỏ.
+- **MoE.** Softmax f32, điểm bằng nhau thì lấy ID nhỏ, chuẩn hoá lại 8 trọng số, cộng theo hạng. CPU cộng expert rồi shared; card cộng shared và expert trên card rồi cộng phần từ CPU. Hai đường vì thế không trùng bit.
+- **PLE.** Băm n-gram của token, gặp EOS thì các token cũ hơn đều coi là EOS.
+- **MTP.** Lớp `blk.40` bị bỏ qua khi mở.
+
+**Qwen3.5/3.6** (`qwen35moe`) chạy cùng code với HC một luồng không trộn, không PLE, không indexer, cổng DeltaNet là SiLU. Trọng số dense Q8_0 giữ nguyên trên card. Attention nhìn mọi vị trí, trên card tới 16.384.
+
+## Đọc prompt
+
+Cả lô (mặc định 4.096 token) đi qua từng lớp rồi mới sang lớp kế. Code ở `exp/forward/`:
+
+| File | Nội dung |
+| --- | --- |
+| `prefill.rs` | Lối vào, cấp residual cho cả lô, làm nóng cache cuối lô |
+| `chunk.rs` | Chạy lần lượt các lớp |
+| `chunk_run.rs` | `ChunkRun`: vùng tạm và việc mọi bước dùng chung |
+| `chunk_layer.rs` | `LayerRun`: một lớp; PLE và lượt 1 của DeltaNet |
+| `chunk_attn.rs`, `chunk_block.rs` | Attention cả lô; đường từng token |
+| `chunk_route.rs`, `chunk_ffn.rs` | Router; expert trượt, combine, chép trước |
+
+**Đầu lô.** Từ 2.048 token, 48 luồng đọc nền các hàng PLE trong lúc card chạy lớp 0. PLE của lớp 1 tính trên card theo 4 đoạn, đoạn nào đọc xong thì tính đoạn đó.
+
+**Trong một lớp**
+
+1. **HC** cho mỗi 256 token, bằng FP16 trên Tensor Core. Activation và trọng số tách thành phần cao và phần thấp, ba phép nhân `hi·hi + lo·hi + hi·lo`, nên sai số gần FP32.
+2. **DeltaNet** theo cửa sổ 512 token: chiếu, conv, L2, phần hồi quy, chiếu ra.
+3. **Attention.** Hàng trong 2.048 vị trí đầu không cần indexer nên lên card trước, trong lúc CPU chọn khối cho các hàng còn lại.
+4. **Router và shared expert** cho cả lô. Router chạy trên card và coi mọi expert là trượt.
+5. **Expert.** Expert có dưới 16 token chạy trước và ghi đè vào hàng của token. Expert từ 16 token chạy GEMM FP16 theo nhóm tối đa 3 expert và cộng vào sau, theo thứ tự cố định. Card tính expert trước trong lúc expert sau đang chép.
+
+**Chép trước.** Cuối lớp L, luồng phụ chép expert của lớp L+1 và L+2 vào cache card, đè expert cũ nhất nhưng giữ expert hay dùng ở cuối prompt. Đường này cần lô cuối của prompt, từ 1.024 token, router 256/8, mọi expert trong RAM và cache card từ 1.024 ô. Không đủ điều kiện thì chép tối đa 128 expert của lớp kế vào một vùng riêng.
+
+**Cuối lô.** Cache card hạ về sức chứa dùng khi viết, rồi nạp các expert hay dùng trong 128 token cuối.
+
+**Ghim RAM.** Đăng ký RAM với CUDA cho card đọc thẳng. Driver dừng ở khoảng 15 GiB trên máy 32 GB, phần còn lại chép qua vùng đệm.
+
+## Viết token
+
+Mỗi token đi một mạch qua mọi lớp, card không dừng đợi CPU giữa các lớp:
+
+1. Đầu token: nới K/V theo nấc 256 vị trí. Thiếu VRAM thì đẩy expert ở đây, không bao giờ đẩy giữa token.
+2. Host xếp lệnh của cả 40 lớp. Router chạy trên card và ghi kết quả vào hộp thư trong RAM ghim.
+3. **Tiếp sức.** Card tính shared và expert có sẵn. Cùng lúc một luồng CPU tính các expert trượt rồi trả qua hộp thư, và card cộng vào.
+4. **Băng ghi** (`gpu/drv/tape.rs`). Đoạn lệnh gặp lần đầu chạy từng lệnh, lần hai được dựng thành CUDA Graph, sau đó phát lại khi mọi tham số trùng từng byte.
+5. **Chọn token trên card.** Chấm thô mọi hàng LM head bằng bản phác 2 bit (129 MB thay cho 417 MB), rồi chấm thật các hàng còn cơ hội đứng đầu. Đây là cận thống kê ở 10 độ lệch chuẩn; lệch lớn nhất đo được là 7,9 trên 18 triệu điểm.
+6. Cuối token: nối K/V vào RAM và chọn expert trượt nào được chép lên card.
+
+Tiếp sức cần mọi expert trong RAM và router 256/8. Không đủ thì card đợi CPU ở từng lớp.
+
+**Cache expert.** Card 8 GB giữ khoảng một phần tư số expert. Mỗi token dùng 320 expert, trung bình khoảng 50 cái không có trên card. Một expert được chép lên khi trượt lần thứ ba trong 16 token, tối đa 2 expert mỗi lớp mỗi token. Đo trên 24 câu trả lời: `ms mỗi token = 10,9 + 0,063 × số expert trượt`.
+
+**Đoán trước nhiều token.** Khi model đang chép lại một đoạn của ngữ cảnh, llmk đoán tối đa 6 token bằng n-gram rồi kiểm cả lô trong một lượt. Chỉ đoán khi hậu tố khớp 16 token và đã đoán đúng 12 token liên tiếp, vì đoán sai tốn hơn một bước thường. Sai thì trạng thái quay về sau token đúng cuối cùng nhờ mốc lưu trên card.
+
+**CPU bị nghẽn** quá khoảng một giây thì card bỏ cuộc, llmk nạp lại chuỗi và tắt tiếp sức cho tới khi đóng model.
+
+## Hội thoại, tài liệu dài và nhường máy
+
+**Giữ hội thoại.** DeltaNet cộng dồn trạng thái nên không cắt lùi về chỗ bất kỳ được. llmk lưu tối đa 4 mốc mỗi chuỗi, mỗi mốc 66 MB, và lùi về mốc gần nhất. Kệ (`decoder/shelf.rs`) cất tối đa 8 chuỗi trong 6 GB; đổi chuỗi mất khoảng 20 ms. Các câu trả lời song song được viết xen kẽ 24 token một lượt.
+
+**Tài liệu dài.** Quá 16.384 token, K/V chuyển sang 8 bit trong RAM (khoảng 10,7 KB mỗi token), card chỉ giữ 8.704 hàng mỗi lớp mà attention đang nhìn. Khi đọc, kernel `pick_scan` chấm khối bằng số nguyên nên trùng bit với CPU. Lô lớn hơn (8.192 hoặc 12.288 token) để chia chi phí chép expert. Sai số thêm do 8 bit ở cùng mức với prefill FP16 mặc định. Tài liệu từ 32.768 token được ghi xuống đĩa, mỗi khối 4 MB có mã kiểm (`decoder/books.rs`). Đọc 400.000 token trong một phút là không thể trên RTX 4060: riêng phép nhân đã cần 77 giây ở đỉnh lý thuyết.
+
+**Nhường máy** (`decoder/share.rs`). Windows cho xin quá VRAM thật rồi lặng lẽ đẩy sang RAM. llmk đọc bộ đếm hiệu năng mỗi nửa giây để biết ai đang thiếu, gỡ expert cũ nhất giữa hai token, và lấy lại sau 5 giây yên. RAM còn dưới 1,5 GB thì trả expert cho Windows tới khi còn 4 GB.
+
+**Nhớ thói quen** (`exp/habit.rs`). Dấu vết của câu hỏi là số lần từng expert được chọn. Câu mới giống một note cũ (cosine, expert hiếm nặng cân hơn) thì expert của câu trả lời cũ được chép lên trước. Số expert trượt mỗi token giảm từ 47,6 xuống 37,4 trong mô phỏng.
+
+**Chạy lặp lại được** (`gpu/drv/mem/budget.rs`). Mọi câu hỏi "còn trống bao nhiêu" trả lời bằng sổ cấp phát với ngân sách cố định, tổng VRAM trừ 1,25 GiB.
+
+## Điều phải giữ khi sửa
+
+**Thứ tự trên card**
+
+- Chép expert phải đợi các kernel đã xếp; kernel đọc expert phải đợi lệnh chép. Lệnh nào động tới stream phải xả băng ghi trước (`tape_flush`).
+- Expert ít token ghi đè trước, expert nhiều token cộng sau. Đảo lại là mất phần đã cộng.
+- Bảng expert đứng yên trong một token.
+- Nguồn chép ở RAM thường không chắc đã đọc xong khi hàm trả về: dùng `htod_bytes`.
+- Lệnh chép nhỏ trong lô đi bằng kernel `host_copy`, vì bộ chép PCIe là một hàng chung và sẽ xếp sau các expert.
+- CUDA từ chối lệnh chép vắt qua hai vùng cấp phát, kể cả khi chúng nằm sát nhau.
+
+**Thiếu VRAM**
+
+- Chỉ được thử lại khi lỗi xảy ra trước mọi launch. Sau đó phải bọc `no_retry`, nếu không residual bị cộng hai lần.
+- Trên Windows, `cuMemAlloc` vẫn thành công khi VRAM đã hết và vùng mới nằm ở RAM, chậm 6–30 lần. Phải dọn chỗ trước khi cấp.
+- `cuMemFree` đợi mọi DMA, `cuMemGetInfo` chặn host.
+
+**Trạng thái và làm tròn**
+
+- Đường lùi chỉ hợp lệ khi chưa ghi trạng thái. Sau đó phải báo lỗi.
+- CPU lỗi giữa token vẫn phải trả lời hộp thư, không thì card đợi mãi; Windows dừng driver sau 2 giây.
+- Lượt kiểm tối đa 15 token. Từ 16 sẽ rơi vào kernel FP16 của prefill và cho số khác.
+- Chỉ đổi thứ tự cộng cũng làm đổi số lẻ cuối. Nền không phải Windows tính `exp`, `ln` ở f64 vì glibc lệch 1 ulp ở khoảng 0,7% giá trị.
+
+**Kernel.** PTX sinh từ script Python cạnh nó; sửa script rồi chạy lại, CI so từng byte. Sửa `moe_route` thì chạy lại cả `gen_route_n.py`. PTX chỉ được chứa ASCII, kể cả chú thích. Kernel mới lấy chỉ số kế tiếp trong `llmk_consts::decoder::gpu::kernel`. PTX nhắm `sm_80` nên cần card từ đời Ampere.
+
+## Kiểm một thay đổi
+
+```powershell
+python -X utf8 ref/check.py
+```
+
+Phải in `ĐẠT`. Lệnh cần card, model Qwen4 và khoảng 24 GB RAM trống; tắt `llmk` đang chạy trước.
+
+| Nhóm | Kiểm gì | Thời gian |
+| --- | --- | ---: |
+| `code` | định dạng, giới hạn code, PTX khớp script, clippy, biên dịch cho ARM | 20 giây |
+| `unit` | `cargo test`, có kernel trên card | 45 giây |
+| `chat` | giữ, lùi, lưu và xen kẽ hội thoại trên model thật | 3 phút |
+| `prompts` | 12 đoạn văn, 32 bước ép token, logits trùng từng byte | 2 phút |
+| `loading` | như trên, trong lúc model còn đang nạp | 2 phút |
+| `configs` | 14 cấu hình RAM, VRAM và ghim | 5 phút |
+| `kl` | độ lệch so với FP32, chỉ chạy khi gọi tên | 17 phút |
+
+Chọn nhóm bằng tên, ví dụ `ref/check.py code unit`; chọn đoạn văn bằng `--only docs,rust`. Không có card thì chạy `code` và ghi rõ phần chưa kiểm. CI trên GitHub cũng chỉ chạy phần không cần card.
+
+**Kết quả.** `trùng` là giống tới từng bit. `KHÁC` thường là lỗi thật: sai thứ tự cộng, đọc vùng chưa ghi xong, nhầm kernel. Phép so rất nhạy: đổi hệ số `2.0` thành `2.0000002` là bắt được.
+
+**Cố ý đổi số lẻ** thì phải qua nhóm `kl`. Bốn bản FP32 chỉ khác thứ tự cộng cho biết mức nhiễu không tránh được, và bản mới không được lệch hơn mức đó: tối đa 60 bước vượt trần, 4 đoạn vượt trung bình, 8 lỗi token đứng đầu mới. **Không nới.** Bản hiện tại đã dùng 54,5 / 3,0 / 7,0. Đạt rồi thì lưu mã mới bằng `--save --exe BẢN_ĐÃ_ĐẠT` và ghi số KL vào patch.
+
+**Máy khác.** Mã băm gắn với card và CPU. Máy chưa có mã thì so với bản dựng từ `main`: `ref/check.py prompts configs --old llmk-main.exe`.
+
+**Chưa được kiểm tự động:** Qwen3.6, chạy CPU, router khác 256/8, và GPU trên Linux. Đổi phần dùng chung thì so tay các đường này. `ref/sub/make_sub.py` cắt được model nhỏ để thử.
+
+Test cần model thật đều `#[ignore]`; dòng `ignore` ghi biến cần đặt. Test chuỗi ép so với llama.cpp cần `ref/fixtures/greedy_128_ids.txt`, tự tạo theo [ref/LLAMACPP_BASELINE.md](../ref/LLAMACPP_BASELINE.md).
+
+## Đo tốc độ
+
+- Chạy xen kẽ hai bản, báo trung vị và khoảng, không lấy lượt nhanh nhất. Hai lượt đơn lẻ có thể lệch vài phần trăm.
+- Dùng `docs_4000` cho văn bản thường. Prompt lặp cho số đẹp hơn vì dễ đoán và ít trượt.
+- Chỉ so tốc độ viết khi hai bên sinh cùng token. Văn bản khác thì expert khác.
+- Xem RAM trống trước khi đo. Thiếu RAM từng kéo tốc độ viết xuống 7–12 token/s.
+- Không dịch code trong lúc đo, không bật `LLMK_PROFILE` hay `LLMK_GPU_KERNEL_PROFILE`, và không lấy số của chế độ tất định để công bố.
+
+**Vì sao greedy có thể tách nhánh.** CPU và card làm tròn khác nhau, tối đa khoảng 0,00016 logit. Nơi tính một expert đổi thì logits đổi, và ở bước có hai token sát nhau thì câu trả lời rẽ hướng khác. Ứng dụng khác chiếm thêm 20 MiB VRAM trước khi mở model là đủ. Muốn so từng bit thì dùng `LLMK_DETERMINISTIC=1`.
+
+## Thêm model mới
+
+1. Thêm kiến trúc vào `llmk-core/src/spec.rs`. Tensor có tên lạ thì sửa phần phân loại.
+2. Viết bộ đọc cấu hình như `exp/config/qwen35.rs`, kiểm đủ kích thước.
+3. Ánh xạ tên tensor ở `exp/weights.rs`.
+4. Thêm loại tokenizer và mẫu chat vào `llmk-tok`.
+5. Chỉ viết kernel khi có phép tính mới. Viết kernel riêng, đừng sửa kernel model khác đang dùng.
+
+**Ràng buộc.** Mọi lớp là MoE có shared expert và cổng, chọn 1–8 expert, tối đa 256 expert và 64 lớp trên card, có `output.weight` riêng.
+
+**Đường nhanh cần:** router 256 chọn 8; gate, up, down của expert là Q4_K hoặc Q6_K; DeltaNet và attention đúng kích thước ở trên. Router khác vẫn chạy trên card nhưng CPU chọn expert, và không có đoán trước nhiều token.
+
+**Kiểm.** `LLMK_PLAN=1` in đường của từng lớp và số token đi từng đường: rơi khỏi đường lô dự kiến là chưa đạt, dù logits đúng. So CPU với llama.cpp bằng chuỗi ép trước, rồi so card với CPU. Thử lô lẻ, hai phía mốc 2.048 vị trí, cache nóng và lạnh, và chạy lại sau reset.
+
+## Tokenizer và chat
+
+- BPE mức byte cho GGUF `gpt2` với `pre` là `qwen4` hoặc `qwen35`. Tách đoạn viết tay, bảng Unicode sinh bằng `ref/gen_tok_unicode.py`.
+- `qwen4` tra nguyên đoạn trong từ vựng trước, không có mới ghép; `qwen35` luôn ghép.
+- Hai mẫu chat viết cứng, nhận ra bằng mã của template trong file. Không chạy Jinja: hỗ trợ nửa vời sẽ cho prompt sai mà không báo. Mẫu lạ thì báo lỗi.
+- Qwen3.6 bỏ phần suy nghĩ trước câu hỏi cuối và chỉ nhận `system` ở đầu.
+- Chưa có chuẩn hoá NFC và ảnh.
+- 115 mẫu tách đoạn chạy trong CI. 498 mẫu lấy từ `llama-tokenize` cần file model.
+
+## Ước lượng tốc độ
+
+`llmk plan` tính từ RAM và SSD đo được, chưa tính card. Ký hiệu: `W` là byte thường trú đọc mỗi token, `N` byte tra bảng, `A` = 320 lượt expert mỗi token, `E` byte một expert, `M` số lượt trượt RAM.
+
+| Công thức | Ý nghĩa |
+| --- | --- |
+| `S = W + N + A·E` | Byte phải đọc cho một token. Không cách sắp xếp nào giảm được |
+| `T ≥ max(S/B_ram, (N + M·E)/B_ssd)` | Cận dưới, khi đọc SSD chồng hết lên lúc tính |
+| `T = S/B_ram + (N + M·E)/B_ssd` | Đọc SSD xong mới tính. Dùng để dự trù |
+| `T = (W + (A−M)·E)/B_ram + (N + M·E)/B_ssd` | Tính thẳng trên byte vừa đọc |
+
+Code ở `llmk-core/src/plan/perf.rs`. Các kết luận dùng được:
+
+- Expert phải giữ trọn mới trừ được lần đọc trong trường hợp xấu nhất. LRU chỉ giúp trung bình.
+- Muốn chắc chắn tránh đọc `G` khối mỗi token thì phải ghim `G + (n−k)·⌈G/k⌉` khối, với `n` expert mỗi lớp và `k` được chọn (`plan/theorem.rs`).
+- Vừa RAM thì nạp hết là tốt nhất.
+- Cùng băng thông thì tốc độ tỉ lệ nghịch với số byte mỗi trọng số.
+- Giới hạn tính theo lượt chạy, nên đoán nhiều token mỗi lượt vượt được giới hạn trên mỗi token.
+
+Trên card: RTX 4060 có 272 GB/s VRAM trên giấy, GEMV lớn đạt 160–195. PCIe 4.0 x8 đạt 12–13 GB/s. Mỗi lần host đợi card tốn khoảng 25 µs.
+
+## Số đo
+
+| Việc | Tốc độ | Điều kiện |
+| --- | ---: | --- |
+| Đọc `docs_4000` | 1.320 token/s (1.305–1.327) | 8 lượt, 24/12/2026, `--ram 22GiB`, có ghim RAM |
+| Viết sau `docs_4000` | 61,7 token/s (59,2–62,1) | 4 lượt, 160 token |
+| Viết sau prompt 500 token | 63,7 token/s (62,4–65,2) | 4 lượt, 200 token |
+| Viết văn bản lặp | 122–123 token/s | 2 lượt, 256 token, nhờ đoán trước |
+| Qwen3.6, đọc `docs_4000` | 1.317 token/s | 3 cặp, 17/12/2026 |
+| RTX 4090, Linux, đọc `docs_4000` | 2.570 token/s | 23/12/2026 |
+| RTX 4090, Linux, viết | 156–179 token/s | card chứa đủ expert, trước bản phác LM head |
+
+**Các bước tăng tốc lớn nhất khi đọc.** Mỗi dòng là một phiên đo riêng, không nối các dòng với nhau.
+
+| Thay đổi | Từ | Tới |
+| --- | ---: | ---: |
+| Tính dense theo lô | 99 | 316 |
+| Gom hàng PLE cả lô, đọc song song | 209 | 292 |
+| Residual, HC, attention theo lô, chép chồng lên lúc tính | 290 | 389 |
+| Ghim RAM | 382 | 431 |
+| Chép trước expert lớp kế | 786 | 863 |
+| Chép trước hai lớp, lệnh nhỏ rời bộ chép PCIe | 1.068 | 1.307 |
+
+**Các bước tăng tốc lớn nhất khi viết**
+
+| Thay đổi | Kết quả |
+| --- | --- |
+| Chuyển residual, attention và chọn expert lên card (12/12) | 31 → 46 token/s |
+| CPU và card tiếp sức trong một token | ×1,07–1,17 |
+| Đoán trước nhiều token, văn bản lặp | 44 → 83, rồi 121–124 khi kiểm bằng tiếp sức |
+| Bản phác LM head và lấp chỗ card chờ | ×1,04–1,08 |
+
+So với llama.cpp b13171 cùng máy, cùng file, đo ngày 12/12: viết sau prompt 400 token 45,9 so với 29,1 token/s. Bảng đầy đủ ở [README](../README.md#detailed-benchmarks).
+
+## Đã thử và bỏ
+
+Đọc mục này trước khi thử một ý tưởng mới. Số là token/s trừ khi ghi khác.
+
+**Chép và giữ expert**
+
+| Ý tưởng | Kết quả | Vì sao |
+| --- | --- | --- |
+| Đoán expert lớp kế khi viết | 43,1 so với 43,4 | Chỉ 8 trên 41 lần tải trước dùng được |
+| Đoán expert để nạp vào cache L3 | 39–47 so với 47–49 | Phủ được 66% lượt trượt nhưng tranh băng thông RAM |
+| Nhận nhiều expert hơn, LRU, ưu tiên theo tần suất | trong nhiễu | Số lượt trượt đã sát đáy của dung lượng card |
+| Cache card lớn hơn 1.664 → 2.432 ô | khoảng +2% | |
+| Chép trước bằng chính luồng chép đang dùng | 759 → 716 | Chiếm bộ chép lúc card cần |
+| Chép trước 3–4 lớp, hoặc hơn 128 expert | không hơn | Phải chép lại expert hay dùng |
+| Chạy trước expert nào chép xong trước | 4,17 so với 4,12 giây | Khoảng chờ chỉ dời chỗ |
+| Đổi thứ tự ghim RAM (bốn cách) | −1,3% tới dưới +1% | Như trên |
+| Khoá phần RAM không ghim được | 45–48 so với 49–50 | Mất RAM trống mà không nhanh hơn |
+| Chỉ mục LRU trên card | đọc +1,5%, viết văn bản lặp −1,6% | |
+
+**Đoán trước token**
+
+| Ý tưởng | Kết quả | Vì sao |
+| --- | --- | --- |
+| Lớp MTP của Qwen4, chạy trên card | 58,7 → 55,7 (hỏi đáp), 58,6 → 46,2 (kể chuyện) | Đoán đúng 45–84%, nhưng một lượt hai token tốn 1,9 lượt thường. Hai token liền nhau ít dùng chung expert |
+| Luật đoán lỏng hơn | ×0,64–0,92 trên văn bản thường | Đoán sai đắt hơn đoán đúng được lợi |
+| Tính mọi expert của lượt kiểm trên CPU | 22 so với 49 | |
+| Gom token theo expert trong lượt kiểm | 41,5 → 41,2 ms | Expert trượt thường chỉ có một token dùng |
+
+**Kernel và lịch chạy**
+
+| Ý tưởng | Kết quả | Vì sao |
+| --- | --- | --- |
+| CUDA Graph riêng cho HC | +5%, +1%, −8% ở ba độ dài | Thay bằng băng ghi cả token |
+| Vùng đệm ghim cho lệnh chép nhỏ | 44,2 → 36,2 | |
+| Chia kernel ra hai stream | không nhanh hơn | |
+| `cuStreamQuery` để đẩy lệnh sớm | bằng nền | |
+| Trải vòng lặp GEMV | dưới 0,1 ms mỗi token | GEMV không còn nằm trên đường găng |
+| HC FP16 không tách phần thấp | trượt cổng KL | |
+| Chiếu DeltaNet và attention bằng FP16 cộng dồn | bớt 41 ms, chạm trần lỗi | |
+| Bản phác LM head 1 bit | phải chấm lại 54.000–101.000 hàng | Sai số gấp 1,7 lần |
+
+**CPU, đĩa**
+
+| Ý tưởng | Kết quả | Vì sao |
+| --- | --- | --- |
+| Ghim luồng CPU vào lõi | ×0,76–1,00 | Tranh lõi với luồng điều khiển card |
+| Thêm luồng CPU | 8 ngang 12, từ 14 chậm hẳn | Hết băng thông RAM |
+| Đọc hàng PLE không đệm | 105–120 so với 11 µs mỗi hàng | |
+| Đọc hàng PLE bằng mmap | 290 so với 250 ms | |
+| Hơn 48 luồng đọc hàng PLE | không hơn | |
+
+**Cố ý không làm:** chạy Jinja của template; quy mọi trọng số dense về một kiểu (tốn VRAM hoặc đổi kết quả); chạy lại bằng đường khác sau khi đã ghi trạng thái; nới ngưỡng KL; phỏng theo cách làm của engine khác.
+
+## Việc còn mở
+
+- Một lần CPU nghẽn tắt tiếp sức cho tới khi đóng model. Đáng sửa với `llmk api` chạy lâu.
+- Đoán trước nhiều token chưa chạy cho hội thoại quá 16.384 token.
+- Prompt nhiều lô: chỉ lô cuối được chép trước hai lớp.
+- `LLMK_PROFILE` ở đường tiếp sức chỉ in `relay_ms`, nên `ref/decode_cache_check.py --profile` có thể không đọc được. Suy từ code, chưa chạy.
+- Các hằng chỉnh theo RTX 4060 (số luồng đọc PLE, cỡ cửa sổ, số expert chép trước) chưa đo trên card lớn.
+- Chưa đo: đọc prompt bản mới trên Linux, đọc không đệm khi mở model trên ổ quay, Qwen3.6 sau 17/12.
+- Card trước Ampere, nhiều card, tool cho Qwen3.6, ảnh, NFC, model có lớp FFN thường.
+- Khoá của `llmk tune` không gồm `--ctx`.
+
+## Nguồn gốc và tài liệu cũ
+
+llmk bắt đầu từ ý tưởng một kernel riêng cho LLM trên Linux, viết bằng C, lấy cảm hứng từ [llm.asm](https://github.com/alesha-pro/llm.asm): tốc độ bằng băng thông RAM chia cho số byte đọc mỗi token, nên phải giảm byte, dùng hết băng thông, hoặc gộp nhiều token vào một lượt. Bản Rust giữ các ý chính: expert đọc từ SSD, planner chia tầng nhớ, đoán nhiều token, API chuẩn OpenAI. Kernel tự boot, driver NVMe riêng, Vulkan và model 80B chưa bao giờ được làm.
+
+Ngày 24/12/2026, 50 file nhật ký và kế hoạch được gộp vào hai trang này. Bản đầy đủ, gồm số đo từng lượt và lý do từng quyết định, còn ở commit `ddd56b2`: [xem trên GitHub](https://github.com/pudo58/llmk/tree/ddd56b2/docs), hoặc `git show ddd56b2:docs/PREFILL_1200.md`.

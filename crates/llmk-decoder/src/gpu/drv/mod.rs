@@ -203,7 +203,7 @@ pub(crate) struct Device {
     scan: pick::ScanCard,
     /// Vùng của lượt kiểm nhiều token.
     lot: lot::Lot,
-    /// Mục 4 PLAN_V3: vùng đệm host (bộ nhớ thường) mà `htod_bytes` chép nguồn vào trước khi xếp
+    /// Vùng đệm host (bộ nhớ thường) mà `htod_bytes` chép nguồn vào trước khi xếp
     /// lệnh chép lên card.
     /// Cấp lần đầu cần dùng, `up_want` byte. Phần đã dùng chỉ được dùng lại sau một lần
     /// `stream_sync` thành công, khi mọi lệnh chép đã xếp trên `stream` đều xong.

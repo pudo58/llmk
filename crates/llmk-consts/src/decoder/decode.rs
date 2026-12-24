@@ -84,7 +84,7 @@ pub const VERIFY_MAX: usize = 14;
 
 /// D5: số token đoán mỗi lượt khi không đặt `LLMK_VERIFY` và card không chứa hết expert. Trên
 /// RTX 4060 lượt 7 token rẻ nhất tính trên mỗi token; lượt dài hơn mang theo nhiều expert trượt
-/// riêng và mất nhiều hơn khi đoán sai, xem docs/D5.md.
+/// riêng và mất nhiều hơn khi đoán sai.
 pub const VERIFY_AUTO: usize = 6;
 
 /// D5: hậu tố khớp ngắn nhất được phép đoán. Khớp ngắn (tên, cụm từ, câu trích) hay rẽ sang hướng
@@ -93,5 +93,5 @@ pub const VERIFY_MIN_MATCH: usize = 16;
 
 /// D5: số token liên tiếp bộ đoán phải đúng trước khi được đoán trước. Cùng `VERIFY_MIN_MATCH`,
 /// chỉ còn các đoạn model chép nguyên từ context. Chọn bằng mô phỏng trên mười câu trả lời thật
-/// với chi phí lượt đo được, xem docs/D5.md.
+/// với chi phí lượt đo được.
 pub const VERIFY_MIN_STREAK: usize = 12;

@@ -68,7 +68,7 @@ fn check(dec: &mut GreedyDecoder, case: &Case) {
 }
 
 #[test]
-#[ignore = "LLMK_GGUF, CUDA, LLMK_GPU_INSERT=8 LLMK_GPU_ADMIT=0 LLMK_GPU_G1=0 (see docs/DECODE_FLOW.md)"]
+#[ignore = "LLMK_GGUF, CUDA, LLMK_GPU_INSERT=8 LLMK_GPU_ADMIT=0 LLMK_GPU_G1=0"]
 fn flow_matches_the_waiting_path() {
     let model = PathBuf::from(llmk_env::GGUF.os().unwrap());
     let mut dec = GreedyDecoder::open_mode(&model, 24 << 30, 0, true).unwrap();
@@ -108,7 +108,7 @@ fn flow_matches_the_waiting_path() {
 /// Tiếp sức: CPU tính expert trượt trong lúc card chạy. Cache card cố định (không nhận expert mới)
 /// thì hai đường chia việc như nhau, nên logits phải trùng bit dù mỗi token có nhiều expert trượt.
 #[test]
-#[ignore = "LLMK_GGUF, CUDA, LLMK_GPU_INSERT=0 LLMK_GPU_EXPERT_CAP=1024 (see docs/DECODE_FLOW.md)"]
+#[ignore = "LLMK_GGUF, CUDA, LLMK_GPU_INSERT=0 LLMK_GPU_EXPERT_CAP=1024"]
 fn relay_matches_the_waiting_path() {
     let model = PathBuf::from(llmk_env::GGUF.os().unwrap());
     let mut dec = GreedyDecoder::open_mode(&model, 24 << 30, 0, true).unwrap();
@@ -136,7 +136,7 @@ fn relay_matches_the_waiting_path() {
 /// Lượt kiểm theo lô có tiếp sức phải để lại đúng trạng thái của các bước một token: token trả về và
 /// logits của bước kế trùng bit, khi đoán đúng hết, sai ngay, và sai ở giữa.
 #[test]
-#[ignore = "LLMK_GGUF, CUDA, LLMK_GPU_INSERT=0 LLMK_GPU_EXPERT_CAP=1024 (see docs/DECODE_FLOW.md)"]
+#[ignore = "LLMK_GGUF, CUDA, LLMK_GPU_INSERT=0 LLMK_GPU_EXPERT_CAP=1024"]
 fn lot_matches_single_steps() {
     let model = PathBuf::from(llmk_env::GGUF.os().unwrap());
     let mut dec = GreedyDecoder::open_mode(&model, 24 << 30, 0, true).unwrap();

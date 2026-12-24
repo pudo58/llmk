@@ -2,7 +2,7 @@
 //!
 //! Mỗi biến khai báo một lần ở đây cùng kiểu giá trị. Các crate khác gọi `llmk_env::TÊN.on()`,
 //! `.parse()`, `.raw()` thay vì `std::env::var`. Test `registry` bảo đảm mọi tên `LLMK_*` trong
-//! mã nguồn và trong bảng README đều có ở đây, và không file nào khác tự đọc môi trường.
+//! mã nguồn và trong bảng của docs/GUIDE đều có ở đây, và không file nào khác tự đọc môi trường.
 //!
 //! Module này không cache. Chỗ gọi nào cần chốt giá trị theo tiến trình thì tự giữ `OnceLock`.
 //!

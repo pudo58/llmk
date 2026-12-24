@@ -126,7 +126,7 @@ def main():
     ap.add_argument("--tail", type=int, help="LLMK_PREFILL_TAIL cho cả hai bên")
     ap.add_argument("--profile", action="store_true")
     ap.add_argument("--deterministic", action="store_true",
-                    help="LLMK_DETERMINISTIC=1 cho cả hai bên (docs/TAT_DINH.md)")
+                    help="LLMK_DETERMINISTIC=1 cho cả hai bên (docs/GUIDE.vi.md)")
     ap.add_argument("--stage", choices=("G1", "G3", "G4", "FLOW"))
     ap.add_argument("--pairs", type=int, default=1)
     args = ap.parse_args()

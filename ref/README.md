@@ -1,6 +1,6 @@
 # Fixture tham chiếu (mốc 4–6)
 
-Định lý tối ưu planner (chứng minh + map hàm `llmk_core`): [DINH_LY_TOI_UU.md](../docs/DINH_LY_TOI_UU.md).
+Công thức của planner: [DEVELOPER.vi.md](../docs/DEVELOPER.vi.md#ước-lượng-tốc-độ).
 
 Thư mục này giữ config thu nhỏ, trace router và vector kỳ vọng để đối chiếu GEMV, MoE và một nhóm lớp Qwen4.
 

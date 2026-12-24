@@ -150,7 +150,7 @@ pub(super) fn read_f32_tensor(session: &Session, name: &str) -> Result<Vec<f32>,
 }
 
 /// Bước 6: `LLMK_LOGITS_DUMP=<file>` ghi logits f32 (little-endian) của mỗi bước sinh nối tiếp
-/// vào file, để so prefill tối ưu với prefill chính xác theo sai số (`ref/prefill_check.ps1`).
+/// vào file, để `ref/check.py` so hai bản.
 pub(super) fn dump_logits(logits: &[f32]) -> Result<(), DecoderError> {
     let Some(path) = llmk_env::LOGITS_DUMP.os() else {
         return Ok(());

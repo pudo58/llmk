@@ -1,6 +1,6 @@
 # Prompt kiểm tra D0
 
-Mẫu đối chứng gốc `ids_400.txt` có 94 ID phân biệt. Hai prompt dài lặp nguyên mẫu 5 và 10 lần. Tạo lại trong một thư mục mới bằng PowerShell 7 rồi so SHA-256 với [D0](../../../docs/D0_D1.md).
+Mẫu đối chứng gốc `ids_400.txt` có 94 ID phân biệt. Hai prompt dài lặp nguyên mẫu 5 và 10 lần. Tạo lại trong một thư mục mới bằng PowerShell 7 rồi so SHA-256 với bảng bên dưới.
 
 ```powershell
 $src = Get-Content -Raw ref/fixtures/d0/ids_400.txt
@@ -11,6 +11,12 @@ foreach ($n in 1,5,10) {
     Get-FileHash $file
 }
 ```
+
+| Tệp | SHA-256 |
+|---|---|
+| `ids_400.txt` | `9a5605897f39cb1806aeb30924cf7f57bb57bcf9a7e9534c634be37ee0bf1b50` |
+| `ids_2000.txt` | `7af4824e2cf597ca7df047bb5dcb64e47b9f73ebfefbb55a0c7e544d543e4a39` |
+| `ids_4000.txt` | `3b6a693f90fa1df16c075a15e41faab6566024a5f911d82eac4be1defd0493ea` |
 
 Ba mẫu dưới đây dùng từ điển và merges trong GGUF Qwen4-35B-A3B-Q4_K_M, BPE ByteLevel với add_prefix_space=False, không thêm BOS/EOS hay chat template. Đã kiểm tra giải mã lại đúng văn bản. Mẫu dialog kết thúc bằng một dấu cách.
 

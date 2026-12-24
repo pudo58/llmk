@@ -15,7 +15,7 @@
 //! Khi dừng, trả phần đã sinh hoặc rỗng nếu đang xếp hàng. Không trả lời riêng cho stop.
 //! Hết stdin thì thoát sau khi xong các yêu cầu đã nhận. Mỗi yêu cầu bắt đầu từ chuỗi rỗng
 //! (`DecodeSession::run`), nên kết quả không phụ thuộc yêu cầu trước. Runtime GPU hỏng thì trả
-//! `err` cho yêu cầu đang chạy rồi thoát với lỗi. Xem `docs/D7.md`.
+//! `err` cho yêu cầu đang chạy rồi thoát với lỗi. Xem `docs/GUIDE.vi.md`.
 
 use std::cell::OnceCell;
 use std::io::Write;

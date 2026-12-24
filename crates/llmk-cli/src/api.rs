@@ -11,7 +11,7 @@
 //! Mỗi kết nối có một luồng lo phần HTTP. Luồng chính giữ model và cho các câu trả lời viết xen kẽ từng nhịp
 //! (`Desk`). Yêu cầu nào cũng gửi cả hội thoại; phần đầu trùng với một cuộc chat trước thì không phải đọc lại
 //! (`DecodeSession::open_talk`). Bên gọi đóng kết nối thì lượt sinh dừng.
-//! Xem `docs/API.md`.
+//! Xem `docs/GUIDE.vi.md`.
 
 use std::collections::VecDeque;
 use std::net::{Ipv4Addr, Ipv6Addr, TcpListener, TcpStream};

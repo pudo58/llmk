@@ -1,6 +1,6 @@
 //! Giữ hội thoại trên model thật. Mặc định chạy CPU: mọi token đi từng bước nên phần giữ lại phải trùng
 //! từng bit với đọc lại từ đầu. Có `LLMK_TEST_GPU` thì chạy card, và chỉ so từng bit khi chính sách
-//! expert cố định (docs/D5.md). Thêm `LLMK_LONG_CTX=1` thì cả bộ này chạy theo đường chuỗi dài.
+//! expert cố định. Thêm `LLMK_LONG_CTX=1` thì cả bộ này chạy theo đường chuỗi dài.
 
 use super::*;
 
@@ -70,14 +70,14 @@ impl Case {
 }
 
 #[test]
-#[ignore = "LLMK_GGUF, thêm LLMK_TEST_GPU để chạy card (docs/API.md)"]
+#[ignore = "LLMK_GGUF, thêm LLMK_TEST_GPU để chạy card"]
 fn resumed_turns_match_a_full_read() {
     check(40);
 }
 
 /// Câu trả lời đi qua mốc 2.048 vị trí (attention chuyển sang sparse), rồi lùi về trước mốc.
 #[test]
-#[ignore = "LLMK_GGUF, LLMK_TEST_GPU, chậm (docs/API.md)"]
+#[ignore = "LLMK_GGUF, LLMK_TEST_GPU, chậm"]
 fn resumed_turns_cross_the_sparse_boundary() {
     check(2030);
 }
@@ -85,7 +85,7 @@ fn resumed_turns_cross_the_sparse_boundary() {
 /// Đọc trước từng đoạn, sửa câu đang gõ, rồi hỏi: logits phải trùng với đọc một lần, và chỉ phải đọc lại từ
 /// mốc gần nhất.
 #[test]
-#[ignore = "LLMK_GGUF, thêm LLMK_TEST_GPU để chạy card (docs/API.md)"]
+#[ignore = "LLMK_GGUF, thêm LLMK_TEST_GPU để chạy card"]
 fn reading_ahead_matches_a_full_read() {
     let ids = prompt(200);
     let mut case = Case::open();
@@ -125,7 +125,7 @@ fn reading_ahead_matches_a_full_read() {
 /// Hai cuộc chat xen kẽ, một cuộc mới chung phần đầu, rồi quay lại từng cuộc: lần nào cũng giữ được phần đã
 /// đọc, và logits trùng với đọc một mạch.
 #[test]
-#[ignore = "LLMK_GGUF, thêm LLMK_TEST_GPU để chạy card (docs/API.md)"]
+#[ignore = "LLMK_GGUF, thêm LLMK_TEST_GPU để chạy card"]
 fn conversations_survive_each_other() {
     let ids = prompt(400);
     let head = &ids[..PREFIX_MIN];
@@ -178,7 +178,7 @@ fn conversations_survive_each_other() {
 
 /// Hai câu trả lời viết xen kẽ từng nhịp phải giống hệt khi viết riêng từng câu.
 #[test]
-#[ignore = "LLMK_GGUF, thêm LLMK_TEST_GPU để chạy card (docs/API.md)"]
+#[ignore = "LLMK_GGUF, thêm LLMK_TEST_GPU để chạy card"]
 fn interleaved_answers_match_answers_written_alone() {
     let ids = prompt(400);
     let prompts = [&ids[..60], &ids[100..140], &ids[200..290]];
@@ -271,7 +271,7 @@ fn check(len: usize) {
 /// Đọc tài liệu, tắt phiên, mở phiên mới: phần đã đọc lấy lại từ đĩa, và logits trùng từng bit với khi còn
 /// trong RAM. Chạy với `LLMK_LONG_CTX=1` vì chỉ chuỗi dài mới được lưu.
 #[test]
-#[ignore = "LLMK_GGUF, LLMK_TEST_GPU, LLMK_LONG_CTX=1 (docs/NGU_CANH_DAI.md)"]
+#[ignore = "LLMK_GGUF, LLMK_TEST_GPU, LLMK_LONG_CTX=1"]
 fn a_document_survives_a_restart() {
     if !llmk_env::TEST_GPU.on() || !llmk_env::LONG_CTX.is_set() {
         return;
