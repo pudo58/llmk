@@ -23,9 +23,11 @@ pub use config::runtime_state_bytes;
 #[cfg(test)]
 pub(crate) use deltanet::gdn;
 pub(crate) use ffn::{RouteTrace, moe_layers_take};
+#[cfg(test)]
+pub(crate) use forward::relay_state;
 pub(crate) use forward::{
     ExpModel, ExpSequence, LongSteps, RamView, TurnMark, TurnSteps, Volume, moe_shape,
-    profile_drain, relay_late, warm_experts,
+    profile_drain, relay_cost, relay_late, warm_experts,
 };
 #[cfg(test)]
 pub(crate) use math::sigmoid;

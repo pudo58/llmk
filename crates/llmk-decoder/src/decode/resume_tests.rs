@@ -221,6 +221,30 @@ fn interleaved_answers_match_answers_written_alone() {
     }
 }
 
+/// CPU nghẽn giữa câu trả lời (`LLMK_RELAY_STALL`): chuỗi lùi về cuối câu hỏi rồi viết tiếp đúng câu đó,
+/// và tiếp sức chạy lại sau một lúc. Nghẽn muộn thì phần nạp lại đi theo lô, làm tròn khác từng token,
+/// nên chỉ so từng bit khi nghẽn ở vài lượt đầu.
+#[test]
+#[ignore = "LLMK_GGUF, LLMK_TEST_GPU, LLMK_RELAY_STALL=5"]
+fn a_stalled_answer_recovers() {
+    let Some(stall) = llmk_env::RELAY_STALL.parse::<u64>() else {
+        return;
+    };
+    let ids = prompt(300);
+    let mut case = Case::open();
+    let stalled = case.ask(&ids, ids.len() - 2, 250).0;
+    let (resting, ran) = crate::decoder::relay_state(&case.session.dec).unwrap();
+    assert!(!resting && ran > stall, "tiếp sức chưa chạy lại: {ran}");
+    let after = case.logits(7);
+    case.session.dec.shelf.clear(true);
+    case.forget();
+    let smooth = case.ask(&ids, ids.len() - 2, 250).0;
+    if case.exact() && stall <= 5 {
+        assert_eq!(stalled, smooth);
+        assert!(after == case.logits(7), "lệch với khi không nghẽn");
+    }
+}
+
 fn check(len: usize) {
     let base = prompt(len + 20);
     let (first, more) = base.split_at(len);

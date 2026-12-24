@@ -27,7 +27,9 @@ use relay::RelaySteps;
 mod step;
 mod turn;
 pub(crate) use flow::{moe_shape, warm_experts};
-pub(crate) use relay::{RamView, relay_late};
+#[cfg(test)]
+pub(crate) use relay::relay_state;
+pub(crate) use relay::{RamView, relay_cost, relay_late};
 pub(crate) use turn::{TurnMark, TurnSteps, Volume};
 
 pub struct ExpModel {

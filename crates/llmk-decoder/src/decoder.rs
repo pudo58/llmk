@@ -538,5 +538,11 @@ impl GreedyDecoder {
     }
 }
 
+/// (tiếp sức đang nghỉ, số lượt tiếp sức đã chạy).
+#[cfg(test)]
+pub(crate) fn relay_state(dec: &GreedyDecoder) -> Option<(bool, u64)> {
+    dec.model.exp.as_ref().map(crate::exp::relay_state)
+}
+
 #[cfg(test)]
 mod tests;

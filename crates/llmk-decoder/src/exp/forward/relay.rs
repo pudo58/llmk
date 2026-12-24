@@ -5,14 +5,17 @@ use super::flow::{FlowLayers, FlowToken};
 use super::*;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
+mod pause;
+use pause::Pause;
+
 /// Luồng phụ của `ExpModel`, tạo ở token tiếp sức đầu tiên.
 #[derive(Default)]
 pub(super) struct RelayThread {
     side: std::sync::Mutex<Option<llmk_cpu::SideThread>>,
     /// Số token tiếp sức đã chạy, cho `LLMK_RELAY_STALL`.
     count: AtomicU64,
-    /// CPU từng trả lời quá chậm: không tiếp sức nữa.
-    off: AtomicBool,
+    /// Nghỉ một thời gian sau khi CPU trả lời quá chậm.
+    pause: Pause,
     /// Token vừa lỗi vì trả lời chậm, decoder chưa biết.
     late: AtomicBool,
 }
@@ -23,13 +26,31 @@ pub(crate) fn relay_late(exp: &ExpModel) -> bool {
     exp.relay.late.swap(false, Ordering::Relaxed)
 }
 
+/// Sau `relay_late`: decoder phải nạp lại `tokens` token để dựng lại chuỗi.
+pub(crate) fn relay_cost(exp: &ExpModel, tokens: usize) {
+    exp.relay.pause.cost(tokens);
+}
+
+/// (đang nghỉ, số lượt tiếp sức đã chạy).
+#[cfg(test)]
+pub(crate) fn relay_state(exp: &ExpModel) -> (bool, u64) {
+    (
+        exp.relay.pause.on(),
+        exp.relay.count.load(Ordering::Relaxed),
+    )
+}
+
 /// Byte của expert đang nằm trong RAM.
 pub(crate) type RamView<'a> = &'a (dyn Fn(llmk_core::ExpertKey) -> Option<&'a [u8]> + Sync);
 
 /// Các bước của token tiếp sức trên `ExpModel`.
 pub(super) trait RelaySteps {
-    /// Model và RAM cho phép tiếp sức: mọi lớp chọn expert trên card, mọi expert nằm yên trong RAM.
+    /// Model và RAM cho phép tiếp sức: mọi lớp chọn expert trên card, mọi expert nằm yên trong RAM, và
+    /// không đang nghỉ vì CPU vừa nghẽn.
     fn relay_ready(&self, session: &Session) -> bool;
+
+    /// Một token đường thường vừa xong trong `spent`. Đang nghỉ thì tính vào thời gian chờ chạy lại.
+    fn relay_wait(&self, spent: std::time::Duration);
 
     /// Mọi lớp của một token, residual đã ở trên card. `None`: chưa xếp gì, caller đi đường thường.
     /// Lỗi giữa chừng để trạng thái dở như đường thường.
@@ -73,13 +94,21 @@ pub(super) trait RelaySteps {
 
 impl RelaySteps for ExpModel {
     fn relay_ready(&self, session: &Session) -> bool {
-        !self.relay.off.load(Ordering::Relaxed)
+        !self.relay.pause.on()
             && session.plan().file.decision.mode == llmk_core::ExpertMode::Preload
             && self
                 .weights
                 .layers
                 .iter()
                 .all(|lw| super::super::ffn::relay_fits(&self.cfg, &lw.ffn))
+    }
+
+    fn relay_wait(&self, spent: std::time::Duration) {
+        // Chế độ tất định: lúc chạy lại phụ thuộc đồng hồ, nên nghỉ tới hết phiên.
+        if self.relay.pause.on() && !llmk_env::DETERMINISTIC.on() && self.relay.pause.waited(spent)
+        {
+            eprintln!("llmk: CPU đã trôi chảy, bật lại tiếp sức");
+        }
     }
 
     fn step_relay(
@@ -165,13 +194,14 @@ impl RelaySteps for ExpModel {
         let out = queued.and_then(|out| {
             served?;
             if port.late() {
-                self.relay.off.store(true, Ordering::Relaxed);
+                self.relay.pause.start();
                 self.relay.late.store(true, Ordering::Relaxed);
                 return Err(ExpError::Layout(
                     "CPU không kịp trả expert cho card trong 1 giây: máy đang thiếu RAM hoặc quá tải"
                         .into(),
                 ));
             }
+            self.relay.pause.relayed();
             Ok(Some(out))
         });
         if out.is_err() {

@@ -63,6 +63,25 @@ pub mod forward {
     /// PLE lớp 1 của lô gom song song chia thành chừng này đoạn: đoạn sau đang gom thì PLE của
     /// đoạn trước đã tính.
     pub const PLE_PARTS: usize = 4;
+
+    /// Tiếp sức nghỉ bao lâu sau khi CPU không kịp trả lời card (`exp/forward/relay/pause.rs`).
+    pub mod pause {
+        /// Token đường thường dưới mức này là trôi chảy. Bình thường mất 15–60 ms; card bỏ cuộc khi một
+        /// lớp phải đợi hơn 1 giây.
+        pub const SMOOTH_MS: u64 = 300;
+
+        /// Số token trôi chảy liên tiếp phải thấy trước khi tiếp sức lại, khoảng 2 giây.
+        pub const SMOOTH_TOKENS: u32 = 64;
+
+        /// Nghẽn lại trước khi được bỏ qua thì số trên gấp đôi, tối đa chừng này lần.
+        pub const DOUBLINGS: u32 = 6;
+
+        /// Lần nghẽn phải nạp lại nhiều token thì đợi ít nhất một phần chừng này của số đó.
+        pub const REREAD_SHARE: usize = 16;
+
+        /// Tiếp sức yên ổn chừng này token thì quên các lần nghẽn cũ.
+        pub const CALM: u32 = 4096;
+    }
 }
 
 pub mod habit {

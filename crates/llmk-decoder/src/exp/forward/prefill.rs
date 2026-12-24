@@ -82,7 +82,9 @@ impl ExpModel {
             cache.verify_begin();
         }
         let mut heads = Vec::with_capacity(n);
+        let start = std::time::Instant::now();
         let ran = self.chunk_decode(seq, session, embeds, tokens, Some(&mut heads));
+        self.relay_wait(start.elapsed());
         seq.verify.active = 0;
         // Lỗi sau khi ghi trạng thái phải huỷ chuỗi.
         let mark = SeqMark {

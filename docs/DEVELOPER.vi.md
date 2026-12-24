@@ -132,7 +132,7 @@ Tiếp sức cần mọi expert trong RAM và router 256/8. Không đủ thì ca
 
 **Đoán trước nhiều token.** Khi model đang chép lại một đoạn của ngữ cảnh, llmk đoán tối đa 6 token bằng n-gram rồi kiểm cả lô trong một lượt. Chỉ đoán khi hậu tố khớp 16 token và đã đoán đúng 12 token liên tiếp, vì đoán sai tốn hơn một bước thường. Sai thì trạng thái quay về sau token đúng cuối cùng nhờ mốc lưu trên card.
 
-**CPU bị nghẽn** quá khoảng một giây thì card bỏ cuộc, llmk nạp lại chuỗi và tắt tiếp sức cho tới khi đóng model.
+**CPU bị nghẽn** quá khoảng một giây thì card bỏ cuộc. llmk lùi về mốc cuối của hội thoại, chỉ đọc lại phần sau mốc, và cho tiếp sức nghỉ. Tiếp sức chạy lại sau 64 token trôi chảy liên tiếp, nghẽn lại thì lần sau đợi gấp đôi (`relay/pause.rs`). Với tài liệu 18.000 token và một lần nghẽn giả lập 4 giây, câu trả lời viết tiếp sau 5,1 giây thay vì 27,4.
 
 ## Hội thoại, tài liệu dài và nhường máy
 
@@ -345,7 +345,6 @@ So với llama.cpp b13171 cùng máy, cùng file, đo ngày 12/12: viết sau pr
 
 ## Việc còn mở
 
-- Một lần CPU nghẽn tắt tiếp sức cho tới khi đóng model. Đáng sửa với `llmk api` chạy lâu.
 - Đoán trước nhiều token chưa chạy cho hội thoại quá 16.384 token.
 - Prompt nhiều lô: chỉ lô cuối được chép trước hai lớp.
 - `LLMK_PROFILE` ở đường tiếp sức chỉ in `relay_ms`, nên `ref/decode_cache_check.py --profile` có thể không đọc được. Suy từ code, chưa chạy.

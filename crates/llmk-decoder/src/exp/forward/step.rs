@@ -31,6 +31,7 @@ pub(super) fn run(
     token: u32,
     ple: Option<&PleToken>,
 ) -> Result<Option<Vec<f32>>, ExpError> {
+    let start = Instant::now();
     if !crate::gpu::res_write(&seq.state.residual)? {
         return Ok(None);
     }
@@ -95,6 +96,7 @@ pub(super) fn run(
     }
     step.hc += since(tick);
     step.report(session, seq);
+    model.relay_wait(start.elapsed());
     Ok(Some(mixed))
 }
 

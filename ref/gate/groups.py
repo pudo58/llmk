@@ -25,6 +25,7 @@ CONFIGS = {
     "tail128": ("docs", "24GiB", 2048, {"PREFILL_TAIL": 128}),
 }
 LONG = dict(TEST_GPU=1, LONG_CTX=1, GPU_INSERT=0, PREFILL_WARM=0)
+STALL = dict(TEST_GPU=1, RELAY_STALL=5, GPU_INSERT=0, PREFILL_GPU=0, PREFILL_WARM=0)
 # (tên, biến, tham số cargo test, số test phải chạy)
 CHAT = [
     ("nhiều lượt đặt lại", dict(TEST_GPU=1), ["--test", "reset", "reset_cycles_keep"], 1),
@@ -32,6 +33,7 @@ CHAT = [
     ("nối tiếp hội thoại", dict(TEST_GPU=1), ["--lib", "resumed_turns_match"], 1),
     ("chuỗi dài, trùng bit", LONG, ["--lib", "decode::resume_tests"], 6),
     ("đổi sang chuỗi dài giữa chừng", dict(TEST_GPU=1, LONG_CTX=2040), ["--lib", "resumed_turns_cross"], 1),
+    ("CPU nghẽn giữa câu trả lời", STALL, ["--lib", "a_stalled_answer"], 1),
 ]
 
 

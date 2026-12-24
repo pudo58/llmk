@@ -132,7 +132,7 @@ The relay needs all experts in RAM and a 256/8 router. Without them the card wai
 
 **Guessing several tokens.** When the model is copying part of its context, llmk guesses up to 6 tokens from n-grams and checks them in one pass. It only guesses after a 16-token suffix match and 12 correct guesses in a row, because a wrong guess costs more than a normal step. On a mistake the state returns to the last correct token from checkpoints on the card.
 
-**If the CPU stalls** for more than about a second, the card gives up, llmk reloads the sequence and turns the relay off until the model is closed.
+**If the CPU stalls** for more than about a second, the card gives up. llmk returns to the last mark of the conversation, reads again only what came after it, and lets the relay rest. It comes back after 64 smooth tokens in a row, twice as many after each repeated stall (`relay/pause.rs`). With an 18,000-token document and a simulated 4-second stall, the answer resumed after 5.1 seconds instead of 27.4.
 
 ## Conversations, long documents and sharing
 
@@ -345,7 +345,6 @@ Read this before trying a new idea. Numbers are tokens/s unless noted.
 
 ## Open work
 
-- One CPU stall turns the relay off until the model is closed. Worth fixing for a long-running `llmk api`.
 - Several tokens are not guessed at once in conversations over 16,384 tokens.
 - In prompts of several batches, only the last batch copies two layers ahead.
 - On the relay path `LLMK_PROFILE` prints only `relay_ms`, so `ref/decode_cache_check.py --profile` may fail to parse it. Inferred from the code, not run.
