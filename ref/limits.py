@@ -3,6 +3,7 @@
 Chạy từ gốc repo: `python ref/limits.py`. Mã thoát 1 nếu có vi phạm.
 
 - Mỗi file `.rs`/`.py` trong `crates/` và `ref/` tối đa `MAX_LINES` dòng.
+- Mỗi hàm tối đa `MAX_FN_LINES` dòng, từ dòng `fn` tới dấu đóng, trừ mã test.
 - Mỗi kiểu tối đa `MAX_METHODS` hàm trong các khối `impl` inherent cộng lại; mỗi
   `impl Trait for Kiểu` tính riêng.
 - `const` cấp module hoặc trong `impl` chỉ được khai báo trong `crates/llmk-consts`
@@ -15,6 +16,7 @@ import re
 import sys
 
 MAX_LINES = 650
+MAX_FN_LINES = 150
 MAX_METHODS = 25
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 
@@ -98,10 +100,10 @@ def test_file(rel):
     )
 
 
-def scan_rust(path, rel, methods, consts):
+def scan_rust(path, rel, methods, consts, long_fns):
     toks = tokens(path.read_text(encoding="utf-8"))
     is_test = test_file(rel)
-    # stack phần tử: (loại, tên kiểu hoặc None, là test)
+    # stack phần tử: (loại, tên kiểu hoặc tên hàm, là test, dòng bắt đầu)
     stack = []
     pending = None  # ("impl", key) | ("mod_test",) | ("other",)
     attr_test = False
@@ -117,6 +119,8 @@ def scan_rust(path, rel, methods, consts):
                 j += 1
             body = [t[1] for t in toks[start:j - 1]]
             if body[:1] == ["cfg"] and "test" in body and "not" not in body:
+                attr_test = True
+            if body == ["test"]:
                 attr_test = True
             i = j
             continue
@@ -142,12 +146,12 @@ def scan_rust(path, rel, methods, consts):
                 key = f"{ty} as {trait}"
             else:
                 key = type_name(head)
-            pending = ("impl", key, attr_test)
+            pending = ("impl", key, attr_test, line)
             attr_test = False
             i = j
             continue
         if kind == "id" and text == "mod" and toks[i + 2][1] == "{":
-            pending = ("mod", None, attr_test)
+            pending = ("mod", None, attr_test, line)
             attr_test = False
             i += 2
             continue
@@ -156,7 +160,7 @@ def scan_rust(path, rel, methods, consts):
             if top and top[0] == "impl" and pending is None:
                 key = (str(rel), top[1])
                 methods.setdefault(key, []).append(toks[i + 1][1])
-            pending = ("fn", None, attr_test)
+            pending = ("fn", toks[i + 1][1], attr_test, line)
             attr_test = False
         elif kind == "id" and text == "const" and pending is None and toks[i - 1][1] not in ("*", "<", ","):
             nxt = toks[i + 1][1]
@@ -170,10 +174,13 @@ def scan_rust(path, rel, methods, consts):
                 stack.append(pending)
                 pending = None
             else:
-                stack.append(("block", None, False))
+                stack.append(("block", None, False, line))
             attr_test = False
         elif text == "}":
-            stack.pop()
+            what, name, test, first = stack.pop()
+            length = line - first + 1
+            if what == "fn" and length > MAX_FN_LINES and not (test or in_test):
+                long_fns.append((length, str(rel), first, name))
         elif text == ";":
             if pending and pending[0] == "fn":
                 pending = None
@@ -195,7 +202,7 @@ def type_name(head):
 
 
 def main():
-    long_files, methods, consts, env_reads = [], {}, [], []
+    long_files, long_fns, methods, consts, env_reads = [], [], {}, [], []
     files = sorted((ROOT / "crates").rglob("*.rs")) + sorted((ROOT / "crates").rglob("*.py"))
     files += sorted((ROOT / "ref").rglob("*.py"))
     for path in files:
@@ -208,7 +215,7 @@ def main():
         if path.suffix != ".rs":
             continue
         crate = rel.parts[1]
-        scan_rust(path, rel, methods, consts if crate != "llmk-consts" else [])
+        scan_rust(path, rel, methods, consts if crate != "llmk-consts" else [], long_fns)
         if crate != "llmk-env":
             for n, text in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
                 if re.search(r"\benv::(var|var_os|vars|vars_os)\b", text):
@@ -220,15 +227,17 @@ def main():
     fat = sorted(((len(v), k) for k, v in by_type.items() if len(v) > MAX_METHODS), reverse=True)
     for lines, rel in sorted(long_files, reverse=True):
         print(f"dài {lines:5} {rel}")
+    for length, rel, line, name in sorted(long_fns, reverse=True):
+        print(f"hàm {length:5} {rel}:{line} {name}")
     for count, (crate, key) in fat:
         print(f"method {count:4} {crate}::{key}")
     for rel, line, name in consts:
         print(f"const {rel}:{line} {name}")
     for rel, line, text in env_reads:
         print(f"env {rel}:{line} {text}")
-    total = len(long_files) + len(fat) + len(consts) + len(env_reads)
+    total = len(long_files) + len(long_fns) + len(fat) + len(consts) + len(env_reads)
     print(
-        f"tổng: {len(long_files)} file dài, {len(fat)} kiểu nhiều method, "
+        f"tổng: {len(long_files)} file dài, {len(long_fns)} hàm dài, {len(fat)} kiểu nhiều method, "
         f"{len(consts)} const ngoài llmk-consts, {len(env_reads)} chỗ đọc env"
     )
     return 1 if total else 0

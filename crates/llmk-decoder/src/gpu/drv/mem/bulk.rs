@@ -100,11 +100,7 @@ impl BulkOps for Device {
         let mut from = src;
         let mut to = dst;
         let mut words = (bytes / 4) as u32;
-        let mut args = [
-            std::ptr::addr_of_mut!(from).cast::<c_void>(),
-            std::ptr::addr_of_mut!(to).cast::<c_void>(),
-            std::ptr::addr_of_mut!(words).cast::<c_void>(),
-        ];
+        let mut args = args![from, to, words];
         let grid = words.div_ceil(4 * BLOCK);
         self.enqueue(self.kernels[K_HOST_COPY], grid, BLOCK, &mut args)
     }

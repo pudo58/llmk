@@ -14,8 +14,7 @@ pub(crate) fn step_flow(
     if !w.gpu_route {
         return Ok(None);
     }
-    let [gate, up, down] = w.shared.map(|m| m.bytes(session));
-    let Some(shared) = crate::gpu::lookup_shared(gate, up, down, cfg.ffn, cfg.hidden) else {
+    let Some(shared) = shared_mats(session, cfg, w) else {
         return Ok(None);
     };
     let mut inject = vec![0f32; cfg.hc];

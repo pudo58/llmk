@@ -203,17 +203,7 @@ impl PickOps for Device {
         let mut scales = keys + (cap * LANE_BYTES) as u64;
         let (mut lanes, mut span) = (self.scan.lanes as u32, SCAN_LANES as u32);
         let mut most = TILE_HITS as u32;
-        let mut args = [
-            std::ptr::addr_of_mut!(keys).cast::<c_void>(),
-            std::ptr::addr_of_mut!(scales).cast::<c_void>(),
-            std::ptr::addr_of_mut!(q).cast::<c_void>(),
-            std::ptr::addr_of_mut!(info).cast::<c_void>(),
-            std::ptr::addr_of_mut!(count).cast::<c_void>(),
-            std::ptr::addr_of_mut!(hits).cast::<c_void>(),
-            std::ptr::addr_of_mut!(lanes).cast::<c_void>(),
-            std::ptr::addr_of_mut!(span).cast::<c_void>(),
-            std::ptr::addr_of_mut!(most).cast::<c_void>(),
-        ];
+        let mut args = args![keys, scales, q, info, count, hits, lanes, span, most];
         let segments = self.scan.lanes.div_ceil(SCAN_LANES) as u32;
         self.enqueue_2d(
             self.kernels[K_PICK_SCAN],

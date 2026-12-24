@@ -118,14 +118,7 @@ impl GemvRowsOps for Device {
         let mut pcols = cols;
         let mut prows = rows;
         let mut psplit = split;
-        let mut args = [
-            std::ptr::addr_of_mut!(pw).cast::<c_void>(),
-            std::ptr::addr_of_mut!(px).cast::<c_void>(),
-            std::ptr::addr_of_mut!(py).cast::<c_void>(),
-            std::ptr::addr_of_mut!(pcols).cast::<c_void>(),
-            std::ptr::addr_of_mut!(prows).cast::<c_void>(),
-            std::ptr::addr_of_mut!(psplit).cast::<c_void>(),
-        ];
+        let mut args = args![pw, px, py, pcols, prows, psplit];
         let rows_per_block = 4 / split;
         self.enqueue_2d(func, rows.div_ceil(rows_per_block), n, 128, &mut args)
     }
@@ -165,16 +158,7 @@ impl GemvRowsOps for Device {
         let mut psplit = split;
         let mut prank = rank;
         let mut pscale = scale;
-        let mut args = [
-            std::ptr::addr_of_mut!(pw).cast::<c_void>(),
-            std::ptr::addr_of_mut!(px).cast::<c_void>(),
-            std::ptr::addr_of_mut!(py).cast::<c_void>(),
-            std::ptr::addr_of_mut!(pcols).cast::<c_void>(),
-            std::ptr::addr_of_mut!(prows).cast::<c_void>(),
-            std::ptr::addr_of_mut!(psplit).cast::<c_void>(),
-            std::ptr::addr_of_mut!(prank).cast::<c_void>(),
-            std::ptr::addr_of_mut!(pscale).cast::<c_void>(),
-        ];
+        let mut args = args![pw, px, py, pcols, prows, psplit, prank, pscale];
         let rows_per_block = 4 / split;
         self.enqueue(func, rows.div_ceil(rows_per_block), 128, &mut args)
     }
@@ -241,9 +225,6 @@ impl GemvRowsOps for Device {
         m: usize,
         tile: bool,
     ) -> Result<(), GpuError> {
-        macro_rules! args {
-            ($($p:ident),+ $(,)?) => { [$(std::ptr::addr_of_mut!($p).cast::<c_void>()),+] };
-        }
         let mut w = mat.ptr;
         let mut xs = stride as u32;
         let mut rows = mat.rows as u32;
@@ -421,15 +402,7 @@ impl GemvRowsOps for Device {
         let mut prows = rows;
         let mut psplit = split;
         let mut pm = count;
-        let mut args = [
-            std::ptr::addr_of_mut!(pw).cast::<c_void>(),
-            std::ptr::addr_of_mut!(px).cast::<c_void>(),
-            std::ptr::addr_of_mut!(py).cast::<c_void>(),
-            std::ptr::addr_of_mut!(pcols).cast::<c_void>(),
-            std::ptr::addr_of_mut!(prows).cast::<c_void>(),
-            std::ptr::addr_of_mut!(psplit).cast::<c_void>(),
-            std::ptr::addr_of_mut!(pm).cast::<c_void>(),
-        ];
+        let mut args = args![pw, px, py, pcols, prows, psplit, pm];
         self.enqueue_2d(
             func,
             rows.div_ceil(rows_per_block),
@@ -461,14 +434,7 @@ impl GemvRowsOps for Device {
         let mut pcols = cols;
         let mut prows = rows;
         let mut psplit = split;
-        let mut args = [
-            std::ptr::addr_of_mut!(pw).cast::<c_void>(),
-            std::ptr::addr_of_mut!(px).cast::<c_void>(),
-            std::ptr::addr_of_mut!(py).cast::<c_void>(),
-            std::ptr::addr_of_mut!(pcols).cast::<c_void>(),
-            std::ptr::addr_of_mut!(prows).cast::<c_void>(),
-            std::ptr::addr_of_mut!(psplit).cast::<c_void>(),
-        ];
+        let mut args = args![pw, px, py, pcols, prows, psplit];
         let rows_per_block = 4 / split;
         self.enqueue(func, rows.div_ceil(rows_per_block), 128, &mut args)
     }

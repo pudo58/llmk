@@ -63,11 +63,7 @@ fn moe_fast_dequant_matches_old_bits() {
                 dev.kernels[K_DEQUANT],
                 blocks as u32,
                 DEQUANT_BLOCK,
-                &mut [
-                    std::ptr::addr_of_mut!(psrc).cast(),
-                    std::ptr::addr_of_mut!(pdst).cast(),
-                    std::ptr::addr_of_mut!(pkind).cast(),
-                ],
+                &mut args![psrc, pdst, pkind],
             )
             .unwrap();
             dev.launch_dequant_fast(d_src, d_got, blocks as u32, kind)
@@ -109,17 +105,7 @@ fn moe_fast_dequant_matches_old_bits() {
             blocks as u32,
             6,
             DEQUANT_BLOCK,
-            &mut [
-                std::ptr::addr_of_mut!(pdst).cast(),
-                std::ptr::addr_of_mut!(pstride).cast(),
-                std::ptr::addr_of_mut!(s0).cast(),
-                std::ptr::addr_of_mut!(s1).cast(),
-                std::ptr::addr_of_mut!(s2).cast(),
-                std::ptr::addr_of_mut!(s3).cast(),
-                std::ptr::addr_of_mut!(s4).cast(),
-                std::ptr::addr_of_mut!(s5).cast(),
-                std::ptr::addr_of_mut!(pkinds).cast(),
-            ],
+            &mut args![pdst, pstride, s0, s1, s2, s3, s4, s5, pkinds],
         )
         .unwrap();
         dev.launch_deq_grp_fast(d_got, stride, srcs, kinds, blocks as u32, 6)
@@ -170,14 +156,7 @@ fn moe_fast_mma_matches_old_bits() {
             (inter / 128) as u32,
             (mp / 16) as u32,
             128,
-            &mut [
-                std::ptr::addr_of_mut!(pa).cast(),
-                std::ptr::addr_of_mut!(pg).cast(),
-                std::ptr::addr_of_mut!(pu).cast(),
-                std::ptr::addr_of_mut!(ph).cast(),
-                std::ptr::addr_of_mut!(pk).cast(),
-                std::ptr::addr_of_mut!(pn).cast(),
-            ],
+            &mut args![pa, pg, pu, ph, pk, pn],
         )
         .unwrap();
         dev.stream_sync().unwrap();
@@ -244,20 +223,7 @@ fn moe_fast_mma_matches_old_bits() {
             (inter / 128) as u32,
             (total / 16) as u32,
             128,
-            &mut [
-                std::ptr::addr_of_mut!(pa).cast(),
-                std::ptr::addr_of_mut!(g0).cast(),
-                std::ptr::addr_of_mut!(u0).cast(),
-                std::ptr::addr_of_mut!(g1).cast(),
-                std::ptr::addr_of_mut!(u1).cast(),
-                std::ptr::addr_of_mut!(g2).cast(),
-                std::ptr::addr_of_mut!(u2).cast(),
-                std::ptr::addr_of_mut!(ph).cast(),
-                std::ptr::addr_of_mut!(pk).cast(),
-                std::ptr::addr_of_mut!(pn).cast(),
-                std::ptr::addr_of_mut!(t1).cast(),
-                std::ptr::addr_of_mut!(t2).cast(),
-            ],
+            &mut args![pa, g0, u0, g1, u1, g2, u2, ph, pk, pn, t1, t2],
         )
         .unwrap();
         dev.stream_sync().unwrap();
@@ -309,16 +275,7 @@ fn moe_fast_mma_matches_old_bits() {
             (hid / 256) as u32,
             (mp / 16) as u32,
             128,
-            &mut [
-                std::ptr::addr_of_mut!(ph).cast(),
-                std::ptr::addr_of_mut!(pd).cast(),
-                std::ptr::addr_of_mut!(pidx).cast(),
-                std::ptr::addr_of_mut!(pwt).cast(),
-                std::ptr::addr_of_mut!(pout).cast(),
-                std::ptr::addr_of_mut!(pk).cast(),
-                std::ptr::addr_of_mut!(pn).cast(),
-                std::ptr::addr_of_mut!(pm).cast(),
-            ],
+            &mut args![ph, pd, pidx, pwt, pout, pk, pn, pm],
         )
         .unwrap();
         let mut ref_o = vec![0f32; init_out.len()];
@@ -397,17 +354,7 @@ fn moe_fast_bench() {
                     blocks,
                     cnt as u32,
                     DEQUANT_BLOCK,
-                    &mut [
-                        std::ptr::addr_of_mut!(pd).cast(),
-                        std::ptr::addr_of_mut!(ps).cast(),
-                        std::ptr::addr_of_mut!(s0).cast(),
-                        std::ptr::addr_of_mut!(s1).cast(),
-                        std::ptr::addr_of_mut!(s2).cast(),
-                        std::ptr::addr_of_mut!(s3).cast(),
-                        std::ptr::addr_of_mut!(s4).cast(),
-                        std::ptr::addr_of_mut!(s5).cast(),
-                        std::ptr::addr_of_mut!(pk).cast(),
-                    ],
+                    &mut args![pd, ps, s0, s1, s2, s3, s4, s5, pk],
                 )
                 .unwrap();
             }),
@@ -440,14 +387,7 @@ fn moe_fast_bench() {
                     4,
                     mp / 16,
                     128,
-                    &mut [
-                        std::ptr::addr_of_mut!(pa).cast(),
-                        std::ptr::addr_of_mut!(pg).cast(),
-                        std::ptr::addr_of_mut!(pu).cast(),
-                        std::ptr::addr_of_mut!(ph).cast(),
-                        std::ptr::addr_of_mut!(pk).cast(),
-                        std::ptr::addr_of_mut!(pn).cast(),
-                    ],
+                    &mut args![pa, pg, pu, ph, pk, pn],
                 )
                 .unwrap();
             }),
@@ -499,20 +439,7 @@ fn moe_fast_bench() {
                     4,
                     (3 * mp / 16) as u32,
                     128,
-                    &mut [
-                        std::ptr::addr_of_mut!(pa).cast(),
-                        std::ptr::addr_of_mut!(g0).cast(),
-                        std::ptr::addr_of_mut!(u0).cast(),
-                        std::ptr::addr_of_mut!(g1).cast(),
-                        std::ptr::addr_of_mut!(u1).cast(),
-                        std::ptr::addr_of_mut!(g2).cast(),
-                        std::ptr::addr_of_mut!(u2).cast(),
-                        std::ptr::addr_of_mut!(ph).cast(),
-                        std::ptr::addr_of_mut!(pk).cast(),
-                        std::ptr::addr_of_mut!(pn).cast(),
-                        std::ptr::addr_of_mut!(t1).cast(),
-                        std::ptr::addr_of_mut!(t2).cast(),
-                    ],
+                    &mut args![pa, g0, u0, g1, u1, g2, u2, ph, pk, pn, t1, t2],
                 )
                 .unwrap();
             }),
@@ -574,16 +501,7 @@ fn moe_fast_bench() {
                     8,
                     mp / 16,
                     128,
-                    &mut [
-                        std::ptr::addr_of_mut!(ph).cast(),
-                        std::ptr::addr_of_mut!(pd).cast(),
-                        std::ptr::addr_of_mut!(pi).cast(),
-                        std::ptr::addr_of_mut!(pw).cast(),
-                        std::ptr::addr_of_mut!(po).cast(),
-                        std::ptr::addr_of_mut!(pk).cast(),
-                        std::ptr::addr_of_mut!(pn).cast(),
-                        std::ptr::addr_of_mut!(pm).cast(),
-                    ],
+                    &mut args![ph, pd, pi, pw, po, pk, pn, pm],
                 )
                 .unwrap();
             }),

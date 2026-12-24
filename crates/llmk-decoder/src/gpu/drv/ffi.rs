@@ -146,7 +146,8 @@ impl Api {
         })
     }
 
-    pub(super) unsafe fn open_device(self) -> Result<Device, GpuError> {
+    /// Khởi tạo CUDA và giữ primary context của card 0, đặt nó làm context hiện tại.
+    fn open_context(&self) -> Result<(i32, *mut c_void), GpuError> {
         // SAFETY: caller vừa load DLL; cuInit một lần cho tiến trình.
         let code = unsafe { (self.init)(0) };
         if code != 0 {
@@ -183,42 +184,51 @@ impl Api {
             unsafe { (self.release)(device) };
             return Err(GpuError::cuda(code, format!("cuCtxSetCurrent {code}")));
         }
+        Ok((device, ctx))
+    }
+
+    fn open_stream(&self) -> Result<*mut c_void, GpuError> {
         let mut stream: *mut c_void = std::ptr::null_mut();
         // SAFETY: context đã current; stream là biến cục bộ nhận handle.
         let code = unsafe { (self.stream_create)(&mut stream, 1) };
         if code != 0 || stream.is_null() {
-            // SAFETY: hoàn tác đúng một lần retain phía trên.
-            unsafe { (self.release)(device) };
             return Err(GpuError::cuda(
                 code,
                 format!("không tạo được stream ({code})"),
             ));
         }
-        let module = match load_module(&self) {
-            Ok(module) => module,
-            Err(err) => {
-                // SAFETY: stream do stream_create phía trên tạo, chưa có lệnh nào; huỷ đúng một lần.
-                unsafe { (self.stream_destroy)(stream) };
-                // SAFETY: hoàn tác đúng một lần retain phía trên.
-                unsafe { (self.release)(device) };
-                return Err(err);
-            }
-        };
+        Ok(stream)
+    }
+
+    /// Nạp PTX và tìm mọi kernel. Lỗi thì đã gỡ module.
+    fn open_kernels(&self) -> Result<(*mut c_void, [usize; KERNEL_NAMES.len()]), GpuError> {
+        let module = load_module(self)?;
         let mut kernels = [0usize; KERNEL_NAMES.len()];
-        for (slot, name) in KERNEL_NAMES.iter().enumerate() {
-            match kernel(&self, module, name) {
-                Ok(func) => kernels[slot] = func as usize,
+        for (slot, name) in kernels.iter_mut().zip(KERNEL_NAMES) {
+            match kernel(self, module, name) {
+                Ok(func) => *slot = func as usize,
                 Err(err) => {
                     // SAFETY: module do load_module phía trên nạp; gỡ đúng một lần.
                     unsafe { (self.unload)(module) };
-                    // SAFETY: stream do stream_create phía trên tạo, chưa có lệnh nào; huỷ đúng một lần.
-                    unsafe { (self.stream_destroy)(stream) };
-                    // SAFETY: hoàn tác đúng một lần retain phía trên.
-                    unsafe { (self.release)(device) };
                     return Err(err);
                 }
             }
         }
+        Ok((module, kernels))
+    }
+
+    pub(super) unsafe fn open_device(self) -> Result<Device, GpuError> {
+        let (device, ctx) = self.open_context()?;
+        let stream = self.open_stream().inspect_err(|_| {
+            // SAFETY: hoàn tác đúng một lần retain của `open_context`.
+            unsafe { (self.release)(device) };
+        })?;
+        let (module, kernels) = self.open_kernels().inspect_err(|_| {
+            // SAFETY: stream vừa tạo, chưa có lệnh nào; huỷ đúng một lần.
+            unsafe { (self.stream_destroy)(stream) };
+            // SAFETY: hoàn tác đúng một lần retain của `open_context`.
+            unsafe { (self.release)(device) };
+        })?;
         Ok(Device {
             tape: tape::Tape::new(
                 KERNEL_NAMES

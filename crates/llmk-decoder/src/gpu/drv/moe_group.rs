@@ -9,7 +9,6 @@
 //! Vùng làm việc là `batch_tmp` (vùng tạm HC/combine của lô): giữa router và combine MoE nó không
 //! chứa gì còn cần, và mọi lệnh chạy theo thứ tự trên compute stream. Không cấp thêm VRAM, để số
 //! expert vừa card (và vì vậy logits) giữ như R8g.
-use std::ffi::c_void;
 
 use super::{DevKind, DevMat, Device, GpuError, K_MMA_GATH_GRP, no_retry};
 // Kernel gộp nhận đúng ba bộ con trỏ; `GROUP_ROWS` là cỡ vùng `XH`/`H`.
@@ -269,20 +268,7 @@ impl MoeGroupOps for Device {
             let [mut ia0, mut ia1, mut ia2] = pia;
             let mut rb1 = bound(1, 1);
             let mut rb2 = bound(2, 1);
-            let mut args = [
-                std::ptr::addr_of_mut!(px).cast::<c_void>(),
-                std::ptr::addr_of_mut!(pidx).cast::<c_void>(),
-                std::ptr::addr_of_mut!(pout).cast::<c_void>(),
-                std::ptr::addr_of_mut!(phid).cast::<c_void>(),
-                std::ptr::addr_of_mut!(m0).cast::<c_void>(),
-                std::ptr::addr_of_mut!(m1).cast::<c_void>(),
-                std::ptr::addr_of_mut!(m2).cast::<c_void>(),
-                std::ptr::addr_of_mut!(ia0).cast::<c_void>(),
-                std::ptr::addr_of_mut!(ia1).cast::<c_void>(),
-                std::ptr::addr_of_mut!(ia2).cast::<c_void>(),
-                std::ptr::addr_of_mut!(rb1).cast::<c_void>(),
-                std::ptr::addr_of_mut!(rb2).cast::<c_void>(),
-            ];
+            let mut args = args![px, pidx, pout, phid, m0, m1, m2, ia0, ia1, ia2, rb1, rb2];
             self.enqueue(self.kernels[K_MMA_GATH_GRP], total as u32, 256, &mut args)?;
         }
 

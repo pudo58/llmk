@@ -245,12 +245,7 @@ impl RelayOps for Device {
     fn relay_out(&self, mut row: u64, mut x: u64) -> Result<(), GpuError> {
         let mut slot = self.relay_slot(row)?;
         let mut cell = self.relay.cell;
-        let mut args = [
-            std::ptr::addr_of_mut!(slot).cast::<c_void>(),
-            std::ptr::addr_of_mut!(row).cast::<c_void>(),
-            std::ptr::addr_of_mut!(x).cast::<c_void>(),
-            std::ptr::addr_of_mut!(cell).cast::<c_void>(),
-        ];
+        let mut args = args![slot, row, x, cell];
         self.enqueue(self.kernels[K_RELAY_OUT], 1, 512, &mut args)
     }
 
@@ -258,13 +253,7 @@ impl RelayOps for Device {
         let mut slot = self.relay_slot(row)? + IN as u64;
         let mut cell = self.relay.cell;
         let mut limit = RELAY_SPINS;
-        let mut args = [
-            std::ptr::addr_of_mut!(slot).cast::<c_void>(),
-            std::ptr::addr_of_mut!(row).cast::<c_void>(),
-            std::ptr::addr_of_mut!(y).cast::<c_void>(),
-            std::ptr::addr_of_mut!(cell).cast::<c_void>(),
-            std::ptr::addr_of_mut!(limit).cast::<c_void>(),
-        ];
+        let mut args = args![slot, row, y, cell, limit];
         self.enqueue(self.kernels[K_RELAY_IN], 1, 512, &mut args)?;
         self.submit()
     }

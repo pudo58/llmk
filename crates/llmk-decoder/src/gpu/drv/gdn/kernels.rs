@@ -179,20 +179,7 @@ impl GdnKernelOps for Device {
         let mut pd = u32::try_from(d).unwrap_or(0);
         let mut pnqk = u32::try_from(n_qk).unwrap_or(0);
         let mut peps = eps;
-        let mut args = [
-            std::ptr::addr_of_mut!(ps).cast::<c_void>(),
-            std::ptr::addr_of_mut!(pq).cast::<c_void>(),
-            std::ptr::addr_of_mut!(pk).cast::<c_void>(),
-            std::ptr::addr_of_mut!(pv).cast::<c_void>(),
-            std::ptr::addr_of_mut!(pz).cast::<c_void>(),
-            std::ptr::addr_of_mut!(pg).cast::<c_void>(),
-            std::ptr::addr_of_mut!(pb).cast::<c_void>(),
-            std::ptr::addr_of_mut!(pn).cast::<c_void>(),
-            std::ptr::addr_of_mut!(po).cast::<c_void>(),
-            std::ptr::addr_of_mut!(pd).cast::<c_void>(),
-            std::ptr::addr_of_mut!(pnqk).cast::<c_void>(),
-            std::ptr::addr_of_mut!(peps).cast::<c_void>(),
-        ];
+        let mut args = args![ps, pq, pk, pv, pz, pg, pb, pn, po, pd, pnqk, peps];
         let grid = u32::try_from(n_v).map_err(|_| GpuError::msg("quá nhiều head"))?;
         if d != 128 {
             return Err(GpuError::msg("gdn2 cần d = 128"));
@@ -217,14 +204,7 @@ impl GdnKernelOps for Device {
         let mut po = out;
         let mut pch = u32::try_from(channels).unwrap_or(0);
         let mut pk = u32::try_from(k).unwrap_or(0);
-        let mut args = [
-            std::ptr::addr_of_mut!(pcur).cast::<c_void>(),
-            std::ptr::addr_of_mut!(ph).cast::<c_void>(),
-            std::ptr::addr_of_mut!(pw).cast::<c_void>(),
-            std::ptr::addr_of_mut!(po).cast::<c_void>(),
-            std::ptr::addr_of_mut!(pch).cast::<c_void>(),
-            std::ptr::addr_of_mut!(pk).cast::<c_void>(),
-        ];
+        let mut args = args![pcur, ph, pw, po, pch, pk];
         let grid = (channels as u32).div_ceil(128);
         self.enqueue(self.kernels[K_DWCONV], grid, 128, &mut args)
     }
@@ -236,22 +216,14 @@ impl GdnKernelOps for Device {
         mut conv: u64,
         mut eps: f32,
     ) -> Result<(), GpuError> {
-        let mut args = [
-            std::ptr::addr_of_mut!(x).cast::<c_void>(),
-            std::ptr::addr_of_mut!(hist).cast::<c_void>(),
-            std::ptr::addr_of_mut!(conv).cast::<c_void>(),
-            std::ptr::addr_of_mut!(eps).cast::<c_void>(),
-        ];
+        let mut args = args![x, hist, conv, eps];
         self.enqueue(self.kernels[K_DELTA_FUSED], 64, 128, &mut args)
     }
 
     fn launch_silu(&self, x: u64, n: usize) -> Result<(), GpuError> {
         let mut px = x;
         let mut pn = u32::try_from(n).unwrap_or(0);
-        let mut args = [
-            std::ptr::addr_of_mut!(px).cast::<c_void>(),
-            std::ptr::addr_of_mut!(pn).cast::<c_void>(),
-        ];
+        let mut args = args![px, pn];
         self.enqueue(
             self.kernels[K_SILU],
             (n as u32).div_ceil(128),
@@ -267,11 +239,7 @@ impl GdnKernelOps for Device {
         let mut px = x;
         let mut ph = u32::try_from(heads).unwrap_or(0);
         let mut pe = eps;
-        let mut args = [
-            std::ptr::addr_of_mut!(px).cast::<c_void>(),
-            std::ptr::addr_of_mut!(ph).cast::<c_void>(),
-            std::ptr::addr_of_mut!(pe).cast::<c_void>(),
-        ];
+        let mut args = args![px, ph, pe];
         let grid = u32::try_from(heads).unwrap_or(0);
         self.enqueue(self.kernels[K_L2], grid, 128, &mut args)
     }

@@ -7,7 +7,7 @@ use llmk_consts::decoder::gpu::drv::attn::ATTN_SPLIT_MAX;
 
 /// Lịch prefill theo lô. `Fixed`: router 256/8 trên card (A2, many, M3). `HostRows`: router khác
 /// hình dạng; chiếu router cả lô một lần trên card, chọn trên CPU, rồi đi đường expert trượt
-/// theo lô. Lớp nào card không nhận thì FFN của lớp đó đi từng token (`chunk_ffn_token`).
+/// theo lô. Lớp nào card không nhận thì FFN của lớp đó đi từng token (`LayerRun::ffn_tokens`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Prefill {
     Off,

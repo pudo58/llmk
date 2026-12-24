@@ -4,8 +4,6 @@
 //! theo token, cùng kernel với bước một token nên trùng bit. Mọi vùng nằm ở địa chỉ cố định, nên
 //! lệnh của các lượt cùng `n` giống nhau và chạy bằng graph (`tape.rs`).
 
-use std::ffi::c_void;
-
 use super::attn_relay::StorePtrs;
 use super::dense::AttnRowMode;
 use super::ops::*;
@@ -62,10 +60,6 @@ pub(crate) struct LotMoe {
     pub sgate: u64,
     pub kinds: [DevKind; 2],
     pub shared: (DevMat, DevMat, DevMat),
-}
-
-macro_rules! args {
-    ($($p:ident),+ $(,)?) => { [$(std::ptr::addr_of_mut!($p).cast::<c_void>()),+] };
 }
 
 pub(crate) trait LotOps {

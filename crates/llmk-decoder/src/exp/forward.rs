@@ -24,6 +24,7 @@ use lot::LotSteps;
 mod ple_stream;
 mod relay;
 use relay::RelaySteps;
+mod step;
 mod turn;
 pub(crate) use flow::{moe_shape, warm_experts};
 pub(crate) use relay::{RamView, relay_late};
@@ -205,7 +206,7 @@ impl ExpModel {
         }
         self.lengthen(seq, 1)?;
         if crate::gpu::gpu_on()
-            && let Some(out) = self.step_dev(seq, session, token, ple)?
+            && let Some(out) = step::run(self, seq, session, token, ple)?
         {
             return Ok(out);
         }

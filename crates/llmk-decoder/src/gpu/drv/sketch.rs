@@ -168,37 +168,16 @@ impl SketchOps for Device {
         let mut rows = mat.rows as u32;
         let mut tiles = mat.rows.div_ceil(BLOCK) as u32;
         let block = BLOCK as u32;
-        let mut args = [
-            std::ptr::addr_of_mut!(bits).cast::<c_void>(),
-            std::ptr::addr_of_mut!(meta).cast::<c_void>(),
-            std::ptr::addr_of_mut!(px).cast::<c_void>(),
-            std::ptr::addr_of_mut!(high).cast::<c_void>(),
-            std::ptr::addr_of_mut!(best).cast::<c_void>(),
-            std::ptr::addr_of_mut!(cell).cast::<c_void>(),
-            std::ptr::addr_of_mut!(sigmas).cast::<c_void>(),
-            std::ptr::addr_of_mut!(rows).cast::<c_void>(),
-        ];
+        let mut args = args![bits, meta, px, high, best, cell, sigmas, rows];
         self.enqueue(self.kernels[K_SKETCH_SCAN], tiles, block, &mut args)?;
         if top > 0 {
             return self.sketch_lead(mat, sketch, x, top);
         }
         let grid = tiles.div_ceil(8);
-        let mut args = [
-            std::ptr::addr_of_mut!(weight).cast::<c_void>(),
-            std::ptr::addr_of_mut!(px).cast::<c_void>(),
-            std::ptr::addr_of_mut!(best).cast::<c_void>(),
-            std::ptr::addr_of_mut!(cell).cast::<c_void>(),
-            std::ptr::addr_of_mut!(tiles).cast::<c_void>(),
-        ];
+        let mut args = args![weight, px, best, cell, tiles];
         self.enqueue(self.kernels[K_SKETCH_SEED], grid, block, &mut args)?;
         let grid = tiles;
-        let mut args = [
-            std::ptr::addr_of_mut!(weight).cast::<c_void>(),
-            std::ptr::addr_of_mut!(px).cast::<c_void>(),
-            std::ptr::addr_of_mut!(high).cast::<c_void>(),
-            std::ptr::addr_of_mut!(cell).cast::<c_void>(),
-            std::ptr::addr_of_mut!(rows).cast::<c_void>(),
-        ];
+        let mut args = args![weight, px, high, cell, rows];
         self.enqueue(self.kernels[K_SKETCH_EXACT], grid, block, &mut args)
     }
 
@@ -215,32 +194,13 @@ impl SketchOps for Device {
         let mut top = top as u32;
         let block = BLOCK as u32;
         let grid = tiles.div_ceil(8);
-        let mut args = [
-            std::ptr::addr_of_mut!(weight).cast::<c_void>(),
-            std::ptr::addr_of_mut!(px).cast::<c_void>(),
-            std::ptr::addr_of_mut!(best).cast::<c_void>(),
-            std::ptr::addr_of_mut!(scores).cast::<c_void>(),
-            std::ptr::addr_of_mut!(tiles).cast::<c_void>(),
-        ];
+        let mut args = args![weight, px, best, scores, tiles];
         self.enqueue(self.kernels[K_SKETCH_SEEDS], grid, block, &mut args)?;
         let grid = tiles.div_ceil(block);
-        let mut args = [
-            std::ptr::addr_of_mut!(scores).cast::<c_void>(),
-            std::ptr::addr_of_mut!(cell).cast::<c_void>(),
-            std::ptr::addr_of_mut!(list).cast::<c_void>(),
-            std::ptr::addr_of_mut!(tiles).cast::<c_void>(),
-            std::ptr::addr_of_mut!(top).cast::<c_void>(),
-        ];
+        let mut args = args![scores, cell, list, tiles, top];
         self.enqueue(self.kernels[K_SKETCH_RANK], grid, block, &mut args)?;
         let grid = tiles;
-        let mut args = [
-            std::ptr::addr_of_mut!(weight).cast::<c_void>(),
-            std::ptr::addr_of_mut!(px).cast::<c_void>(),
-            std::ptr::addr_of_mut!(high).cast::<c_void>(),
-            std::ptr::addr_of_mut!(cell).cast::<c_void>(),
-            std::ptr::addr_of_mut!(list).cast::<c_void>(),
-            std::ptr::addr_of_mut!(rows).cast::<c_void>(),
-        ];
+        let mut args = args![weight, px, high, cell, list, rows];
         self.enqueue(self.kernels[K_SKETCH_LEAD], grid, block, &mut args)
     }
 

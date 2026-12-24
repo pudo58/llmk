@@ -93,19 +93,10 @@ impl MoeFastOps for Device {
         mut kind: u32,
     ) -> Result<(), GpuError> {
         if !deq_aligned(src, dst, kind) || blocks == 0 {
-            let mut args = [
-                std::ptr::addr_of_mut!(src).cast::<c_void>(),
-                std::ptr::addr_of_mut!(dst).cast::<c_void>(),
-                std::ptr::addr_of_mut!(kind).cast::<c_void>(),
-            ];
+            let mut args = args![src, dst, kind];
             return self.enqueue(self.kernels[K_DEQUANT], blocks, DEQUANT_BLOCK, &mut args);
         }
-        let mut args = [
-            std::ptr::addr_of_mut!(src).cast::<c_void>(),
-            std::ptr::addr_of_mut!(dst).cast::<c_void>(),
-            std::ptr::addr_of_mut!(kind).cast::<c_void>(),
-            std::ptr::addr_of_mut!(blocks).cast::<c_void>(),
-        ];
+        let mut args = args![src, dst, kind, blocks];
         self.enqueue(
             self.kernels[K_DEQUANT_FAST],
             blocks.div_ceil(4),
@@ -129,17 +120,7 @@ impl MoeFastOps for Device {
             && stride.is_multiple_of(16)
             && (0..count).all(|i| deq_aligned(srcs[i], dst, (kinds >> i) & 1));
         if !aligned || blocks == 0 {
-            let mut args = [
-                std::ptr::addr_of_mut!(dst).cast::<c_void>(),
-                std::ptr::addr_of_mut!(pstride).cast::<c_void>(),
-                std::ptr::addr_of_mut!(s0).cast::<c_void>(),
-                std::ptr::addr_of_mut!(s1).cast::<c_void>(),
-                std::ptr::addr_of_mut!(s2).cast::<c_void>(),
-                std::ptr::addr_of_mut!(s3).cast::<c_void>(),
-                std::ptr::addr_of_mut!(s4).cast::<c_void>(),
-                std::ptr::addr_of_mut!(s5).cast::<c_void>(),
-                std::ptr::addr_of_mut!(kinds).cast::<c_void>(),
-            ];
+            let mut args = args![dst, pstride, s0, s1, s2, s3, s4, s5, kinds];
             return self.enqueue_2d(
                 self.kernels[K_DEQUANT_GRP],
                 blocks,
@@ -148,18 +129,7 @@ impl MoeFastOps for Device {
                 &mut args,
             );
         }
-        let mut args = [
-            std::ptr::addr_of_mut!(dst).cast::<c_void>(),
-            std::ptr::addr_of_mut!(pstride).cast::<c_void>(),
-            std::ptr::addr_of_mut!(s0).cast::<c_void>(),
-            std::ptr::addr_of_mut!(s1).cast::<c_void>(),
-            std::ptr::addr_of_mut!(s2).cast::<c_void>(),
-            std::ptr::addr_of_mut!(s3).cast::<c_void>(),
-            std::ptr::addr_of_mut!(s4).cast::<c_void>(),
-            std::ptr::addr_of_mut!(s5).cast::<c_void>(),
-            std::ptr::addr_of_mut!(kinds).cast::<c_void>(),
-            std::ptr::addr_of_mut!(blocks).cast::<c_void>(),
-        ];
+        let mut args = args![dst, pstride, s0, s1, s2, s3, s4, s5, kinds, blocks];
         self.enqueue_2d(
             self.kernels[K_DEQUANT_GRP_FAST],
             blocks.div_ceil(4),
@@ -183,14 +153,7 @@ impl MoeFastOps for Device {
     ) -> Result<(), GpuError> {
         if !k.is_multiple_of(32) || !n.is_multiple_of(64) || !m_pad.is_multiple_of(16) || m_pad == 0
         {
-            let mut args = [
-                std::ptr::addr_of_mut!(xh).cast::<c_void>(),
-                std::ptr::addr_of_mut!(wg).cast::<c_void>(),
-                std::ptr::addr_of_mut!(wu).cast::<c_void>(),
-                std::ptr::addr_of_mut!(h).cast::<c_void>(),
-                std::ptr::addr_of_mut!(k).cast::<c_void>(),
-                std::ptr::addr_of_mut!(n).cast::<c_void>(),
-            ];
+            let mut args = args![xh, wg, wu, h, k, n];
             return self.enqueue_2d(self.kernels[K_MMA_GU], n / 128, m_pad / 16, 128, &mut args);
         }
         let (kidx, bm, block) = if use_t64 {
@@ -198,15 +161,7 @@ impl MoeFastOps for Device {
         } else {
             (K_MMA_GU_T32, 32u32, 128u32)
         };
-        let mut args = [
-            std::ptr::addr_of_mut!(xh).cast::<c_void>(),
-            std::ptr::addr_of_mut!(wg).cast::<c_void>(),
-            std::ptr::addr_of_mut!(wu).cast::<c_void>(),
-            std::ptr::addr_of_mut!(h).cast::<c_void>(),
-            std::ptr::addr_of_mut!(k).cast::<c_void>(),
-            std::ptr::addr_of_mut!(n).cast::<c_void>(),
-            std::ptr::addr_of_mut!(m_pad).cast::<c_void>(),
-        ];
+        let mut args = args![xh, wg, wu, h, k, n, m_pad];
         self.enqueue_2d(
             self.kernels[kidx],
             n / 64,
@@ -255,24 +210,8 @@ impl MoeFastOps for Device {
             0
         };
         let [mut g0, mut u0, mut g1, mut u1, mut g2, mut u2] = gu;
-        let mut args = [
-            std::ptr::addr_of_mut!(xh).cast::<c_void>(),
-            std::ptr::addr_of_mut!(g0).cast::<c_void>(),
-            std::ptr::addr_of_mut!(u0).cast::<c_void>(),
-            std::ptr::addr_of_mut!(g1).cast::<c_void>(),
-            std::ptr::addr_of_mut!(u1).cast::<c_void>(),
-            std::ptr::addr_of_mut!(g2).cast::<c_void>(),
-            std::ptr::addr_of_mut!(u2).cast::<c_void>(),
-            std::ptr::addr_of_mut!(h).cast::<c_void>(),
-            std::ptr::addr_of_mut!(k).cast::<c_void>(),
-            std::ptr::addr_of_mut!(n).cast::<c_void>(),
-            std::ptr::addr_of_mut!(r1).cast::<c_void>(),
-            std::ptr::addr_of_mut!(r2).cast::<c_void>(),
-            std::ptr::addr_of_mut!(m0).cast::<c_void>(),
-            std::ptr::addr_of_mut!(m1).cast::<c_void>(),
-            std::ptr::addr_of_mut!(m2).cast::<c_void>(),
-            std::ptr::addr_of_mut!(t1).cast::<c_void>(),
-            std::ptr::addr_of_mut!(t2).cast::<c_void>(),
+        let mut args = args![
+            xh, g0, u0, g1, u1, g2, u2, h, k, n, r1, r2, m0, m1, m2, t1, t2
         ];
         self.enqueue_2d(self.kernels[kidx], n / 64, total_tiles, block, &mut args)
     }
@@ -292,16 +231,7 @@ impl MoeFastOps for Device {
     ) -> Result<(), GpuError> {
         if !k.is_multiple_of(32) || !n.is_multiple_of(64) || m == 0 {
             let mp = m.next_multiple_of(16);
-            let mut args = [
-                std::ptr::addr_of_mut!(h).cast::<c_void>(),
-                std::ptr::addr_of_mut!(wd).cast::<c_void>(),
-                std::ptr::addr_of_mut!(idx).cast::<c_void>(),
-                std::ptr::addr_of_mut!(wt).cast::<c_void>(),
-                std::ptr::addr_of_mut!(out).cast::<c_void>(),
-                std::ptr::addr_of_mut!(k).cast::<c_void>(),
-                std::ptr::addr_of_mut!(n).cast::<c_void>(),
-                std::ptr::addr_of_mut!(m).cast::<c_void>(),
-            ];
+            let mut args = args![h, wd, idx, wt, out, k, n, m];
             return self.enqueue_2d(self.kernels[K_MMA_DN], n / 256, mp / 16, 128, &mut args);
         }
         let (kidx, bm) = if use_t64 {
@@ -309,16 +239,7 @@ impl MoeFastOps for Device {
         } else {
             (K_MMA_DN_T32, 32u32)
         };
-        let mut args = [
-            std::ptr::addr_of_mut!(h).cast::<c_void>(),
-            std::ptr::addr_of_mut!(wd).cast::<c_void>(),
-            std::ptr::addr_of_mut!(idx).cast::<c_void>(),
-            std::ptr::addr_of_mut!(wt).cast::<c_void>(),
-            std::ptr::addr_of_mut!(out).cast::<c_void>(),
-            std::ptr::addr_of_mut!(k).cast::<c_void>(),
-            std::ptr::addr_of_mut!(n).cast::<c_void>(),
-            std::ptr::addr_of_mut!(m).cast::<c_void>(),
-        ];
+        let mut args = args![h, wd, idx, wt, out, k, n, m];
         self.enqueue_2d(self.kernels[kidx], n / 64, m.div_ceil(bm), 128, &mut args)
     }
 }

@@ -139,16 +139,7 @@ impl FlowOps for Device {
         if inject == 0 || hc == 0 || gain == 0 || threads > 1024 {
             return Err(GpuError::msg("cổng trên card lệch kích thước"));
         }
-        let mut args = [
-            std::ptr::addr_of_mut!(ba).cast::<c_void>(),
-            std::ptr::addr_of_mut!(dt).cast::<c_void>(),
-            std::ptr::addr_of_mut!(a).cast::<c_void>(),
-            std::ptr::addr_of_mut!(out).cast::<c_void>(),
-            std::ptr::addr_of_mut!(inject).cast::<c_void>(),
-            std::ptr::addr_of_mut!(gain).cast::<c_void>(),
-            std::ptr::addr_of_mut!(pnv).cast::<c_void>(),
-            std::ptr::addr_of_mut!(phc).cast::<c_void>(),
-        ];
+        let mut args = args![ba, dt, a, out, inject, gain, pnv, phc];
         let block = threads.next_multiple_of(32) as u32;
         self.enqueue(self.kernels[K_FLOW_GATE], 1, block, &mut args)
     }

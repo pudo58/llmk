@@ -5,9 +5,10 @@
 - mỗi file nguồn (`.rs` và `.py`) dài tối đa 650 dòng;
 - mỗi kiểu có tối đa 25 method (method của các khối `impl` cùng kiểu cộng lại, mỗi `impl Trait` tính riêng);
 - mọi hằng số cấp module nằm trong crate `llmk-consts`;
-- mọi lần đọc biến `LLMK_*`, kể cả trong test và example, đi qua `llmk-env`.
+- mọi lần đọc biến `LLMK_*`, kể cả trong test và example, đi qua `llmk-env`;
+- mỗi hàm ngoài test dài tối đa 150 dòng (thêm ngày 24/12/2026, xem [đợt tách hàm](#đợt-tách-hàm-24122026)).
 
-`ref/limits.py` kiểm bốn quy tắc trên và trả mã thoát khác 0 khi có vi phạm. CI chạy script này ở job Linux.
+`ref/limits.py` kiểm các quy tắc này và trả mã thoát khác 0 khi có vi phạm. CI chạy script này ở job Linux.
 
 ## Quy ước khi thêm mã
 
@@ -40,6 +41,34 @@ Mọi trait được nhập lại ở `drv::ops`. Nơi gọi method của `Devic
 - `exp/ffn.rs`: `chunk_cpu` (612 dòng) thành `MissJob` và `CardState` cùng các hàm `miss_plans`, `miss_layer`, `upload_overlap`, `hot_groups`, `upload_plain`, `gemm_outs`, `token_outs`, `admit_misses` (`ffn/miss.rs`, `ffn/miss_card.rs`). Phần còn lại của `ffn.rs` chia vào `step`, `step_dev`, `stats`, `chunk`.
 - `gpu/rt.rs`, `gpu/mod.rs`, `drv/*`, `decoder.rs`, `decode.rs`, `moe.rs`, `session/mod.rs`, `plan/perf.rs`, `cache/mod.rs`, `tune.rs`: tách theo nhóm chức năng, test inline chuyển sang `tests.rs`.
 - `gpu/gen_gemv2.py`: còn phần ghép `gemv.ptx`. Kernel nằm ở `gemv2_vec.py`, `gemv2_gdn.py`, `gemv2_multi.py`, `gemv2_rows.py`. Sinh lại cho `gemv.ptx` trùng SHA với bản trước refactor.
+
+## Đợt tách hàm (24/12/2026)
+
+Trước đợt này 17 hàm ngoài test dài hơn 150 dòng, dài nhất 326. Giờ dài nhất 141 dòng. Không đổi phép tính, thứ tự lệnh trên card hay thứ tự huỷ khi lỗi.
+
+Prefill theo lô (`exp/forward/`), theo thứ tự chạy:
+
+| File | Nội dung |
+|---|---|
+| `prefill.rs` | Lối vào: chọn đường, cấp residual cho cả lô, lượt kiểm D5, làm nóng cache |
+| `chunk.rs` | `chunk_dev`: gom hàng PLE, chạy lần lượt các lớp, đọc residual cuối |
+| `chunk_run.rs` | `ChunkRun`: vùng tạm, bộ đếm thời gian và việc mọi bước dùng chung (HC cả lô, cổng, combine) |
+| `chunk_layer.rs` | `LayerRun`: một lớp; PLE và lượt 1 của DeltaNet |
+| `chunk_attn.rs` | Attention cả lô |
+| `chunk_block.rs` | Chọn đường cho khối; lượt 2 của DeltaNet và đường từng token |
+| `chunk_route.rs` | Router: trên CPU, cả lô, lượt kiểm, từng token |
+| `chunk_ffn.rs` | Expert trượt, combine, chép trước expert lớp sau |
+
+Chỗ khác:
+
+- `exp/forward/step.rs`: một token decode, tách khỏi `prefill.rs`.
+- `exp/ffn/token.rs`: chia expert của một token giữa card và CPU. `step` và `step_dev` dùng chung, trước đây mỗi bên viết một bản.
+- `exp/attn/card.rs`: attention một token, gồm chọn vị trí, lõi trên card và lõi CPU.
+- `gpu/drv/attn/step.rs`: các bước của `attn_step`. `Tmp` tính chỗ trong scratch, `Cache` là K/V của lớp.
+- `gpu/drv/moe.rs`: `ExpertMats` giữ hình dạng expert và phần shared, dùng chung cho `moe_gpu` và `moe_gpu_many`.
+- `gpu/drv/mod.rs`: macro `args!` thay 73 mảng con trỏ tham số viết tay.
+
+Tách ra mới thấy `delta_tail` có tham số `o_out` luôn bằng 0 và một nhánh không bao giờ chạy tới, nên đã bỏ.
 
 ## Kiểm chứng
 

@@ -197,20 +197,7 @@ impl GdnOps for Device {
         let mut pd = u32::try_from(d).unwrap_or(0);
         let mut pnqk = u32::try_from(n_qk).unwrap_or(0);
         let mut peps = job.eps;
-        let mut args = [
-            std::ptr::addr_of_mut!(ps).cast::<c_void>(),
-            std::ptr::addr_of_mut!(pq).cast::<c_void>(),
-            std::ptr::addr_of_mut!(pk).cast::<c_void>(),
-            std::ptr::addr_of_mut!(pv).cast::<c_void>(),
-            std::ptr::addr_of_mut!(pz).cast::<c_void>(),
-            std::ptr::addr_of_mut!(pg).cast::<c_void>(),
-            std::ptr::addr_of_mut!(pb).cast::<c_void>(),
-            std::ptr::addr_of_mut!(pn).cast::<c_void>(),
-            std::ptr::addr_of_mut!(po).cast::<c_void>(),
-            std::ptr::addr_of_mut!(pd).cast::<c_void>(),
-            std::ptr::addr_of_mut!(pnqk).cast::<c_void>(),
-            std::ptr::addr_of_mut!(peps).cast::<c_void>(),
-        ];
+        let mut args = args![ps, pq, pk, pv, pz, pg, pb, pn, po, pd, pnqk, peps];
         let grid = u32::try_from(n_v).map_err(|_| GpuError::msg("quá nhiều head"))?;
         if d == 128 {
             self.enqueue(self.kernels[K_GDN2], grid, 512, &mut args)?;

@@ -45,14 +45,7 @@ fn launch_old_plain(
     let mut m = rows as u32;
     let mut n = cols as u32;
     let mut pk = width as u32;
-    let mut args = [
-        std::ptr::addr_of_mut!(x16).cast::<c_void>(),
-        std::ptr::addr_of_mut!(w).cast::<c_void>(),
-        std::ptr::addr_of_mut!(y).cast::<c_void>(),
-        std::ptr::addr_of_mut!(m).cast::<c_void>(),
-        std::ptr::addr_of_mut!(n).cast::<c_void>(),
-        std::ptr::addr_of_mut!(pk).cast::<c_void>(),
-    ];
+    let mut args = args![x16, w, y, m, n, pk];
     dev.enqueue_2d(
         dev.kernels[k],
         rows.div_ceil(tm) as u32,
@@ -77,15 +70,7 @@ fn launch_old_acc(
     let mut m = rows as u32;
     let mut n = cols as u32;
     let mut pk = width as u32;
-    let mut args = [
-        std::ptr::addr_of_mut!(x16).cast::<c_void>(),
-        std::ptr::addr_of_mut!(w).cast::<c_void>(),
-        std::ptr::addr_of_mut!(y).cast::<c_void>(),
-        std::ptr::addr_of_mut!(m).cast::<c_void>(),
-        std::ptr::addr_of_mut!(n).cast::<c_void>(),
-        std::ptr::addr_of_mut!(pk).cast::<c_void>(),
-        std::ptr::addr_of_mut!(alpha).cast::<c_void>(),
-    ];
+    let mut args = args![x16, w, y, m, n, pk, alpha];
     dev.enqueue_2d(
         dev.kernels[K_MMA_PROJ_ACC],
         rows.div_ceil(64) as u32,
@@ -112,15 +97,7 @@ fn launch_old_splitk(
     let mut n = cols as u32;
     let mut pk = width as u32;
     let mut pk_seg = k_seg as u32;
-    let mut args = [
-        std::ptr::addr_of_mut!(x16).cast::<c_void>(),
-        std::ptr::addr_of_mut!(w).cast::<c_void>(),
-        std::ptr::addr_of_mut!(part).cast::<c_void>(),
-        std::ptr::addr_of_mut!(m).cast::<c_void>(),
-        std::ptr::addr_of_mut!(n).cast::<c_void>(),
-        std::ptr::addr_of_mut!(pk).cast::<c_void>(),
-        std::ptr::addr_of_mut!(pk_seg).cast::<c_void>(),
-    ];
+    let mut args = args![x16, w, part, m, n, pk, pk_seg];
     dev.enqueue_3d(
         dev.kernels[K_MMA_PROJ_SPLITK],
         rows.div_ceil(64) as u32,

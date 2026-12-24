@@ -122,11 +122,7 @@ impl GemvOps for Device {
         let mut psrc = src;
         let mut pdst = dst;
         let mut pkind = kind;
-        let mut args = [
-            std::ptr::addr_of_mut!(psrc).cast::<c_void>(),
-            std::ptr::addr_of_mut!(pdst).cast::<c_void>(),
-            std::ptr::addr_of_mut!(pkind).cast::<c_void>(),
-        ];
+        let mut args = args![psrc, pdst, pkind];
         self.enqueue(self.kernels[K_DEQUANT], blocks, DEQUANT_BLOCK, &mut args)?;
         self.stream_sync()
     }
@@ -338,24 +334,14 @@ impl GemvOps for Device {
                 } else {
                     self.kernels[K_Q6]
                 };
-                let mut args = [
-                    std::ptr::addr_of_mut!(pw).cast::<c_void>(),
-                    std::ptr::addr_of_mut!(px).cast::<c_void>(),
-                    std::ptr::addr_of_mut!(py).cast::<c_void>(),
-                    std::ptr::addr_of_mut!(pcols).cast::<c_void>(),
-                ];
+                let mut args = args![pw, px, py, pcols];
                 self.enqueue(func, rows, WARP, &mut args)
             }
             DevKind::Q8 => {
                 if !mat.cols.is_multiple_of(32) {
                     return Err(GpuError::msg("cột Q8_0 không chia hết 32"));
                 }
-                let mut args = [
-                    std::ptr::addr_of_mut!(pw).cast::<c_void>(),
-                    std::ptr::addr_of_mut!(px).cast::<c_void>(),
-                    std::ptr::addr_of_mut!(py).cast::<c_void>(),
-                    std::ptr::addr_of_mut!(pcols).cast::<c_void>(),
-                ];
+                let mut args = args![pw, px, py, pcols];
                 self.enqueue(self.kernels[K_Q8GEMV], rows, BLOCK, &mut args)
             }
             DevKind::F16 | DevKind::F32 => {
@@ -364,13 +350,7 @@ impl GemvOps for Device {
                 } else {
                     4
                 };
-                let mut args = [
-                    std::ptr::addr_of_mut!(pw).cast::<c_void>(),
-                    std::ptr::addr_of_mut!(px).cast::<c_void>(),
-                    std::ptr::addr_of_mut!(py).cast::<c_void>(),
-                    std::ptr::addr_of_mut!(pcols).cast::<c_void>(),
-                    std::ptr::addr_of_mut!(pesz).cast::<c_void>(),
-                ];
+                let mut args = args![pw, px, py, pcols, pesz];
                 self.enqueue(self.kernels[K_GEMV], rows, BLOCK, &mut args)
             }
         }

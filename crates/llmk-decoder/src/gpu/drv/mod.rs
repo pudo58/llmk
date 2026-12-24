@@ -2,6 +2,12 @@
 
 #![deny(clippy::undocumented_unsafe_blocks)]
 
+/// Con trỏ tới từng tham số kernel, theo thứ tự khai báo của kernel. Biến phải là `mut`, đúng cỡ và
+/// sống tới khi launch xong.
+macro_rules! args {
+    ($($p:ident),+ $(,)?) => { [$(std::ptr::addr_of_mut!($p).cast::<std::ffi::c_void>()),+] };
+}
+
 mod attn;
 mod attn_relay;
 mod close;

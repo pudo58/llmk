@@ -244,16 +244,7 @@ impl HcBatchOps for Device {
         let mut pinjs = inj_stride as u32;
         let mut ptotal = total;
         let mut pscale = scale;
-        let mut args = [
-            std::ptr::addr_of_mut!(py).cast::<c_void>(),
-            std::ptr::addr_of_mut!(ppack).cast::<c_void>(),
-            std::ptr::addr_of_mut!(pinj).cast::<c_void>(),
-            std::ptr::addr_of_mut!(pdrows).cast::<c_void>(),
-            std::ptr::addr_of_mut!(prank).cast::<c_void>(),
-            std::ptr::addr_of_mut!(pinjs).cast::<c_void>(),
-            std::ptr::addr_of_mut!(ptotal).cast::<c_void>(),
-            std::ptr::addr_of_mut!(pscale).cast::<c_void>(),
-        ];
+        let mut args = args![py, ppack, pinj, pdrows, prank, pinjs, ptotal, pscale];
         self.enqueue(self.kernels[K_HCB_SS], total.div_ceil(256), 256, &mut args)
     }
 
@@ -314,14 +305,7 @@ impl HcBatchOps for Device {
                 let mut plen = hidden as u32;
                 let mut peps = eps;
                 let mut pwidth = width as u32;
-                let mut args = [
-                    std::ptr::addr_of_mut!(ptab).cast::<c_void>(),
-                    std::ptr::addr_of_mut!(pw).cast::<c_void>(),
-                    std::ptr::addr_of_mut!(pout).cast::<c_void>(),
-                    std::ptr::addr_of_mut!(plen).cast::<c_void>(),
-                    std::ptr::addr_of_mut!(peps).cast::<c_void>(),
-                    std::ptr::addr_of_mut!(pwidth).cast::<c_void>(),
-                ];
+                let mut args = args![ptab, pw, pout, plen, peps, pwidth];
                 self.enqueue_2d(self.kernels[K_HCB_RMS], hc as u32, m as u32, 256, &mut args)?;
             }
             let inj_ptr = inj_out + (t0 * inj_stride * 4) as u64;
@@ -392,16 +376,7 @@ impl HcBatchOps for Device {
                 let mut pscale = scale;
                 let mut pwidth = width as u32;
                 let mut postride = x_stride as u32;
-                let mut args = [
-                    std::ptr::addr_of_mut!(pxn).cast::<c_void>(),
-                    std::ptr::addr_of_mut!(pgate).cast::<c_void>(),
-                    std::ptr::addr_of_mut!(pout).cast::<c_void>(),
-                    std::ptr::addr_of_mut!(phidden).cast::<c_void>(),
-                    std::ptr::addr_of_mut!(phc).cast::<c_void>(),
-                    std::ptr::addr_of_mut!(pscale).cast::<c_void>(),
-                    std::ptr::addr_of_mut!(pwidth).cast::<c_void>(),
-                    std::ptr::addr_of_mut!(postride).cast::<c_void>(),
-                ];
+                let mut args = args![pxn, pgate, pout, phidden, phc, pscale, pwidth, postride];
                 self.enqueue_2d(
                     self.kernels[K_HCB_MIX],
                     (hidden as u32).div_ceil(256),
@@ -491,15 +466,7 @@ impl HcBatchOps for Device {
         let mut pgain = buf + off_gain as u64;
         let mut phidden = hidden as u32;
         let mut ptotal = total as u32;
-        let mut args = [
-            std::ptr::addr_of_mut!(ptab).cast::<c_void>(),
-            std::ptr::addr_of_mut!(psrc).cast::<c_void>(),
-            std::ptr::addr_of_mut!(pextra).cast::<c_void>(),
-            std::ptr::addr_of_mut!(pflag).cast::<c_void>(),
-            std::ptr::addr_of_mut!(pgain).cast::<c_void>(),
-            std::ptr::addr_of_mut!(phidden).cast::<c_void>(),
-            std::ptr::addr_of_mut!(ptotal).cast::<c_void>(),
-        ];
+        let mut args = args![ptab, psrc, pextra, pflag, pgain, phidden, ptotal];
         self.enqueue_2d(
             self.kernels[K_HCB_COMB],
             (total as u32).div_ceil(128),

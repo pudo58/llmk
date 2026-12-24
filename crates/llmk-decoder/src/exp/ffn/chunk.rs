@@ -123,13 +123,8 @@ pub(crate) fn chunk_route(
     defer: u64,
 ) -> Result<ChunkTok, ExpError> {
     let hidden = cfg.hidden;
-    let intermediate = cfg.ffn;
     let mut since = std::time::Instant::now();
-    let shared = {
-        let [gate, up, down] = w.shared.map(|m| m.bytes(session));
-        crate::gpu::lookup_shared(gate, up, down, intermediate, hidden)
-    }
-    .ok_or_else(|| ExpError::Layout(format!("shared expert lớp {layer} không ở card")))?;
+    let shared = shared_on_card(session, cfg, w, layer)?;
     let router = w.router.bytes(session);
     let mut x = vec![0f32; hidden];
     // M3: `defer != 0`: kết quả router + HC chép sang ô device của token, không đợi card;
@@ -182,11 +177,7 @@ pub(crate) fn chunk_route_many(
 ) -> Result<Option<Vec<ChunkTok>>, ExpError> {
     let hidden = cfg.hidden;
     let mut since = std::time::Instant::now();
-    let shared = {
-        let [gate, up, down] = w.shared.map(|m| m.bytes(session));
-        crate::gpu::lookup_shared(gate, up, down, cfg.ffn, hidden)
-    }
-    .ok_or_else(|| ExpError::Layout(format!("shared expert lớp {layer} không ở card")))?;
+    let shared = shared_on_card(session, cfg, w, layer)?;
     let router = w.router.bytes(session);
     if inject.len() != n * cfg.hc {
         return Err(ExpError::Layout("inject của lô lệch kích thước".into()));
@@ -243,13 +234,8 @@ pub(crate) fn chunk_route_batch(
     inject: &mut [f32],
 ) -> Result<Option<Vec<ChunkTok>>, ExpError> {
     let hidden = cfg.hidden;
-    let intermediate = cfg.ffn;
     let mut since = std::time::Instant::now();
-    let shared = {
-        let [gate, up, down] = w.shared.map(|m| m.bytes(session));
-        crate::gpu::lookup_shared(gate, up, down, intermediate, hidden)
-    }
-    .ok_or_else(|| ExpError::Layout(format!("shared expert lớp {layer} không ở card")))?;
+    let shared = shared_on_card(session, cfg, w, layer)?;
     let router = w.router.bytes(session);
     let mut rbs = vec![[0u32; ROUTE_WORDS]; n];
     // Inject về cùng lần đọc router: không xả stream trước router hay sau shared.

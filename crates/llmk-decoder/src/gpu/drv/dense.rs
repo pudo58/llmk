@@ -4,10 +4,6 @@ use super::*;
 pub(super) use llmk_consts::decoder::gpu::drv::dense::{GROUP_CAP, GROUP_FAST_CAP};
 use llmk_consts::decoder::gpu::drv::dense::{PROJ_W, QKVZ_W, SPLIT_LO_ALPHA};
 
-macro_rules! args {
-    ($($p:ident),+ $(,)?) => { [$(std::ptr::addr_of_mut!($p).cast::<c_void>()),+] };
-}
-
 /// Workspace và GEMM của đường dense (prefill theo lô).
 pub(crate) trait DenseOps {
     /// Giải lượng tử Q4_K/Q6_K/Q8_0 (F16 chỉ chép) ra FP16 `[rows, cols]` ở `dst`. Không đợi.

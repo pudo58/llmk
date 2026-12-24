@@ -4,8 +4,6 @@
 //! vùng tạm cố định rồi `kv_put` đưa vào đúng hàng. Khi attention là sparse, card gửi query và
 //! khoá indexer qua hộp thư, luồng CPU chọn khối và trả danh sách vị trí (`pick_out`, `pick_in`).
 
-use std::ffi::c_void;
-
 use super::dense::{AttnRowMode, attention_metadata};
 use super::ops::*;
 use super::{DevMat, Device, GpuError, f32_bytes};
@@ -26,10 +24,6 @@ pub(crate) struct AttnRelay<'a> {
     pub table: &'a [f32],
     pub slot: usize,
     pub eps: f32,
-}
-
-macro_rules! args {
-    ($($p:ident),+ $(,)?) => { [$(std::ptr::addr_of_mut!($p).cast::<c_void>()),+] };
 }
 
 pub(crate) trait AttnRelayOps {

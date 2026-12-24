@@ -9,175 +9,52 @@ pub fn step(
     w: &FfnWeights,
     x: &[f32],
 ) -> Result<Vec<f32>, ExpError> {
-    let hidden = cfg.hidden;
-    let intermediate = cfg.ffn;
     let mut logits = vec![0f32; cfg.experts];
     w.router.gemv(session, x, &mut logits)?;
-    let picked = route(cfg, &mut logits)?;
-    let [gate_ty, up_ty, down_ty] = w.types;
-    let part_lens = w.part_lens.as_slice();
-    let mut out = vec![0f32; hidden];
-    let gain = gate_dot(&w.shared_gate, x);
-    let shared_mats = {
-        let [gate, up, down] = w.shared.map(|m| m.bytes(session));
-        crate::gpu::lookup_shared(gate, up, down, intermediate, hidden)
-    };
-    let (gpu_routed, gpu_shared) = gpu_routed(
-        session,
-        layer,
-        &picked,
-        &logits,
-        gate_ty,
-        up_ty,
-        down_ty,
-        part_lens,
-        hidden,
-        intermediate,
+    let ids = route(cfg, &mut logits)?;
+    let token = Picked {
+        shape: Shape::new(cfg, layer, w),
+        ids: &ids,
+        logits: &logits,
         x,
-        &mut out,
-        shared_mats,
-        gain,
-    )?;
-    let parallel = !gpu_routed
-        && cfg.top_k > 1
-        && session.expert_cache().capacity() >= cfg.top_k
-        && WorkerPool::with_current(|pool| pool.is_some_and(|pool| pool.workers() > 1));
-    if !gpu_routed && !parallel {
-        let mut scratch = vec![0f32; hidden];
-        for &id in &picked {
-            let scale = logits[id as usize];
-            scratch.fill(0.0);
-            session.with_expert(
-                ExpertKey {
-                    layer: layer as u32,
-                    expert: id,
-                },
-                |blob| {
-                    let ew = expert_weights_from_packed(blob, part_lens, hidden, intermediate)
-                        .map_err(|err| SessionError::ExpertLayout(err.to_string()))?;
-                    let _hold = crate::gpu::hold_expert(crate::gpu::ExpertJob {
-                        key: ExpertKey {
-                            layer: layer as u32,
-                            expert: id,
-                        },
-                        blob,
-                        part_lens,
-                        types: [gate_ty, up_ty, down_ty],
-                        hidden,
-                        intermediate,
-                    })
-                    .map_err(|err| SessionError::ExpertLayout(err.to_string()))?;
-                    swiglu_parts(
-                        gate_ty,
-                        up_ty,
-                        down_ty,
-                        ew.gate,
-                        ew.up,
-                        ew.down,
-                        hidden,
-                        intermediate,
-                        x,
-                        &mut scratch,
-                    )
-                    .map_err(|err| SessionError::ExpertLayout(err.to_string()))?;
-                    Ok(())
-                },
-            )?;
-            for (slot, value) in out.iter_mut().zip(scratch.iter()) {
-                *slot += scale * value;
-            }
+    };
+    let mut out = vec![0f32; cfg.hidden];
+    let gain = gate_dot(&w.shared_gate, x);
+    let shared = shared_mats(session, cfg, w).map(|mats| (mats, gain));
+    let with_shared = shared.is_some();
+    if crate::gpu::gpu_on()
+        && !ids.is_empty()
+        && session.with_experts(&token.keys(), |blobs| token.run(blobs, shared, &mut out))?
+    {
+        if !with_shared {
+            shared_host(session, cfg, w, x, gain, &mut out)?;
         }
-    } else if !gpu_routed && !crate::gpu::gpu_on() {
-        let keys: Vec<ExpertKey> = picked
-            .iter()
-            .map(|&id| ExpertKey {
-                layer: layer as u32,
-                expert: id,
-            })
-            .collect();
-        session.with_experts(&keys, |blobs| {
-            routed_batched(
-                blobs,
-                &picked,
-                &logits,
-                part_lens,
-                [gate_ty, up_ty, down_ty],
-                hidden,
-                intermediate,
-                x,
-                &mut out,
-            )
-            .map_err(|err| SessionError::ExpertLayout(err.to_string()))
-        })?;
-    } else if !gpu_routed {
-        let keys: Vec<ExpertKey> = picked
-            .iter()
-            .map(|&id| ExpertKey {
-                layer: layer as u32,
-                expert: id,
-            })
-            .collect();
-        let mut scratch = vec![0f32; hidden];
-        session.with_experts(&keys, |blobs| {
-            add_routed(
-                &picked,
-                &logits,
-                hidden,
-                &mut out,
-                &mut scratch,
-                &|index, _, dst| {
-                    let ew =
-                        expert_weights_from_packed(blobs[index], part_lens, hidden, intermediate)
-                            .map_err(|_| llmk_cpu::GemvError::Shape)?;
-                    let _hold = crate::gpu::hold_expert(crate::gpu::ExpertJob {
-                        key: ExpertKey {
-                            layer: layer as u32,
-                            expert: picked[index],
-                        },
-                        blob: blobs[index],
-                        part_lens,
-                        types: [gate_ty, up_ty, down_ty],
-                        hidden,
-                        intermediate,
-                    })?;
-                    swiglu_parts(
-                        gate_ty,
-                        up_ty,
-                        down_ty,
-                        ew.gate,
-                        ew.up,
-                        ew.down,
-                        hidden,
-                        intermediate,
-                        x,
-                        dst,
-                    )
-                },
-            )
-            .map_err(|err| SessionError::ExpertLayout(err.to_string()))
-        })?;
+        return Ok(out);
     }
-    if !gpu_shared {
-        let [gate_s, up_s, down_s] = w.shared.map(|m| m.bytes(session));
-        let [gate_ty, up_ty, down_ty] = w.shared.map(|m| m.ty);
-        let mut shexp = vec![0f32; hidden];
-        swiglu_parts(
-            gate_ty,
-            up_ty,
-            down_ty,
-            gate_s,
-            up_s,
-            down_s,
-            hidden,
-            intermediate,
-            x,
-            &mut shexp,
-        )?;
-        for (slot, value) in out.iter_mut().zip(shexp) {
-            *slot += value * gain;
-        }
-    }
+    token.host(session, &mut out)?;
+    shared_host(session, cfg, w, x, gain, &mut out)?;
     Ok(out)
+}
+
+/// Shared expert trên CPU, nhân cổng `gain` rồi cộng vào `out`.
+fn shared_host(
+    session: &Session,
+    cfg: &ExpConfig,
+    w: &FfnWeights,
+    x: &[f32],
+    gain: f32,
+    out: &mut [f32],
+) -> Result<(), ExpError> {
+    let [gate, up, down] = w.shared.map(|m| m.bytes(session));
+    let [gate_ty, up_ty, down_ty] = w.shared.map(|m| m.ty);
+    let mut shexp = vec![0f32; cfg.hidden];
+    swiglu_parts(
+        gate_ty, up_ty, down_ty, gate, up, down, cfg.hidden, cfg.ffn, x, &mut shexp,
+    )?;
+    for (slot, value) in out.iter_mut().zip(shexp) {
+        *slot += value * gain;
+    }
+    Ok(())
 }
 
 /// Chọn `top_k` expert theo luật router của model (`select_row`).
@@ -212,10 +89,8 @@ pub(super) fn gpu_route_rest(
     let w = &layers[layer].ffn;
     let hidden = cfg.hidden;
     let intermediate = cfg.ffn;
-    let key = |id: u32| ExpertKey {
-        layer: layer as u32,
-        expert: id,
-    };
+    let shape = Shape::new(cfg, layer, w);
+    let key = |id: u32| shape.key(id);
     let route = Routed::new(rb, cfg.top_k);
     if route.ids().iter().any(|&id| id as usize >= cfg.experts) {
         return Err(ExpError::Layout("moe_route trả ID expert lệch".into()));
@@ -269,16 +144,7 @@ pub(super) fn gpu_route_rest(
                     }
                 }
                 inserted += 1;
-                let hold = crate::gpu::hold_expert(crate::gpu::ExpertJob {
-                    key: k,
-                    blob: blobs[index],
-                    part_lens,
-                    types,
-                    hidden,
-                    intermediate,
-                })
-                .map_err(|err| SessionError::ExpertLayout(err.to_string()))?;
-                drop(hold);
+                drop(shape.hold(k, blobs[index]).map_err(layout_err)?);
             }
             MOE_N[1].fetch_add(inserted as u64, std::sync::atomic::Ordering::Relaxed);
             if stats {

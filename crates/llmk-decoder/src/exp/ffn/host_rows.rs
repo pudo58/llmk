@@ -20,11 +20,7 @@ pub(crate) fn chunk_route_host(
     let hidden = cfg.hidden;
     let experts = cfg.experts;
     let mut since = std::time::Instant::now();
-    let shared = {
-        let [gate, up, down] = w.shared.map(|m| m.bytes(session));
-        crate::gpu::lookup_shared(gate, up, down, cfg.ffn, hidden)
-    };
-    let Some(shared) = shared else {
+    let Some(shared) = shared_mats(session, cfg, w) else {
         return Ok(None);
     };
     let too_big = || ExpError::Layout("lô prefill quá lớn".into());
@@ -50,7 +46,7 @@ pub(crate) fn chunk_route_host(
         .enumerate()
     {
         select_row(cfg.router, row, &mut picked)?;
-        let gain = step_dev::gate_dot(&w.shared_gate, xt);
+        let gain = gate_dot(&w.shared_gate, xt);
         let xd = x + (t * hidden * 4) as u64;
         let y =
             crate::gpu::moe_routed_begin(&[], &[], xt, xd, hidden, cfg.ffn, Some((shared, gain)))?

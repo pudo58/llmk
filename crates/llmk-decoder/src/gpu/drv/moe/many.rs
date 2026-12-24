@@ -153,13 +153,7 @@ impl MoeManyOps for Device {
             return Err(GpuError::msg("MoE GPU theo lô lệch kích thước"));
         }
         self.bind()?;
-        if !pending.is_empty() {
-            self.wait_copies()?;
-            for (addr, entry) in pending {
-                let bytes: Vec<u8> = entry.iter().flat_map(|v| v.to_le_bytes()).collect();
-                self.htod_bytes(*addr, &bytes)?;
-            }
-        }
+        write_entries(self, pending, !pending.is_empty())?;
         // Mỗi loại vùng liền nhau qua các token để SwiGLU chạy một lần.
         let i9 = 9 * inter;
         let d9 = 9 * hidden;
@@ -172,60 +166,8 @@ impl MoeManyOps for Device {
         let need = off_td + n * 54;
         self.grow_scratch(need.saturating_mul(4))?;
         self.grow_y(n * 256 * 4)?;
-        let batched_shared = sg.kind as u32 == kinds[0] as u32
-            && su.kind as u32 == kinds[0] as u32
-            && sd.kind as u32 == kinds[1] as u32
-            && sg.cols == hidden
-            && su.cols == hidden
-            && sd.cols == inter;
-        let shared_ptrs = if batched_shared {
-            [sg.ptr, su.ptr, sd.ptr]
-        } else {
-            [0; 3]
-        };
-        let gu = DevMat {
-            ptr: 0,
-            rows: inter,
-            cols: hidden,
-            kind: kinds[0],
-        };
-        let dm = DevMat {
-            ptr: 0,
-            rows: hidden,
-            cols: inter,
-            kind: kinds[1],
-        };
-        let last = (8 * inter * 4) as u64;
-        // Router F16/F32: một launch `gemv_rows` cho cả lô (cùng phép cộng với `gemv`).
-        let rows_router = matches!(router.kind, DevKind::F16 | DevKind::F32);
-        if rows_router {
-            let mut pw = router.ptr;
-            let mut px = xs;
-            let mut py = self.y;
-            let mut pcols = hidden as u32;
-            let mut pesz = if matches!(router.kind, DevKind::F16) {
-                2u32
-            } else {
-                4
-            };
-            let mut pxs = hidden as u32;
-            let mut pys = 256u32;
-            let mut args = [
-                std::ptr::addr_of_mut!(pw).cast::<c_void>(),
-                std::ptr::addr_of_mut!(px).cast::<c_void>(),
-                std::ptr::addr_of_mut!(py).cast::<c_void>(),
-                std::ptr::addr_of_mut!(pcols).cast::<c_void>(),
-                std::ptr::addr_of_mut!(pesz).cast::<c_void>(),
-                std::ptr::addr_of_mut!(pxs).cast::<c_void>(),
-                std::ptr::addr_of_mut!(pys).cast::<c_void>(),
-            ];
-            self.enqueue_2d(self.kernels[K_GEMV_ROWS], 256, n as u32, BLOCK, &mut args)?;
-        } else {
-            for t in 0..n {
-                let x = xs + (t * hidden * 4) as u64;
-                self.launch_kind(router, x, self.y + (t * 256 * 4) as u64)?;
-            }
-        }
+        let mats = ExpertMats::new(kinds, shared, hidden, inter);
+        router_rows(self, router, xs, n)?;
         // Một launch chọn expert cho cả lô; bước dời vùng khớp `gen_route_n.py`.
         self.launch_route(
             n,
@@ -244,7 +186,7 @@ impl MoeManyOps for Device {
                 rbs,
             ],
             (hidden, inter),
-            shared_ptrs,
+            mats.shared_ptrs(),
         )?;
         let early_bytes = std::mem::size_of_val(early);
         self.ensure_readback(early_bytes)?;
@@ -265,25 +207,13 @@ impl MoeManyOps for Device {
         for t in 0..n {
             let x = xs + (t * hidden * 4) as u64;
             let (g, u) = (self.at(t * i9), self.at(off_u + t * i9));
-            let tg = self.at(off_tg + t * 108);
-            if batched_shared {
-                self.launch_q2_batch(gu, tg, tg + 144, tg + 288, 18)?;
-            } else {
-                self.launch_q2_batch(gu, tg, tg + 144, tg + 288, 16)?;
-                self.launch_kind(sg, x, g + last)?;
-                self.launch_kind(su, x, u + last)?;
-            }
+            mats.gate_up(self, self.at(off_tg + t * 108), x, g, u)?;
         }
         self.launch_swiglu(self.at(0), self.at(off_u), self.at(off_h), n * i9)?;
         for t in 0..n {
             let (h, d) = (self.at(off_h + t * i9), self.at(off_d + t * d9));
             let (a, td) = (self.at(off_a + t * 16), self.at(off_td + t * 54));
-            if batched_shared {
-                self.launch_q2_batch(dm, td, td + 72, td + 144, 9)?;
-            } else {
-                self.launch_q2_batch(dm, td, td + 72, td + 144, 8)?;
-                self.launch_kind(sd, h + last, d + (8 * hidden * 4) as u64)?;
-            }
+            mats.down(self, td, h, d)?;
             self.launch_mix_experts(d, a, ys + (t * hidden * 4) as u64, hidden, 9)?;
         }
         self.event_wait(self.rb_event)?;
@@ -350,12 +280,7 @@ impl MoeManyOps for Device {
         let mut pu = up;
         let mut ph = h;
         let mut pn = count;
-        let mut args = [
-            std::ptr::addr_of_mut!(pg).cast::<c_void>(),
-            std::ptr::addr_of_mut!(pu).cast::<c_void>(),
-            std::ptr::addr_of_mut!(ph).cast::<c_void>(),
-            std::ptr::addr_of_mut!(pn).cast::<c_void>(),
-        ];
+        let mut args = args![pg, pu, ph, pn];
         self.enqueue(self.kernels[K_SWIGLU], count.div_ceil(VEC), VEC, &mut args)
     }
 
@@ -378,13 +303,7 @@ impl MoeManyOps for Device {
         let mut py = y;
         let mut phidden = hid;
         let mut pn = count;
-        let mut args = [
-            std::ptr::addr_of_mut!(pdown).cast::<c_void>(),
-            std::ptr::addr_of_mut!(pa).cast::<c_void>(),
-            std::ptr::addr_of_mut!(py).cast::<c_void>(),
-            std::ptr::addr_of_mut!(phidden).cast::<c_void>(),
-            std::ptr::addr_of_mut!(pn).cast::<c_void>(),
-        ];
+        let mut args = args![pdown, pa, py, phidden, pn];
         self.enqueue(self.kernels[K_MOE], hid.div_ceil(VEC), VEC, &mut args)
     }
 
@@ -405,13 +324,7 @@ impl MoeManyOps for Device {
         let mut pseg = seg;
         let mut pdst = dst;
         let mut phidden = hid;
-        let mut args = [
-            std::ptr::addr_of_mut!(pdown).cast::<c_void>(),
-            std::ptr::addr_of_mut!(pa).cast::<c_void>(),
-            std::ptr::addr_of_mut!(pseg).cast::<c_void>(),
-            std::ptr::addr_of_mut!(pdst).cast::<c_void>(),
-            std::ptr::addr_of_mut!(phidden).cast::<c_void>(),
-        ];
+        let mut args = args![pdown, pa, pseg, pdst, phidden];
         self.enqueue_2d(
             self.kernels[K_MOE_MIX_SEG],
             hid.div_ceil(VEC),
@@ -420,4 +333,30 @@ impl MoeManyOps for Device {
             &mut args,
         )
     }
+}
+
+/// Logits router của `n` token vào `y`, 256 số mỗi hàng. Router F16/F32 chạy một launch `gemv_rows`
+/// cho cả lô (cùng phép cộng với `gemv`), kiểu khác từng token.
+fn router_rows(dev: &mut Device, router: DevMat, xs: u64, n: usize) -> Result<(), GpuError> {
+    let hidden = router.cols;
+    if !matches!(router.kind, DevKind::F16 | DevKind::F32) {
+        for t in 0..n {
+            let x = xs + (t * hidden * 4) as u64;
+            dev.launch_kind(router, x, dev.y + (t * 256 * 4) as u64)?;
+        }
+        return Ok(());
+    }
+    let mut pw = router.ptr;
+    let mut px = xs;
+    let mut py = dev.y;
+    let mut pcols = hidden as u32;
+    let mut pesz = if matches!(router.kind, DevKind::F16) {
+        2u32
+    } else {
+        4
+    };
+    let mut pxs = hidden as u32;
+    let mut pys = 256u32;
+    let mut args = args![pw, px, py, pcols, pesz, pxs, pys];
+    dev.enqueue_2d(dev.kernels[K_GEMV_ROWS], 256, n as u32, BLOCK, &mut args)
 }

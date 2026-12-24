@@ -244,14 +244,12 @@ pub(crate) fn tune(mut tune: TuneJob, input: Prompt) -> Result<(), Stop> {
         };
         let (check_ids, check_new) = check_plan(&prompt, job.ctx);
         let check_file = write_ids(dir.join("check.ids"), &check_ids)?;
-        measure(
-            &tune,
-            &bench,
-            &mut trials,
-            &ids_file,
-            &check_file,
+        let files = Files {
+            ids: &ids_file,
+            check: &check_file,
             check_new,
-        )
+        };
+        measure(&tune, &bench, &mut trials, files)
     })();
     let _ = std::fs::remove_dir_all(&dir);
     let (base_runs, chosen) = outcome.map_err(Stop::Data)?;
@@ -287,32 +285,66 @@ pub(crate) fn tune(mut tune: TuneJob, input: Prompt) -> Result<(), Stop> {
 
 pub(super) type Chosen = Option<(Vec<(String, String)>, Samples)>;
 
+/// Hai file ID của `tune`: prompt đo tốc độ và prompt kiểm ID (sinh `check_new` token).
+#[derive(Clone, Copy)]
+pub(super) struct Files<'a> {
+    pub ids: &'a Path,
+    pub check: &'a Path,
+    pub check_new: u32,
+}
+
 /// Các bước đo của `tune`. Trả các lượt mặc định và cấu hình được chọn (nếu có).
 pub(super) fn measure(
     tune: &TuneJob,
     bench: &Bench<'_>,
     trials: &mut [Trial],
-    ids_file: &Path,
-    check_file: &Path,
-    check_new: u32,
+    files: Files<'_>,
 ) -> Result<(Samples, Chosen), String> {
-    let job = bench.job;
-    let reference = bench
-        .run(check_file, check_new, &[], true)
-        .map_err(|err| format!("lượt kiểm mặc định: {err}"))?;
-    let again = bench
-        .run(check_file, check_new, &[], true)
-        .map_err(|err| format!("lượt kiểm mặc định: {err}"))?;
-    if again.ids != reference.ids {
+    let want = check_ids(bench, trials, files)?;
+    let base = time_trials(tune, bench, trials, files.ids)?;
+    header();
+    base.row("mặc định", &base, "chuẩn");
+    let winners = pick_winners(trials, &base, tune.min_gain);
+    let Some(&best) = winners.first() else {
+        return Ok((base, None));
+    };
+    let single = (trials[best].set.clone(), trials[best].runs.clone());
+    if winners.len() < 2 {
+        return Ok((base, Some(single)));
+    }
+    let combo: Vec<(String, String)> = winners
+        .iter()
+        .flat_map(|&i| trials[i].set.iter().cloned())
+        .collect();
+    match time_combo(tune, bench, files, &want, &single.0, &combo) {
+        Some((base, runs)) => Ok((base, Some((combo, runs)))),
+        None => Ok((base, Some(single))),
+    }
+}
+
+/// Bước 1, kiểm ID: cấu hình thử phải sinh đúng các token của cấu hình mặc định. Trả các token đó.
+fn check_ids(
+    bench: &Bench<'_>,
+    trials: &mut [Trial],
+    files: Files<'_>,
+) -> Result<Vec<u32>, String> {
+    let default = || {
+        bench
+            .run(files.check, files.check_new, &[], true)
+            .map_err(|err| format!("lượt kiểm mặc định: {err}"))
+    };
+    let want = default()?.ids;
+    let again = default()?.ids;
+    if again != want {
         return Err(format!(
             "cấu hình mặc định không lặp lại được ở lượt kiểm ({}), không có chuẩn để so",
-            first_diff(&again.ids, &reference.ids)
+            first_diff(&again, &want)
         ));
     }
     for trial in trials.iter_mut() {
-        trial.state = match bench.run(check_file, check_new, &trial.set, true) {
-            Ok(run) if run.ids == reference.ids => Ok(()),
-            Ok(run) => Err(first_diff(&run.ids, &reference.ids)),
+        trial.state = match bench.run(files.check, files.check_new, &trial.set, true) {
+            Ok(run) if run.ids == want => Ok(()),
+            Ok(run) => Err(first_diff(&run.ids, &want)),
             Err(err) => Err(err),
         };
         eprintln!(
@@ -324,9 +356,18 @@ pub(super) fn measure(
                 .map_or_else(String::clone, |_| "đạt".into())
         );
     }
+    Ok(want)
+}
 
-    // 2. Đo tốc độ theo vòng, mỗi vòng xoay thứ tự để tải nền chia đều cho các cấu hình.
-    let mut base_runs = Samples::default();
+/// Bước 2, đo tốc độ theo vòng, mỗi vòng xoay thứ tự để tải nền chia đều cho các cấu hình.
+fn time_trials(
+    tune: &TuneJob,
+    bench: &Bench<'_>,
+    trials: &mut [Trial],
+    ids: &Path,
+) -> Result<Samples, String> {
+    let max_new = bench.job.max_new;
+    let mut base = Samples::default();
     for round in 0..tune.repeats as usize {
         let live: Vec<usize> = (0..trials.len())
             .filter(|&i| trials[i].state.is_ok())
@@ -336,18 +377,18 @@ pub(super) fn measure(
             match (slot + round) % slots {
                 0 => {
                     let run = bench
-                        .run(ids_file, job.max_new, &[], false)
+                        .run(ids, max_new, &[], false)
                         .map_err(|err| format!("đo mặc định: {err}"))?;
                     eprintln!(
                         "llmk tune: vòng {} mặc định {:.2} token/s",
                         round + 1,
                         run.generate
                     );
-                    base_runs.push(run);
+                    base.push(run);
                 }
                 pick => {
                     let trial = &mut trials[live[pick - 1]];
-                    match bench.run(ids_file, job.max_new, &trial.set, false) {
+                    match bench.run(ids, max_new, &trial.set, false) {
                         Ok(run) => {
                             eprintln!(
                                 "llmk tune: vòng {} {} {:.2} token/s",
@@ -363,12 +404,15 @@ pub(super) fn measure(
             }
         }
     }
-    header();
-    base_runs.row("mặc định", &base_runs, "chuẩn");
+    Ok(base)
+}
+
+/// In một dòng cho mỗi cấu hình và trả các cấu hình thắng mặc định, nhanh nhất trước.
+fn pick_winners(trials: &mut [Trial], base: &Samples, min_gain: f64) -> Vec<usize> {
     let mut winners: Vec<usize> = Vec::new();
     for (i, trial) in trials.iter_mut().enumerate() {
         if trial.state.is_ok()
-            && let Some(why) = trial.runs.loses(&base_runs, tune.min_gain)
+            && let Some(why) = trial.runs.loses(base, min_gain)
         {
             trial.state = Err(why);
         }
@@ -377,54 +421,47 @@ pub(super) fn measure(
             Ok(()) => "nhận".to_string(),
             Err(why) => format!("loại: {why}"),
         };
-        trial.runs.row(&name, &base_runs, &result);
-        note_ids(&name, &trial.runs, &base_runs);
+        trial.runs.row(&name, base, &result);
+        note_ids(&name, &trial.runs, base);
         if trial.state.is_ok() {
             winners.push(i);
         }
     }
     winners
         .sort_by(|&a, &b| median(&trials[b].runs.rates).total_cmp(&median(&trials[a].runs.rates)));
-    let Some(&best) = winners.first() else {
-        return Ok((base_runs, None));
-    };
-    let single = (trials[best].set.clone(), trials[best].runs.clone());
-    if winners.len() < 2 {
-        return Ok((base_runs, Some(single)));
-    }
+    winners
+}
 
-    // 3. Gộp các cấu hình thắng: chỉ nhận khi bản gộp qua kiểm ID, thắng mặc định và thắng
-    // ổn định cả cấu hình đơn tốt nhất trong các vòng đo xen kẽ mới. Bản gộp chỉ ngang cấu
-    // hình đơn thì giữ cấu hình đơn: ít biến hơn, ít chỗ sai hơn.
-    let combo: Vec<(String, String)> = winners
-        .iter()
-        .flat_map(|&i| trials[i].set.iter().cloned())
-        .collect();
-    match bench.run(check_file, check_new, &combo, true) {
-        Ok(run) if run.ids == reference.ids => {}
+/// Bước 3, gộp các cấu hình thắng: chỉ nhận khi bản gộp qua kiểm ID, thắng mặc định và thắng ổn định cả
+/// cấu hình đơn tốt nhất trong các vòng đo xen kẽ mới. Bản gộp chỉ ngang cấu hình đơn thì giữ cấu
+/// hình đơn: ít biến hơn, ít chỗ sai hơn. Trả các lượt mặc định của vòng này và các lượt của bản gộp.
+fn time_combo(
+    tune: &TuneJob,
+    bench: &Bench<'_>,
+    files: Files<'_>,
+    want: &[u32],
+    single: &[(String, String)],
+    combo: &[(String, String)],
+) -> Option<(Samples, Samples)> {
+    match bench.run(files.check, files.check_new, combo, true) {
+        Ok(run) if run.ids == want => {}
         Ok(run) => {
-            println!(
-                "{:<34} loại: {}",
-                label(&combo),
-                first_diff(&run.ids, &reference.ids)
-            );
-            return Ok((base_runs, Some(single)));
+            let diff = first_diff(&run.ids, want);
+            println!("{:<34} loại: {diff}", label(combo));
+            return None;
         }
         Err(err) => {
-            println!("{:<34} loại: {err}", label(&combo));
-            return Ok((base_runs, Some(single)));
+            println!("{:<34} loại: {err}", label(combo));
+            return None;
         }
     }
-    let (mut base2, mut best2, mut combo2) =
-        (Samples::default(), Samples::default(), Samples::default());
+    let mut runs: [Samples; 3] = Default::default();
+    let sets = [&[][..], single, combo];
     for round in 0..tune.repeats as usize {
         for slot in 0..3 {
-            let (set, into): (&[(String, String)], &mut Samples) = match (slot + round) % 3 {
-                0 => (&[], &mut base2),
-                1 => (&single.0, &mut best2),
-                _ => (&combo, &mut combo2),
-            };
-            match bench.run(ids_file, job.max_new, set, false) {
+            let pick = (slot + round) % 3;
+            let set = sets[pick];
+            match bench.run(files.ids, bench.job.max_new, set, false) {
                 Ok(run) => {
                     eprintln!(
                         "llmk tune: vòng gộp {} {} {:.2} token/s",
@@ -432,32 +469,29 @@ pub(super) fn measure(
                         label(set),
                         run.generate
                     );
-                    into.push(run);
+                    runs[pick].push(run);
                 }
                 Err(err) => {
                     println!("{:<34} loại: {err}", label(set));
-                    return Ok((base_runs, Some(single)));
+                    return None;
                 }
             }
         }
     }
-    let name = label(&combo);
-    let ok = combo2.loses(&base2, tune.min_gain).is_none()
-        && wins(&best2.rates, &combo2.rates, tune.min_gain);
+    let [base, best, both] = runs;
+    let name = label(combo);
+    let ok =
+        both.loses(&base, tune.min_gain).is_none() && wins(&best.rates, &both.rates, tune.min_gain);
     let result = if ok {
         "nhận".to_string()
     } else {
         format!(
             "loại: không thắng ổn định {} ({:.2} token/s cùng vòng)",
-            label(&single.0),
-            median(&best2.rates)
+            label(single),
+            median(&best.rates)
         )
     };
-    combo2.row(&name, &base2, &result);
-    note_ids(&name, &combo2, &base2);
-    if ok {
-        Ok((base2, Some((combo, combo2))))
-    } else {
-        Ok((base_runs, Some(single)))
-    }
+    both.row(&name, &base, &result);
+    note_ids(&name, &both, &base);
+    ok.then_some((base, both))
 }

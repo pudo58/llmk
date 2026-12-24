@@ -19,7 +19,9 @@ use llmk_consts::decoder::exp::ffn::{
 mod step;
 pub use step::*;
 mod step_dev;
+mod token;
 pub(crate) use step_dev::*;
+use token::*;
 mod stats;
 pub use stats::*;
 mod chunk;

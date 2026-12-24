@@ -132,12 +132,7 @@ pub(crate) trait LongOps {
 impl Device {
     fn fill(&self, from: usize, k: u64, v: u64, cap: usize, rows: usize) -> Result<(), GpuError> {
         let (mut from, mut k, mut v, mut cap) = (from as u64, k, v, cap as u32);
-        let mut args = [
-            std::ptr::addr_of_mut!(from).cast::<c_void>(),
-            std::ptr::addr_of_mut!(k).cast::<c_void>(),
-            std::ptr::addr_of_mut!(v).cast::<c_void>(),
-            std::ptr::addr_of_mut!(cap).cast::<c_void>(),
-        ];
+        let mut args = args![from, k, v, cap];
         self.enqueue(self.kernels[K_KV_FILL], rows as u32, 256, &mut args)
     }
 }

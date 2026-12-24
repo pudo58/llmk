@@ -197,26 +197,9 @@ impl Session {
         for (m, &pos) in batch.miss_at.iter().enumerate() {
             miss_of[pos] = Some(m);
         }
-        // Lần đọc: expert trượt xếp (lớp, ID), gộp như `read_sorted`; luồng lấy lần đọc theo thứ tự.
         let (gap, run) = read_gap_run();
-        let mut ord: Vec<usize> = (0..n_miss).collect();
-        ord.sort_by_key(|&m| bufs[m].0);
-        let mut runs: Vec<Vec<usize>> = Vec::new();
-        for &m in &ord {
-            let key = bufs[m].0;
-            let join = runs.last().is_some_and(|r: &Vec<usize>| {
-                let first = bufs[r[0]].0;
-                let prev = bufs[r[r.len() - 1]].0;
-                prev.layer == key.layer
-                    && key.expert > prev.expert
-                    && key.expert - prev.expert <= gap.max(1)
-                    && key.expert - first.expert < run.max(1)
-            });
-            match runs.last_mut() {
-                Some(r) if join => r.push(m),
-                _ => runs.push(vec![m]),
-            }
-        }
+        let missed: Vec<ExpertKey> = bufs.iter().map(|b| b.0).collect();
+        let (ord, runs) = read_runs(&missed, gap, run);
         let mut owned: Vec<Option<(ExpertKey, Vec<u8>)>> = bufs.into_iter().map(Some).collect();
         let jobs: Vec<Mutex<RunJob>> = runs
             .iter()
@@ -258,26 +241,10 @@ impl Session {
                             if i >= jobs.len() || sync.failed() {
                                 break;
                             }
-                            let mut items = std::mem::take(
+                            let job = std::mem::take(
                                 &mut *jobs[i].lock().unwrap_or_else(|e| e.into_inner()),
                             );
-                            let mut pairs: Vec<(ExpertKey, Vec<u8>)> = items
-                                .iter_mut()
-                                .map(|(_, k, v)| (*k, std::mem::take(v)))
-                                .collect();
-                            let mut refs: Vec<&mut (ExpertKey, Vec<u8>)> =
-                                pairs.iter_mut().collect();
-                            let read = catalog.read_sorted(reader, &mut refs, gap, run);
-                            drop(refs);
-                            match read {
-                                Ok(()) => {
-                                    for ((m, _, _), (_, data)) in items.iter().zip(pairs) {
-                                        let _ = cells[*m].set(data);
-                                    }
-                                    sync.notify(None);
-                                }
-                                Err(err) => sync.notify(Some(err.to_string())),
-                            }
+                            read_run(catalog, reader, job, (gap, run), cells, sync);
                             let ns = u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX);
                             io_ns.fetch_max(ns, Ordering::Relaxed);
                         }
@@ -394,5 +361,55 @@ impl Session {
             |positions, buf| read_rows(reader, pool, positions, buf),
         )?;
         Ok(moved)
+    }
+}
+
+/// Xếp expert trượt theo (lớp, ID) rồi gộp thành các lần đọc như `read_sorted`: hở tối đa `gap` ID,
+/// dài tối đa `run` ID. Trả chỉ số đã xếp và chỉ số trong từng lần đọc.
+fn read_runs(keys: &[ExpertKey], gap: u32, run: u32) -> (Vec<usize>, Vec<Vec<usize>>) {
+    let mut ord: Vec<usize> = (0..keys.len()).collect();
+    ord.sort_by_key(|&m| keys[m]);
+    let mut runs: Vec<Vec<usize>> = Vec::new();
+    for &m in &ord {
+        let key = keys[m];
+        let join = runs.last().is_some_and(|r: &Vec<usize>| {
+            let (first, prev) = (keys[r[0]], keys[r[r.len() - 1]]);
+            prev.layer == key.layer
+                && key.expert > prev.expert
+                && key.expert - prev.expert <= gap.max(1)
+                && key.expert - first.expert < run.max(1)
+        });
+        match runs.last_mut() {
+            Some(r) if join => r.push(m),
+            _ => runs.push(vec![m]),
+        }
+    }
+    (ord, runs)
+}
+
+/// Một lần đọc của luồng đọc: đưa từng expert vào ô của nó trong `cells` rồi báo cho bên đợi.
+fn read_run(
+    catalog: &ExpertCatalog,
+    reader: &mut FileReader,
+    mut job: RunJob,
+    (gap, run): (u32, u32),
+    cells: &[OnceLock<Vec<u8>>],
+    sync: &StreamSync,
+) {
+    let mut pairs: Vec<(ExpertKey, Vec<u8>)> = job
+        .iter_mut()
+        .map(|(_, k, v)| (*k, std::mem::take(v)))
+        .collect();
+    let mut refs: Vec<&mut (ExpertKey, Vec<u8>)> = pairs.iter_mut().collect();
+    let read = catalog.read_sorted(reader, &mut refs, gap, run);
+    drop(refs);
+    match read {
+        Ok(()) => {
+            for ((m, _, _), (_, data)) in job.iter().zip(pairs) {
+                let _ = cells[*m].set(data);
+            }
+            sync.notify(None);
+        }
+        Err(err) => sync.notify(Some(err.to_string())),
     }
 }

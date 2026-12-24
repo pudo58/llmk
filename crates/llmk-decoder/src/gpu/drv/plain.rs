@@ -1,8 +1,6 @@
 //! HC không trộn của model một luồng (`qwen35moe`): chỉ RMSNorm residual, inject bằng 0.
 //! Gain của combine là `2·sigmoid(0) = 1`, nên combine trên card thành phép cộng residual.
 
-use std::ffi::c_void;
-
 use super::ops::*;
 use super::{Device, GpuError, K_HCB_RMS};
 use llmk_consts::decoder::gpu::drv::plain::MIXED_AT;
@@ -86,14 +84,7 @@ impl PlainOps for Device {
         let mut plen = hidden as u32;
         let mut peps = eps;
         let mut pwidth = x_stride as u32;
-        let mut args = [
-            std::ptr::addr_of_mut!(ptab).cast::<c_void>(),
-            std::ptr::addr_of_mut!(pw).cast::<c_void>(),
-            std::ptr::addr_of_mut!(pout).cast::<c_void>(),
-            std::ptr::addr_of_mut!(plen).cast::<c_void>(),
-            std::ptr::addr_of_mut!(peps).cast::<c_void>(),
-            std::ptr::addr_of_mut!(pwidth).cast::<c_void>(),
-        ];
+        let mut args = args![ptab, pw, pout, plen, peps, pwidth];
         self.enqueue_2d(self.kernels[K_HCB_RMS], 1, n as u32, 256, &mut args)
     }
 }

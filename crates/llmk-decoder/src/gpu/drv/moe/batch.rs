@@ -282,15 +282,7 @@ impl MoeBatchOps for Device {
                 let mut pgain = if early { gain + (t0 * 4) as u64 } else { gain };
                 let mut phid = hidden as u32;
                 let mut pxs = hidden as u32;
-                let mut args = [
-                    std::ptr::addr_of_mut!(plog).cast::<c_void>(),
-                    std::ptr::addr_of_mut!(psg).cast::<c_void>(),
-                    std::ptr::addr_of_mut!(px).cast::<c_void>(),
-                    std::ptr::addr_of_mut!(prb).cast::<c_void>(),
-                    std::ptr::addr_of_mut!(pgain).cast::<c_void>(),
-                    std::ptr::addr_of_mut!(phid).cast::<c_void>(),
-                    std::ptr::addr_of_mut!(pxs).cast::<c_void>(),
-                ];
+                let mut args = args![plog, psg, px, prb, pgain, phid, pxs];
                 self.enqueue(self.kernels[K_MOE_ROUTE_B], m as u32, WARP, &mut args)?;
             }
             if early {
@@ -321,11 +313,7 @@ impl MoeBatchOps for Device {
         let mut py = yt;
         let mut pg = gain;
         let mut phidden = hidden as u32;
-        let mut args = [
-            std::ptr::addr_of_mut!(py).cast::<c_void>(),
-            std::ptr::addr_of_mut!(pg).cast::<c_void>(),
-            std::ptr::addr_of_mut!(phidden).cast::<c_void>(),
-        ];
+        let mut args = args![py, pg, phidden];
         self.enqueue_2d(
             self.kernels[K_MOE_GAIN_B],
             (hidden as u32).div_ceil(VEC),
@@ -446,13 +434,7 @@ impl MoeBatchOps for Device {
             let mut pxh = xh;
             let mut phid = hid32;
             {
-                let mut args = [
-                    std::ptr::addr_of_mut!(px).cast::<c_void>(),
-                    std::ptr::addr_of_mut!(pidx).cast::<c_void>(),
-                    std::ptr::addr_of_mut!(pxh).cast::<c_void>(),
-                    std::ptr::addr_of_mut!(pm).cast::<c_void>(),
-                    std::ptr::addr_of_mut!(phid).cast::<c_void>(),
-                ];
+                let mut args = args![px, pidx, pxh, pm, phid];
                 self.enqueue(self.kernels[K_MMA_GATH], mp32, 256, &mut args)?;
             }
             let pg = w[0];

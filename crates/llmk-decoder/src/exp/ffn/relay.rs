@@ -156,9 +156,7 @@ pub(crate) fn lot_moe(
     layer: usize,
     w: &FfnWeights,
 ) -> Result<(), ExpError> {
-    let [gate, up, down] = w.shared.map(|m| m.bytes(session));
-    let shared = crate::gpu::lookup_shared(gate, up, down, cfg.ffn, cfg.hidden)
-        .ok_or_else(|| ExpError::Layout(format!("shared expert lớp {layer} không ở card")))?;
+    let shared = shared_on_card(session, cfg, w, layer)?;
     let router = w.router.bytes(session);
     Ok(crate::gpu::lot_moe(
         router,

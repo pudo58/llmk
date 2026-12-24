@@ -367,16 +367,9 @@ impl MoeOps for Device {
             return Err(GpuError::msg("MoE GPU route lệch kích thước"));
         }
         self.bind()?;
-        if !pending.is_empty() {
-            // Ô bị xoá không cần đợi: DMA đè lên ô nhớ cũ của nó chỉ chạy sau các kernel đã đọc.
-            if pending.iter().any(|(_, entry)| entry[0] != 0) {
-                self.wait_copies()?;
-            }
-            for (addr, entry) in pending {
-                let bytes: Vec<u8> = entry.iter().flat_map(|v| v.to_le_bytes()).collect();
-                self.htod_bytes(*addr, &bytes)?;
-            }
-        }
+        // Ô bị xoá không cần đợi: DMA đè lên ô nhớ cũ của nó chỉ chạy sau các kernel đã đọc.
+        let wait = pending.iter().any(|(_, entry)| entry[0] != 0);
+        write_entries(self, pending, wait)?;
         let i9 = 9 * inter;
         let off_g = 0usize;
         let off_u = i9;
@@ -407,23 +400,12 @@ impl MoeOps for Device {
             self.at(off_td),
             if row != 0 { row } else { self.at(off_rb) },
         );
-        // L17: shared vào ô 8 của bảng batched khi cùng kiểu và hình dạng với routed.
-        let batched_shared = sg.kind as u32 == kinds[0] as u32
-            && su.kind as u32 == kinds[0] as u32
-            && sd.kind as u32 == kinds[1] as u32
-            && sg.cols == hidden
-            && su.cols == hidden
-            && sd.cols == inter;
-        let (psg, psu, psd) = if batched_shared {
-            (sg.ptr, su.ptr, sd.ptr)
-        } else {
-            (0u64, 0u64, 0u64)
-        };
+        let mats = ExpertMats::new(kinds, shared, hidden, inter);
         self.launch_route(
             1,
             [logits, tab_row, sgate, x_dev, g, u, h, d, tg, td, a, rbd],
             (hidden, inter),
-            [psg, psu, psd],
+            mats.shared_ptrs(),
         )?;
         let relay = row != 0 && self.relay_on();
         if relay {
@@ -440,50 +422,11 @@ impl MoeOps for Device {
                 hc_floats.saturating_mul(4),
             )?;
         } else if row == 0 {
-            self.ensure_readback(128 + hc_floats.saturating_mul(4))?;
-            let stream = self.stream as *mut c_void;
-            // SAFETY: rb_host ghim, đủ chỗ; nguồn là bộ nhớ device của context; cùng stream.
-            self.check(unsafe {
-                (self.api.dtoh_async)(self.rb_host as *mut c_void, rbd, 100, stream)
-            })?;
-            // SAFETY: rb_host ghim đủ chỗ từ offset 128 (ensure_readback phía trên); nguồn nằm trong hcb của context; cùng stream.
-            self.check(unsafe {
-                (self.api.dtoh_async)(
-                    (self.rb_host + 128) as *mut c_void,
-                    self.hcb + (rank.saturating_mul(4) as u64),
-                    hc_floats.saturating_mul(4),
-                    stream,
-                )
-            })?;
-            // SAFETY: event do ensure_readback tạo.
-            self.check(unsafe { (self.api.event_record)(self.rb_event as *mut c_void, stream) })?;
+            read_route(self, rbd, rank, hc_floats)?;
         }
-        let gu = DevMat {
-            ptr: 0,
-            rows: inter,
-            cols: hidden,
-            kind: kinds[0],
-        };
-        let dm = DevMat {
-            ptr: 0,
-            rows: hidden,
-            cols: inter,
-            kind: kinds[1],
-        };
-        if batched_shared {
-            self.launch_q2_batch(gu, tg, tg + 144, tg + 288, 18)?;
-        } else {
-            self.launch_q2_batch(gu, tg, tg + 144, tg + 288, 16)?;
-            self.launch_kind(sg, x_dev, g + (8 * inter * 4) as u64)?;
-            self.launch_kind(su, x_dev, u + (8 * inter * 4) as u64)?;
-        }
+        mats.gate_up(self, tg, x_dev, g, u)?;
         self.launch_swiglu(g, u, h, i9)?;
-        if batched_shared {
-            self.launch_q2_batch(dm, td, td + 72, td + 144, 9)?;
-        } else {
-            self.launch_q2_batch(dm, td, td + 72, td + 144, 8)?;
-            self.launch_kind(sd, h + (8 * inter * 4) as u64, d + (8 * hidden * 4) as u64)?;
-        }
+        mats.down(self, td, h, d)?;
         self.launch_mix_experts(d, a, y, hidden, 9)?;
         if relay {
             self.relay_in(row, y)?;
@@ -502,5 +445,116 @@ impl MoeOps for Device {
         inject.copy_from_slice(&hcv[..hc]);
         mixed.copy_from_slice(&hcv[off_mixed - rank..off_mixed - rank + hidden]);
         Ok(y)
+    }
+}
+
+/// Ghi các mục bảng expert đổi từ lần trước. `wait`: đợi DMA của expert mới trước.
+fn write_entries(
+    dev: &mut Device,
+    pending: &[(u64, [u64; 4])],
+    wait: bool,
+) -> Result<(), GpuError> {
+    if wait {
+        dev.wait_copies()?;
+    }
+    for (addr, entry) in pending {
+        let bytes: Vec<u8> = entry.iter().flat_map(|v| v.to_le_bytes()).collect();
+        dev.htod_bytes(*addr, &bytes)?;
+    }
+    Ok(())
+}
+
+/// Xếp lệnh đọc kết quả router (100 byte) và đầu ra HC của token về host, rồi ghi event.
+fn read_route(dev: &mut Device, rbd: u64, rank: usize, hc_floats: usize) -> Result<(), GpuError> {
+    dev.ensure_readback(128 + hc_floats.saturating_mul(4))?;
+    let stream = dev.stream as *mut c_void;
+    let hc = dev.hcb + (rank.saturating_mul(4) as u64);
+    for (at, src, bytes) in [(0, rbd, 100), (128, hc, hc_floats.saturating_mul(4))] {
+        let to = (dev.rb_host + at) as *mut c_void;
+        // SAFETY: rb_host ghim, đủ 128 byte + `hc_floats` f32; nguồn là bộ nhớ device của context;
+        // cùng stream.
+        dev.check(unsafe { (dev.api.dtoh_async)(to, src, bytes, stream) })?;
+    }
+    // SAFETY: event do ensure_readback tạo.
+    dev.check(unsafe { (dev.api.event_record)(dev.rb_event as *mut c_void, stream) })
+}
+
+/// Hình dạng expert trong các bảng con trỏ của `launch_route`, và ba ma trận shared của lớp. Bảng có
+/// 8 ô routed cho gate/up (`tg`) và down (`td`), ô thứ 9 là shared.
+pub(super) struct ExpertMats {
+    gate_up: DevMat,
+    down: DevMat,
+    shared: (DevMat, DevMat, DevMat),
+    /// L17: shared cùng kiểu và hình dạng với routed nên chạy chung launch, ở ô thứ 9 của bảng.
+    joined: bool,
+}
+
+impl ExpertMats {
+    pub(super) fn new(
+        kinds: [DevKind; 2],
+        shared: (DevMat, DevMat, DevMat),
+        hidden: usize,
+        inter: usize,
+    ) -> Self {
+        let mat = |rows, cols, kind| DevMat {
+            ptr: 0,
+            rows,
+            cols,
+            kind,
+        };
+        let (sg, su, sd) = shared;
+        Self {
+            gate_up: mat(inter, hidden, kinds[0]),
+            down: mat(hidden, inter, kinds[1]),
+            shared,
+            joined: sg.kind as u32 == kinds[0] as u32
+                && su.kind as u32 == kinds[0] as u32
+                && sd.kind as u32 == kinds[1] as u32
+                && sg.cols == hidden
+                && su.cols == hidden
+                && sd.cols == inter,
+        }
+    }
+
+    /// Con trỏ shared cho `launch_route`, 0 khi shared chạy riêng.
+    pub(super) fn shared_ptrs(&self) -> [u64; 3] {
+        let (sg, su, sd) = self.shared;
+        if self.joined {
+            [sg.ptr, su.ptr, sd.ptr]
+        } else {
+            [0; 3]
+        }
+    }
+
+    /// Gate và up của 9 expert (8 routed, 1 shared) một token: `x` vào `g`, `u`.
+    pub(super) fn gate_up(
+        &self,
+        dev: &mut Device,
+        tg: u64,
+        x: u64,
+        g: u64,
+        u: u64,
+    ) -> Result<(), GpuError> {
+        if self.joined {
+            return dev.launch_q2_batch(self.gate_up, tg, tg + 144, tg + 288, 18);
+        }
+        let last = (8 * self.gate_up.rows * 4) as u64;
+        dev.launch_q2_batch(self.gate_up, tg, tg + 144, tg + 288, 16)?;
+        dev.launch_kind(self.shared.0, x, g + last)?;
+        dev.launch_kind(self.shared.1, x, u + last)
+    }
+
+    /// Down của 9 expert một token: `h` vào `d`.
+    pub(super) fn down(&self, dev: &mut Device, td: u64, h: u64, d: u64) -> Result<(), GpuError> {
+        if self.joined {
+            return dev.launch_q2_batch(self.down, td, td + 72, td + 144, 9);
+        }
+        let (rows, cols) = (self.down.rows, self.down.cols);
+        dev.launch_q2_batch(self.down, td, td + 72, td + 144, 8)?;
+        dev.launch_kind(
+            self.shared.2,
+            h + (8 * cols * 4) as u64,
+            d + (8 * rows * 4) as u64,
+        )
     }
 }

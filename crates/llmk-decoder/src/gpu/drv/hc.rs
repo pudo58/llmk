@@ -327,13 +327,7 @@ impl HcOps for Device {
         let mut pout = out;
         let mut plen = len;
         let mut peps = eps;
-        let mut args = [
-            std::ptr::addr_of_mut!(pin).cast::<c_void>(),
-            std::ptr::addr_of_mut!(pw).cast::<c_void>(),
-            std::ptr::addr_of_mut!(pout).cast::<c_void>(),
-            std::ptr::addr_of_mut!(plen).cast::<c_void>(),
-            std::ptr::addr_of_mut!(peps).cast::<c_void>(),
-        ];
+        let mut args = args![pin, pw, pout, plen, peps];
         self.enqueue(self.kernels[K_RMS], grid, VEC, &mut args)
     }
 
@@ -360,16 +354,7 @@ impl HcOps for Device {
         let mut pout = out;
         let mut plen = len;
         let mut peps = eps;
-        let mut args = [
-            std::ptr::addr_of_mut!(psrc).cast::<c_void>(),
-            std::ptr::addr_of_mut!(pextra).cast::<c_void>(),
-            std::ptr::addr_of_mut!(pgain).cast::<c_void>(),
-            std::ptr::addr_of_mut!(pin).cast::<c_void>(),
-            std::ptr::addr_of_mut!(pw).cast::<c_void>(),
-            std::ptr::addr_of_mut!(pout).cast::<c_void>(),
-            std::ptr::addr_of_mut!(plen).cast::<c_void>(),
-            std::ptr::addr_of_mut!(peps).cast::<c_void>(),
-        ];
+        let mut args = args![psrc, pextra, pgain, pin, pw, pout, plen, peps];
         self.enqueue(self.kernels[K_COMB_RMS], grid, VEC, &mut args)
     }
 
@@ -384,12 +369,7 @@ impl HcOps for Device {
         let mut pn = count;
         let mut prank = rank;
         let mut pscale = scale;
-        let mut args = [
-            std::ptr::addr_of_mut!(py).cast::<c_void>(),
-            std::ptr::addr_of_mut!(pn).cast::<c_void>(),
-            std::ptr::addr_of_mut!(prank).cast::<c_void>(),
-            std::ptr::addr_of_mut!(pscale).cast::<c_void>(),
-        ];
+        let mut args = args![py, pn, prank, pscale];
         self.enqueue(self.kernels[K_SCALE], count.div_ceil(VEC), VEC, &mut args)
     }
 
@@ -414,14 +394,7 @@ impl HcOps for Device {
         let mut phidden = len;
         let mut phc = streams;
         let mut pscale = scale;
-        let mut args = [
-            std::ptr::addr_of_mut!(pxn).cast::<c_void>(),
-            std::ptr::addr_of_mut!(pgate).cast::<c_void>(),
-            std::ptr::addr_of_mut!(pout).cast::<c_void>(),
-            std::ptr::addr_of_mut!(phidden).cast::<c_void>(),
-            std::ptr::addr_of_mut!(phc).cast::<c_void>(),
-            std::ptr::addr_of_mut!(pscale).cast::<c_void>(),
-        ];
+        let mut args = args![pxn, pgate, pout, phidden, phc, pscale];
         self.enqueue(self.kernels[K_MIX], len.div_ceil(VEC), VEC, &mut args)
     }
 
@@ -435,14 +408,7 @@ impl HcOps for Device {
         let mut pgain = gain;
         let mut phidden = hidden;
         let mut ptot = total;
-        let mut args = [
-            std::ptr::addr_of_mut!(pres).cast::<c_void>(),
-            std::ptr::addr_of_mut!(psrc).cast::<c_void>(),
-            std::ptr::addr_of_mut!(pextra).cast::<c_void>(),
-            std::ptr::addr_of_mut!(pgain).cast::<c_void>(),
-            std::ptr::addr_of_mut!(phidden).cast::<c_void>(),
-            std::ptr::addr_of_mut!(ptot).cast::<c_void>(),
-        ];
+        let mut args = args![pres, psrc, pextra, pgain, phidden, ptot];
         self.enqueue(
             self.kernels[K_COMBINE],
             total.div_ceil(BLOCK),

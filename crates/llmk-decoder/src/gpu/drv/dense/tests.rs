@@ -330,14 +330,7 @@ fn recur_fast_matches_old_bits() {
             dev.kernels[K_RECUR],
             1024,
             128,
-            &mut [
-                std::ptr::addr_of_mut!(ps).cast(),
-                std::ptr::addr_of_mut!(pq).cast(),
-                std::ptr::addr_of_mut!(pv).cast(),
-                std::ptr::addr_of_mut!(pg).cast(),
-                std::ptr::addr_of_mut!(po).cast(),
-                std::ptr::addr_of_mut!(count).cast(),
-            ],
+            &mut args![ps, pq, pv, pg, po, count],
         )
         .unwrap();
         let mut ref_r = vec![0f32; m * 4096];
@@ -353,14 +346,7 @@ fn recur_fast_matches_old_bits() {
                 dev.kernels[kidx],
                 grid,
                 block,
-                &mut [
-                    std::ptr::addr_of_mut!(ps).cast(),
-                    std::ptr::addr_of_mut!(pq).cast(),
-                    std::ptr::addr_of_mut!(pv).cast(),
-                    std::ptr::addr_of_mut!(pg).cast(),
-                    std::ptr::addr_of_mut!(po).cast(),
-                    std::ptr::addr_of_mut!(count).cast(),
-                ],
+                &mut args![ps, pq, pv, pg, po, count],
             )
             .unwrap();
             let mut got_r = vec![0f32; m * 4096];
@@ -402,14 +388,7 @@ fn recur_fast_bench() {
                     d.kernels[kidx],
                     grid,
                     block,
-                    &mut [
-                        std::ptr::addr_of_mut!(ps).cast(),
-                        std::ptr::addr_of_mut!(pq).cast(),
-                        std::ptr::addr_of_mut!(pv).cast(),
-                        std::ptr::addr_of_mut!(pg).cast(),
-                        std::ptr::addr_of_mut!(po).cast(),
-                        std::ptr::addr_of_mut!(count).cast(),
-                    ],
+                    &mut args![ps, pq, pv, pg, po, count],
                 )
             };
             for _ in 0..10 {
