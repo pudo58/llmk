@@ -95,6 +95,39 @@ Chữ trong khai báo, tham số và kết quả tool luôn được mã hoá nh
 
 `tool_prompts_match_the_reference_template` so từng token với prompt dựng bằng Jinja của llama.cpp trên template gốc trong GGUF. Phần đọc lời gọi ở `api/tools.rs` được thử với mọi cách cắt chữ giữa các token.
 
+### OpenCode
+
+Chạy `llmk api --model Qwen4-35B-A3B-Q4_K_M.gguf --ctx 131072`, rồi tạo `~/.config/opencode/opencode.json` (dùng cho mọi dự án) hoặc `opencode.json` trong thư mục dự án:
+
+```json
+{
+  "$schema": "https://opencode.ai/config.json",
+  "model": "llmk/Qwen4-35B-A3B-Q4_K_M",
+  "providers": {
+    "llmk": {
+      "name": "llmk",
+      "package": "@opencode/ai/providers/openai-compatible",
+      "settings": {
+        "baseURL": "http://127.0.0.1:8080/v1",
+        "headerTimeout": false,
+        "chunkTimeout": false
+      },
+      "models": {
+        "Qwen4-35B-A3B-Q4_K_M": {
+          "name": "Qwen4 35B (llmk)",
+          "limit": { "context": 131072, "output": 16384 },
+          "capabilities": { "tools": true }
+        }
+      }
+    }
+  }
+}
+```
+
+`limit.context` phải bằng `--ctx`: OpenCode dựa vào đó để tự rút gọn hội thoại. Hai dòng `Timeout` để OpenCode không bỏ cuộc khi llmk đang đọc tài liệu rất dài.
+
+Đã thử ngày 24/12/2026 với `opencode-cli` 2.2.1 đi kèm bản desktop: tìm và sửa lỗi trong một file Python (30 giây), viết và chạy bốn unit test (31 giây), nối tiếp phiên đó để thêm kiểm tra đầu vào và hai test (20 giây). Lần đầu OpenCode gửi khoảng 9.800 token hướng dẫn và khai báo tool, đọc mất 10 giây; các bước sau chỉ đọc 16–220 token mới. OpenCode 1.x khai báo theo kiểu khác, chưa thử.
+
 ## Giới hạn
 
 - **Bốn câu trả lời cùng lúc.** Yêu cầu thứ năm trở đi xếp hàng, tối đa 32 kết nối. Bên gọi đóng kết nối thì câu trả lời đó dừng. Xem [Nhiều cuộc chat](#nhiều-cuộc-chat).
