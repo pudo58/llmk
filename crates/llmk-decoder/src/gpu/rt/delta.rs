@@ -328,7 +328,6 @@ pub(crate) fn delta_tail(
     job: &DeltaJob<'_>,
     ba: &[f32],
     qkv_pre: u64,
-    o_out: u64,
 ) -> Result<Option<u64>, GemvError> {
     let mut slot = access();
     let Some(rt) = slot.as_mut() else {
@@ -388,7 +387,6 @@ pub(crate) fn delta_tail(
             &g_h,
             &beta_h,
             qkv_pre,
-            o_out,
         )
         .map_err(|err| GemvError::Device(err.msg))?;
     Ok(Some(y))

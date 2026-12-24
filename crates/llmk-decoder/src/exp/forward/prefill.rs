@@ -1,6 +1,7 @@
 //! Prefill và lượt kiểm theo lô của `ExpModel`, cùng bước decode trên card.
 
 use super::super::plan::Prefill;
+use super::chunk_run::Lot;
 use super::*;
 use llmk_consts::decoder::exp::forward::PREFILL_TEMPS;
 use llmk_core::ShareRam;
@@ -226,7 +227,6 @@ impl ExpModel {
             return Ok(false);
         }
         self.lengthen(seq, n)?;
-        let weights = &self.weights;
         let bytes = self.plan.bytes.residual;
         // Đầu ra MoE của cả lô: `hidden` f32 mỗi token.
         let too_big = || ExpError::Layout("lô prefill quá lớn".into());
@@ -255,9 +255,15 @@ impl ExpModel {
         }
         let orig = crate::gpu::res_swap(bufs[0], bytes)?;
         let tick = (!report && profile_enabled()).then(std::time::Instant::now);
-        let mut run = self.chunk_dev(
-            seq, session, weights, embeds, tokens, &bufs, ys, bytes, purpose,
-        );
+        let lot = Lot {
+            tokens,
+            slots: &bufs,
+            bytes,
+            ys,
+            packed: packed_base(&bufs, bytes, self.cfg.hc * self.cfg.hidden),
+            purpose,
+        };
+        let mut run = self.chunk_dev(seq, session, embeds, lot);
         let body = tick.map(|tick| tick.elapsed());
         if let Some(heads) = heads
             && matches!(run, Ok(true))

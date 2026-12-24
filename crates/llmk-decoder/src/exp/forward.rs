@@ -8,13 +8,15 @@ use llmk_consts::decoder::exp::forward::DELTA_PRE_MAX;
 pub use llmk_consts::decoder::exp::forward::PREFILL_WARM_DEFAULT;
 
 mod chunk;
-mod prefill;
-use chunk::{ChunkRun, Pass1};
 mod chunk_attn;
+mod chunk_block;
 mod chunk_ffn;
 mod chunk_layer;
+mod chunk_route;
+mod chunk_run;
 mod flow;
 mod long;
+mod prefill;
 pub(crate) use long::LongSteps;
 mod lot;
 use flow::FlowLayers;

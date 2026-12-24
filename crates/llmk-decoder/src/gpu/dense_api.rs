@@ -136,15 +136,14 @@ pub(crate) fn delta_tail(
     job: &DeltaJob<'_>,
     ba: &[f32],
     qkv_pre: u64,
-    o_out: u64,
 ) -> Result<Option<u64>, GemvError> {
     #[cfg(any(windows, target_os = "linux"))]
     {
-        rt::delta_tail(job, ba, qkv_pre, o_out)
+        rt::delta_tail(job, ba, qkv_pre)
     }
     #[cfg(not(any(windows, target_os = "linux")))]
     {
-        let _ = (job, ba, qkv_pre, o_out);
+        let _ = (job, ba, qkv_pre);
         Ok(None)
     }
 }

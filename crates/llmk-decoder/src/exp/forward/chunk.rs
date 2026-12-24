@@ -1,79 +1,8 @@
 //! Một lô prefill trên card (`chunk_dev`).
 
+use super::chunk_layer::LayerRun;
+use super::chunk_run::{ChunkRun, Lot, since};
 use super::*;
-use crate::exp::path_stats::BlockPath;
-
-/// Trạng thái một lô prefill trên card: đầu vào, vùng tạm cấp lười và bộ đếm thời gian.
-///
-/// `dense` đứng trước `tmp`: khi thoát do lỗi, workspace dense được trả trước rồi `tmp` mới đợi
-/// stream và giải phóng (đúng thứ tự huỷ của các biến cục bộ trước đây). `ChunkRun` sống trong
-/// `chunk_dev` sau `starts`, nên huỷ trước khi host bỏ residual đầu.
-pub(super) struct ChunkRun<'a> {
-    pub(super) dense: crate::gpu::DenseBatch,
-    pub(super) rope: Option<(usize, Vec<f32>)>,
-    /// D3: vùng tạm cấp lười trong lô.
-    pub(super) tmp: DevBufs,
-    pub(super) n: usize,
-    pub(super) hidden: usize,
-    pub(super) hc: usize,
-    pub(super) base: usize,
-    pub(super) profile: bool,
-    pub(super) width: usize,
-    pub(super) packed: Option<u64>,
-    pub(super) ple_t: std::time::Duration,
-    pub(super) hc_t: std::time::Duration,
-    pub(super) linear_t: std::time::Duration,
-    pub(super) attn_t: std::time::Duration,
-    pub(super) moe_t: std::time::Duration,
-    pub(super) inject: Vec<f32>,
-    pub(super) gains: Vec<f32>,
-    pub(super) tok_gains: Vec<f32>,
-    /// M3: ô device cho kết quả router hoãn của từng token (cấp ở lần route đầu).
-    pub(super) rslots: u64,
-    pub(super) rslot_bytes: usize,
-    /// Bước 8: [inject | mixed] của HC trước FFN theo lô, mỗi token.
-    pub(super) ffbuf: u64,
-    pub(super) gbuf: u64,
-    /// Bước A2: mixed (`[n, hidden]`) và inject (`[n, hc]`) của HC trước FFN cho router theo lô.
-    pub(super) xbuf: u64,
-    pub(super) injbuf: u64,
-    pub(super) tok_inj: Vec<f32>,
-    /// M4: buffer device của DeltaNet hai lượt: `x`, `ba`, `inject` mỗi token.
-    pub(super) nba: usize,
-    pub(super) hcp: usize,
-    pub(super) d2buf: u64,
-    /// D5: hàng `qkv · x` của từng token khi lượt 1 chạy GEMM.
-    pub(super) qbuf: u64,
-    pub(super) qrow: usize,
-    /// D5: kết quả router từng token (128 byte) và phần expert trượt cho combine theo lô.
-    pub(super) rbuf: u64,
-    pub(super) ebuf: u64,
-    /// D5: đầu vào `proj` của DeltaNet, một hàng mỗi token, cho GEMM sau vòng token.
-    pub(super) obuf: u64,
-    pub(super) orow: usize,
-    pub(super) dense_layers: [usize; 2],
-    pub(super) no_extra: Vec<u32>,
-    /// Bước 1: tần suất (lớp, ID) trong `warm` token cuối: (số lần, vị trí gần nhất).
-    pub(super) warm: usize,
-    pub(super) warm_from: usize,
-    pub(super) heat: super::super::copy_plan::Heat,
-    pub(super) verify: bool,
-    /// `HostRows`: có lớp đã lùi về từng token nên heat thiếu lớp đó.
-    pub(super) heat_partial: bool,
-    pub(super) hc_mma: bool,
-    pub(super) cap: usize,
-    pub(super) keep_warm: bool,
-    pub(super) slots: &'a [u64],
-    pub(super) ys: u64,
-    pub(super) bytes: usize,
-    pub(super) tokens: &'a [u32],
-    /// PF47: expert lớp này đang được chép trước từ cuối lớp trước.
-    pub(super) prefetch: Option<super::super::ffn::Prefetch>,
-    /// K/V lớp attention vừa xếp, chưa nối vào cache host.
-    pub(super) kv_late: Option<super::super::attn::KvLate>,
-    /// Expert các lớp kế nạp thẳng vào cache card (`ffn::load_ahead`) thay cho PF48.
-    pub(super) ahead: bool,
-}
 
 /// Lượt gom hàng PLE của lô, chạy từ đầu prefill tới trước lớp 1.
 struct PleAhead<'w> {
@@ -106,201 +35,52 @@ impl<'w> PleAhead<'w> {
     }
 }
 
-impl ChunkRun<'_> {
-    /// Nối K/V của lớp attention vừa xếp vào cache host. Gọi sau khi card đã có việc kế tiếp.
-    pub(super) fn kv_done(&mut self, state: &mut ExpState) -> Result<(), ExpError> {
-        self.kv_late.take().map_or(Ok(()), |kv| kv.finish(state))
-    }
-}
-
-/// Kết quả lượt 1 DeltaNet của một lớp.
-pub(super) struct Pass1 {
-    pub(super) d2: Option<Vec<f32>>,
-    pub(super) qpre: u64,
-    pub(super) block_done: bool,
-}
-
 impl ExpModel {
-    #[allow(clippy::too_many_arguments)]
+    /// Hàng PLE của cả lô. `n` lớn thì trả `PleAhead` thay cho hàng: SSD đọc ngay từ đây, trước cả
+    /// khi card có embedding, và lớp 0 chạy trong lúc đọc.
+    #[allow(clippy::type_complexity)]
+    fn chunk_ples(
+        &self,
+        seq: &ExpSequence,
+        session: &mut Session,
+        lot: Lot<'_>,
+    ) -> Result<(Vec<Option<Vec<f32>>>, Option<PleAhead<'_>>), ExpError> {
+        let cfg = &self.cfg;
+        let n = lot.tokens.len();
+        let before = &seq.state.tokens;
+        let Some(table) = self.ple_table else {
+            return Ok((vec![None; n], None));
+        };
+        let layers = &self.weights.layers;
+        let ahead = n >= 2048
+            && !super::super::ffn::MissOnCpu::active()
+            && layers.first().is_some_and(|w| w.ple.is_none());
+        if ahead {
+            let plan = |n| super::ple_stream::PleStream::plan(layers, lot.packed, n);
+            let ahead = PleAhead::start(session, cfg, table, before, lot.tokens, plan)?;
+            return Ok((Vec::new(), Some(ahead)));
+        }
+        // Gom một lần (đọc song song phần thiếu), byte như gom từng token.
+        let rows = super::super::ple::gather_many(session, table, cfg, before, lot.tokens)?;
+        Ok((rows.into_iter().map(Some).collect(), None))
+    }
+
+    /// Chạy cả lô qua mọi lớp. Khi `Ok(true)`, `seq` đã ở sau token cuối.
     pub(super) fn chunk_dev(
         &self,
         seq: &mut ExpSequence,
         session: &mut Session,
-        weights: &Weights,
         embeds: &[Vec<f32>],
-        tokens: &[u32],
-        slots: &[u64],
-        ys: u64,
-        bytes: usize,
-        purpose: ChunkPurpose,
+        lot: Lot<'_>,
     ) -> Result<bool, ExpError> {
-        let cfg = &self.cfg;
-        let n = tokens.len();
-        let hidden = cfg.hidden;
-        let hc = cfg.hc;
+        let tick = profile_enabled().then(std::time::Instant::now);
+        let (ples, pending) = self.chunk_ples(seq, session, lot)?;
+        // Khai báo trước `cx`: khi thoát, kể cả do lỗi, `cx` đợi stream và giải phóng vùng tạm rồi
+        // host mới bỏ residual đầu đã xếp lên card.
+        let starts = residual_starts(embeds, lot, self.cfg.hc)?;
         let base = seq.state.tokens.len();
-        let profile = profile_enabled();
-        let tick = profile.then(std::time::Instant::now);
-        // Hàng PLE của cả lô gom một lần (đọc song song phần thiếu), byte như gom từng token.
-        let pending = self.ple_table.filter(|_| {
-            n >= 2048
-                && !super::super::ffn::MissOnCpu::active()
-                && weights.layers.first().is_some_and(|w| w.ple.is_none())
-        });
-        let ples: Vec<Option<Vec<f32>>> = match self.ple_table {
-            Some(_) if pending.is_some() => Vec::new(),
-            Some(table) => {
-                super::super::ple::gather_many(session, table, cfg, &seq.state.tokens, tokens)?
-                    .into_iter()
-                    .map(Some)
-                    .collect()
-            }
-            None => vec![None; n],
-        };
-        // Residual đầu của từng token: embedding lặp cho mọi luồng HC.
-        let width = hc * hidden;
-        // Mục 1 PREFILL_1000: residual của cả lô nằm liền nhau trong arena thì đọc/ghi một lần
-        // cho cả lô thay vì mỗi token một lần (mỗi lần đọc phải đợi stream).
-        let packed = packed_base(slots, bytes, width);
-        // SSD đọc hàng PLE của cả lô ngay từ đây, trước cả khi card có embedding.
-        let pending = match pending {
-            Some(table) => Some(PleAhead::start(
-                session,
-                cfg,
-                table,
-                &seq.state.tokens,
-                tokens,
-                |n| super::ple_stream::PleStream::plan(&weights.layers, packed, n),
-            )?),
-            None => None,
-        };
-        let mut starts: Vec<Vec<f32>> = Vec::with_capacity(n);
-        if let Some(base_ptr) = packed {
-            // `ys` chưa ai dùng tới MoE lớp 0: làm chỗ tạm cho embedding.
-            crate::gpu::residual_start(base_ptr, ys, embeds, hc)?;
-            // Như đường từng token: residual đang dùng là của token cuối.
-            crate::gpu::res_swap(slots[n - 1], bytes)?;
-        } else {
-            for (t, embed) in embeds.iter().enumerate() {
-                let mut start = vec![0f32; width];
-                for s in 0..hc {
-                    start[s * hidden..(s + 1) * hidden].copy_from_slice(embed);
-                }
-                crate::gpu::res_swap(slots[t], bytes)?;
-                crate::gpu::res_write(&start)?;
-                starts.push(start);
-            }
-        }
-        let ple_t = tick.map(|tick| tick.elapsed()).unwrap_or_default();
-        let hc_t = std::time::Duration::ZERO;
-        let linear_t = std::time::Duration::ZERO;
-        let attn_t = std::time::Duration::ZERO;
-        let moe_t = std::time::Duration::ZERO;
-        let inject = vec![0f32; hc];
-        let gains = vec![0f32; hc];
-        let tok_gains = vec![0f32; n * hc];
-        // D3: vùng tạm cấp lười trong lô. Khai báo sau `starts` để khi thoát, kể cả do lỗi,
-        // nó đợi stream rồi giải phóng trước khi host bỏ dữ liệu đã xếp lên card.
-        let tmp = DevBufs::default();
-        // M3: ô device cho kết quả router hoãn của từng token (cấp ở lần route đầu).
-        let rslots = 0u64;
-        let rslot_bytes = 0usize;
-        // Bước 8: [inject | mixed] của HC trước FFN theo lô, mỗi token.
-        let ffbuf = 0u64;
-        let gbuf = 0;
-        // Bước A2: mixed (`[n, hidden]`) và inject (`[n, hc]`) của HC trước FFN cho router theo lô.
-        let xbuf = 0u64;
-        let injbuf = 0u64;
-        let tok_inj = vec![0f32; n * hc];
-        // M4: buffer device của DeltaNet hai lượt: `x`, `ba`, `inject` mỗi token.
-        let nba = cfg.n_v * 2;
-        let hcp = hc.next_multiple_of(4);
-        let d2buf = 0u64;
-        // D5: hàng `qkv · x` của từng token khi lượt 1 chạy GEMM.
-        let qbuf = 0u64;
-        let qrow = super::super::deltanet::qkv_rows(cfg) * 4;
-        // D5: kết quả router từng token (128 byte) và phần expert trượt cho combine theo lô.
-        let rbuf = 0u64;
-        let ebuf = 0u64;
-        // D5: đầu vào `proj` của DeltaNet, một hàng mỗi token, cho GEMM sau vòng token.
-        let obuf = 0u64;
-        let orow = cfg.n_v * cfg.ssm_d * 4;
-        let dense = crate::gpu::DenseBatch::new(n, self.plan.window);
-        let dense_layers = [0usize; 2];
-        let no_extra = vec![0; n];
-        // Bước 1: tần suất (lớp, ID) trong `warm` token cuối: (số lần, vị trí gần nhất).
-        let warm = prefill_warm_window();
-        let warm_from = n.saturating_sub(warm);
-        let heat = super::super::copy_plan::Heat::default();
-        let _ = super::super::ffn::take_pcie_ms();
-        let _ = super::super::attn::take_core_ms();
-        let verify = super::super::ffn::MissOnCpu::active();
-        // `LLMK_GPU_HC_MMA` chỉ áp cho prefill theo lô; lượt kiểm/nạp lại decode giữ nguyên FP32.
-        let hc_mma = !verify && self.plan.hc_mma;
-        let cap = crate::gpu::expert_slots();
-        let keep_warm = super::super::copy_plan::keep_warm(
-            purpose == ChunkPurpose::BeforeWarm,
-            warm,
-            cap,
-            cfg.experts,
-            self.plan.card_router(),
-            super::super::ffn::chunk_gpu_on,
-            session.plan().file.decision.mode == llmk_core::ExpertMode::Preload,
-        );
-        let mut cx = ChunkRun {
-            dense,
-            rope: None,
-            tmp,
-            n,
-            hidden,
-            hc,
-            base,
-            profile,
-            width,
-            packed,
-            ple_t,
-            hc_t,
-            linear_t,
-            attn_t,
-            moe_t,
-            inject,
-            gains,
-            tok_gains,
-            rslots,
-            rslot_bytes,
-            ffbuf,
-            gbuf,
-            xbuf,
-            injbuf,
-            tok_inj,
-            nba,
-            hcp,
-            d2buf,
-            qbuf,
-            qrow,
-            rbuf,
-            ebuf,
-            obuf,
-            orow,
-            dense_layers,
-            no_extra,
-            warm,
-            warm_from,
-            heat,
-            verify,
-            heat_partial: false,
-            hc_mma,
-            cap,
-            keep_warm,
-            slots,
-            ys,
-            bytes,
-            tokens,
-            prefetch: None,
-            kv_late: None,
-            ahead: false,
-        };
-        let ran = self.chunk_layers(&mut cx, seq, session, ples, pending, purpose);
+        let mut cx = ChunkRun::new(self, session, lot, base, since(tick));
+        let ran = self.chunk_layers(&mut cx, seq, session, ples, pending, lot.purpose);
         if let Some(run) = cx.prefetch.take() {
             // Chỉ còn khi một lớp lỗi: thả slot RAM nguồn trước khi báo lỗi đó.
             let _ = run.finish(session);
@@ -315,78 +95,14 @@ impl ExpModel {
             cache.advance(cx.n);
         }
         // Chạy combine cuối trước khi trả buffer; host giữ `starts` tới đây.
-        if seq.verify.active == 0 {
-            crate::gpu::res_read(&mut seq.state.residual)?;
-        } else {
-            let rows = &mut seq.verify.residuals;
-            rows.resize(n * width, 0.);
-            if let Some(ptr) = packed {
-                crate::gpu::dev_read(ptr, rows)?;
-            } else {
-                for (&ptr, row) in slots.iter().zip(rows.chunks_exact_mut(width)) {
-                    crate::gpu::dev_read(ptr, row)?;
-                }
-            }
-            seq.state.residual.copy_from_slice(&rows[(n - 1) * width..]);
-        }
-        cx.tmp.finish()?;
+        read_residual(&cx, seq)?;
+        std::mem::take(&mut cx.tmp).finish()?;
         drop(starts);
-        if cx.profile && cx.dense.on {
-            let fingerprint = seq
-                .state
-                .residual
-                .iter()
-                .fold(0xcbf29ce484222325u64, |acc, x| {
-                    (acc ^ u64::from(x.to_bits())).wrapping_mul(0x100000001b3)
-                });
-            eprintln!("LLMK_PROFILE prefill_last_residual={fingerprint:016x}");
-        }
+        cx.report_residual(&seq.state.residual);
         seq.state.tokens.truncate(cx.base);
         seq.state.tokens.extend_from_slice(cx.tokens);
-        let lists = if cx.heat_partial {
-            Default::default()
-        } else {
-            super::super::habit::batch(cx.n - cx.warm_from, cx.heat.counts());
-            cx.heat.finish(cx.cap)
-        };
-        seq.warm_keys = lists.keys;
-        seq.warm_all = lists.all;
-        let attn_core = super::super::attn::take_core_ms();
-        if cx.profile {
-            let ms = |d: std::time::Duration| d.as_secs_f64() * 1000.0;
-            let ple_gather = super::super::ple::gather_take();
-            let ov = super::super::ffn::take_overlap_ms();
-            let short = super::super::ffn::take_overlap_short();
-            let n = cx.n;
-            eprintln!(
-                "LLMK_PROFILE prefill_batch={n} ov_short_n={} ov_short_layers={} ple_ms={:.1} ple_gather_ms={:.1} ple_rows={} hc_ms={:.1} linear_ms={:.1} attn_ms={:.1} moe_ms={:.1} {} {} {} dense_ms={:.1} seq_ms={:.1} pcie_upload_ms={:.1} ov_cold_hold_ms={:.1} ov_cold_batch_ms={:.1} ov_hot_hold_ms={:.1} ov_mma_ms={:.1} attn_idx_ms={:.1} attn_cpu_ms={:.1} dense_window={} dense_delta={} dense_attn={} {}",
-                short[0],
-                short[1],
-                ms(cx.ple_t),
-                ple_gather.0,
-                ple_gather.1,
-                ms(cx.hc_t),
-                ms(cx.linear_t),
-                ms(cx.attn_t),
-                ms(cx.moe_t),
-                crate::gpu::profile_note(),
-                super::super::ffn::moe_note(),
-                session.expert_cache_mut().take_stats().note(),
-                ms(cx.ple_t + cx.hc_t),
-                ms(cx.linear_t + cx.attn_t),
-                super::super::ffn::take_pcie_ms(),
-                ov[0],
-                ov[1],
-                ov[2],
-                ov[3],
-                attn_core.0,
-                attn_core.1,
-                cx.dense.window,
-                cx.dense_layers[0],
-                cx.dense_layers[1],
-                super::super::ffn::group_note()
-            );
-        }
+        cx.warm_lists(seq);
+        cx.report(session);
         Ok(true)
     }
 
@@ -420,29 +136,19 @@ impl ExpModel {
             let before = pending.take_if(|_| layer == 0);
             let pre = std::mem::take(&mut ple_pre) && lw.ple.is_some();
             let mut run = |session: &mut Session| {
-                let ple_done = if pre {
-                    true
-                } else {
-                    self.chunk_ple(cx, seq, session, lw, &ples)?
+                let mut at = LayerRun {
+                    model: self,
+                    layer,
+                    lw,
+                    ples: &ples,
+                    ple_done: pre,
                 };
-                let mut pass = self.chunk_pass1(cx, seq, session, layer, lw, &ples, ple_done)?;
-                let mut path = if pass.block_done {
-                    BlockPath::DeltaBatch
-                } else if pass.d2.is_some() {
-                    BlockPath::DeltaTwoPass
-                } else {
-                    BlockPath::Token
-                };
-                if self.chunk_attn_batch(cx, seq, session, layer, lw, ple_done)? {
-                    pass.block_done = true;
-                    path = BlockPath::AttnBatch;
-                }
-                self.chunk_block(cx, seq, session, layer, lw, &ples, ple_done, pass)?;
+                at.ple_done = pre || at.ple(cx, seq, session)?;
+                let path = at.block(cx, seq, session)?;
                 if purpose != ChunkPurpose::Decode {
                     self.paths.block(layer, path, cx.n);
                 }
-                let next = weights.layers.get(layer + 1);
-                self.chunk_ffn(cx, seq, session, layer, (lw, next), &ffns)
+                at.ffn(cx, seq, session, &ffns)
             };
             if let Some(PleAhead {
                 table,
@@ -510,4 +216,49 @@ impl ExpModel {
         }
         Ok(())
     }
+}
+
+/// Ghi residual đầu của từng token: embedding lặp cho mọi luồng HC. Trả các hàng host mà card có
+/// thể còn đang đọc.
+fn residual_starts(
+    embeds: &[Vec<f32>],
+    lot: Lot<'_>,
+    hc: usize,
+) -> Result<Vec<Vec<f32>>, ExpError> {
+    if let Some(base) = lot.packed {
+        // `ys` chưa ai dùng tới MoE lớp 0: làm chỗ tạm cho embedding.
+        crate::gpu::residual_start(base, lot.ys, embeds, hc)?;
+        // Như đường từng token: residual đang dùng là của token cuối.
+        crate::gpu::res_swap(lot.slots[embeds.len() - 1], lot.bytes)?;
+        return Ok(Vec::new());
+    }
+    let mut starts = Vec::with_capacity(embeds.len());
+    for (embed, &slot) in embeds.iter().zip(lot.slots) {
+        let start = embed.repeat(hc);
+        crate::gpu::res_swap(slot, lot.bytes)?;
+        crate::gpu::res_write(&start)?;
+        starts.push(start);
+    }
+    Ok(starts)
+}
+
+/// Đọc residual sau lớp cuối: của token cuối, hoặc của mọi token khi đang ở lượt kiểm.
+fn read_residual(cx: &ChunkRun<'_>, seq: &mut ExpSequence) -> Result<(), ExpError> {
+    if seq.verify.active == 0 {
+        crate::gpu::res_read(&mut seq.state.residual)?;
+        return Ok(());
+    }
+    let rows = &mut seq.verify.residuals;
+    rows.resize(cx.n * cx.width, 0.);
+    if let Some(ptr) = cx.packed {
+        crate::gpu::dev_read(ptr, rows)?;
+    } else {
+        for (&ptr, row) in cx.slots.iter().zip(rows.chunks_exact_mut(cx.width)) {
+            crate::gpu::dev_read(ptr, row)?;
+        }
+    }
+    seq.state
+        .residual
+        .copy_from_slice(&rows[(cx.n - 1) * cx.width..]);
+    Ok(())
 }

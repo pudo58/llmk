@@ -299,11 +299,10 @@ pub fn chunk_tail(
     x_dev: u64,
     ba: &[f32],
     qkv_pre: u64,
-    o_out: u64,
 ) -> Result<u64, ExpError> {
     let job = chunk_job(session, cfg, state, layer, w, x_dev)
         .ok_or_else(|| ExpError::Layout(format!("lớp {layer} không chạy được DeltaNet lô")))?;
-    crate::gpu::delta_tail(&job, ba, qkv_pre, o_out)?
+    crate::gpu::delta_tail(&job, ba, qkv_pre)?
         .ok_or_else(|| ExpError::Layout(format!("DeltaNet lô lớp {layer} rời card")))
 }
 

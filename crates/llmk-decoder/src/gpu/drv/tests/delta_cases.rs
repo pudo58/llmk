@@ -143,7 +143,6 @@ fn delta_tail_matches_phase1_phase2_bits() {
         let yp = dev
             .delta_tail(
                 qkv, xd, conv_ptr, hb, channels, k, n_qk, d, eps, proj, sb, n_v, &norm, &g, &bt, 0,
-                0,
             )
             .unwrap();
         let mut yb = vec![0f32; hidden];

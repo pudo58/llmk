@@ -92,7 +92,6 @@ pub(crate) trait GdnOps {
         g: &[f32],
         beta_h: &[f32],
         qkv_pre: u64,
-        o_out: u64,
     ) -> Result<u64, GpuError>;
 
     /// D5: phần tuần tự của `n` token DeltaNet trong một lượt xếp lệnh, không đợi. Token `t`
@@ -383,7 +382,6 @@ impl GdnOps for Device {
         g: &[f32],
         beta_h: &[f32],
         qkv_pre: u64,
-        o_out: u64,
     ) -> Result<u64, GpuError> {
         if k == 0 || d != 128 || xp == 0 || conv_ptr == 0 || qkv.rows < channels {
             return Err(GpuError::msg("DeltaNet tail lệch kích thước"));
@@ -399,26 +397,6 @@ impl GdnOps for Device {
         self.launch_dwconv(self.y, hist, conv_ptr, self.y, channels, k)?;
         self.launch_silu(self.y, channels)?;
         self.launch_l2(self.y, n_qk.saturating_mul(2), eps)?;
-        if o_out != 0 {
-            // D5: đầu vào của `proj` vào hàng riêng của token; caller chạy `proj` một GEMM
-            // cho cả lô (`gemm_dev`), nên không có launch `proj` và không trả con trỏ.
-            if state == 0
-                || g.len() != n_v
-                || beta_h.len() != n_v
-                || norm.len() != d
-                || proj.cols != n_v.saturating_mul(d)
-                || !o_out.is_multiple_of(16)
-            {
-                return Err(GpuError::msg("DeltaNet tail hoãn proj lệch kích thước"));
-            }
-            let unit = d.saturating_mul(4);
-            let at = |heads: usize| self.y + (heads.saturating_mul(unit) as u64);
-            let (q, kp, v, z) = (at(0), at(n_qk), at(n_qk * 2), at(n_qk * 2 + n_v));
-            self.gdn_ptrs(
-                state, q, kp, v, z, g, beta_h, norm, n_qk, n_v, d, eps, o_out,
-            )?;
-            return Ok(0);
-        }
         self.delta_phase2(proj, state, n_qk, n_v, d, eps, norm, g, beta_h, None)
     }
 
