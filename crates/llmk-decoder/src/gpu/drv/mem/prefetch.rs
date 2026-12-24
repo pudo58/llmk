@@ -32,17 +32,20 @@ use helper::{HelperApi, helper};
 mod direct;
 pub(crate) use direct::PrewarmOps;
 
-/// Một expert cần chép, trước khi gộp: đích, nguồn, số byte, vùng ghim chứa nguồn.
+/// Một expert cần chép, trước khi gộp: đích, nguồn, số byte, vùng ghim chứa nguồn. `first`: đích là
+/// đầu một vùng cấp phát.
 #[derive(Clone, Copy)]
 struct Piece {
     dst: u64,
     src: usize,
     len: usize,
     region: Option<usize>,
+    first: bool,
 }
 
 /// Gộp các expert liền nhau ở cả nguồn lẫn đích (cùng vùng ghim, hoặc cùng chưa ghim) thành lệnh
-/// chép tối đa `max` byte. Mỗi lệnh ngắn hơn nhiều lần gọi driver thì card nhận byte đều hơn khi
+/// chép tối đa `max` byte. Hai khối cache có thể nằm sát nhau trên card, nhưng CUDA từ chối lệnh chép vắt
+/// qua hai vùng cấp phát, nên expert đầu khối luôn mở lệnh mới. Mỗi lệnh ngắn hơn nhiều lần gọi driver thì card nhận byte đều hơn khi
 /// luồng chính đang xếp kernel. Trả lệnh (`mark` để 0) và chỉ số lệnh của từng expert.
 fn merge(pieces: &[Piece], max: usize) -> (Vec<Job>, Vec<usize>) {
     let mut jobs: Vec<Job> = Vec::new();
@@ -50,7 +53,8 @@ fn merge(pieces: &[Piece], max: usize) -> (Vec<Job>, Vec<usize>) {
     let mut region = None;
     for p in pieces {
         let joined = jobs.last_mut().is_some_and(|job| {
-            let next = region == p.region
+            let next = !p.first
+                && region == p.region
                 && job.src + job.len == p.src
                 && job.dst + job.len as u64 == p.dst
                 && job.len + p.len <= max;

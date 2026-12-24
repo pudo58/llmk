@@ -6,6 +6,7 @@ fn piece(dst: u64, src: usize, len: usize, region: Option<usize>) -> Piece {
         src,
         len,
         region,
+        first: false,
     }
 }
 
@@ -44,6 +45,28 @@ fn merge_joins_only_neighbours_in_one_region_up_to_the_limit() {
         jobs.iter()
             .all(|j| j.track && j.mark == 0 && j.before == [0; 2])
     );
+}
+
+#[test]
+fn merge_stops_where_a_new_allocation_starts() {
+    let mut pieces = [0, 10, 20, 30].map(|at| piece(at, 1000 + at as usize, 10, None));
+    pieces[2].first = true;
+    let (jobs, of) = merge(&pieces, 100);
+    let got: Vec<_> = jobs.iter().map(|j| (j.dst, j.len)).collect();
+    assert_eq!(got, [(0, 20), (20, 20)]);
+    assert_eq!(of, [0, 0, 1, 1]);
+}
+
+/// Trên card: hai vùng cấp phát sát nhau không được chép bằng một lệnh.
+#[test]
+fn pieces_know_where_an_allocation_starts() {
+    let Some(mut dev) = open_or_skip() else {
+        return;
+    };
+    let ptr = dev.alloc(4096).unwrap();
+    assert!(dev.piece(ptr, &[0; 16]).first);
+    assert!(!dev.piece(ptr + 16, &[0; 16]).first);
+    dev.free_ptr(ptr);
 }
 
 /// Hai lớp nạp thẳng liên tiếp, đè lên nhau ở cùng ô: chờ lớp sau thì thấy byte của lớp sau.

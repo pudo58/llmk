@@ -60,6 +60,7 @@ impl Device {
             src: src.as_ptr() as usize,
             len: src.len(),
             region: self.host_pins.region(src),
+            first: self.mem.size_of(dst) != 0,
         }
     }
 }
