@@ -38,6 +38,9 @@ jobs:
       - name: Kiểm tra giới hạn file, method, hằng số và env (docs/REFACTOR_V3.md)
         if: runner.os == 'Linux'
         run: python -X utf8 ref/limits.py
+      - name: Dữ liệu chuẩn của ref/check.py còn đủ (docs/KIEM_TRA.md)
+        if: runner.os == 'Linux'
+        run: python -X utf8 ref/check.py --data
       - name: test
         run: cargo test --workspace
       - name: clippy

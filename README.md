@@ -204,6 +204,8 @@ cargo check --workspace --target aarch64-unknown-linux-gnu
 python -X utf8 ref/limits.py   # code limits enforced by CI
 ```
 
+`python -X utf8 ref/check.py` runs all of this plus the tests that need a card and the real model, and compares logits byte for byte with stored hashes ([guide](docs/KIEM_TRA.md), in Vietnamese). It takes about 15 minutes on an RTX 4060.
+
 Tests that need the real model are `#[ignore]`; CI runs only the scaled-down configuration. The GPU kernel tests run with the normal suite and skip themselves when the machine has no CUDA device. Set `LLMK_TEST_GPU=1` to turn a skip into a failure.
 
 ```bash
@@ -352,6 +354,7 @@ The defaults are the fastest measured configuration. The `LLMK_*` variables belo
   - [`docs/QWEN35_PREFILL.md`](docs/QWEN35_PREFILL.md): Qwen3.5/3.6 MoE on the GPU path
   - [`docs/REFACTOR_V3.md`](docs/REFACTOR_V3.md): code layout
   - [`docs/KE_HOACH_KERNEL_RUST.md`](docs/KE_HOACH_KERNEL_RUST.md) and [`docs/KE_HOACH_FORWARD.md`](docs/KE_HOACH_FORWARD.md)
+  - [`docs/KIEM_TRA.md`](docs/KIEM_TRA.md): how to check a change
   - [`docs/NGU_CANH_DAI.md`](docs/NGU_CANH_DAI.md): long contexts
   - `docs/DINH_LY_*.md`: the cost theorems
 - **Archived:** the original C17/Linux/Qwen3 design, which no longer matches the code: `docs/THIET_KE_KERNEL_LINUX.md`, `docs/KE_HOACH_KERNEL_MOE_80B.md`, `docs/llm_kernel_ides.md`.
@@ -367,7 +370,7 @@ Contributions are welcome. CI enforces the rules in [`docs/QUY_TAC_CODE.md`](doc
 - **Constants:** module-level constants live only in `llmk-consts`.
 - **Environment:** `LLMK_*` variables are read only through `llmk-env`. A new variable also gets a row in the table above.
 
-Run `python -X utf8 ref/limits.py` before sending a change; it must report zero violations. Performance changes must keep logits byte-identical and should include paired A/B runs (medians and ranges, not best runs).
+Run `python -X utf8 ref/check.py` before sending a change ([guide](docs/KIEM_TRA.md)). On another card or CPU, compare with a build of `main` using `--old`. Without a card, run `ref/check.py code` and say in the pull request that the rest was not checked. Performance changes must keep logits byte-identical and should include paired A/B runs (medians and ranges, not best runs).
 
 LLM Kernel is an independent implementation. llama.cpp serves only as an external reference for correctness and speed.
 

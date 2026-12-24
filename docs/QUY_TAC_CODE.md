@@ -25,7 +25,7 @@
 - **Hàm ngắn.** Hàm mới nên dưới khoảng 120 dòng. Hàm dài hơn thì tách theo các bước có chú thích sẵn. Trạng thái dùng chung giữa các bước gom vào một struct, như `ChunkRun` trong `exp/forward/chunk.rs` và `MissJob`/`CardState` trong `exp/ffn/miss.rs`. Khi tách phải giữ đúng thứ tự lệnh và thứ tự huỷ.
 - **Một file một nhóm chức năng.** Đặt tên module theo việc nó làm (`miss_card`, `chunk_layer`), không đặt `utils` hay `misc`.
 - **Doc tiếng Việt, ngắn.** Nói hàm làm gì và bất biến cần giữ (ví dụ "trùng bit với đường cũ", "flush combine trước launch"). Không kể lại lịch sử thay đổi trong doc.
-- **Không đổi logic khi tách.** Một thay đổi tách file và một thay đổi sửa phép tính là hai patch riêng. Patch tách file phải cho dump logits trùng byte: ma trận `accept.sh` 0/14 lệch và cổng m5 0/12 lệch.
-- **Trước khi báo xong:** `cargo fmt --check`, `cargo clippy --workspace --all-targets --release -- -D warnings`, `cargo test --workspace --release`, `cargo check --workspace --target aarch64-unknown-linux-gnu`, `python ref/limits.py`.
+- **Không đổi logic khi tách.** Một thay đổi tách file và một thay đổi sửa phép tính là hai patch riêng. Patch tách file phải cho dump logits trùng byte ở ba nhóm `prompts`, `loading` và `configs` của `ref/check.py`.
+- **Trước khi báo xong:** chạy `python -X utf8 ref/check.py`, phải in `ĐẠT`. Lệnh này gồm định dạng, giới hạn của repo, clippy, test, biên dịch cho ARM và các phép so logits trên model thật ([KIEM_TRA.md](KIEM_TRA.md)). Máy không có card thì chạy `ref/check.py code` và nói rõ phần card chưa kiểm.
 
 Cấu trúc hiện tại và lý do tách: [REFACTOR_V3.md](REFACTOR_V3.md).
