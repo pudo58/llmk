@@ -4,10 +4,11 @@ use std::hash::{BuildHasher, RandomState};
 
 use llmk_consts::tok::script;
 use llmk_decoder::Sampling;
-use llmk_tok::{ChatMessage, Effort, Role, Thinking};
+use llmk_tok::{ChatMessage, Effort, Role, Thinking, ToolCall};
 
 use super::http::Refusal;
 use super::json::Json;
+use super::tools::Tools;
 
 #[derive(Debug)]
 pub(super) struct ChatRequest {
@@ -18,6 +19,7 @@ pub(super) struct ChatRequest {
     pub max_new: Option<u32>,
     pub stop: Vec<String>,
     pub choice: Choice,
+    pub tools: Tools,
     pub stream: bool,
     /// Gửi số token ở đoạn cuối của luồng.
     pub usage: bool,
@@ -89,6 +91,9 @@ pub(super) struct Message {
     pub role: Role,
     pub content: String,
     pub reasoning: String,
+    pub calls: Vec<ToolCall>,
+    /// Với assistant là mã của từng lời gọi, với tool là mã của lời gọi mà nó trả kết quả.
+    ids: Vec<String>,
 }
 
 impl Message {
@@ -97,6 +102,7 @@ impl Message {
             role: self.role,
             content: &self.content,
             reasoning: &self.reasoning,
+            calls: &self.calls,
         }
     }
 }
@@ -127,6 +133,7 @@ impl ChatRequest {
             return Err(bad("nội dung phải là một object JSON"));
         }
         reject_unsupported(&json)?;
+        let tools = Tools::read(&json)?;
         let list = json
             .get("messages")
             .and_then(Json::items)
@@ -147,8 +154,10 @@ impl ChatRequest {
             .get("stream_options")
             .and_then(|o| o.get("include_usage"))
             .and_then(Json::bool);
+        let mut messages = list.iter().map(message).collect::<Result<Vec<_>, _>>()?;
+        sort_results(&mut messages);
         Ok(Self {
-            messages: list.iter().map(message).collect::<Result<_, _>>()?,
+            messages,
             thinking: thinking(&json)?,
             max_new,
             stop: stop
@@ -157,6 +166,7 @@ impl ChatRequest {
                 .filter(|s| !s.is_empty())
                 .collect(),
             choice: Choice::read(&json)?,
+            tools,
             stream: field(&json, "stream", "true hoặc false", Json::bool)?.unwrap_or(false),
             usage: usage.unwrap_or(false),
         })
@@ -164,14 +174,12 @@ impl ChatRequest {
 }
 
 fn reject_unsupported(json: &Json) -> Result<(), Refusal> {
-    for name in ["tools", "functions"] {
-        if json
-            .get(name)
-            .and_then(Json::items)
-            .is_some_and(|l| !l.is_empty())
-        {
-            return Err(bad(format!("chưa hỗ trợ {name}")));
-        }
+    if json
+        .get("functions")
+        .and_then(Json::items)
+        .is_some_and(|l| !l.is_empty())
+    {
+        return Err(bad("functions đã cũ, hãy dùng tools"));
     }
     if field(json, "n", "số nguyên dương", Json::count)?.is_some_and(|n| n != 1) {
         return Err(bad("chỉ hỗ trợ n = 1"));
@@ -222,19 +230,29 @@ fn message(json: &Json) -> Result<Message, Refusal> {
         Some("system" | "developer") => Role::System,
         Some("user") => Role::User,
         Some("assistant") => Role::Assistant,
+        Some("tool") => Role::Tool,
         Some(other) => return Err(bad(format!("chưa hỗ trợ role {other}"))),
         None => return Err(bad("mỗi message cần role")),
     };
-    if json
-        .get("tool_calls")
-        .and_then(Json::items)
-        .is_some_and(|l| !l.is_empty())
-    {
-        return Err(bad("chưa hỗ trợ tool_calls"));
+    let id = |json: &Json, name| json.get(name).and_then(Json::str).map(String::from);
+    let (mut calls, mut ids) = (Vec::new(), Vec::new());
+    match role {
+        Role::Assistant => {
+            for one in json
+                .get("tool_calls")
+                .and_then(Json::items)
+                .unwrap_or_default()
+            {
+                calls.push(call(one)?);
+                ids.extend(id(one, "id"));
+            }
+        }
+        Role::Tool => ids.extend(id(json, "tool_call_id")),
+        Role::System | Role::User => {}
     }
     let content = match json.get("content") {
         Some(content) => text(content)?,
-        None if role == Role::Assistant => String::new(),
+        None if matches!(role, Role::Assistant | Role::Tool) => String::new(),
         None => return Err(bad("message của system và user cần content")),
     };
     let reasoning = json
@@ -246,8 +264,63 @@ fn message(json: &Json) -> Result<Message, Refusal> {
         role,
         content,
         reasoning: reasoning.into(),
+        calls,
+        ids,
     })
 }
+
+/// Một phần tử của `tool_calls`. `arguments` là chuỗi JSON theo OpenAI, có bên gọi gửi thẳng object.
+fn call(json: &Json) -> Result<ToolCall, Refusal> {
+    let function = json.get("function");
+    let name = function
+        .and_then(|f| f.get("name"))
+        .and_then(Json::str)
+        .ok_or_else(|| bad("tool_calls cần function.name"))?;
+    let parsed;
+    let args = match function.and_then(|f| f.get("arguments")) {
+        Some(Json::Str(text)) if text.trim().is_empty() => &[],
+        Some(Json::Str(text)) => {
+            parsed = Json::parse(text).ok();
+            parsed.as_ref().and_then(Json::fields).ok_or_else(|| {
+                bad(format!(
+                    "arguments của lời gọi {name} phải là một object JSON"
+                ))
+            })?
+        }
+        Some(other) => other.fields().ok_or_else(|| {
+            bad(format!(
+                "arguments của lời gọi {name} phải là một object JSON"
+            ))
+        })?,
+        None => &[],
+    };
+    let value = |value: &Json| value.str().map_or_else(|| value.dump(), String::from);
+    Ok(ToolCall {
+        name: name.into(),
+        args: args.iter().map(|(k, v)| (k.clone(), value(v))).collect(),
+    })
+}
+
+/// Xếp các kết quả tool liền nhau theo thứ tự của lời gọi, như template. Có kết quả không rõ của lời gọi nào
+/// thì giữ nguyên thứ tự cả cụm.
+fn sort_results(messages: &mut [Message]) {
+    let mut asked: Vec<String> = Vec::new();
+    for run in messages.chunk_by_mut(|a, b| a.role == Role::Tool && b.role == Role::Tool) {
+        if run[0].role == Role::Assistant {
+            asked.clone_from(&run[0].ids);
+        }
+        if run[0].role != Role::Tool {
+            continue;
+        }
+        let place = |m: &Message| asked.iter().position(|id| Some(id) == m.ids.first());
+        if run.iter().all(|m| place(m).is_some()) {
+            run.sort_by_key(place);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;
 
 /// Chuỗi, hoặc các phần `{"type": "text", "text": ...}` nối liền nhau.
 fn text(content: &Json) -> Result<String, Refusal> {

@@ -12,11 +12,28 @@ pub const THINK_START: &str = "<think>";
 pub const THINK_END: &str = "</think>";
 pub const TOOL_RESPONSE: &str = "<tool_response>";
 pub const TOOL_RESPONSE_END: &str = "</tool_response>";
+pub const TOOL_CALL: &str = "<tool_call>";
+pub const TOOL_CALL_END: &str = "</tool_call>";
 pub const SYSTEM: &str = "system";
+pub const TOOL: &str = "tool";
 pub const USER: &str = "user";
 pub const ASSISTANT: &str = "assistant";
 pub const LF: &str = "\n";
 pub const DOUBLE_LF: &str = "\n\n";
+
+/// Khai báo tool trong lượt system đầu của Qwen4, chia ở các thẻ `<tool_call>`.
+pub const TOOLS_HEAD: &str = "\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n";
+pub const TOOLS_TAIL: &str =
+    "</tools>\n\nIf you choose to call a function, use exactly this format:\n";
+pub const TOOLS_FORMAT: &str = "\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n";
+
+/// Các mảnh của một lần gọi, giữa hai thẻ `<tool_call>`. Mảnh đầu gồm cả xuống dòng sau thẻ mở.
+pub const FUNCTION: &str = "\n<function";
+pub const FUNCTION_END: &str = "</function>";
+pub const PARAMETER: &str = "<parameter=";
+pub const PARAMETER_END: &str = "</parameter>";
+
+pub const NO_TOOLS_36: &str = "chưa hỗ trợ tool với Qwen3.6";
 
 pub const SYSTEM_XHIGH: &str = "Reasoning effort is set to xhigh.";
 pub const SYSTEM_HIGH: &str = "Reasoning effort is set to high.";

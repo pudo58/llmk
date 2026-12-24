@@ -31,18 +31,19 @@ pub(super) fn draft(
     tok: &Tokenizer,
     mut messages: Vec<ChatMessage<'_>>,
     thinking: Thinking,
+    tools: &[String],
 ) -> Result<(Vec<u32>, usize), TokError> {
     let text = match messages.last() {
         Some(last) if last.role == Role::User => last.content,
         _ => return Err(TokError::Chat("đọc trước cần câu cuối là của user")),
     };
-    let now = tok.chat_messages(&messages, thinking)?;
+    let now = tok.chat_messages(&messages, thinking, tools)?;
     // Hai bản chỉ khác nhau từ chỗ còn đổi được, nên phần đầu giống nhau là phần giữ được.
     let mut other = |content| {
         if let Some(last) = messages.last_mut() {
             last.content = content;
         }
-        tok.chat_messages(&messages, thinking)
+        tok.chat_messages(&messages, thinking, tools)
     };
     let other = other(if text.is_empty() {
         "x"
@@ -64,7 +65,8 @@ pub(super) fn read(
 ) -> Result<Event, Refusal> {
     let bad = |err: TokError| Refusal::new(400, err.to_string());
     let messages = chat.messages.iter().map(|m| m.view()).collect();
-    let (now, same) = draft(tok, messages, chat.thinking.unwrap_or(thinking)).map_err(bad)?;
+    let thinking = chat.thinking.unwrap_or(thinking);
+    let (now, same) = draft(tok, messages, thinking, &chat.tools.lines).map_err(bad)?;
     fits(now.len(), ctx)?;
     let mut usage = Usage {
         prompt: now.len(),

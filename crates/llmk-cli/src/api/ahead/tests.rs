@@ -77,7 +77,7 @@ fn a_draft_is_always_a_prefix_of_what_is_sent() {
                 ]
             };
             let sent = tok
-                .chat_messages(&chat(text.trim()), Thinking::default())
+                .chat_messages(&chat(text.trim()), Thinking::default(), &[])
                 .unwrap();
             let turn = tok
                 .last_turn(&sent[..tok.answer_start(&sent).unwrap() - 3])
@@ -85,7 +85,7 @@ fn a_draft_is_always_a_prefix_of_what_is_sent() {
             let mut best = 0;
             for (at, _) in text.char_indices() {
                 let typed = text[..at].trim_start();
-                let (now, same) = draft(&tok, chat(typed), Thinking::default()).unwrap();
+                let (now, same) = draft(&tok, chat(typed), Thinking::default(), &[]).unwrap();
                 assert!(sent.starts_with(&now[..same]), "{typed:?}");
                 // Lịch sử luôn được đọc trọn, kể cả khi chưa gõ gì.
                 assert!(same > turn);
@@ -95,6 +95,6 @@ fn a_draft_is_always_a_prefix_of_what_is_sent() {
             assert!(sent.len() - best < 32, "{} {best}", sent.len());
         }
         let last = vec![ChatMessage::new(Role::Assistant, "x")];
-        assert!(draft(&tok, last, Thinking::default()).is_err());
+        assert!(draft(&tok, last, Thinking::default(), &[]).is_err());
     }
 }

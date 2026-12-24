@@ -106,6 +106,7 @@ fn history_matches_the_reference_template() {
         role: Role::Assistant,
         content,
         reasoning,
+        calls: &[],
     };
     let first = [
         ChatMessage::new(Role::System, " Bạn là An. "),
@@ -177,7 +178,7 @@ fn history_matches_the_reference_template() {
     ];
     for (tok, turns, thinking, text) in cases {
         assert_eq!(
-            tok.chat_messages(turns, thinking).unwrap(),
+            tok.chat_messages(turns, thinking, &[]).unwrap(),
             tok.encode(text, all).unwrap(),
             "{text}"
         );

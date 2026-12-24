@@ -13,8 +13,7 @@ use crate::error::Stop;
 use crate::ids::{format_ids, read_ids};
 
 mod answer;
-use answer::Answer;
-pub(crate) use answer::Live;
+pub(crate) use answer::{Answer, Live};
 #[cfg(test)]
 mod tests;
 

@@ -1,4 +1,4 @@
-//! Ghép hội thoại thành ChatML. Chỉ nhận đúng hai template đã kiểm trên GGUF. Tool và ảnh
+//! Ghép hội thoại thành ChatML. Chỉ nhận đúng hai template đã kiểm trên GGUF. Tool mới có cho Qwen4, ảnh
 //! chưa có.
 
 use super::*;
@@ -39,14 +39,25 @@ pub enum Role {
     System,
     User,
     Assistant,
+    /// Kết quả của một lần gọi tool.
+    Tool,
 }
 
-/// Một lượt của hội thoại. `reasoning` là phần thinking đã sinh của assistant, rỗng khi không có.
+/// Một lần assistant gọi tool. Giá trị tham số viết sẵn như template cần: chuỗi để nguyên, kiểu khác là JSON.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ToolCall {
+    pub name: String,
+    pub args: Vec<(String, String)>,
+}
+
+/// Một lượt của hội thoại. `reasoning` là phần thinking đã sinh của assistant, rỗng khi không có. `calls` là
+/// các tool nó gọi sau `content`.
 #[derive(Clone, Copy, Debug)]
 pub struct ChatMessage<'a> {
     pub role: Role,
     pub content: &'a str,
     pub reasoning: &'a str,
+    pub calls: &'a [ToolCall],
 }
 
 impl<'a> ChatMessage<'a> {
@@ -55,6 +66,7 @@ impl<'a> ChatMessage<'a> {
             role,
             content,
             reasoning: "",
+            calls: &[],
         }
     }
 }
@@ -103,16 +115,39 @@ impl Tokenizer {
         let mut messages = Vec::with_capacity(2);
         messages.extend(options.system.map(|s| ChatMessage::new(Role::System, s)));
         messages.push(ChatMessage::new(Role::User, user));
-        self.chat_messages(&messages, options.thinking)
+        self.chat_messages(&messages, options.thinking, &[])
     }
 
-    /// Dựng cả hội thoại rồi mở lượt assistant kế. Không nhận thẻ trong nội dung.
+    /// Dựng cả hội thoại rồi mở lượt assistant kế. Không nhận thẻ trong nội dung. `tools` là khai báo của
+    /// từng tool, mỗi cái một dòng JSON.
     pub fn chat_messages(
         &self,
         messages: &[ChatMessage<'_>],
         thinking: Thinking,
+        tools: &[String],
     ) -> Result<Vec<u32>, TokError> {
-        build(self, self.chat_kind()?, messages, thinking)
+        build(self, self.chat_kind()?, messages, thinking, tools)
+    }
+
+    /// Token mở và đóng một lần gọi tool.
+    pub fn tool_tags(&self) -> Result<[u32; 2], TokError> {
+        Ok([
+            special_id(self, TOOL_CALL)?,
+            special_id(self, TOOL_CALL_END)?,
+        ])
+    }
+
+    /// Phần nối vào prompt để câu trả lời chắc chắn là một lần gọi tool, và chữ của phần đó sau thẻ mở.
+    /// Không có `name` thì model tự chọn tool.
+    pub fn open_call(&self, name: Option<&str>) -> Result<(Vec<u32>, String), TokError> {
+        // Dấu `=` hay dính với tên thành một token, nên để model tự viết.
+        let text = match name {
+            Some(name) => format!("{FUNCTION}={name}>\n"),
+            None => FUNCTION.into(),
+        };
+        let mut ids = vec![special_id(self, TOOL_CALL)?];
+        ids.extend(self.encode(&text, EncodeOptions::default())?);
+        Ok((ids, text))
     }
 
     /// Số token của `ids` (từ `chat_messages`) tới hết phần không phụ thuộc câu trả lời kế: ngay trước
@@ -223,7 +258,42 @@ impl<'a> Frame<'a> {
         self.text(trim(message.reasoning))?;
         self.put(&[self.close])?;
         self.text(trim(message.content))?;
+        for call in message.calls {
+            self.call(call)?;
+        }
         self.put(&[self.end, self.lf])
+    }
+
+    fn call(&mut self, call: &ToolCall) -> Result<(), TokError> {
+        let [open, close] = self.tok.tool_tags()?;
+        let mut text = format!("{FUNCTION}={}>\n", call.name);
+        for (name, value) in &call.args {
+            text.push_str(&format!("{PARAMETER}{name}>\n{value}\n{PARAMETER_END}\n"));
+        }
+        text.push_str(FUNCTION_END);
+        text.push('\n');
+        self.put(&[open])?;
+        self.text(&text)?;
+        self.put(&[close])
+    }
+
+    /// Lượt system đầu của Qwen4: mức suy nghĩ và khai báo tool.
+    fn preamble(&mut self, effort: &'static str, tools: &[String]) -> Result<(), TokError> {
+        if tools.is_empty() {
+            return self.message(SYSTEM, effort);
+        }
+        let [open, close] = self.tok.tool_tags()?;
+        self.put(&[self.start, normal_id(self.tok, SYSTEM)?, self.lf])?;
+        let mut text = format!("{effort}{TOOLS_HEAD}");
+        for tool in tools {
+            text.push_str(tool);
+            text.push('\n');
+        }
+        text.push_str(TOOLS_TAIL);
+        self.text(&text)?;
+        self.put(&[open])?;
+        self.text(TOOLS_FORMAT)?;
+        self.put(&[close, self.end, self.lf])
     }
 }
 
@@ -268,6 +338,7 @@ fn qwen36_turns(frame: &mut Frame<'_>, messages: &[ChatMessage<'_>]) -> Result<(
                 }
                 frame.put(&[frame.end, frame.lf])?;
             }
+            Role::Tool => return Err(TokError::Chat(NO_TOOLS_36)),
         }
     }
     Ok(())
@@ -283,6 +354,7 @@ fn build(
     kind: ChatKind,
     messages: &[ChatMessage<'_>],
     thinking: Thinking,
+    tools: &[String],
 ) -> Result<Vec<u32>, TokError> {
     if messages.is_empty() {
         return Err(TokError::Chat("hội thoại rỗng"));
@@ -296,18 +368,22 @@ fn build(
                 Thinking::On(Effort::High) => SYSTEM_HIGH,
                 Thinking::On(Effort::Low) => SYSTEM_LOW,
             };
-            frame.message(SYSTEM, effort)?;
+            frame.preamble(effort, tools)?;
             for message in messages {
                 match message.role {
                     Role::System => frame.message(SYSTEM, message.content)?,
                     Role::User => frame.message(USER, message.content)?,
                     Role::Assistant => frame.assistant(message)?,
+                    Role::Tool => frame.message(TOOL, &format!("{}\n", message.content))?,
                 }
             }
         }
         ChatKind::Qwen36 => {
             if matches!(thinking, Thinking::On(Effort::XHigh | Effort::Low)) {
                 return Err(TokError::Chat("Qwen3.6 không hỗ trợ --effort khác high"));
+            }
+            if !tools.is_empty() || messages.iter().any(|m| !m.calls.is_empty()) {
+                return Err(TokError::Chat(NO_TOOLS_36));
             }
             qwen36_turns(&mut frame, messages)?;
         }

@@ -21,23 +21,26 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use llmk_consts::cli::api::{ALIVE_CHECK, MAX_CONNECTIONS};
-use llmk_decoder::{DecodeSession, DecodeTiming, Finish, Watch};
-use llmk_tok::{ChatMessage, Role, Thinking, Tokenizer};
+use llmk_decoder::{DecodeSession, Finish};
+use llmk_tok::{Thinking, Tokenizer};
 
 use crate::args::Job;
 use crate::error::Stop;
-use crate::{serve, text};
+use crate::serve;
 
 mod ahead;
+mod answer;
 mod history;
 mod http;
 mod json;
 mod reply;
 mod request;
+mod tools;
 use history::History;
 use http::{Refusal, Request};
-use reply::{Reply, StopText, Usage};
+use reply::{Reply, Usage};
 use request::ChatRequest;
+use tools::Piece;
 #[cfg(test)]
 mod tests;
 
@@ -49,7 +52,10 @@ enum Event {
         content: String,
         reasoning: String,
     },
-    Done(Finish, Usage),
+    /// Tên hay một đoạn tham số của lời gọi tool thứ mấy.
+    Call(usize, Piece),
+    /// `bool`: câu trả lời có gọi tool.
+    Done(Finish, bool, Usage),
     /// Đọc trước xong: hội thoại dài bao nhiêu, và số token vừa đọc.
     Read(Usage, usize),
     Failed(Refusal),
@@ -180,7 +186,7 @@ fn answer(
         let stop = || gone.load(Ordering::Relaxed) || hub.waiting.load(Ordering::Relaxed) > 0;
         ahead::read(session, tok, history, defaults, &chat, &stop)
     } else {
-        generate(session, tok, history, defaults, chat, &out, &gone)
+        answer::generate(session, tok, history, defaults, &chat, &out, &gone)
     };
     // Bên gọi đã đi thì không ai nhận, bỏ qua.
     let _ = out.send(done.unwrap_or_else(Event::Failed));
@@ -200,90 +206,6 @@ fn fits(len: usize, ctx: u32) -> Result<usize, Refusal> {
         return Err(refusal);
     }
     Ok(room)
-}
-
-fn generate(
-    session: &mut DecodeSession,
-    tok: &Tokenizer,
-    history: &mut History,
-    (ctx, thinking): (u32, Thinking),
-    chat: ChatRequest,
-    out: &Sender<Event>,
-    gone: &AtomicBool,
-) -> Result<Event, Refusal> {
-    let thinking = chat.thinking.unwrap_or(thinking);
-    let messages: Vec<ChatMessage<'_>> = chat.messages.iter().map(|m| m.view()).collect();
-    let bad = |err: llmk_tok::TokError| Refusal::new(400, err.to_string());
-    let ids = tok.chat_messages(&messages, thinking).map_err(bad)?;
-    let ids = history.adopt(tok, ids);
-    let mark = tok.answer_start(&ids).map_err(bad)?;
-    let room = fits(ids.len(), ctx)?;
-    // Token cuối sinh ra không cần chỗ trong ngữ cảnh.
-    let room = u32::try_from(room + 1).unwrap_or(u32::MAX);
-    let max_new = chat.max_new.map_or(room, |n| n.min(room));
-    let _ = out.send(Event::Started);
-    let mut words = text::chat_answer(tok, thinking).map_err(bad)?;
-    let mut stops = StopText::new(chat.stop);
-    let mut broken = None;
-    let mut token = |id| {
-        let mut fresh = String::new();
-        let more = match words.push(id, &mut fresh) {
-            Ok(more) => more,
-            Err(err) => {
-                broken = Some(err);
-                return false;
-            }
-        };
-        let content = stops.push(&fresh);
-        let reasoning = std::mem::take(&mut words.thinking);
-        if !content.is_empty() || !reasoning.is_empty() {
-            let _ = out.send(Event::Text { content, reasoning });
-        }
-        more && !stops.hit
-    };
-    let watch = Watch {
-        stop: &|| gone.load(Ordering::Relaxed),
-        token: &mut token,
-    };
-    let server = |why: String| Refusal::new(500, why);
-    // Câu trả lời cũ không tính: chữ lẫn vào một lần rồi thì không được mở khoá cho lần sau.
-    let asked = chat.messages.iter().filter(|m| m.role != Role::Assistant);
-    let used = asked.fold(0, |all, m| all | llmk_tok::scripts(&m.content));
-    let sampling = chat.choice.sampling(session.sampling(), used);
-    let (all, timing) = session
-        .run_next(&ids, mark, ctx, max_new, sampling, watch)
-        .map_err(|err| server(err.to_string()))?;
-    history.keep(all, ids.len());
-    if let Some(err) = broken {
-        return Err(server(err.to_string()));
-    }
-    let mut fresh = String::new();
-    words
-        .finish(&mut fresh)
-        .map_err(|err| server(err.to_string()))?;
-    let mut content = stops.push(&fresh);
-    content.push_str(&stops.finish());
-    let reasoning = std::mem::take(&mut words.thinking);
-    if !content.is_empty() || !reasoning.is_empty() {
-        let _ = out.send(Event::Text { content, reasoning });
-    }
-    // Lời khuyên tăng `--max-new` không dùng ở đây.
-    let speed = DecodeTiming {
-        finish: Finish::End,
-        ..timing
-    };
-    eprintln!("llmk: {}", crate::auto::speed_line(&speed));
-    let finish = if stops.hit {
-        Finish::End
-    } else {
-        timing.finish
-    };
-    let usage = Usage {
-        prompt: ids.len(),
-        kept: timing.kept_tokens as usize,
-        generated: timing.gen_tokens as usize,
-    };
-    Ok(Event::Done(finish, usage))
 }
 
 fn accept(listener: &TcpListener, hub: &Arc<Hub>) {
@@ -461,8 +383,10 @@ fn chat(
                 Some(Event::Text { content, reasoning }) => {
                     send(&reply.delta(&content, &reasoning), "")
                 }
-                Some(Event::Done(finish, usage)) => {
-                    send(&reply.last(finish, usage_wanted.then_some(usage)), "");
+                Some(Event::Call(at, piece)) => send(&reply.call(at, &piece), ""),
+                Some(Event::Done(finish, called, usage)) => {
+                    let usage = usage_wanted.then_some(usage);
+                    send(&reply.last(finish, called, usage), "");
                     false
                 }
                 Some(Event::Failed(refusal)) => {
@@ -476,6 +400,7 @@ fn chat(
         return Ok(());
     }
     let (mut content, mut reasoning) = (String::new(), String::new());
+    let mut calls: Vec<[String; 2]> = Vec::new();
     loop {
         match next() {
             Some(Event::Text {
@@ -485,8 +410,14 @@ fn chat(
                 content.push_str(&c);
                 reasoning.push_str(&r);
             }
-            Some(Event::Done(finish, usage)) => {
-                let body = reply.whole(&content, &reasoning, finish, usage);
+            Some(Event::Call(_, Piece::Open(name))) => calls.push([name, String::new()]),
+            Some(Event::Call(_, Piece::Args(more))) => {
+                if let Some([_, args]) = calls.last_mut() {
+                    args.push_str(&more);
+                }
+            }
+            Some(Event::Done(finish, _, usage)) => {
+                let body = reply.whole(&content, &reasoning, &calls, finish, usage);
                 send_json(stream, 200, origin, &body);
                 return Ok(());
             }

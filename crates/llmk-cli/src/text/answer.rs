@@ -40,6 +40,11 @@ impl<'a> Answer<'a> {
         }
     }
 
+    /// Còn trong phần thinking.
+    pub fn thinks(&self) -> bool {
+        self.boundary.is_some()
+    }
+
     /// Nối phần chữ mới vào `out`. Trả `false` từ ID kết thúc trở đi, các ID đó bị bỏ qua.
     pub fn push(&mut self, id: u32, out: &mut String) -> Result<bool, TokError> {
         self.ended |= self.tok.is_end(id);

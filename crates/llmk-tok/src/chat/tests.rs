@@ -35,7 +35,7 @@ fn build(
         .into_iter()
         .collect();
     messages.push(ChatMessage::new(Role::User, user));
-    super::build(tok, kind, &messages, options.thinking)
+    super::build(tok, kind, &messages, options.thinking, &[])
 }
 
 #[test]
@@ -48,6 +48,7 @@ fn history_keeps_every_turn_and_its_thinking() {
             role: Role::Assistant,
             content: "\n B </think>\t",
             reasoning: " R\n",
+            calls: &[],
         },
         ChatMessage::new(Role::User, "C"),
         ChatMessage::new(Role::Assistant, "D"),
@@ -55,11 +56,11 @@ fn history_keeps_every_turn_and_its_thinking() {
         ChatMessage::new(Role::User, "F"),
     ];
     let one = build(&tok, Qwen4, "A", ChatOptions::default()).unwrap();
-    let ids = super::build(&tok, Qwen4, &turns, on).unwrap();
+    let ids = super::build(&tok, Qwen4, &turns, on, &[]).unwrap();
     // Lượt đầu giữ nguyên tiền tố của prompt một lượt, tới thẻ mở thinking.
     assert!(ids.starts_with(&one));
     assert_eq!(tok.answer_start(&one).unwrap(), one.len() - 1);
-    let off = super::build(&tok, Qwen4, &turns, Thinking::Off).unwrap();
+    let off = super::build(&tok, Qwen4, &turns, Thinking::Off, &[]).unwrap();
     assert_eq!(tok.answer_start(&off).unwrap(), off.len() - 2);
     let mut rest = vec![u32::from(b'R'), 263];
     rest.extend("B </think>".bytes().map(u32::from));
@@ -69,7 +70,74 @@ fn history_keeps_every_turn_and_its_thinking() {
     rest.extend([261, 258, 10, 262]);
     assert_eq!(ids[one.len()..], rest);
 
-    assert!(super::build(&tok, Qwen4, &[], on).is_err());
+    assert!(super::build(&tok, Qwen4, &[], on, &[]).is_err());
+}
+
+/// Đối chiếu với chuỗi Jinja của llama.cpp b13171 dựng từ template gốc (`real_tests.rs` so cả ID).
+#[test]
+fn tools_calls_and_results_follow_the_template() {
+    let names = ["system", "user", "assistant", "ĊĊ", "tool"];
+    let tags = [
+        IM_END,
+        IM_START,
+        THINK_START,
+        THINK_END,
+        TOOL_CALL,
+        TOOL_CALL_END,
+    ];
+    let tok = tiny(
+        "qwen4",
+        names.map(String::from).into(),
+        vec![],
+        &tags.map(|tag| (tag, 3)),
+    );
+    let calls = [
+        ToolCall {
+            name: "f".into(),
+            args: vec![
+                ("a".into(), "<tool_call>\n".into()),
+                ("b".into(), "5".into()),
+            ],
+        },
+        ToolCall {
+            name: "g".into(),
+            args: vec![],
+        },
+    ];
+    let mut asked = ChatMessage::new(Role::Assistant, " Đợi. ");
+    asked.calls = &calls;
+    let turns = [
+        ChatMessage::new(Role::User, "A"),
+        asked,
+        ChatMessage::new(Role::Tool, "R"),
+        ChatMessage::new(Role::Tool, "\n"),
+    ];
+    let lines = [r#"{"type": "function"}"#.to_string()];
+    let ids = super::build(&tok, Qwen4, &turns, Thinking::Off, &lines).unwrap();
+    let keep = DecodeOptions {
+        display: DisplayPolicy::Keep,
+        utf8: Utf8Policy::Strict,
+    };
+    let want = "<|im_start|>system\nReasoning effort is set to off.\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"type\": \"function\"}\n</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\nA<|im_end|>\n<|im_start|>assistant\n<think></think>Đợi.<tool_call>\n<function=f>\n<parameter=a>\n<tool_call>\n\n</parameter>\n<parameter=b>\n5\n</parameter>\n</function>\n</tool_call><tool_call>\n<function=g>\n</function>\n</tool_call><|im_end|>\n<|im_start|>tool\nR\n<|im_end|>\n<|im_start|>tool\n\n\n<|im_end|>\n<|im_start|>assistant\n<think></think>";
+    assert_eq!(tok.decode(&ids, keep).unwrap(), want);
+    // Thẻ trong giá trị tham số là chữ thường, không mở được lời gọi.
+    let [open, close] = tok.tool_tags().unwrap();
+    let count = |tag| ids.iter().filter(|&&id| id == tag).count();
+    assert_eq!((count(open), count(close)), (3, 3));
+
+    // Lời gọi mở sẵn là phần đầu của lời gọi thật.
+    let (head, text) = tok.open_call(Some("g")).unwrap();
+    assert!(ids.windows(head.len()).any(|w| w == head));
+    assert_eq!(text, "\n<function=g>\n");
+    assert_eq!(tok.open_call(None).unwrap().1, "\n<function");
+
+    let old = fixture(Qwen36);
+    let result = [
+        ChatMessage::new(Role::User, "A"),
+        ChatMessage::new(Role::Tool, "R"),
+    ];
+    assert!(super::build(&old, Qwen36, &result, Thinking::Off, &[]).is_err());
+    assert!(super::build(&old, Qwen36, &result[..1], Thinking::Off, &lines).is_err());
 }
 
 #[test]
@@ -81,6 +149,7 @@ fn qwen36_drops_thinking_before_the_last_question() {
         role: Role::Assistant,
         content: " B\n",
         reasoning: "R",
+        calls: &[],
     };
     let ask = |content| ChatMessage::new(Role::User, content);
     let inline = ChatMessage::new(Role::Assistant, "<think>\nT\n</think>\n\nD");
@@ -95,16 +164,16 @@ fn qwen36_drops_thinking_before_the_last_question() {
     want.push(263);
     want.extend(text("\n\nD"));
     want.extend([260, 10, 261, 258, 10, 262, 10]);
-    assert_eq!(super::build(&tok, Qwen36, &turns, on).unwrap(), want);
+    assert_eq!(super::build(&tok, Qwen36, &turns, on, &[]).unwrap(), want);
     // Phần trước thẻ mở thinking còn nguyên khi câu trả lời thành lượt cũ.
-    let first = super::build(&tok, Qwen36, &turns[..1], Thinking::Off).unwrap();
+    let first = super::build(&tok, Qwen36, &turns[..1], Thinking::Off, &[]).unwrap();
     let kept = tok.answer_start(&first).unwrap();
     assert_eq!(first[..kept], want[..kept]);
     assert_eq!(kept, 9);
 
     let system = ChatMessage::new(Role::System, "S");
-    assert!(super::build(&tok, Qwen36, &[ask("A"), system], on).is_err());
-    assert!(super::build(&tok, Qwen36, &[system, past], on).is_err());
+    assert!(super::build(&tok, Qwen36, &[ask("A"), system], on, &[]).is_err());
+    assert!(super::build(&tok, Qwen36, &[system, past], on, &[]).is_err());
 }
 
 #[test]

@@ -6,6 +6,7 @@ use llmk_decoder::Sampling;
 use llmk_tok::{Effort, Role};
 
 use super::json::Json;
+use super::reply::StopText;
 use super::*;
 
 #[test]
@@ -14,7 +15,7 @@ fn json_values_escapes_and_limits() {
     let json = Json::parse(text).unwrap();
     let list = json.get("a").unwrap().items().unwrap();
     assert_eq!(list[0].count(), Some(1));
-    assert_eq!(list[1], Json::Num(-25.0));
+    assert_eq!(list[1], Json::Lit(-25.0, "-2.5e1".into()));
     assert_eq!(list[4].str(), Some("x\"\\/\x08\x0c\n\r\t"));
     assert_eq!(json.get("a2").unwrap().str(), Some("ệ🙂\u{fffd}!"));
     assert!(json.get("thiếu").is_none());
@@ -162,6 +163,7 @@ fn chat_requests_follow_the_openai_format() {
         (r#""seed":0.5"#, "seed"),
         (r#""language_lock":1"#, "language_lock"),
         (r#""tools":[{}]"#, "tools"),
+        (r#""functions":[{}]"#, "tools"),
         (r#""n":2"#, "n = 1"),
         (r#""logprobs":true"#, "logprobs"),
         (
@@ -182,7 +184,7 @@ fn chat_requests_follow_the_openai_format() {
         r#""x""#,
         r#"[{"content":"x"}]"#,
         r#"[{"role":"user"}]"#,
-        r#"[{"role":"tool","content":"x"}]"#,
+        r#"[{"role":"function","content":"x"}]"#,
         r#"[{"role":"user","content":[{"type":"image_url","image_url":{}}]}]"#,
         r#"[{"role":"assistant","tool_calls":[{}]}]"#,
     ] {
@@ -477,7 +479,7 @@ fn whole_and_streamed_answers_carry_the_same_text() {
             text("", "nghĩ"),
             text("Hà\n", ""),
             text("\"Nội\"", ""),
-            Event::Done(Finish::End, usage),
+            Event::Done(Finish::End, false, usage),
         ]
     });
     let json = "Content-Type: application/json; charset=utf-8\r\n";

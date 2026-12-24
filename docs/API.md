@@ -59,13 +59,41 @@ for part in llm.chat.completions.create(
 | `GET /` | Trang chat. |
 | `GET /health` | `{"status":"ok"}`. |
 
-- `messages` nhận vai `system`, `developer`, `user`, `assistant`. `content` là chuỗi hoặc các phần `text`. Mỗi lần phải gửi lại cả hội thoại, như API của OpenAI; phần trùng với yêu cầu trước không phải đọc lại, xem [Giữ hội thoại](#giữ-hội-thoại).
+- `messages` nhận vai `system`, `developer`, `user`, `assistant`, `tool`. `content` là chuỗi hoặc các phần `text`. Mỗi lần phải gửi lại cả hội thoại, như API của OpenAI; phần trùng với yêu cầu trước không phải đọc lại, xem [Giữ hội thoại](#giữ-hội-thoại).
 - `max_tokens`, `max_completion_tokens`, `stop`, `stream_options.include_usage` hoạt động như của OpenAI. Không đặt số token thì viết tới khi model dừng hoặc hết ngữ cảnh.
 - Thinking: `reasoning_effort` (`none`, `low`, `medium`, `high`, `xhigh`) hoặc `enable_thinking` (đặt ngoài hay trong `chat_template_kwargs` đều được). Phần suy nghĩ nằm ở `reasoning_content`, tách khỏi `content`.
 - `temperature` (0–2), `top_p` (0–1), `top_k` và `seed`: xem [Độ ngẫu nhiên](#độ-ngẫu-nhiên). `language_lock`: xem [Khoá chữ viết](#khoá-chữ-viết). Tham số chọn token khác, như `presence_penalty`, bị bỏ qua.
-- Tool, ảnh, `n` khác 1, `logprobs` và `response_format` khác `text` thì báo lỗi 400 thay vì trả lời sai ý.
+- `tools`, `tool_choice`, `parallel_tool_calls`: xem [Gọi tool](#gọi-tool).
+- Ảnh, `n` khác 1, `logprobs` và `response_format` khác `text` thì báo lỗi 400 thay vì trả lời sai ý.
 
 Lỗi có dạng `{"error": {"message": ..., "type": ..., "code": ...}}`. Hội thoại dài hơn ngữ cảnh thì `code` là `context_length_exceeded`.
+
+## Gọi tool
+
+Dùng như API của OpenAI: gửi `tools`, model trả `tool_calls` với `finish_reason` là `tool_calls`, bên gọi tự chạy tool rồi gửi lại kết quả bằng lượt `tool`. llmk không tự chạy tool nào. Mới có cho Qwen4.
+
+```python
+tools = [{"type": "function", "function": {
+    "name": "get_weather", "description": "Xem thời tiết của một thành phố",
+    "parameters": {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]}}}]
+chat = [{"role": "user", "content": "Hà Nội có mưa không?"}]
+hoi = llm.chat.completions.create(model="llmk", messages=chat, tools=tools).choices[0].message
+chat.append(hoi)
+for goi in hoi.tool_calls or []:
+    chat.append({"role": "tool", "tool_call_id": goi.id, "content": '{"mưa": true}'})
+print(llm.chat.completions.create(model="llmk", messages=chat, tools=tools).choices[0].message.content)
+```
+
+- **`tool_choice`**: `auto` (mặc định), `none`, `required`, hoặc tên một tool. Hai kiểu sau llmk viết sẵn phần mở đầu của lời gọi nên model chắc chắn gọi tool; bật suy nghĩ thì model nghĩ xong rồi mới gọi. `none` thì model không thấy tool nào.
+- **`parallel_tool_calls: false`** dừng sau lời gọi đầu tiên.
+- **`"stream": true`** gửi tên tool ngay khi biết, rồi gửi dần tham số. Giá trị kiểu chuỗi ra từng chữ, kiểu khác ra một lần khi đủ.
+- **Kiểu của tham số** theo `parameters.properties`. Model viết `5` thì tham số khai báo `integer` ra số, khai báo `string` hoặc không khai báo ra chuỗi. llmk không ép model theo đúng schema: thiếu tham số hay sai kiểu vẫn có thể xảy ra, bên gọi phải tự kiểm. `strict` được chuyển cho model nhưng không có tác dụng ràng buộc.
+- **Hết token giữa lời gọi** (`finish_reason` là `length`) thì JSON tham số bị cụt, như OpenAI.
+- Khai báo tool nằm ở đầu hội thoại và tính vào ngữ cảnh. Công cụ viết code hay gửi vài nghìn token khai báo, nên hãy mở `llmk api` với `--ctx` lớn hơn 8.192.
+
+Chữ trong khai báo, tham số và kết quả tool luôn được mã hoá như văn bản thường, nên nội dung một file hay trang web không giả được thẻ điều khiển của model. Nó vẫn có thể viết lời dụ model làm việc khác, nên tool nào có hậu quả thì bên gọi phải hỏi người dùng trước khi chạy.
+
+`tool_prompts_match_the_reference_template` so từng token với prompt dựng bằng Jinja của llama.cpp trên template gốc trong GGUF. Phần đọc lời gọi ở `api/tools.rs` được thử với mọi cách cắt chữ giữa các token.
 
 ## Giới hạn
 
@@ -165,4 +193,4 @@ Trang chat của llmk chỉ tải file và gọi API của chính máy chủ nà
 
 ## Code
 
-`crates/llmk-cli/src/api.rs` giữ luồng chính và luồng của từng kết nối, `api/http.rs` đọc và viết HTTP, `api/json.rs` đọc JSON, `api/request.rs` và `api/reply.rs` lo định dạng của OpenAI. Phần ghép hội thoại nằm ở `Tokenizer::chat_messages`. Trang chat là ba file trong `api/page/`, được gộp vào `llmk` lúc build. Không thêm thư viện ngoài.
+`crates/llmk-cli/src/api.rs` giữ luồng chính và luồng của từng kết nối, `api/http.rs` đọc và viết HTTP, `api/json.rs` đọc JSON, `api/request.rs`, `api/tools.rs` và `api/reply.rs` lo định dạng của OpenAI, `api/answer.rs` sinh câu trả lời. Phần ghép hội thoại nằm ở `Tokenizer::chat_messages`. Trang chat là ba file trong `api/page/`, được gộp vào `llmk` lúc build. Không thêm thư viện ngoài.

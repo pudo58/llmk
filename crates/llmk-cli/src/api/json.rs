@@ -1,12 +1,17 @@
-//! Đọc JSON của yêu cầu.
+//! Đọc JSON của yêu cầu, và viết lại theo kiểu của `json.dumps`.
 
 use llmk_consts::cli::api::JSON_DEPTH;
+
+use crate::text::escape_json;
 
 #[derive(Clone, Debug, PartialEq)]
 pub(super) enum Json {
     Null,
     Bool(bool),
+    /// Số nguyên vừa `f64`.
     Num(f64),
+    /// Số khác, kèm cách viết gốc.
+    Lit(f64, String),
     Str(String),
     Arr(Vec<Json>),
     Obj(Vec<(String, Json)>),
@@ -48,17 +53,39 @@ impl Json {
 
     pub fn num(&self) -> Option<f64> {
         match self {
-            Self::Num(n) => Some(*n),
+            Self::Num(n) | Self::Lit(n, _) => Some(*n),
             _ => None,
         }
     }
 
     /// Số nguyên không âm vừa `u32`.
     pub fn count(&self) -> Option<u32> {
+        self.num()
+            .filter(|n| n.fract() == 0.0 && (0.0..=f64::from(u32::MAX)).contains(n))
+            .map(|n| n as u32)
+    }
+
+    /// Giống `json.dumps(ensure_ascii=False)` của Python, là cách template viết tool và tham số.
+    pub fn dump(&self) -> String {
+        let list = |items: Vec<String>| items.join(", ");
         match self {
-            Self::Num(n) if n.fract() == 0.0 && (0.0..=f64::from(u32::MAX)).contains(n) => {
-                Some(*n as u32)
+            Self::Null => "null".into(),
+            Self::Bool(value) => value.to_string(),
+            Self::Num(n) => format!("{n:.0}"),
+            Self::Lit(_, text) => text.clone(),
+            Self::Str(text) => quote(text),
+            Self::Arr(items) => format!("[{}]", list(items.iter().map(Self::dump).collect())),
+            Self::Obj(fields) => {
+                let field =
+                    |(name, value): &(String, Self)| format!("{}: {}", quote(name), value.dump());
+                format!("{{{}}}", list(fields.iter().map(field).collect()))
             }
+        }
+    }
+
+    pub fn fields(&self) -> Option<&[(String, Self)]> {
+        match self {
+            Self::Obj(fields) => Some(fields),
             _ => None,
         }
     }
@@ -69,6 +96,10 @@ impl Json {
             _ => None,
         }
     }
+}
+
+pub(super) fn quote(text: &str) -> String {
+    format!("\"{}\"", escape_json(text))
 }
 
 struct Reader<'a> {
@@ -182,12 +213,19 @@ impl Reader<'_> {
             let _ = self.eat(b'+') || self.eat(b'-');
             ok &= self.digits() > 0;
         }
-        self.text[start..self.pos]
+        let text = &self.text[start..self.pos];
+        let n = text
             .parse()
             .ok()
             .filter(|n: &f64| ok && n.is_finite())
-            .map(Json::Num)
-            .ok_or_else(|| self.wrong("số không hợp lệ"))
+            .ok_or_else(|| self.wrong("số không hợp lệ"))?;
+        // Số nguyên lớn hơn 2^53 mà đi qua `f64` thì đổi chữ số cuối.
+        let whole = !text.contains(['.', 'e', 'E']) && n.abs() < 9e15;
+        Ok(if whole {
+            Json::Num(n)
+        } else {
+            Json::Lit(n, text.into())
+        })
     }
 
     fn digits(&mut self) -> usize {

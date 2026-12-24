@@ -3,6 +3,7 @@
 use llmk_decoder::Finish;
 
 use super::http::Refusal;
+use super::tools::Piece;
 use crate::text::escape_json;
 
 /// Phần chung của mọi đoạn trong một câu trả lời.
@@ -21,8 +22,9 @@ pub(super) struct Usage {
 }
 
 /// `stop`: model tự kết thúc hoặc gặp chuỗi dừng. `length`: hết số token hoặc hết ngữ cảnh.
-pub(super) fn finish_reason(finish: Finish) -> &'static str {
+pub(super) fn finish_reason(finish: Finish, called: bool) -> &'static str {
     match finish {
+        Finish::End if called => "tool_calls",
         Finish::End | Finish::Stopped => "stop",
         Finish::MaxNew | Finish::Ctx => "length",
     }
@@ -60,22 +62,61 @@ impl Reply<'_> {
     }
 
     /// Cả câu trả lời, khi không gửi dần.
-    pub fn whole(&self, content: &str, reasoning: &str, finish: Finish, usage: Usage) -> String {
-        let mut message = format!(r#""role":"assistant","content":"{}""#, escape_json(content));
+    pub fn whole(
+        &self,
+        content: &str,
+        reasoning: &str,
+        calls: &[[String; 2]],
+        finish: Finish,
+        usage: Usage,
+    ) -> String {
+        let content = match content {
+            "" if !calls.is_empty() => "null".into(),
+            _ => format!(r#""{}""#, escape_json(content)),
+        };
+        let mut message = format!(r#""role":"assistant","content":{content}"#);
         if !reasoning.is_empty() {
             message.push(',');
             message.push_str(&fields(&[("reasoning_content", reasoning)]));
         }
+        if !calls.is_empty() {
+            let call = |(at, [name, args]): (usize, &[String; 2])| {
+                format!("{{{}}}", self.open_call(at, name, args))
+            };
+            let calls: Vec<_> = calls.iter().enumerate().map(call).collect();
+            message.push_str(&format!(r#","tool_calls":[{}]"#, calls.join(",")));
+        }
         format!(
             r#"{},"choices":[{{"index":0,"message":{{{message}}},"logprobs":null,"finish_reason":"{}"}}],"usage":{}}}"#,
             self.open("chat.completion"),
-            finish_reason(finish),
+            finish_reason(finish, !calls.is_empty()),
             usage.json()
         )
     }
 
-    fn chunk(&self, delta: &str, finish: Option<Finish>) -> String {
-        let finish = finish.map_or("null".into(), |f| format!(r#""{}""#, finish_reason(f)));
+    fn open_call(&self, at: usize, name: &str, args: &str) -> String {
+        // `id` của câu trả lời là duy nhất, nên mã này cũng vậy.
+        format!(
+            r#""id":"call_{}_{at}","type":"function","function":{{"name":"{}","arguments":"{}"}}"#,
+            self.id.trim_start_matches("chatcmpl-"),
+            escape_json(name),
+            escape_json(args)
+        )
+    }
+
+    /// Một đoạn của lời gọi tool thứ `at`.
+    pub fn call(&self, at: usize, piece: &Piece) -> String {
+        let body = match piece {
+            Piece::Open(name) => self.open_call(at, name, ""),
+            Piece::Args(more) => {
+                format!(r#""function":{{"arguments":"{}"}}"#, escape_json(more))
+            }
+        };
+        self.chunk(&format!(r#""tool_calls":[{{"index":{at},{body}}}]"#), None)
+    }
+
+    fn chunk(&self, delta: &str, finish: Option<&str>) -> String {
+        let finish = finish.map_or("null".into(), |f| format!(r#""{f}""#));
         format!(
             "data: {},\"choices\":[{{\"index\":0,\"delta\":{{{delta}}},\"finish_reason\":{finish}}}]}}\n\n",
             self.open("chat.completion.chunk")
@@ -93,8 +134,8 @@ impl Reply<'_> {
     }
 
     /// Các đoạn kết thúc luồng.
-    pub fn last(&self, finish: Finish, usage: Option<Usage>) -> String {
-        let mut out = self.chunk("", Some(finish));
+    pub fn last(&self, finish: Finish, called: bool, usage: Option<Usage>) -> String {
+        let mut out = self.chunk("", Some(finish_reason(finish, called)));
         if let Some(usage) = usage {
             out.push_str(&format!(
                 "data: {},\"choices\":[],\"usage\":{}}}\n\n",
