@@ -275,6 +275,7 @@ impl Api {
             kv_back: dense::KvBack::default(),
             relay: relay::Relay::default(),
             long: long::LongCard::default(),
+            scan: pick::ScanCard::default(),
             lot: lot::Lot::default(),
             res: 0,
             res_cap: 0,

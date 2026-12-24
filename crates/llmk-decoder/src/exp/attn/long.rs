@@ -17,10 +17,14 @@ fn push_keys(
     let norm = &w.indexer()?.k_norm;
     slot.raw.extend_from_slice(keys);
     let whole = slot.raw.len() / 128 / compress;
-    let mut normed = vec![0f32; 128];
-    for block in slot.raw[..whole * compress * 128].chunks_exact(compress * 128) {
-        let mut mean = vec![0f32; 128];
-        for key in block.as_chunks::<128>().0 {
+    let first = slot.index.len();
+    let raw = &slot.raw[..];
+    let block = |i: usize, out: &mut [f32]| -> Result<(), ExpError> {
+        let mut mean = [0f32; 128];
+        for key in raw[i * compress * 128..][..compress * 128]
+            .as_chunks::<128>()
+            .0
+        {
             for (sum, v) in mean.iter_mut().zip(key) {
                 *sum += v;
             }
@@ -28,19 +32,42 @@ fn push_keys(
         for v in &mut mean {
             *v /= compress as f32;
         }
-        rms_norm(&mean, norm, cfg.eps, &mut normed)?;
-        let pos = (slot.index.len() * compress) as u32;
-        imrope(
-            &mut normed,
-            pos,
-            cfg.rope_dim,
-            cfg.rope_base,
-            cfg.rope_sections,
-        );
-        slot.index.push(&normed);
+        rms_norm(&mean, norm, cfg.eps, out)?;
+        let pos = ((first + i) * compress) as u32;
+        imrope(out, pos, cfg.rope_dim, cfg.rope_base, cfg.rope_sections);
+        Ok(())
+    };
+    for key in fill_rows(whole, 128, &block)?.as_chunks::<128>().0 {
+        slot.index.push(key);
     }
     slot.raw.drain(..whole * compress * 128);
     Ok(())
+}
+
+type Make<'a> = &'a (dyn Fn(usize, &mut [f32]) -> Result<(), ExpError> + Sync);
+
+/// `rows` hàng `width` số, mỗi hàng do `make(i, hàng)` ghi. Nhiều hàng thì chia cho các luồng.
+fn fill_rows(rows: usize, width: usize, make: Make<'_>) -> Result<Vec<f32>, ExpError> {
+    let mut out = vec![0f32; rows * width];
+    if rows < 64 {
+        for (i, row) in out.chunks_exact_mut(width).enumerate() {
+            make(i, row)?;
+        }
+        return Ok(out);
+    }
+    let at = out.as_mut_ptr() as usize;
+    let failed = std::sync::OnceLock::new();
+    llmk_cpu::parallel_for(rows, &|from, to| {
+        for i in from..to {
+            // SAFETY: `i < rows` nên hàng nằm trong `out`; mỗi `i` chỉ một luồng ghi.
+            let row =
+                unsafe { std::slice::from_raw_parts_mut((at as *mut f32).add(i * width), width) };
+            if let Err(err) = make(i, row) {
+                let _ = failed.set(err);
+            }
+        }
+    });
+    failed.into_inner().map_or(Ok(out), Err)
 }
 
 /// Các vị trí của những khối được chọn, và phần đuôi chưa đủ khối.
@@ -101,49 +128,40 @@ pub(crate) fn long_batch(
     let compress = w.plan.compress;
     let t0 = cfg.indexer_topk.saturating_sub(base).min(n);
     let since = std::time::Instant::now();
-    let mut keys = vec![0.; n * 128];
-    let mut q = vec![0.; (n - t0) * 512];
-    let key_w = w.idx_k.ok_or_else(gone)?.bytes(session);
-    let query_w = w.indexer()?.q.bytes(session);
-    if !crate::gpu::try_gemv_rows_dev(&[(key_w, 128)], 2048, (x, 2048, n), &mut [&mut keys])?
-        || t0 < n
-            && !crate::gpu::try_gemv_rows_dev(
-                &[(query_w, 512)],
-                2048,
-                (x + t0 as u64 * 8192, 2048, n - t0),
-                &mut [&mut q],
-            )?
-    {
-        return Err(gone());
-    }
-    crate::gpu::dev_read(inject.0, inject.1)?;
+    // Chép K/V trước khi đợi card: phần này chạy gối lên việc card đang làm.
     let rows = PackedRows {
         count: base,
         row: &|at| long.row(at),
     };
     crate::gpu::long_load(slot, rows, n)?;
+    let mut keys = vec![0.; n * 128];
+    let mut q = vec![0.; (n - t0) * 512];
+    let key_w = w.idx_k.ok_or_else(gone)?.bytes(session);
+    let query_w = w.indexer()?.q.bytes(session);
+    let run = |weights: &[(&[u8], usize)], at: usize, ys: &mut [&mut [f32]]| {
+        let from = (x + at as u64 * 8192, 2048, n - at);
+        crate::gpu::try_gemv_rows_dev(weights, 2048, from, ys)
+    };
+    let ran = if t0 == 0 {
+        let both = [(key_w, 128), (query_w, 512)];
+        run(&both, 0, &mut [&mut keys, &mut q])?
+    } else {
+        run(&[(key_w, 128)], 0, &mut [&mut keys])?
+            && (t0 == n || run(&[(query_w, 512)], t0, &mut [&mut q])?)
+    };
+    if !ran {
+        return Err(gone());
+    }
+    crate::gpu::dev_read(inject.0, inject.1)?;
     push_keys(cfg, w, long, &keys)?;
     let norm = &w.indexer()?.q_norm;
-    let normed: Vec<_> = (t0..n).map(|_| std::sync::OnceLock::new()).collect();
-    llmk_cpu::parallel_for(n - t0, &|start, end| {
-        for i in start..end {
-            let mut row = q[i * 512..(i + 1) * 512].to_vec();
-            let run = indexer_query(cfg, &mut row, norm, (base + t0 + i) as u32);
-            let _ = normed[i].set(run.map(|()| row));
-        }
-    });
-    let mut queries = Vec::with_capacity(q.len());
-    for row in normed {
-        let row = row.into_inner().ok_or_else(gone)??;
-        queries.extend_from_slice(&row);
-    }
-    let blocks: Vec<usize> = (t0..n).map(|i| (base + i + 1) / compress).collect();
-    let mut selected = vec![Vec::new(); n];
-    let picked = long
-        .index
-        .pick_rows(&queries, &blocks, cfg.indexer_topk / compress);
-    for (i, picked) in picked.into_iter().enumerate() {
-        selected[t0 + i] = spread(&picked, base + t0 + i + 1, compress);
+    let query = |i: usize, out: &mut [f32]| {
+        out.copy_from_slice(&q[i * 512..(i + 1) * 512]);
+        indexer_query(cfg, out, norm, (base + t0 + i) as u32)
+    };
+    if t0 < n {
+        // Chỉ sai cỡ mới lỗi, và mọi hàng cùng cỡ.
+        query(0, &mut [0f32; 512])?;
     }
     if rope.as_ref().is_some_and(|(pos, _)| *pos != base) {
         *rope = None;
@@ -151,30 +169,54 @@ pub(crate) fn long_batch(
     let table = &rope
         .get_or_insert_with(|| (base, rope_rows(cfg, base, n)))
         .1;
+    let weights = [w.proj[0], w.proj[1], w.proj[2], w.out].map(|m| m.bytes(session));
+    let norms = [session.resident(w.q_norm), session.resident(w.k_norm)];
+    let mut selected = vec![Vec::new(); n];
+    // Xếp attention tới hết hàng `upto` khi các hàng đó đã chọn xong.
+    let mut from = None;
+    let mut attend = |selected: &[Vec<u32>], upto: usize| -> Result<(), ExpError> {
+        let done = crate::gpu::attention_dense(
+            plan,
+            &mut crate::gpu::DenseAttention {
+                weights,
+                norms,
+                slot,
+                x,
+                out,
+                table,
+                eps: cfg.eps,
+                selected,
+                keys: &[],
+                values: &[],
+                long: true,
+                fresh: from.is_none(),
+                from: from.unwrap_or(0),
+                upto,
+            },
+        )?;
+        from = Some(done.ok_or_else(gone)?);
+        Ok(())
+    };
+    let blocks: Vec<usize> = (t0..n).map(|i| (base + i + 1) / compress).collect();
+    let keep = cfg.indexer_topk / compress;
+    let mut fill = |first: usize, picked: Vec<Vec<u32>>| -> Result<(), ExpError> {
+        let upto = t0 + first + picked.len();
+        for (i, picked) in (t0 + first..).zip(picked) {
+            selected[i] = spread(&picked, base + i + 1, compress);
+        }
+        attend(&selected, upto)
+    };
+    if !long
+        .index
+        .pick_on_card(&|i, out| drop(query(i, out)), &blocks, keep, &mut fill)?
+    {
+        let queries = fill_rows(n - t0, 512, &query)?;
+        fill(0, long.index.pick_rows(&queries, &blocks, keep))?;
+    }
     IDX_US.fetch_add(
         since.elapsed().as_micros() as u64,
         std::sync::atomic::Ordering::Relaxed,
     );
-    crate::gpu::attention_dense(
-        plan,
-        &mut crate::gpu::DenseAttention {
-            weights: [w.proj[0], w.proj[1], w.proj[2], w.out].map(|m| m.bytes(session)),
-            norms: [session.resident(w.q_norm), session.resident(w.k_norm)],
-            slot,
-            x,
-            out,
-            table,
-            eps: cfg.eps,
-            selected: &selected,
-            keys: &[],
-            values: &[],
-            long: true,
-            fresh: true,
-            from: 0,
-            upto: n,
-        },
-    )?
-    .ok_or_else(gone)?;
     Ok(KvLate { slot, base, n })
 }
 

@@ -19,6 +19,7 @@ mod lot;
 mod mem;
 mod moe;
 mod moe_group;
+mod pick;
 mod plain;
 mod ple;
 mod relay;
@@ -58,6 +59,7 @@ pub(crate) use long::{FillBox, PackedRows};
 pub(crate) use lot::{LotHc, LotMoe};
 pub(crate) use moe::{ColdPair, MmaJob, MoeLaunch};
 pub(crate) use moe_group::GroupJob;
+pub(crate) use pick::{KeyLanes, ScanBox, ScanRow};
 pub(crate) use ple::PleLaunch;
 pub(crate) use relay::RelayPort;
 pub(crate) use sketch::Sketch;
@@ -77,6 +79,7 @@ pub(crate) mod ops {
     pub(crate) use super::mem::{BulkOps, CopyOps, MemOps, PinOps, PrefetchOps, PrewarmOps};
     pub(crate) use super::moe::{MoeBatchOps, MoeFastOps, MoeManyOps, MoeOps};
     pub(crate) use super::moe_group::MoeGroupOps;
+    pub(crate) use super::pick::PickOps;
     pub(crate) use super::plain::PlainOps;
     pub(crate) use super::ple::PleOps;
     pub(crate) use super::relay::RelayOps;
@@ -199,6 +202,7 @@ pub(crate) struct Device {
     /// Hộp thư giữa card và CPU của token đang chạy.
     relay: relay::Relay,
     long: long::LongCard,
+    scan: pick::ScanCard,
     /// Vùng của lượt kiểm nhiều token.
     lot: lot::Lot,
     /// Mục 4 PLAN_V3: vùng đệm host (bộ nhớ thường) mà `htod_bytes` chép nguồn vào trước khi xếp

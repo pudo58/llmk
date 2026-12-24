@@ -122,7 +122,7 @@ impl RelayPort {
 }
 
 #[cfg(any(windows, target_os = "linux"))]
-pub(crate) use super::drv::{FillBox, PackedRows};
+pub(crate) use super::drv::{FillBox, KeyLanes, PackedRows, ScanBox, ScanRow};
 
 /// Nền không có card: không bao giờ có chuỗi dài.
 #[cfg(not(any(windows, target_os = "linux")))]
@@ -149,10 +149,65 @@ impl FillBox {
     }
 }
 
+#[cfg(not(any(windows, target_os = "linux")))]
+pub(crate) struct KeyLanes<'a> {
+    pub count: usize,
+    pub lane: &'a (dyn Fn(usize) -> (&'a [u8], &'a [f32]) + Sync),
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+pub(crate) struct ScanRow {
+    pub packed: [[i32; 32]; 4],
+    pub bias: [i32; 4],
+    pub least: f32,
+    pub blocks: u32,
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+pub(crate) struct Hit {
+    pub score: f32,
+    pub tag: u32,
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+#[derive(Clone, Copy)]
+pub(crate) enum ScanBox {}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+impl ScanBox {
+    pub(crate) fn tile(&self, _: usize) -> Option<&[Hit]> {
+        match *self {}
+    }
+}
+
+/// Xem `rt::scan_start`.
+#[cfg_attr(not(any(windows, target_os = "linux")), allow(unused_variables))]
+pub(crate) fn scan_start(keys: KeyLanes<'_>) -> Result<bool, GemvError> {
+    on_card!(rt::scan_start(keys), Ok(false))
+}
+
+/// Xem `rt::scan_part`.
+#[cfg_attr(not(any(windows, target_os = "linux")), allow(unused_variables))]
+pub(crate) fn scan_part(part: usize, rows: &[ScanRow]) -> Result<(), GemvError> {
+    on_card!(
+        rt::scan_part(part, rows),
+        Err(GemvError::Device("nền này không có card".into()))
+    )
+}
+
+/// Xem `rt::scan_wait`.
+#[cfg_attr(not(any(windows, target_os = "linux")), allow(unused_variables))]
+pub(crate) fn scan_wait(part: usize) -> Result<ScanBox, GemvError> {
+    on_card!(
+        rt::scan_wait(part),
+        Err(GemvError::Device("nền này không có card".into()))
+    )
+}
+
 /// Xem `rt::long_ready`.
 #[cfg_attr(not(any(windows, target_os = "linux")), allow(unused_variables))]
-pub(crate) fn long_ready(slots: usize) -> Result<Option<u64>, GemvError> {
-    on_card!(rt::long_ready(slots), Ok(None))
+pub(crate) fn long_ready(slots: usize, rows: usize) -> Result<Option<u64>, GemvError> {
+    on_card!(rt::long_ready(slots, rows), Ok(None))
 }
 
 /// Xem `rt::long_load`.

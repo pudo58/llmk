@@ -126,6 +126,12 @@ pub mod long {
 
     /// Lấy mẫu một trên chừng này nhóm khoá để đoán ngưỡng điểm, và lấy dư chừng này lần.
     pub const SAMPLE: usize = 16;
+
+    /// Lấy mẫu chừng này nhóm là đủ, nên chuỗi càng dài càng lấy thưa.
+    pub const PROBE: usize = 256;
+
+    /// Lô từ chừng này hàng trở lên thì card chấm điểm khối.
+    pub const CARD_ROWS: usize = 64;
     pub const SLACK: usize = 2;
 
     /// Mỗi lớp giữ trên card chừng này hàng K/V: vòng cho token vừa viết, rồi phần chép lên khi cần.

@@ -174,8 +174,8 @@ Làm vậy để không ai phải đợi người khác xong, chứ không làm 
 
 **Cuộc chat mới dùng lại phần đầu chung.** `system` và khai báo tool giống cuộc trước thì không phải đọc lại. Phần này phải dài từ 256 token.
 
-- **RAM.** Giữ tối đa 8 cuộc và 6 GB. Mỗi cuộc khoảng 130–200 MB, cộng 40–60 KB mỗi token khi dưới 16.384 token, 11 KB khi dài hơn. Chật thì bỏ trước cuộc đọc lại nhanh nhất: ngắn, hoặc lâu không dùng. Máy còn dưới 2 GB trống thì giữ ít hơn, dưới 1,5 GB thì bỏ hết.
-- **Tài liệu dài chen vào** thì các câu đang viết phải đợi đọc xong nó: 3.700 token khoảng 3,5 giây, 100.000 token gần hai phút.
+- **RAM.** Giữ tối đa 8 cuộc và 6 GB. Mỗi cuộc khoảng 130–200 MB, cộng 40–60 KB mỗi token khi dưới 16.384 token, 11 KB khi dài hơn. Chật thì bỏ trước cuộc đọc lại nhanh nhất: ngắn, hoặc lâu không dùng. Máy còn dưới 2 GB trống thì giữ ít hơn, dưới 1,5 GB thì bỏ các cuộc ngắn. Cuộc từ 32.768 token trở lên phải đọc lại lâu nên được giữ tới khi còn dưới 0,75 GB.
+- **Tài liệu dài chen vào** thì các câu đang viết phải đợi đọc xong nó: 3.700 token khoảng 3,5 giây, 100.000 token khoảng 80 giây.
 - **Đọc trước** chỉ chạy khi không có câu nào đang viết.
 - `LLMK_DETERMINISTIC=1` thì làm lần lượt từng câu và không cất gì.
 

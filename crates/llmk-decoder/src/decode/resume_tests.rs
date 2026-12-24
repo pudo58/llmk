@@ -168,7 +168,7 @@ fn conversations_survive_each_other() {
     // CPU: chuỗi đã qua cất, sao và lấy lại cho đúng logits của chuỗi đọc một mạch.
     if !case.gpu {
         let got = case.logits(7);
-        case.session.dec.shelf.clear();
+        case.session.dec.shelf.clear(true);
         case.forget();
         let fed = &all[..all.len() - 1];
         assert_eq!(case.ask(fed, fed.len() - 1, 1).1, 0);
@@ -190,11 +190,11 @@ fn interleaved_answers_match_answers_written_alone() {
     };
     let mut alone = Vec::new();
     for ids in prompts {
-        case.session.dec.shelf.clear();
+        case.session.dec.shelf.clear(true);
         case.forget();
         alone.push(case.ask(ids, ids.len() - 2, 30).0);
     }
-    case.session.dec.shelf.clear();
+    case.session.dec.shelf.clear(true);
     case.forget();
     let mut talks: Vec<_> = prompts
         .iter()

@@ -15,7 +15,7 @@ mod chunk_ffn;
 mod chunk_layer;
 mod flow;
 mod long;
-use long::LongSteps;
+pub(crate) use long::LongSteps;
 mod lot;
 use flow::FlowLayers;
 use lot::LotSteps;
@@ -48,6 +48,8 @@ pub(crate) struct ExpSequence {
     /// Mọi expert trong cửa sổ, nguội tới nóng: làm nóng cache RAM trước.
     warm_all: Vec<llmk_core::ExpertKey>,
     decode_cache: Option<super::copy_plan::DecodeCache>,
+    /// Số token của chuỗi khi đọc xong prompt đang nạp (`LongSteps::plan_read`).
+    pub(super) expect: usize,
     /// `LLMK_MTP_PROBE`: trạng thái đo thử lớp MTP trên CPU.
     pub(super) mtp: Option<Box<super::mtp_probe::MtpProbe>>,
 }
@@ -160,6 +162,7 @@ impl ExpModel {
             decode_cache: None,
             admission: Default::default(),
             verify: Default::default(),
+            expect: 0,
             mtp: None,
         }
     }

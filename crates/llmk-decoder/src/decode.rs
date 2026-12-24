@@ -269,6 +269,10 @@ fn feed(
     let mut at = dec.tokens_seen() as usize;
     let few = at > 0 && prompt.len().saturating_sub(at) <= STEP_MAX;
     let mut batch = if single || few { 1 } else { prefill_batch() };
+    let wide = dec.plan_read(prompt.len());
+    if batch == PREFILL_BATCH_DEFAULT && !llmk_env::PREFILL_BATCH.is_set() {
+        batch = wide.unwrap_or(batch);
+    }
     let tail = prefill_tail_for(dec);
     // Đuôi prompt nạp từng token: cache RAM/VRAM về lại thứ tự "theo token" trước decode.
     let batched_end = if batch > 1 {
@@ -298,13 +302,17 @@ fn feed(
         if room == 0 {
             break;
         }
-        let take = batch.min(batched_end.saturating_sub(at)).min(room);
+        let mut take = batch.min(batched_end.saturating_sub(at)).min(room);
+        if take > LONG_GAP && at + take == prompt.len() {
+            // Lô lớn chừa đuôi tối đa `LONG_GAP` token, để mốc dưới đây sát cuối tài liệu.
+            take = (take - 1) / LONG_GAP * LONG_GAP;
+        }
         if take > 1 {
             if dec.prefill_batch_inner(&prompt[at..at + take], at + take == prompt.len())? {
                 timing.prefill_tokens += take as u32;
                 at += take;
                 last_batched = true;
-                let last = at < prompt.len() && prompt.len() - at <= batch;
+                let last = at < prompt.len() && prompt.len() - at <= batch.min(LONG_GAP);
                 if last && at >= dec.last_mark() + LONG_GAP {
                     dec.mark_turn(false)?;
                 }

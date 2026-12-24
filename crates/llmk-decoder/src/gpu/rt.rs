@@ -49,7 +49,7 @@ use cache::ExpertCache;
 mod long;
 mod settle;
 mod share;
-pub(crate) use long::{long_box, long_load, long_ready};
+pub(crate) use long::{long_box, long_load, long_ready, scan_part, scan_start, scan_wait};
 mod sketch;
 pub(crate) use share::{card_id, give_vram, held_vram, regain_vram, release_ram};
 use sketch::SketchRuntime;

@@ -92,6 +92,9 @@ pub(crate) trait LongOps {
     /// chừng thì trả hết.
     fn long_open(&mut self, slots: usize) -> Result<(), GpuError>;
 
+    /// Số byte còn phải cấp để có vùng của `slots` lớp và vùng tạm `rows` hàng.
+    fn long_short(&self, slots: usize, rows: usize) -> usize;
+
     /// Lứa dữ liệu trong các vùng: đổi khi chuỗi khác vào card.
     fn long_era(&self) -> u64;
 
@@ -179,6 +182,16 @@ impl LongOps for Device {
         Ok(())
     }
 
+    fn long_short(&self, slots: usize, rows: usize) -> usize {
+        let pools = slots.saturating_sub(self.long.pools.len()) * POOL;
+        let stage = if self.long.stage.1 < rows {
+            rows.next_multiple_of(STAGE_STEP)
+        } else {
+            0
+        };
+        (pools + stage) * KV_BYTES
+    }
+
     fn long_era(&self) -> u64 {
         self.long.era
     }
@@ -221,6 +234,7 @@ impl LongOps for Device {
             self.stream_sync()?;
             self.try_free_ptr(self.long.stage.0)?;
             self.long.stage = (0, 0);
+            self.scan_free();
         }
         Ok(())
     }
@@ -244,13 +258,20 @@ impl LongOps for Device {
                 *slot = ((start + i) as u32).to_le_bytes();
             }
             let (scales, data) = rest.split_at_mut(4 * KV_HEADS * LOAD_ROWS);
-            for i in 0..n {
-                let (bytes, scale) = (rows.row)(start + i);
-                scales[i * 16..][..16].copy_from_slice(super::f32_bytes(scale));
-                // SAFETY: `i8` và `u8` cùng cỡ, mọi giá trị đều hợp lệ.
-                let bytes = unsafe { std::slice::from_raw_parts(bytes.as_ptr().cast(), KV_ROW) };
-                data[i * KV_ROW..][..KV_ROW].copy_from_slice(bytes);
-            }
+            let (scales, data) = (scales.as_mut_ptr() as usize, data.as_mut_ptr() as usize);
+            llmk_cpu::parallel_for(n, &|from, to| {
+                for i in from..to {
+                    let (bytes, scale) = (rows.row)(start + i);
+                    assert_eq!((bytes.len(), scale.len()), (KV_ROW, KV_HEADS));
+                    // SAFETY: `i < n <= LOAD_ROWS` nên hai đích nằm trong hộp; mỗi `i` một đoạn riêng.
+                    unsafe {
+                        let to = (scales + i * 4 * KV_HEADS) as *mut u8;
+                        std::ptr::copy_nonoverlapping(scale.as_ptr().cast(), to, 4 * KV_HEADS);
+                        let to = (data + i * KV_ROW) as *mut i8;
+                        std::ptr::copy_nonoverlapping(bytes.as_ptr(), to, KV_ROW);
+                    }
+                }
+            });
             self.fill(at, k, v, LOAD_ROWS, n)?;
         }
         self.point(slot, (k, cap, rows.count));
@@ -286,6 +307,7 @@ impl LongOps for Device {
         for ptr in old.pools.into_iter().chain([old.stage.0]) {
             self.free_ptr(ptr);
         }
+        self.scan_free();
         if old.boxes != 0 {
             // SAFETY: buffer do `long_open` cấp; caller đã đợi stream.
             unsafe { (self.api.host_free)(old.boxes as *mut c_void) };

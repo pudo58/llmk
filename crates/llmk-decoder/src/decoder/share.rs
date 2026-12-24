@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use llmk_core::{ExpertKey, VramDemand, VramRivals, memory_status, process_name};
 
-use llmk_consts::decoder::decode::RAM_LOW;
+use llmk_consts::decoder::decode::{RAM_DIRE, RAM_LOW};
 
 use super::{DecoderError, DecoderRuntime, GreedyDecoder};
 
@@ -223,8 +223,8 @@ impl MakeWay for GreedyDecoder {
     }
 
     fn share_ram(&mut self, free: u64) -> Result<(), DecoderError> {
-        // Cuộc chat cũ trả được ngay và chỉ tốn công đọc lại, nên bỏ trước expert.
-        if free < RAM_LOW && self.shelf.clear() > 0 {
+        // Cuộc chat cũ trả được ngay, nên bỏ trước expert, trừ cuộc phải đọc lại quá lâu.
+        if free < RAM_LOW && self.shelf.clear(free < RAM_DIRE) > 0 {
             return Ok(());
         }
         let runtime = &mut self.runtime;

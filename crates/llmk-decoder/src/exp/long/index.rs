@@ -3,7 +3,7 @@
 //! Điểm của khối là tổng qua bốn head của `max(0, query · khoá)`. Với 400.000 token mỗi query phải chấm
 //! 100.000 khối, nên khoá xếp sẵn cho lệnh nhân 8 bit: mỗi nhóm 8 khoá, bốn chiều liền nhau của từng khoá.
 
-use llmk_consts::decoder::exp::long::{LANE, LANE_BYTES, SAMPLE, SLACK, TILE, TOGETHER};
+use llmk_consts::decoder::exp::long::{LANE, LANE_BYTES, PROBE, SAMPLE, SLACK, TILE, TOGETHER};
 
 use super::Rows;
 
@@ -16,14 +16,14 @@ pub(crate) struct Index8 {
 }
 
 /// Query ở 8 bit, bốn chiều liền nhau gộp thành một số.
-struct Query {
-    packed: [[i32; 32]; 4],
+pub(super) struct Query {
+    pub(super) packed: [[i32; 32]; 4],
     /// 128 lần tổng query mỗi head: phần dư do khoá đã cộng 128.
-    bias: [i32; 4],
+    pub(super) bias: [i32; 4],
 }
 
 impl Query {
-    fn new(q: &[f32]) -> Self {
+    pub(super) fn new(q: &[f32]) -> Self {
         let top = q.iter().fold(0f32, |m, v| m.max(v.abs()));
         let inv = if top > 0.0 { 127.0 / top } else { 0.0 };
         let mut out = Self {
@@ -42,7 +42,7 @@ impl Query {
 }
 
 /// Các khối đạt ngưỡng: (điểm, số thứ tự).
-type Hits = Vec<(f32, u32)>;
+pub(super) type Hits = Vec<(f32, u32)>;
 
 impl Index8 {
     pub(crate) fn len(&self) -> usize {
@@ -51,6 +51,11 @@ impl Index8 {
 
     pub(crate) fn bytes(&self) -> usize {
         self.keys.bytes() + self.scale.bytes()
+    }
+
+    /// Khoá và hệ số của nhóm `at`.
+    pub(super) fn lane(&self, at: usize) -> (&[u8], &[f32]) {
+        (self.keys.row(at), self.scale.row(at))
     }
 
     pub(crate) fn truncate(&mut self, count: usize) {
@@ -116,13 +121,13 @@ impl Index8 {
     }
 
     /// Ngưỡng mà chừng `SLACK * keep` khối đạt được, đoán từ một phần các nhóm.
-    fn guess(&self, q: &Query, blocks: usize, keep: usize) -> f32 {
+    pub(super) fn guess(&self, q: &Query, blocks: usize, keep: usize) -> f32 {
         let lanes = blocks / LANE;
-        if lanes < 4 * SAMPLE || blocks < 4 * SLACK * keep {
+        if lanes < 4 * SAMPLE || blocks < 2 * SLACK * keep {
             return f32::MIN;
         }
         let mut hits = Vec::with_capacity(blocks / SAMPLE + LANE);
-        for lane in (0..lanes).step_by(SAMPLE) {
+        for lane in (0..lanes).step_by(SAMPLE.max(lanes / PROBE)) {
             self.scan(q, lane..lane + 1, blocks, f32::MIN, &mut hits);
         }
         let rank = hits.len() * SLACK * keep / blocks;
@@ -198,7 +203,7 @@ impl Index8 {
     }
 
     /// Giữ `keep` khối đứng đầu. Ngưỡng đoán cao quá thì chấm lại hết.
-    fn settle(&self, q: &Query, blocks: usize, keep: usize, mut hits: Hits) -> Vec<u32> {
+    pub(super) fn settle(&self, q: &Query, blocks: usize, keep: usize, mut hits: Hits) -> Vec<u32> {
         if hits.len() < keep.min(blocks) {
             hits.clear();
             self.scan(q, 0..blocks.div_ceil(LANE), blocks, f32::MIN, &mut hits);

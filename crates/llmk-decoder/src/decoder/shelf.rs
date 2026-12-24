@@ -6,7 +6,7 @@
 use super::*;
 use crate::exp::habit::OpenAnswer;
 use crate::exp::{TurnMark, TurnSteps};
-use llmk_consts::decoder::decode::{LONG_GAP, SHELF_BYTES, SHELF_COUNT, SHELF_SPARE};
+use llmk_consts::decoder::decode::{LONG_GAP, SHELF_BYTES, SHELF_COUNT, SHELF_DEAR, SHELF_SPARE};
 
 pub(crate) struct Parked {
     seq: Sequence,
@@ -85,6 +85,10 @@ fn value(tokens: usize, age: u64) -> u64 {
 }
 
 impl Parked {
+    fn dear(&self) -> bool {
+        self.seq.fed().len() >= SHELF_DEAR
+    }
+
     fn bytes(&self) -> usize {
         let marks: usize = self.seq.turns.iter().map(TurnMark::bytes).sum();
         self.seq.exp.as_ref().map_or(0, |seq| seq.bytes()) + marks + self.here.bytes()
@@ -96,9 +100,12 @@ impl Shelf {
         self.idle.is_empty() && self.live.is_empty()
     }
 
-    /// Bỏ mọi cuộc chat đã xong. Trả số byte lấy lại được.
-    pub(crate) fn clear(&mut self) -> usize {
-        self.idle.drain(..).map(|parked| parked.bytes()).sum()
+    /// Bỏ các cuộc chat đã xong, kể cả cuộc tốn nhiều công đọc khi `all`. Trả số byte lấy lại được.
+    pub(crate) fn clear(&mut self, all: bool) -> usize {
+        self.idle
+            .extract_if(.., |parked| all || !parked.dear())
+            .map(|parked| parked.bytes())
+            .sum()
     }
 
     pub(crate) fn hold(&mut self, talk: u64, parked: Parked) {
@@ -126,11 +133,15 @@ impl Shelf {
         let mut over = SHELF_SPARE.saturating_sub(spare) as usize;
         loop {
             let held: usize = self.idle.iter().map(Parked::bytes).sum();
-            if self.idle.len() <= SHELF_COUNT && held <= SHELF_BYTES && over == 0 {
+            let full = self.idle.len() > SHELF_COUNT || held > SHELF_BYTES;
+            if !full && over == 0 {
                 return;
             }
             let cost = |p: &Parked| value(p.seq.fed().len(), self.clock - p.used);
-            let Some(old) = (0..self.idle.len()).min_by_key(|&i| cost(&self.idle[i])) else {
+            let old = (0..self.idle.len())
+                .filter(|&i| full || !self.idle[i].dear())
+                .min_by_key(|&i| cost(&self.idle[i]));
+            let Some(old) = old else {
                 return;
             };
             over = over.saturating_sub(self.idle.swap_remove(old).bytes());

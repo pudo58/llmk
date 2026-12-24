@@ -1,12 +1,17 @@
 //! Chuỗi dài hơn `LONG_MIN`: đổi cách giữ K/V trước khi chạy tiếp (`exp/long.rs`).
 
+use llmk_consts::decoder::decode::LONG_BATCHES;
 use llmk_consts::decoder::exp::long::LONG_MIN;
+use llmk_consts::decoder::gpu::drv::long::KV_BYTES;
 
 use super::super::long::LongState;
 use super::super::plan::AttentionKernel;
 use super::*;
 
-pub(super) trait LongSteps {
+pub(crate) trait LongSteps {
+    /// Sắp đọc tới token thứ `total` của chuỗi. Trả cỡ lô nên dùng khi đó là chuỗi dài.
+    fn plan_read(&self, seq: &mut ExpSequence, total: usize) -> Option<usize>;
+
     /// Gọi trước khi chạy thêm `n` token. Trả `true` khi chuỗi đang ở dạng dài.
     fn lengthen(&self, seq: &mut ExpSequence, n: usize) -> Result<bool, ExpError>;
 
@@ -19,6 +24,18 @@ fn least() -> usize {
 }
 
 impl LongSteps for ExpModel {
+    fn plan_read(&self, seq: &mut ExpSequence, total: usize) -> Option<usize> {
+        seq.expect = total;
+        if total <= least() || seq.state.long.is_none() && !self.can_lengthen(seq) {
+            return None;
+        }
+        let card = crate::gpu::mem_stats()?;
+        // Hạn mức VRAM chỉ thể hiện ở phần còn trống.
+        let room = (card.free + card.live).saturating_sub((total * KV_BYTES) as u64);
+        let fits = |&&(_, least): &&(usize, u64)| room >= least;
+        LONG_BATCHES.iter().find(fits).map(|&(batch, _)| batch)
+    }
+
     fn can_lengthen(&self, seq: &ExpSequence) -> bool {
         let cfg = &self.cfg;
         let len = seq.state.tokens.len();
@@ -40,7 +57,8 @@ impl LongSteps for ExpModel {
     fn lengthen(&self, seq: &mut ExpSequence, n: usize) -> Result<bool, ExpError> {
         let cfg = &self.cfg;
         if seq.state.long.is_none() {
-            if seq.state.tokens.len() + n <= least() || !self.can_lengthen(seq) {
+            let total = seq.expect.max(seq.state.tokens.len() + n);
+            if total <= least() || !self.can_lengthen(seq) {
                 return Ok(false);
             }
             let mut long = LongState::default();
@@ -59,7 +77,9 @@ impl LongSteps for ExpModel {
             if !long.holds(len, compress) {
                 return Err(ExpError::Layout("K/V của chuỗi dài lệch số token".into()));
             }
-            let era = crate::gpu::long_ready(long.slots.len())?
+            // Đọc theo lô thì cấp vùng tạm cho cả prompt một lần, trước khi các vùng khác chiếm chỗ.
+            let rows = if n > 1 { seq.expect.max(len + n) } else { 0 };
+            let era = crate::gpu::long_ready(long.slots.len(), rows)?
                 .ok_or_else(|| ExpError::Layout("chuỗi dài cần card".into()))?;
             if long.era != era {
                 long.pools.iter_mut().for_each(|pool| pool.clear());

@@ -3,6 +3,11 @@
 /// prompt (tới 4096 token) một lô, nên mỗi expert lên card nhiều nhất một lần mỗi lớp.
 pub const PREFILL_BATCH_DEFAULT: usize = 4096;
 
+/// Lô khi đọc prompt dài hơn `long::LONG_MIN`, lớn trước: cỡ lô, và số byte VRAM phải còn cho llmk ngoài vùng
+/// tạm K/V. Mỗi lô phải chép gần hết expert lên card một lượt, nên lô lớn chia được chi phí đó cho nhiều token,
+/// nhưng vùng tạm của lô lấy chỗ của expert.
+pub const LONG_BATCHES: [(usize, u64); 2] = [(12_288, 5900 << 20), (8192, 4400 << 20)];
+
 /// Số token cuối prompt luôn nạp từng token khi prefill theo lô (`LLMK_PREFILL_TAIL`).
 /// Bước 1: mặc định 0; cache card được làm nóng từ tần suất router (`LLMK_PREFILL_WARM`).
 pub const PREFILL_TAIL_DEFAULT: usize = 0;
@@ -30,6 +35,11 @@ pub const SHELF_BYTES: usize = 6 << 30;
 
 /// RAM trống của máy ít hơn mức này thì phải trả bớt.
 pub const RAM_LOW: u64 = 1536 << 20;
+
+/// Cuộc chat từ chừng này token thì đọc lại mất nửa phút trở lên: máy thiếu RAM thì trả bớt expert trước, chỉ bỏ
+/// nó khi RAM trống còn dưới `RAM_DIRE`.
+pub const SHELF_DEAR: usize = 32_768;
+pub const RAM_DIRE: u64 = 768 << 20;
 
 /// RAM trống của máy phải còn chừng này sau khi cất.
 pub const SHELF_SPARE: u64 = 2 << 30;

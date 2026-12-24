@@ -178,8 +178,8 @@ pub(crate) fn attention_dense(
         return Ok(None);
     };
     let run = rt.attention_dense(plan, j);
-    if j.long {
-        // Vùng tạm dùng chung cho lớp kế.
+    if j.long && (run.is_err() || j.upto >= j.selected.len()) {
+        // Lớp xong: vùng tạm dùng chung cho lớp kế.
         rt.dev.long_leave(j.slot);
     }
     run.map_err(|e| GemvError::Device(e.msg))

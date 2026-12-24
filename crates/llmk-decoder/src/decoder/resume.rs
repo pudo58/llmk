@@ -2,7 +2,7 @@
 
 use super::shelf::{Fit, Swap};
 use super::*;
-use crate::exp::TurnSteps;
+use crate::exp::{LongSteps, TurnSteps};
 use llmk_consts::decoder::decode::TURN_MARKS;
 
 pub(crate) trait Resume {
@@ -23,6 +23,9 @@ pub(crate) trait Resume {
 
     /// Gọi trước lô prefill nối tiếp chuỗi: trả card về sức chứa của prefill.
     fn open_batch(&mut self) -> Result<(), DecoderError>;
+
+    /// Xem `LongSteps::plan_read`.
+    fn plan_read(&mut self, total: usize) -> Option<usize>;
 
     /// Xem `Sequence::cold`.
     fn cold(&mut self) -> &mut bool;
@@ -130,6 +133,16 @@ impl Resume for GreedyDecoder {
             Some(gpu) => gpu.next_turn(true).map_err(DecoderError::Layout),
             None => Ok(()),
         }
+    }
+
+    fn plan_read(&mut self, total: usize) -> Option<usize> {
+        self.run(|model, seq| {
+            let (Some(exp), Some(state)) = (&model.exp, &mut seq.exp) else {
+                return Ok(None);
+            };
+            Ok(exp.plan_read(state, total))
+        })
+        .ok()?
     }
 
     fn cold(&mut self) -> &mut bool {
