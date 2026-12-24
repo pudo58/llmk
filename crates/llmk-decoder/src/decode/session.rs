@@ -13,6 +13,7 @@ pub struct DecodeSession {
     /// Chuỗi đang giữ là của một lượt `run_next` chạy xong không lỗi.
     pub(super) whole: bool,
     pub(super) habit: Option<habit::HabitFile>,
+    pub(super) books: Option<crate::decoder::Books>,
     /// Câu trả lời dở mà chuỗi của nó đang nằm trong decoder.
     pub(super) active: Option<u64>,
     /// Số `Talk` đã mở.
@@ -32,6 +33,7 @@ impl DecodeSession {
             used: false,
             whole: false,
             habit: None,
+            books: None,
             active: None,
             talks: 0,
         })
@@ -129,10 +131,10 @@ impl DecodeSession {
         let whole = std::mem::take(&mut self.whole);
         if whole || !self.dec.shelf.is_empty() {
             self.dec.resume(prompt, whole)?;
-            Ok(())
         } else {
-            self.begin(true)
+            self.begin(true)?;
         }
+        self.fetch_book(prompt)
     }
 
     /// Đợi model nạp hết vào RAM rồi ghim. Không gọi thì mỗi yêu cầu tự đợi phần nó cần.

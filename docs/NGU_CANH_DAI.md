@@ -69,7 +69,28 @@ Với cùng cỡ lô, bản chấm điểm trên card cho logits trùng từng b
 
 Khi chính sách expert cố định, chạy đường này từ token đầu tiên thì lùi về mốc, chat xen kẽ và đọc trước đều trùng từng bit với chạy một mạch (`resume_tests.rs` với `LLMK_LONG_CTX=1`). Để được vậy, hàng K/V mà card vừa tính được thay bằng bản 8 bit ở token kế.
 
-## Vì sao chưa dưới một phút
+## Lưu tài liệu đã đọc
+
+Trả lời xong một tài liệu từ 32.768 token trở lên, `llmk api` ghi phần đã đọc xuống đĩa ở nền. Lần sau gặp prompt bắt đầu bằng đúng tài liệu đó, kể cả sau khi tắt llmk, nó nạp vào RAM rồi chỉ đọc phần cuối.
+
+Đo từ lúc gửi tới lúc trả lời xong một câu ngắn. Lần sau là sau khi tắt hẳn llmk, mở lại, và hỏi câu khác về cùng tài liệu:
+
+| Tài liệu | Lần đầu | Lần sau | Nạp từ đĩa | File |
+| ---: | ---: | ---: | ---: | ---: |
+| 120.759 token | 99,8 giây | 4,3 giây | 0,3 giây | 1,3 GB |
+| 393.356 token | 360,6 giây | 5,5 giây | 1,8 giây | 4,1 GB |
+
+Mỗi dòng một lần chạy, chưa tính khoảng 7 giây mở llmk. File vừa ghi có thể còn một phần trong RAM của Windows nên sau khi khởi động lại máy thì nạp chậm hơn, chưa đo. Ghi 4,1 GB mất 22,6 giây ở nền.
+
+- **Chỗ lưu** là thư mục `MODEL.llmk-books` cạnh file model. `LLMK_BOOKS` đổi chỗ lưu, `LLMK_BOOKS=0` tắt.
+- **Dung lượng** khoảng 11 KB mỗi token, cộng 66 MB mỗi mốc. Các file dùng tối đa 16 GB và luôn chừa 5 GB trống trên ổ đĩa. Thiếu chỗ thì xoá tài liệu lâu không mở nhất; xoá hết vẫn không đủ thì không lưu và in lý do.
+- **Riêng tư.** File chứa nguyên văn tài liệu ở dạng token, không mã hoá. Xoá thư mục là xoá hết.
+- **Khi nào dùng lại được.** Mọi token từ đầu hội thoại tới hết tài liệu phải giống hệt, kể cả đoạn `system`. Trang chat vì thế không để ngày hôm nay và `--ctx` đứng trước một câu đầu dài từ 60.000 chữ: ngày được ghi thêm ở cuối câu đó. Gọi qua API thì bên gọi tự giữ phần đầu không đổi.
+- **An toàn.** Mỗi khối 4 MB có mã kiểm; file hỏng thì bị xoá và llmk đọc lại tài liệu. File gắn với kích thước và ngày sửa của file model, nên đổi model thì không dùng nhầm. Mã đầu chuỗi chỉ để tìm nhanh, trước khi dùng luôn so lại từng token.
+
+Tài liệu lấy từ đĩa cho logits trùng từng bit với khi nó còn trong RAM (`a_document_survives_a_restart`). Code: `decoder/books.rs`, `exp/forward/turn/volume.rs`.
+
+## Vì sao lần đọc đầu chưa dưới một phút
 
 Đọc 400.000 token trong một phút là 6.700 token/s. RTX 4060 không làm nổi:
 

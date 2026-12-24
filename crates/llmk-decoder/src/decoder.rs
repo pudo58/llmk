@@ -19,6 +19,8 @@ use crate::stack_map::{
     global_ngram_block, moe_geom_from_index, moe_router_dtype, ngram_tensor_for_block,
 };
 
+mod books;
+pub(crate) use books::Books;
 mod generate;
 mod head;
 mod late;

@@ -115,6 +115,12 @@ pub(crate) fn turn_restore(home: &TurnHome, kv: &[usize]) -> Result<bool, GemvEr
         TurnHome::Host if on_card(rt) => return Ok(false),
         TurnHome::Host => {}
         TurnHome::Card(saved) => {
+            if rt.ssm == 0 && !rt.gdn_cpu {
+                // Chuỗi lấy từ đĩa khi card chưa chạy lượt nào.
+                let sizes: Vec<usize> = saved.iter().map(Vec::len).collect();
+                rt.recurrent_room(&sizes)
+                    .map_err(|err| GemvError::Device(err.msg))?;
+            }
             let buffers = rt.recurrent();
             if !on_card(rt)
                 || saved
@@ -165,6 +171,26 @@ pub(super) fn prefill_room(rt: &mut Runtime) {
         if rt.experts.len() < rt.cap {
             rt.full = false;
         }
+    }
+}
+
+trait RecurrentRoom {
+    /// Cấp vùng trạng thái DeltaNet cỡ `[S, conv]`.
+    fn recurrent_room(&mut self, sizes: &[usize]) -> Result<(), GpuError>;
+}
+
+impl RecurrentRoom for Runtime {
+    fn recurrent_room(&mut self, sizes: &[usize]) -> Result<(), GpuError> {
+        let &[state, conv] = sizes else {
+            return Err(GpuError::msg("bản lưu DeltaNet lệch"));
+        };
+        self.ssm = self.dev.alloc_zero(state)?;
+        self.ssm_bytes = state;
+        if conv > 0 {
+            self.conv = self.dev.alloc_zero(conv)?;
+            self.conv_bytes = conv;
+        }
+        Ok(())
     }
 }
 

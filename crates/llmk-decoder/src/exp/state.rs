@@ -116,6 +116,16 @@ struct AttentionMark {
 }
 
 impl StateMark {
+    /// Mốc của một chuỗi dài dựng lại từ đĩa.
+    pub(super) fn long(tokens: usize, ple_hist: Vec<Vec<f32>>, loose: Vec<Vec<f32>>) -> Self {
+        Self {
+            tokens,
+            attn: vec![AttentionMark::default(); loose.len()],
+            ple_hist,
+            loose,
+        }
+    }
+
     pub(super) fn tokens(&self) -> usize {
         self.tokens
     }

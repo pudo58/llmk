@@ -166,6 +166,7 @@ impl Talks for DecodeSession {
             self.active = None;
             self.whole = true;
             self.note_answer(tokens);
+            self.store_book();
         } else if let Some(parked) = self.dec.shelf.pick_up(talk.id) {
             self.dec.shelf.keep(parked);
         }

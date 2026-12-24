@@ -25,7 +25,7 @@ use relay::RelaySteps;
 mod turn;
 pub(crate) use flow::{moe_shape, warm_experts};
 pub(crate) use relay::{RamView, relay_late};
-pub(crate) use turn::{TurnMark, TurnSteps};
+pub(crate) use turn::{TurnMark, TurnSteps, Volume};
 
 pub struct ExpModel {
     pub(super) cfg: ExpConfig,

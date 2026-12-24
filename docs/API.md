@@ -17,7 +17,7 @@ Mở `http://127.0.0.1:8080` trong trình duyệt để chat ngay, không cần 
 - Hội thoại đang mở được lưu trong trình duyệt nên tải lại trang vẫn còn. Trang chỉ giữ một hội thoại, Chat mới sẽ xoá nó.
 - Trang không gửi lại phần suy nghĩ của các câu cũ, để hội thoại đỡ tốn chỗ.
 - Đang gõ hay vừa dán tài liệu thì llmk đọc trước, xem [Đọc trước lúc gõ](#đọc-trước-lúc-gõ). Dòng cạnh nút Gửi báo khi đọc xong đoạn dài, hoặc khi nội dung đã vượt giới hạn hội thoại.
-- Model không tự biết mình chạy ở đâu, nên trang gửi kèm một đoạn `system` ở đầu mỗi hội thoại: đang chạy bằng llmk, tên file model, card, `--ctx` và ngày hôm nay. Rê chuột lên tên model để xem nguyên văn. Đoạn này khoảng 170 token, đọc một lần ở câu đầu và giữ nguyên tới khi bấm Chat mới. Bên gọi API trực tiếp thì llmk không thêm gì.
+- Model không tự biết mình chạy ở đâu, nên trang gửi kèm một đoạn `system` ở đầu mỗi hội thoại: đang chạy bằng llmk, tên file model, card, `--ctx` và ngày hôm nay. Câu đầu dài từ 60.000 chữ thì ngày nằm ở cuối câu đó và không có `--ctx`, để hôm khác vẫn dùng lại được phần đã đọc. Rê chuột lên tên model để xem nguyên văn. Đoạn này khoảng 170 token, đọc một lần ở câu đầu và giữ nguyên tới khi bấm Chat mới. Bên gọi API trực tiếp thì llmk không thêm gì.
 
 | Cờ | Mặc định | Ý nghĩa |
 | --- | --- | --- |
@@ -174,7 +174,7 @@ Làm vậy để không ai phải đợi người khác xong, chứ không làm 
 
 **Cuộc chat mới dùng lại phần đầu chung.** `system` và khai báo tool giống cuộc trước thì không phải đọc lại. Phần này phải dài từ 256 token.
 
-- **RAM.** Giữ tối đa 8 cuộc và 6 GB. Mỗi cuộc khoảng 130–200 MB, cộng 40–60 KB mỗi token khi dưới 16.384 token, 11 KB khi dài hơn. Chật thì bỏ trước cuộc đọc lại nhanh nhất: ngắn, hoặc lâu không dùng. Máy còn dưới 2 GB trống thì giữ ít hơn, dưới 1,5 GB thì bỏ các cuộc ngắn. Cuộc từ 32.768 token trở lên phải đọc lại lâu nên được giữ tới khi còn dưới 0,75 GB.
+- **RAM.** Giữ tối đa 8 cuộc và 6 GB. Mỗi cuộc khoảng 130–200 MB, cộng 40–60 KB mỗi token khi dưới 16.384 token, 11 KB khi dài hơn. Chật thì bỏ trước cuộc đọc lại nhanh nhất: ngắn, hoặc lâu không dùng. Máy còn dưới 2 GB trống thì giữ ít hơn, dưới 1,5 GB thì bỏ các cuộc ngắn. Cuộc từ 32.768 token trở lên phải đọc lại lâu nên được giữ tới khi còn dưới 0,75 GB. Tài liệu dài còn được [lưu xuống đĩa](NGU_CANH_DAI.md#lưu-tài-liệu-đã-đọc), nên tắt llmk vẫn không phải đọc lại.
 - **Tài liệu dài chen vào** thì các câu đang viết phải đợi đọc xong nó: 3.700 token khoảng 3,5 giây, 100.000 token khoảng 80 giây.
 - **Đọc trước** chỉ chạy khi không có câu nào đang viết.
 - `LLMK_DETERMINISTIC=1` thì làm lần lượt từng câu và không cất gì.

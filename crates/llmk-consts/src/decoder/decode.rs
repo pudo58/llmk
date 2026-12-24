@@ -41,6 +41,33 @@ pub const RAM_LOW: u64 = 1536 << 20;
 pub const SHELF_DEAR: usize = 32_768;
 pub const RAM_DIRE: u64 = 768 << 20;
 
+/// Tài liệu đã đọc được lưu xuống đĩa (`decoder/books.rs`).
+pub mod books {
+    /// Đầu file, và số phiên bản: đổi cách giữ K/V hay phép tính thì tăng lên để bỏ các file cũ.
+    pub const MAGIC: &[u8; 8] = b"LLMKBOOK";
+    pub const VERSION: u64 = 1;
+
+    /// Phần đầu cố định của file. Đủ để biết file chứa phần đầu của những prompt nào.
+    pub const HEAD: usize = 4096;
+
+    /// Mỗi lần đọc hay ghi tối đa chừng này, có một mã kiểm riêng.
+    pub const PIECE: usize = 4 << 20;
+
+    /// Số luồng đọc.
+    pub const READERS: usize = 6;
+
+    /// Chỉ lưu tài liệu từ chừng này token, và chỉ mở khi đỡ phải đọc ít nhất `GAIN` token.
+    pub const LEAST: usize = 32_768;
+    pub const GAIN: usize = 16_384;
+
+    /// Tổng dung lượng các file, và chỗ trống phải để lại trên ổ đĩa.
+    pub const MOST: u64 = 16 << 30;
+    pub const SPARE: u64 = 5 << 30;
+
+    /// File ghi dở cũ hơn chừng này giây là của một lần chạy đã chết.
+    pub const STALE: u64 = 600;
+}
+
 /// RAM trống của máy phải còn chừng này sau khi cất.
 pub const SHELF_SPARE: u64 = 2 << 30;
 

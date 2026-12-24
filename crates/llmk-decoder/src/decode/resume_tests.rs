@@ -267,3 +267,60 @@ fn check(len: usize) {
         }
     }
 }
+
+/// Đọc tài liệu, tắt phiên, mở phiên mới: phần đã đọc lấy lại từ đĩa, và logits trùng từng bit với khi còn
+/// trong RAM. Chạy với `LLMK_LONG_CTX=1` vì chỉ chuỗi dài mới được lưu.
+#[test]
+#[ignore = "LLMK_GGUF, LLMK_TEST_GPU, LLMK_LONG_CTX=1 (docs/NGU_CANH_DAI.md)"]
+fn a_document_survives_a_restart() {
+    if !llmk_env::TEST_GPU.on() || !llmk_env::LONG_CTX.is_set() {
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("llmk-books-{}", std::process::id()));
+    let model = std::path::PathBuf::from(llmk_env::GGUF.os().unwrap());
+    let doc = prompt(300);
+    let ask = |more: &[u32]| [&doc[..], more].concat();
+    let (first, second) = (ask(&[11, 12, 13, 14]), ask(&[21, 22, 23]));
+    let open = || {
+        let mut case = Case::open();
+        case.session.keep_books(&dir, &model);
+        case.session.books.as_mut().unwrap().lower(100, 100);
+        case
+    };
+    // Lần đầu đọc hết, rồi hỏi câu khác khi tài liệu còn trong RAM.
+    let mut case = open();
+    let (_, kept) = case.ask(&first, doc.len(), 6);
+    assert_eq!(kept, 0);
+    let (_, kept) = case.ask(&second, second.len() - 1, 1);
+    assert_eq!(kept as usize, doc.len());
+    let want = case.logits(7);
+    drop(case);
+    let files = || std::fs::read_dir(&dir).unwrap().count();
+    assert_eq!(files(), 1);
+
+    let mut case = open();
+    let (_, kept) = case.ask(&second, second.len() - 1, 1);
+    assert_eq!(kept as usize, doc.len(), "phải lấy từ đĩa");
+    let got = case.logits(7);
+    if case.exact() {
+        assert!(got == want, "chuỗi lấy từ đĩa lệch với chuỗi trong RAM");
+    }
+    drop(case);
+
+    // File hỏng thì bỏ và đọc lại, không trả lời sai.
+    let path = std::fs::read_dir(&dir)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let mut bytes = std::fs::read(&path).unwrap();
+    let middle = bytes.len() / 2;
+    bytes[middle] ^= 1;
+    std::fs::write(&path, bytes).unwrap();
+    let mut case = open();
+    let (_, kept) = case.ask(&second, second.len() - 1, 1);
+    assert_eq!(kept, 0);
+    drop(case);
+    std::fs::remove_dir_all(&dir).unwrap();
+}

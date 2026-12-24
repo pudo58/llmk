@@ -265,16 +265,40 @@ function describe(model) {
   ].join("\n");
 }
 
-/** Phần chung của yêu cầu trả lời và yêu cầu đọc trước: phải giống hệt nhau thì mới dùng lại được. */
-async function conversation(chat) {
+/** Câu đầu dài từ chừng này chữ là tài liệu, llmk sẽ lưu phần đã đọc xuống đĩa. */
+const BOOK = 60000;
+
+/**
+ * Tài liệu dài chỉ tìm lại được khi mọi chữ đứng trước nó giống hệt lần trước. Ngày và giới hạn ngữ cảnh đổi
+ * được, nên với tài liệu thì hai thứ đó không đứng trước nó: ngày chuyển xuống cuối câu đầu.
+ */
+function bookish(text) {
+  const lines = text.split("\n");
+  const day = lines.find((line) => line.startsWith("- Hôm nay là")) ?? "";
+  const rest = lines.filter((line) => line !== day).map((line) => line.replace(/ Ngữ cảnh tối đa: [^\n]*$/, ""));
+  return { system: rest.join("\n"), note: day && `\n\n(llmk ghi thêm: ${day.slice(2)})` };
+}
+
+/**
+ * Phần chung của yêu cầu trả lời và yêu cầu đọc trước: phải giống hệt nhau thì mới dùng lại được. `sent`: câu
+ * cuối đã gửi, không còn đang gõ.
+ */
+async function conversation(chat, sent) {
   if (!about) {
     const model = await ready;
     about = model ? describe(model) : "";
     $("model").title = about;
   }
-  const system = about ? [{ role: "system", content: about }] : [];
+  let intro = about;
+  const messages = chat.map(({ role, content }) => ({ role, content }));
+  if (about && messages[0]?.content.length >= BOOK) {
+    const { system, note } = bookish(about);
+    intro = system;
+    if (sent || messages.length > 1) messages[0].content += note;
+  }
+  if (intro) messages.unshift({ role: "system", content: intro });
   return {
-    messages: [...system, ...chat.map(({ role, content }) => ({ role, content }))],
+    messages,
     enable_thinking: think.checked,
   };
 }
@@ -389,7 +413,7 @@ async function ask(question) {
 
   try {
     const body = {
-      ...(await conversation(chat)),
+      ...(await conversation(chat, true)),
       stream: true,
       stream_options: { include_usage: true },
       temperature: Number(tone.value),

@@ -12,6 +12,7 @@ pub use llmk_consts::decoder::decode::{
 };
 
 mod habit;
+mod library;
 mod session;
 pub use session::DecodeSession;
 mod speculation;

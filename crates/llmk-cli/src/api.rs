@@ -134,8 +134,11 @@ pub(crate) fn api(mut job: Job, port: u16, thinking: Thinking) -> Result<(), Sto
         hub.model
     );
     session.share_machine();
-    if let Some(path) = habit_path(&job.model) {
+    if let Some(path) = beside(&job.model, llmk_env::HABIT.os(), ".llmk-habit") {
         session.learn(&path);
+    }
+    if let Some(dir) = beside(&job.model, llmk_env::BOOKS.os(), ".llmk-books") {
+        session.keep_books(&dir, &job.model);
     }
     let mut settled = false;
     let mut desk = Desk {
@@ -261,14 +264,14 @@ impl Desk<'_> {
     }
 }
 
-/// `MODEL.llmk-habit` cạnh model, hoặc nơi `LLMK_HABIT` chỉ. `None` khi `LLMK_HABIT=0`.
-fn habit_path(model: &Path) -> Option<PathBuf> {
-    match llmk_env::HABIT.os() {
+/// `MODEL` thêm đuôi `ext`, hoặc nơi biến môi trường chỉ. `None` khi biến là `0`.
+fn beside(model: &Path, place: Option<std::ffi::OsString>, ext: &str) -> Option<PathBuf> {
+    match place {
         Some(value) if value == "0" => None,
         Some(value) if !value.is_empty() => Some(value.into()),
         _ => {
             let mut name = model.as_os_str().to_owned();
-            name.push(".llmk-habit");
+            name.push(ext);
             Some(name.into())
         }
     }

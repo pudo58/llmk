@@ -10,8 +10,8 @@ use super::Rows;
 #[derive(Clone, Default)]
 pub(crate) struct Index8 {
     /// Khoá cộng 128, để dùng lệnh nhân không dấu với có dấu.
-    keys: Rows<u8, LANE_BYTES>,
-    scale: Rows<f32, LANE>,
+    pub(super) keys: Rows<u8, LANE_BYTES>,
+    pub(super) scale: Rows<f32, LANE>,
     count: usize,
 }
 
@@ -47,6 +47,13 @@ pub(super) type Hits = Vec<(f32, u32)>;
 impl Index8 {
     pub(crate) fn len(&self) -> usize {
         self.count
+    }
+
+    /// Dài thêm tới `count` khoá có nội dung bất kỳ.
+    pub(super) fn grow(&mut self, count: usize) {
+        self.keys.grow(count.div_ceil(LANE));
+        self.scale.grow(count.div_ceil(LANE));
+        self.count = self.count.max(count);
     }
 
     pub(crate) fn bytes(&self) -> usize {

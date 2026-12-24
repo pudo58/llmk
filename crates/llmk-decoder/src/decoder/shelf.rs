@@ -85,6 +85,28 @@ fn value(tokens: usize, age: u64) -> u64 {
 }
 
 impl Parked {
+    /// Chuỗi vừa đọc từ đĩa, chạy tiếp từ mốc thứ `mark`.
+    pub(super) fn from_disk(
+        exp: ExpSequence,
+        mut turns: Vec<TurnMark>,
+        mark: usize,
+    ) -> Option<Self> {
+        turns.truncate(mark + 1);
+        let here = turns.last()?.clone();
+        Some(Self {
+            seq: Sequence {
+                tokens_seen: here.tokens() as u32,
+                exp: Some(exp),
+                turns,
+                // Card chưa có expert nào cho nó.
+                cold: true,
+            },
+            here,
+            open: OpenAnswer::default(),
+            used: 0,
+        })
+    }
+
     fn dear(&self) -> bool {
         self.seq.fed().len() >= SHELF_DEAR
     }
@@ -206,6 +228,12 @@ pub(crate) trait Swap {
 
     /// Bản sao của chuỗi hiện tại tới mốc thứ `mark`.
     fn copy_here(&self, mark: usize) -> Option<Parked>;
+
+    /// Đưa tài liệu đã lưu trên đĩa vào thay chuỗi hiện tại, khi nó giúp `prompt` đỡ phải đọc nhiều.
+    fn fetch(&mut self, books: &mut Books, prompt: &[u32]) -> Result<(), DecoderError>;
+
+    /// Lưu chuỗi hiện tại xuống đĩa nếu đáng.
+    fn store(&self, books: &mut Books);
 }
 
 impl Swap for GreedyDecoder {
@@ -262,6 +290,23 @@ impl Swap for GreedyDecoder {
     fn copy_here(&self, mark: usize) -> Option<Parked> {
         let here = self.sequence.turns.get(mark)?;
         self.sequence.copy(self.model.exp.as_ref()?, here, mark + 1)
+    }
+
+    fn fetch(&mut self, books: &mut Books, prompt: &[u32]) -> Result<(), DecoderError> {
+        let Some(exp) = &self.model.exp else {
+            return Ok(());
+        };
+        let kept = self.sequence.tokens_seen as usize;
+        if let Some(parked) = books.fetch(exp, prompt, kept) {
+            self.take(parked)?;
+        }
+        Ok(())
+    }
+
+    fn store(&self, books: &mut Books) {
+        if let Some(seq) = &self.sequence.exp {
+            books.keep(seq, &self.sequence.turns);
+        }
     }
 }
 

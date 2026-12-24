@@ -11,6 +11,7 @@ use std::sync::Arc;
 use llmk_consts::decoder::exp::long::{BLOCK, KV_HEADS, KV_ROW, NONE, POOL, RING};
 
 mod card;
+mod disk;
 mod index;
 pub(crate) use index::Index8;
 
