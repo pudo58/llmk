@@ -170,7 +170,7 @@ CI 检查的代码规则见 [CLAUDE.md](../CLAUDE.md)（越南语）。在宣布
 - 一次检验最多 15 个 token。从 16 个起会使用预填充的 FP16 内核，得到不同的数值。
 - 仅改变加法顺序就会改变末位数字。非 Windows 平台用 f64 计算 `exp` 和 `ln`，因为 glibc 约有 0.7% 的值相差 1 ulp。
 
-**内核。** PTX 由同目录的 Python 脚本生成；请修改脚本后重新运行，CI 会逐字节比较。修改 `moe_route` 后还要运行 `gen_route_n.py`。PTX 只能包含 ASCII，注释也一样。新内核使用 `llmk_consts::decoder::gpu::kernel` 中的下一个编号。目标为 `sm_80`，因此需要 Ampere 或更新的显卡。
+**内核。** 每个 `.ptx` 文件都由同目录下的一个 `gen_*.py` 脚本写出，脚本名写在文件开头；请修改脚本后重新运行。CI 会先清空这些文件，再重新生成并逐字节比较。`gen_gemv.py` 列出 `gemv.ptx` 中的内核，内核正文位于 `gemv_*.py` 模块；两个几乎相同的内核共用一个模板（`ptx_text.py`）。修改 `moe_route` 后还要运行 `gen_route_n.py`。PTX 只能包含 ASCII，注释也一样。新内核使用 `llmk_consts::decoder::gpu::kernel` 中的下一个编号。目标为 `sm_80`，因此需要 Ampere 或更新的显卡。
 
 ## 检验修改
 

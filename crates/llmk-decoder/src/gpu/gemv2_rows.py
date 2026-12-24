@@ -1,4 +1,4 @@
-"""Kernel `q4gemmr` (nhiều hàng × nhiều vector mỗi warp) cho `gen_gemv2.py`."""
+"""Kernel `q4gemmr` (nhiều hàng × nhiều vector mỗi warp) cho `gen_gemv.py`."""
 
 from gemv2_multi import load_xm
 

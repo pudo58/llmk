@@ -108,7 +108,7 @@ pub const K_MOE_ROUTE_N: usize = 51;
 /// PREFILL_1000 mục 2: `moe_mix` cho nhiều token một lần (`moe_seg.ptx`).
 pub const K_MOE_MIX_SEG: usize = 52;
 
-/// PREFILL_1000 mục 3: Q4_K nhiều vector, mỗi warp 4 hàng × 8 vector (`gen_gemv2.py`).
+/// PREFILL_1000 mục 3: Q4_K nhiều vector, mỗi warp 4 hàng × 8 vector (`gemv2_rows.py`).
 pub const K_Q4R: usize = 53;
 
 /// PREFILL_1000 mục 4: attention prefill một block cho cả 8 head của một head KV (`gen_attn.py`).

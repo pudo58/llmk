@@ -88,14 +88,19 @@ def code(_):
 
 
 def generated():
-    """File `.ptx` khác với đầu ra của script sinh nó. Luôn trả file về như trước."""
+    """File `.ptx` khác với đầu ra của script sinh nó. Luôn trả file về như trước.
+
+    Xoá trắng mọi file trước khi sinh, nên file hay kernel không có script cũng bị bắt."""
     before = {path: path.read_bytes() for path in GPU.glob("*.ptx")}
-    for script in sorted(GPU.glob("gen_*.py")):
-        sp.run([sys.executable, "-X", "utf8", script.name], cwd=GPU, check=True, stdout=sp.DEVNULL)
-    moved = [path.name for path, old in before.items() if path.read_bytes() != old]
-    for path, old in before.items():
-        path.write_bytes(old)
-    return moved
+    try:
+        for path in before:
+            path.write_bytes(b"")
+        broken = [script.name for script in sorted(GPU.glob("gen_*.py"))
+                  if sp.run([sys.executable, "-X", "utf8", script.name], cwd=GPU, stdout=sp.DEVNULL).returncode]
+        return broken + [path.name for path, old in before.items() if path.read_bytes() != old]
+    finally:
+        for path, old in before.items():
+            path.write_bytes(old)
 
 
 def unit(_):

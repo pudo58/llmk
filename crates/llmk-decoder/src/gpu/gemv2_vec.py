@@ -1,7 +1,8 @@
-"""Kernel GEMV một vector `q4gemv2`/`q6gemv2` (và bản batched `...b`) cho `gen_gemv2.py`."""
+"""Kernel GEMV một vector `q4gemv2`/`q6gemv2`, bản batched `...b` và bản có đuôi silu `...ss`."""
 
 
-def prologue(name, block_bytes, batched):
+def prologue(name, block_bytes, batched, silu):
+    extra = ",\n    .param .u32 prank,\n    .param .f32 pscale" if silu else ""
     return f"""
 .visible .entry {name}(
     .param .u64 pw,
@@ -9,7 +10,7 @@ def prologue(name, block_bytes, batched):
     .param .u64 py,
     .param .u32 pcols,
     .param .u32 prows,
-    .param .u32 psplit
+    .param .u32 psplit{extra}
 )
 {{
     .shared .align 16 .f32 red[4];
@@ -66,7 +67,25 @@ def table(batched):
 """
 
 
-def epilogue(name):
+def scaled_silu(name):
+    """Đuôi của bản `ss`: nhân `pscale`, hàng trước `prank` qua silu. Cùng lệnh với `scale_silu`."""
+    return f"""    ld.param.u32 %u3, [prank];
+    ld.param.f32 %t0, [pscale];
+    mul.rn.f32 %acc, %acc, %t0;
+    setp.ge.u32 %pin, %row, %u3;
+    @%pin bra {name}_put;
+    neg.f32 %t1, %acc;
+    mul.rn.f32 %t1, %t1, 0f3fb8aa3b;
+    ex2.approx.ftz.f32 %t1, %t1;
+    add.rn.f32 %t1, %t1, 0f3f800000;
+    mov.f32 %t2, 0f3f800000;
+    div.rn.f32 %t1, %t2, %t1;
+    mul.rn.f32 %acc, %acc, %t1;
+{name}_put:
+"""
+
+
+def epilogue(name, silu):
     return f"""
 {name}_reduce:
     shfl.sync.down.b32 %other, %acc, 16, 31, 0xffffffff;
@@ -100,7 +119,7 @@ def epilogue(name):
     add.u32 %u2, %u2, 1;
     bra {name}_sum;
 {name}_store:
-    mul.wide.u32 %addr, %row, 4;
+{scaled_silu(name) if silu else ""}    mul.wide.u32 %addr, %row, 4;
     add.u64 %addr, %y, %addr;
     st.global.f32 [%addr], %acc;
 {name}_done:
@@ -117,8 +136,8 @@ def load_x(dst_regs, col_reg):
 """
 
 
-def q4(name, batched):
-    out = prologue(name, 144, batched)
+def q4(name, batched, silu=False):
+    out = prologue(name, 144, batched, silu)
     # Lane: chunk j = lane/8 (64 giá trị), l = (lane%8)*4. Một warp một siêu khối mỗi vòng.
     out += f"""    shr.u32 %j, %lane, 3;
     and.b32 %l, %lane, 7;
@@ -204,12 +223,12 @@ def q4(name, batched):
     add.u32 %b, %b, %split;
 """
     out += f"    bra {name}_loop;\n"
-    out += epilogue(name)
+    out += epilogue(name, silu)
     return out
 
 
-def q6(name, batched):
-    out = prologue(name, 210, batched)
+def q6(name, batched, silu=False):
+    out = prologue(name, 210, batched, silu)
     # Nửa warp h = lane/16 xử lý siêu khối b + h. t = lane%16: n = t/8, l = (t%8)*4.
     out += f"""    shr.u32 %u0, %lane, 4;
     and.b32 %t, %lane, 15;
@@ -300,5 +319,5 @@ def q6(name, batched):
     add.u32 %b, %b, %step;
     bra {name}_loop;
 """
-    out += epilogue(name)
+    out += epilogue(name, silu)
     return out

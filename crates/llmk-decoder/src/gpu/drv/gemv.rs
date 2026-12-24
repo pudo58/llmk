@@ -63,7 +63,7 @@ pub(crate) trait GemvOps {
 
     fn launch_kind(&self, mat: DevMat, x: u64, y: u64) -> Result<(), GpuError>;
 
-    /// Q4_K/Q6_K GEMV bản 2 (`gen_gemv2.py`): 4 warp mỗi khối, `split` warp chia một hàng.
+    /// Q4_K/Q6_K GEMV bản 2 (`gemv2_vec.py`): 4 warp mỗi khối, `split` warp chia một hàng.
     /// `x` phải căn 16 byte.
     /// Gom các GEMV của mỗi pha thành nhóm cùng loại và hình dạng, ghi bảng con trỏ của mọi
     /// nhóm vào scratch từ `off_tab` (số f32) bằng một lần copy. Phần tử không gom được

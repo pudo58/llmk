@@ -47,7 +47,7 @@ def _emit_deq_body(lines: list[str], name: str) -> None:
     e("shr.u32 %x3, %h3, %sh;")
     e("and.b32 %x3, %x3, 255;")
 
-    # Branchless Q4_K scale/min decode matching gemv.ptx lines 172-210.
+    # Branchless Q4_K scale/min decode matching `dequant` in gemv_scalar.py.
     e("and.b32 %sc_lo, %x1, 63;")
     e("and.b32 %mn_lo, %x2, 63;")
     e("and.b32 %sc_hi, %x3, 15;")

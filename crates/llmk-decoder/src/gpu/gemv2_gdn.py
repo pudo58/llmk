@@ -1,4 +1,4 @@
-"""Kernel `gdn2` (DeltaNet) cho `gen_gemv2.py`."""
+"""Kernel `gdn2` (DeltaNet) cho `gen_gemv.py`."""
 
 
 def bfly(reg):

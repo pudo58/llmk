@@ -208,7 +208,7 @@ pub mod drv {
 
     pub const CUDA_OOM: i32 = 2;
 
-    /// Số vector mỗi khối của `q4gemmr`/`q6gemm8` (`gen_gemv2.py`).
+    /// Số vector mỗi khối của `q4gemmr`/`q6gemm8` (`gen_gemv.py`).
     pub const MULTI_TILE: u32 = 8;
 
     /// Số hàng mỗi warp của `q4gemmr`.

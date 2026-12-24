@@ -170,7 +170,7 @@ Tiếp sức cần mọi expert trong RAM và router 256/8. Không đủ thì ca
 - Lượt kiểm tối đa 15 token. Từ 16 sẽ rơi vào kernel FP16 của prefill và cho số khác.
 - Chỉ đổi thứ tự cộng cũng làm đổi số lẻ cuối. Nền không phải Windows tính `exp`, `ln` ở f64 vì glibc lệch 1 ulp ở khoảng 0,7% giá trị.
 
-**Kernel.** PTX sinh từ script Python cạnh nó; sửa script rồi chạy lại, CI so từng byte. Sửa `moe_route` thì chạy lại cả `gen_route_n.py`. PTX chỉ được chứa ASCII, kể cả chú thích. Kernel mới lấy chỉ số kế tiếp trong `llmk_consts::decoder::gpu::kernel`. PTX nhắm `sm_80` nên cần card từ đời Ampere.
+**Kernel.** Mỗi file `.ptx` do một script `gen_*.py` cạnh nó ghi ra, tên script ở đầu file; sửa script rồi chạy lại. CI xoá trắng các file, sinh lại và so từng byte. `gen_gemv.py` liệt kê các kernel của `gemv.ptx`, còn nội dung nằm ở các module `gemv_*.py`; hai kernel gần trùng nhau dùng chung một khuôn (`ptx_text.py`). Sửa `moe_route` thì chạy lại cả `gen_route_n.py`. PTX chỉ được chứa ASCII, kể cả chú thích. Kernel mới lấy chỉ số kế tiếp trong `llmk_consts::decoder::gpu::kernel`. PTX nhắm `sm_80` nên cần card từ đời Ampere.
 
 ## Kiểm một thay đổi
 

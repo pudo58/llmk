@@ -9,7 +9,7 @@
    - Module con mở đầu bằng `use super::*;`.
    - File cha khai báo `mod bar;` và `use bar::*;`, visibility vừa đủ cho nơi gọi.
    - Test chuyển sang `foo/tests.rs` (hoặc `foo/<nhóm>_cases.rs`), giữ `#[cfg(test)]` ở dòng `mod`.
-   - Generator Python dài thì tách kernel sang module riêng, như `gen_gemv2.py` + `gemv2_*.py`. Đầu ra sinh lại phải trùng byte.
+   - Generator Python dài thì tách kernel sang module riêng, như `gen_gemv.py` + `gemv_*.py`. Đầu ra sinh lại phải trùng byte. Mọi file `.ptx` do một script `gen_*.py` ghi ra; không sửa tay. Hai kernel gần trùng nhau thì dùng chung một khuôn của `ptx_text.py`.
 2. **Mỗi hàm tối đa 150 dòng**, trừ test. Hàm mới nên dưới khoảng 120 dòng. Cách tách:
    - Mỗi bước có chú thích sẵn thành một hàm, tên nói việc nó làm. Hàm gọi chỉ còn thứ tự các bước.
    - Trạng thái dùng chung giữa các bước gom vào một struct, như `ChunkRun` (cả lô) và `LayerRun` (một lớp) trong `exp/forward/`, hay `MissJob` trong `exp/ffn/miss.rs`.

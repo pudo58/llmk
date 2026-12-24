@@ -28,6 +28,7 @@ jobs:
         if: runner.os == 'Linux'
         working-directory: crates/llmk-decoder/src/gpu
         run: |
+          for f in *.ptx; do : > "$f"; done
           for g in gen_*.py; do python -X utf8 "$g"; done
           git diff --exit-code -- '*.ptx'
       - name: Kiểm tra bảng Unicode của tokenizer
