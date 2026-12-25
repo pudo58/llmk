@@ -162,6 +162,8 @@ Tools work as in OpenAI's API: send `tools`, the model returns `tool_calls`, you
 
 `limit.context` must equal `--ctx`. Tested with `opencode-cli` 2.2.1: it found and fixed a bug in a Python file in 30 seconds, and wrote and ran four unit tests in 31. OpenCode 1.x uses a different config format and has not been tried.
 
+The desktop app hides the model at first: it only lists models released in the last six months, and the config file has no field for the date. Open the model selector, choose **Manage models** and turn on **Qwen4 35B (llmk)**. The app remembers this.
+
 ## Long documents
 
 ```bash

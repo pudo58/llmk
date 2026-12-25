@@ -162,6 +162,8 @@ Dùng như API của OpenAI: gửi `tools`, model trả `tool_calls`, bên gọi
 
 `limit.context` phải bằng `--ctx`. Đã thử với `opencode-cli` 2.2.1: tìm và sửa lỗi trong một file Python (30 giây), viết và chạy bốn unit test (31 giây). OpenCode 1.x khai báo kiểu khác, chưa thử.
 
+App có cửa sổ lúc đầu ẩn model này: nó chỉ hiện model phát hành trong sáu tháng gần đây, mà file cấu hình không có chỗ ghi ngày. Mở bảng chọn model, bấm **Manage models** rồi bật **Qwen4 35B (llmk)**. App nhớ lựa chọn này.
+
 ## Tài liệu dài
 
 ```powershell

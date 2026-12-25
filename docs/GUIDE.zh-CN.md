@@ -162,6 +162,8 @@ for part in llm.chat.completions.create(
 
 `limit.context` 必须等于 `--ctx`。已用 `opencode-cli` 2.2.1 测试：在一个 Python 文件中找到并修复错误用时 30 秒，编写并运行四个单元测试用时 31 秒。OpenCode 1.x 的配置格式不同，尚未测试。
 
+桌面应用起初会隐藏该模型：它只列出最近六个月内发布的模型，而配置文件没有填写日期的字段。打开模型选择框，点击 **Manage models**，然后启用 **Qwen4 35B (llmk)**。应用会记住这一设置。
+
 ## 长文档
 
 ```bash
