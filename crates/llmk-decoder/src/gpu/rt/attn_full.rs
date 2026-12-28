@@ -2,7 +2,7 @@
 
 use super::state::norm_vec;
 use super::*;
-use llmk_consts::decoder::gpu::drv::attn_full::{FIXED, HEAD};
+use llmk_consts::decoder::gpu::drv::attn_full::FIXED;
 
 pub(crate) fn attention_full(
     plan: &mut super::super::DenseBatch,
@@ -21,7 +21,7 @@ fn full_lot(
     j: &super::super::FullAttention<'_>,
 ) -> Result<bool, GpuError> {
     let hidden = j.shape.hidden;
-    let (width, kv_dim) = (j.shape.n_q * HEAD, j.shape.n_kv * HEAD);
+    let (width, kv_dim) = (j.shape.n_q * j.shape.head, j.shape.n_kv * j.shape.head);
     let rows = [
         (width, hidden),
         (kv_dim, hidden),

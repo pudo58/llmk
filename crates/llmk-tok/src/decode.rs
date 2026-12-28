@@ -111,7 +111,7 @@ impl StreamDecoder<'_> {
     }
 
     fn push_piece(&mut self, kind: u8, mut bytes: &[u8], out: &mut String) -> Result<(), TokError> {
-        if kind != NORMAL {
+        if !matches!(kind, NORMAL | BYTE) {
             self.boundary(out)?;
             if self.options.display == DisplayPolicy::HideSpecial {
                 return Ok(());

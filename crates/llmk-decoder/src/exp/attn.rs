@@ -91,7 +91,7 @@ pub fn step(
     } else {
         super::tensor::gemv_many(session, &w.proj, x, &mut [&mut qg, &mut k, &mut v])?;
     }
-    let attn = core(session, cfg, state, w, slot, x, &qg, k, v, &idx_raw)?;
+    let attn = core(session, cfg, state, w, slot, x, qg, k, v, &idx_raw)?;
     let mut out = vec![0f32; cfg.hidden];
     w.out.gemv(session, &attn, &mut out)?;
     Ok(out)
@@ -195,6 +195,12 @@ fn split_pairs(head: &mut [f32]) {
     }
 }
 
+/// Cộng bias (nếu model có) vào q, k, v vừa chiếu của một token.
+fn add_bias(w: &AttnWeights, q: &mut [f32], k: &mut [f32], v: &mut [f32]) {
+    let rows = q.iter_mut().chain(k).chain(v);
+    rows.zip(&w.bias).for_each(|(x, b)| *x += b);
+}
+
 /// RMSNorm (nếu model có) rồi RoPE cho từng head của q (hàng thô `qg`, kèm cổng nếu có) và của `k` tại chỗ. Trả
 /// `(q, cổng)`; cổng rỗng khi model không có.
 fn norm_rope(
@@ -250,9 +256,9 @@ fn core(
     w: &AttnWeights,
     slot: usize,
     x: &[f32],
-    qg: &[f32],
+    mut qg: Vec<f32>,
     mut k: Vec<f32>,
-    v: Vec<f32>,
+    mut v: Vec<f32>,
     idx_raw: &[f32],
 ) -> Result<Vec<f32>, ExpError> {
     if state.long.is_some() {
@@ -263,7 +269,8 @@ fn core(
     let pos = state.tokens.len() as u32;
     // L10: bảng sin/cos tính một lần cho mọi head q và k (trước đây mỗi head tính lại).
     let table = cfg.rope_at(pos);
-    let (q, gate) = norm_rope(cfg, w, qg, &mut k, &table)?;
+    add_bias(w, &mut qg, &mut k, &mut v);
+    let (q, gate) = norm_rope(cfg, w, &qg, &mut k, &table)?;
     state.k_cache[slot].extend_from_slice(&k);
     let p_new = state.k_cache[slot].len() / kv_dim - 1;
     push_lanes(&mut state.k_lanes[slot], &k, p_new, head);

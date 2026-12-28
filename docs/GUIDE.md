@@ -40,7 +40,7 @@ A short question gets its first word 4–5 seconds after you launch the command.
 | Qwen4-35B-A3B (`qwen4exp`) | Everything |
 | Qwen3.5, Qwen3.6-35B-A3B (`qwen35moe`) | Chat and API. No tool calls yet. Past 16,384 tokens attention moves to the CPU and becomes several times slower |
 | Qwen3-30B-A3B (`qwen3moe`) | Experimental: chat and API, no tool calls. Long prompts read about as fast as Qwen4 on an RTX 4060 |
-| Qwen3 (`qwen3`), Llama 3.2 (`llama`) | Experimental: chat and API, no tool calls. The whole model must fit on the card, otherwise it runs on the CPU. Checked on Qwen3-0.6B, Qwen3-4B and Llama-3.2-3B |
+| Qwen3 (`qwen3`), Qwen2.5 (`qwen2`), Llama 3.1 and 3.2, Mistral 7B v0.3 (`llama`) | Experimental: chat and API, no tool calls. The whole model must fit on the card, otherwise it runs on the CPU. Checked on Qwen3-0.6B and 4B, Qwen2.5-1.5B and 7B, Llama-3.2-1B and 3B, Llama-3.1-8B and Mistral-7B-v0.3; chat needs the template of one of these |
 
 Any other architecture is rejected when the model is opened.
 
@@ -52,7 +52,7 @@ llmk keeps every flag you set, chooses the rest, and prints its choices.
 | --- | --- | --- |
 | Card | Used when the GPU is Ampere or newer and free VRAM holds the model's resident weights (about 1.6 GiB). It does not need to hold every expert. Otherwise llmk runs on the CPU and prints why | `--gpu`, `--cpu` |
 | RAM | The smallest budget that loads the whole model. If RAM is short, experts are read from the SSD on demand, with a budget of free RAM minus 1 GiB | `--ram 24GiB` |
-| Context | `run`: just enough for the prompt and the answer. `serve`, `api`: 32,768, or 8,192 on the CPU or when the model does not fit in RAM. For `qwen3` and `llama`, at most what fits on the card with the model (about 25,000 for Qwen3-4B on 8 GB); a longer `--ctx` prints a warning | `--ctx` |
+| Context | `run`: just enough for the prompt and the answer. `serve`, `api`: 32,768, or 8,192 on the CPU or when the model does not fit in RAM. For `qwen3`, `qwen2` and `llama`, at most what fits on the card with the model (about 25,000 for Qwen3-4B on 8 GB); a longer `--ctx` prints a warning | `--ctx` |
 | New tokens | Chat 4,096, plain text 1,024, id files, `bench` and `tune` 128 | `--max-new` |
 
 If you set `--ram` to a number, add `--gpu` to use the card.
@@ -283,7 +283,7 @@ The defaults are the fastest settings measured. The variables below are for expe
 | `LLMK_PREFILL_WARM` | 128 | After reading, copy the experts used most in the last N tokens to the card. `0`: off |
 | `LLMK_PREFILL_GPU` | on | `0`: compute experts that are not on the card with the CPU |
 | `LLMK_GPU_HC_MMA` | 5 | `0`: compute HC in FP32 instead of FP16 |
-| `LLMK_GPU_INT8` | on | `0`: `qwen3` and `llama` read prompts with FP16 products instead of 8-bit ones. Closer to FP32, about 35% slower |
+| `LLMK_GPU_INT8` | on | `0`: `qwen3`, `qwen2` and `llama` read prompts with FP16 products instead of 8-bit ones. Closer to FP32, about 35% slower |
 | `LLMK_GPU_MOE_MMA_MIN` | 16 | Experts with at least this many tokens run on Tensor Cores. `0`: off |
 | `LLMK_GPU_DENSE_WINDOW` | 512 | Rows per chunk for DeltaNet, 64–4096 |
 | `LLMK_GPU_PREFETCH_MAX` | 128 | Most experts copied ahead for the next layer |

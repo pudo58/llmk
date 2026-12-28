@@ -165,7 +165,7 @@ fn dense_models_reuse_the_embedding_as_output() {
         let _ = std::fs::remove_file(&file);
         index
     };
-    for arch in ["llama", "qwen3"] {
+    for arch in ["llama", "qwen3", "qwen2"] {
         let index = open(arch, &["token_embd.weight"]);
         let [embed, output] = &index.tensors[..] else {
             panic!("cần hai tên");

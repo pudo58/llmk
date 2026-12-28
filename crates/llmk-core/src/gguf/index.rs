@@ -165,6 +165,13 @@ impl GgufIndex {
         })
     }
 
+    pub fn meta_f32s(&self, key: &str) -> Option<Vec<f32>> {
+        self.le_array(key, 6, |chunk| {
+            let bytes: [u8; 4] = chunk.try_into().ok()?;
+            Some(f32::from_le_bytes(bytes))
+        })
+    }
+
     pub fn meta_u64s(&self, key: &str) -> Option<Vec<u64>> {
         self.le_array(key, 10, |chunk| {
             let bytes: [u8; 8] = chunk.try_into().ok()?;
@@ -198,7 +205,7 @@ impl GgufIndex {
     ) -> Option<Vec<T>> {
         let (got, len, bytes) = self.array(key)?;
         let width = match elem {
-            4 | 5 => 4usize,
+            4..=6 => 4usize,
             10 | 11 => 8usize,
             _ => return None,
         };

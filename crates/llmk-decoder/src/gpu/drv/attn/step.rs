@@ -23,7 +23,7 @@ struct Tmp {
     query: usize,
     /// Bước 3B: có `sel` thì lõi chạy trên bản K/V gom gọn `n_att` hàng.
     n_att: usize,
-    /// Head 128 không cổng: `attn_full.ptx` với chừng này khối.
+    /// Không cổng, nhìn cả prefix: `attn_full.ptx` với chừng này khối.
     full: Option<usize>,
     /// L12: split-K khi đủ vị trí; mỗi (head, phần) ghi (max, sum, pad, pad, acc[256]).
     splits: usize,
@@ -49,9 +49,10 @@ impl Tmp {
         let part = tab + r4(j.table.len().max(4));
         let reserved = if j.direct { ATTN_SPLIT_MAX } else { splits };
         let full = j.full.map(|_| full_splits(1, n_pos));
-        let parts = full.map_or(j.n_q * reserved * 260, |splits| {
-            full_part_len(j.n_q, 1, splits)
-        });
+        let parts = match j.full.zip(full) {
+            Some((shape, splits)) => full_part_len(shape, 1, splits),
+            None => j.n_q * reserved * 260,
+        };
         let sel = part + parts;
         let gk = sel + r4(j.sel.len());
         let gv = gk + j.sel.len() * kv_dim;

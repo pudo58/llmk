@@ -1,5 +1,6 @@
-//! Cấu hình model FFN thường, một luồng residual: `qwen3` (chuẩn hoá q/k) và `llama` (RoPE xoay cặp
-//! chiều liền nhau, có thể kèm `rope_freqs.weight`). Các trường MoE, DeltaNet, HC, PLE, indexer để trống.
+//! Cấu hình model FFN thường, một luồng residual: `qwen3` (chuẩn hoá q/k), `qwen2` (q, k, v có bias) và
+//! `llama`, gồm cả Mistral (RoPE xoay cặp chiều liền nhau, có thể kèm `rope_freqs.weight`).
+//! Các trường MoE, DeltaNet, HC, PLE, indexer để trống.
 
 use super::*;
 
@@ -39,15 +40,15 @@ pub(super) fn load(index: &GgufIndex, arch: &str) -> Result<ExpConfig, String> {
         return Err("rope.dimension_count phải chẵn và bằng key_length".into());
     }
     qwen3::plain_rope(index, arch)?;
-    let qwen = arch == llmk_core::Arch::Qwen3.name();
     let cfg = ExpConfig {
         residual: Residual::Single,
         delta_gate: Gate::Sigmoid,
         router: crate::exp::ffn::RouterSpec::softmax_norm(),
         attn_gate: false,
         shared: false,
-        qk_norm: qwen,
-        rope_pairs: !qwen,
+        qk_norm: arch == llmk_core::Arch::Qwen3.name(),
+        rope_pairs: arch == llmk_core::Arch::Llama.name(),
+        qkv_bias: arch == llmk_core::Arch::Qwen2.name(),
         rope_freqs: Vec::new(),
         hidden,
         vocab: vocab_of(index)?,
@@ -82,22 +83,27 @@ pub(super) fn load(index: &GgufIndex, arch: &str) -> Result<ExpConfig, String> {
 
 fn check(index: &GgufIndex, cfg: &ExpConfig) -> Result<(), String> {
     let (h, ffn) = (cfg.hidden as u64, cfg.ffn as u64);
+    let bias =
+        |rest: &str| cfg.qkv_bias && ["attn_q.bias", "attn_k.bias", "attn_v.bias"].contains(&rest);
     // Bias và các norm phụ đổi kết quả: có là báo lỗi thay vì bỏ qua.
     let known = |name: &str| match name.strip_prefix("blk.").and_then(|r| r.split_once('.')) {
-        Some((_, rest)) => matches!(
-            rest,
-            "attn_norm.weight"
-                | "ffn_norm.weight"
-                | "attn_q.weight"
-                | "attn_k.weight"
-                | "attn_v.weight"
-                | "attn_output.weight"
-                | "attn_q_norm.weight"
-                | "attn_k_norm.weight"
-                | "ffn_gate.weight"
-                | "ffn_up.weight"
-                | "ffn_down.weight"
-        ),
+        Some((_, rest)) => {
+            bias(rest)
+                || matches!(
+                    rest,
+                    "attn_norm.weight"
+                        | "ffn_norm.weight"
+                        | "attn_q.weight"
+                        | "attn_k.weight"
+                        | "attn_v.weight"
+                        | "attn_output.weight"
+                        | "attn_q_norm.weight"
+                        | "attn_k_norm.weight"
+                        | "ffn_gate.weight"
+                        | "ffn_up.weight"
+                        | "ffn_down.weight"
+                )
+        }
         None => matches!(
             name,
             "token_embd.weight" | "output.weight" | "output_norm.weight" | "rope_freqs.weight"

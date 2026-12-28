@@ -28,11 +28,14 @@ impl<'a> Answer<'a> {
             tok,
             options,
             stream: tok.stream(options),
-            boundary: match view {
-                View::Split(boundary) => Some(boundary),
+            boundary: match &view {
+                View::Split(boundary) => Some(*boundary),
                 View::Raw | View::Chat => None,
             },
-            separator: "",
+            separator: match view {
+                View::Chat => llmk_tok::answer_lead(tok),
+                View::Raw | View::Split(_) => "",
+            },
             held: String::new(),
             thinking: String::new(),
             count: 0,

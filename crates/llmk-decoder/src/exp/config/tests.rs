@@ -303,6 +303,11 @@ fn toy_dense(arch: &str, experts: u32, extra: Option<&str>) -> llmk_core::GgufIn
         shapes.push(("blk.0.attn_q_norm.weight", vec![4]));
         shapes.push(("blk.0.attn_k_norm.weight", vec![4]));
     }
+    if arch == "qwen2" {
+        shapes.push(("blk.0.attn_q.bias", vec![8]));
+        shapes.push(("blk.0.attn_k.bias", vec![4]));
+        shapes.push(("blk.0.attn_v.bias", vec![4]));
+    }
     shapes.extend(extra.map(|name| (name, vec![4])));
     let tensors: Vec<_> = shapes
         .into_iter()
@@ -328,14 +333,20 @@ fn dense_models_load_and_refuse_what_they_cannot_run() {
     let llama = ExpConfig::load(&toy_dense("llama", 0, Some("rope_freqs.weight"))).unwrap_err();
     assert!(llama.contains("rope_freqs.weight"), "sai số cặp: {llama}");
     let llama = ExpConfig::load(&toy_dense("llama", 0, None)).unwrap();
-    for cfg in [&qwen, &llama] {
+    let old = ExpConfig::load(&toy_dense("qwen2", 0, None)).unwrap();
+    for cfg in [&qwen, &llama, &old] {
         // `key_length` thiếu thì chia đều hidden cho các head q.
         assert!(cfg.dense() && cfg.head_dim == 4 && cfg.rope_dim == 4);
         assert_eq!(cfg.q_rows(), 8);
     }
     assert_eq!((qwen.qk_norm, qwen.rope_pairs), (true, false));
     assert_eq!((llama.qk_norm, llama.rope_pairs), (false, true));
-    // Head rộng khác 128: attention trên CPU, card không giữ K/V.
+    assert_eq!((old.qk_norm, old.rope_pairs), (false, false));
+    assert_eq!(
+        [qwen.qkv_bias, llama.qkv_bias, old.qkv_bias],
+        [false, false, true]
+    );
+    // Head rộng khác 128 và 64: attention trên CPU, card không giữ K/V.
     assert_eq!(dense_kv_row(&toy_dense("llama", 0, None)), 0);
     let odd = |index| ExpConfig::load(&index).unwrap_err();
     assert!(odd(toy_dense("llama", 8, None)).contains("expert"));

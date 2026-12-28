@@ -1,10 +1,10 @@
-//! Attention nhìn cả prefix cho head 128 (`attn_full.ptx`): lõi dùng chung, và cả lô prefill.
+//! Attention nhìn cả prefix cho head 128 và 64 (`attn_full.ptx`): lõi dùng chung, và cả lô prefill.
 
 use super::super::{DenseBatch, FullShape};
 use super::dense::{Gemm, KvForm, gemm_kind};
 use super::*;
 use llmk_consts::decoder::gpu::drv::attn_full::{
-    FIXED, GROUP_MAX, HEAD, PART, SPLIT_MAX, SPLIT_POS, TILE, WARPS, WIDE_MIN, WIDE_ROWS,
+    FIXED, GROUP_MAX, PART_HEAD, SPLIT_MAX, SPLIT_POS, TILE, WARPS, WIDE_MIN, WIDE_ROWS,
 };
 
 /// Số khối chia nhau `n_pos` vị trí của ít token. Lô nhiều token đã đủ khối nên không chia.
@@ -15,9 +15,9 @@ pub(super) fn full_splits(tokens: usize, n_pos: usize) -> usize {
     n_pos.div_ceil(SPLIT_POS).clamp(1, SPLIT_MAX)
 }
 
-/// Số f32 vùng tạm của `tokens` token, `n_q` head, chia `splits` khối.
-pub(super) fn full_part_len(n_q: usize, tokens: usize, splits: usize) -> usize {
-    tokens * splits * WARPS * n_q * PART
+/// Số f32 vùng tạm của `tokens` token, chia `splits` khối.
+pub(super) fn full_part_len(s: FullShape, tokens: usize, splits: usize) -> usize {
+    tokens * splits * WARPS * s.n_q * (s.head + PART_HEAD)
 }
 
 /// Kiểu số của các phép chiếu. Qwen3-30B giữ FP16: thời gian của nó nằm ở expert.
@@ -45,7 +45,7 @@ struct LotMap {
 
 impl LotMap {
     fn new(window: usize, s: FullShape) -> Self {
-        let (width, rows) = (s.n_q * HEAD, s.raw_rows());
+        let (width, rows) = (s.n_q * s.head, s.raw_rows());
         // Lô rộng cần nhiều khối mỗi lượt để đủ việc cho mọi SM.
         let tile = if s.fixed() { window / 2 } else { window };
         let tile = tile.clamp(64, if s.fixed() { 256 } else { 512 });
@@ -61,10 +61,10 @@ impl LotMap {
         work = work.max(kind.load_tmp(rows, s.hidden));
         work = work.max(kind.load_tmp(s.hidden, width));
         let table = tmp + work;
-        let part = table + tile * HEAD * 4;
+        let part = table + tile * s.head * 4;
         // Tile lẻ cuối có thể ít token nên chia nhiều khối, nhưng không quá phần của `split` token.
         let split = if s.wide(tile) { WIDE_MIN } else { tile };
-        let end = part + full_part_len(s.n_q, split, 1) * 4;
+        let end = part + full_part_len(s, split, 1) * 4;
         Self {
             tile,
             out_w,
@@ -87,7 +87,7 @@ pub(super) fn full_lot_bytes(window: usize, shape: FullShape) -> usize {
 impl FullShape {
     /// Hàng q, k, v ghép liền sau phép chiếu (f32).
     fn raw_rows(self) -> usize {
-        (self.n_q + 2 * self.n_kv) * HEAD
+        (self.n_q + 2 * self.n_kv) * self.head
     }
 
     /// Số token một khối giữ: 32 hàng q chia theo số head mỗi nhóm.
@@ -102,7 +102,16 @@ impl FullShape {
 
     /// `full_*` đóng sẵn hình dạng này.
     fn fixed(self) -> bool {
-        (self.n_q, self.n_kv) == FIXED && !self.pairs
+        (self.n_q, self.n_kv, self.head) == (FIXED.0, FIXED.1, 128) && !self.pairs && !self.bias
+    }
+
+    /// `[prep, part, merge, wide]` nhận số head qua tham số.
+    fn kernels(self) -> [usize; 4] {
+        if self.head == 64 {
+            [K_SPAN64_PREP, K_SPAN64_PART, K_SPAN64_MERGE, K_WIDE64_PART]
+        } else {
+            [K_SPAN_PREP, K_SPAN_PART, K_SPAN_MERGE, K_WIDE_PART]
+        }
     }
 }
 
@@ -111,9 +120,9 @@ pub(crate) struct FullPrep {
     pub shape: FullShape,
     /// Hàng q, k, v thô của token đầu. Hàng của token kế cách `raw_rows` f32.
     pub raw: [u64; 3],
-    /// Trọng số norm q, k; 0 khi model không có.
+    /// Trọng số norm q, k, hoặc `[bias, 0]` khi `shape.bias`; 0 khi model không có.
     pub norms: [u64; 2],
-    /// `(sin, cos)` của 64 cặp mỗi token.
+    /// `(sin, cos)` của `head / 2` cặp mỗi token.
     pub table: u64,
     pub q: u64,
     /// Hàng K, V của token đầu trong cache.
@@ -125,14 +134,14 @@ pub(crate) struct FullPrep {
 /// Con trỏ của một lần `full_core`.
 pub(crate) struct FullCore {
     pub shape: FullShape,
-    /// q đã chuẩn hoá và xoay, `[token, n_q, 128]`.
+    /// q đã chuẩn hoá và xoay, `[token, n_q, head]`.
     pub q: u64,
     /// Vùng K, V của lớp từ vị trí 0. Đã cấp tròn 16 vị trí.
     pub k: u64,
     pub v: u64,
     /// Vùng tạm `full_part_len`.
     pub part: u64,
-    /// Đầu ra `[token, n_q, 128]`.
+    /// Đầu ra `[token, n_q, head]`.
     pub out: u64,
     /// Số vị trí trước token đầu.
     pub base: usize,
@@ -165,7 +174,7 @@ impl AttnFullOps for Device {
         let [mut qn, mut kn] = job.norms;
         let [mut ko, mut vo] = job.new;
         let (mut tab, mut qo, mut eps) = (job.table, job.q, job.eps);
-        let mut half = (HEAD / 2) as u32;
+        let mut half = (s.head / 2) as u32;
         let (cols, rows) = ((s.n_q + s.n_kv) as u32, job.tokens as u32);
         if s.fixed() && qn != 0 {
             let mut args = args![raw, rk, rv, qn, kn, tab, half, qo, ko, vo, eps];
@@ -173,20 +182,25 @@ impl AttnFullOps for Device {
                 self.kernels[K_FULL_PREP],
                 cols,
                 rows,
-                HEAD as u32,
+                s.head as u32,
                 &mut args,
             );
         }
         let (mut nq, mut nkv) = (s.n_q as u32, s.n_kv as u32);
-        let (mut norm, mut pairs) = (u32::from(qn != 0), u32::from(s.pairs));
+        let mut norm = match (qn, s.bias) {
+            (0, _) => 0u32,
+            (_, false) => 1,
+            (_, true) => 2,
+        };
+        let mut pairs = u32::from(s.pairs);
         let mut args = args![
             raw, rk, rv, qn, kn, tab, half, qo, ko, vo, eps, nq, nkv, norm, pairs
         ];
         self.enqueue_2d(
-            self.kernels[K_SPAN_PREP],
+            self.kernels[s.kernels()[0]],
             cols,
             rows,
-            HEAD as u32,
+            s.head as u32,
             &mut args,
         )
     }
@@ -195,11 +209,12 @@ impl AttnFullOps for Device {
         let (mut q, mut k, mut v, mut part, mut out) = (job.q, job.k, job.v, job.part, job.out);
         let mut base = job.base as u32;
         let mut count = job.tokens as u32;
+        let [_, span_part, span_merge, wide] = job.shape.kernels();
         if job.shape.wide(job.tokens) {
             let (mut nq, mut nkv) = (job.shape.n_q as u32, job.shape.n_kv as u32);
             let per = WIDE_ROWS / (job.shape.n_q / job.shape.n_kv);
             return self.enqueue_2d(
-                self.kernels[K_WIDE_PART],
+                self.kernels[wide],
                 nkv,
                 job.tokens.div_ceil(per) as u32,
                 WIDE_ROWS as u32,
@@ -217,10 +232,16 @@ impl AttnFullOps for Device {
         let (lone, merge, a, m) = if job.shape.fixed() {
             (K_FULL_PART, K_FULL_MERGE, 7, 3)
         } else {
-            (K_SPAN_PART, K_SPAN_MERGE, 9, 4)
+            (span_part, span_merge, 9, 4)
         };
         self.enqueue_2d(self.kernels[lone], grid.0, grid.1, threads, &mut args[..a])?;
-        self.enqueue_2d(self.kernels[merge], nq, count, HEAD as u32, &mut last[..m])
+        self.enqueue_2d(
+            self.kernels[merge],
+            nq,
+            count,
+            job.shape.head as u32,
+            &mut last[..m],
+        )
     }
 
     fn full_lot(
@@ -246,13 +267,14 @@ fn lot(
     norms: [u64; 2],
 ) -> Result<(), GpuError> {
     let shape = j.shape;
-    let (width, hidden, rows) = (shape.n_q * HEAD, shape.hidden, shape.raw_rows());
-    let raw_kv = (shape.n_kv * HEAD * 4) as u64;
+    let (head, hidden, rows) = (shape.head, shape.hidden, shape.raw_rows());
+    let width = shape.n_q * head;
+    let raw_kv = (shape.n_kv * head * 4) as u64;
     // Cache trên card là FP16.
     let kv_row = raw_kv / 2;
     let (kv, cap, base) = dev.attn_kv[j.slot];
     let (k, v) = (kv, kv + cap as u64 * kv_row);
-    if j.n == 0 || base + j.n > cap || j.table.len() != j.n * HEAD {
+    if j.n == 0 || base + j.n > cap || j.table.len() != j.n * head {
         return Err(GpuError::msg("attention cả prefix sai kích thước"));
     }
     let map = LotMap::new(plan.window, shape);
@@ -267,7 +289,7 @@ fn lot(
     for start in (0..j.n).step_by(map.tile) {
         let m = map.tile.min(j.n - start);
         let row = (start * hidden * 4) as u64;
-        let table = &j.table[start * HEAD..(start + m) * HEAD];
+        let table = &j.table[start * head..(start + m) * head];
         dev.htod_bytes(at(map.table), f32_bytes(table))?;
         let from = (j.x + row, hidden);
         dev.gemm(kind, from, plan.ptr, raw, tmp, (m, rows, hidden))?;

@@ -59,7 +59,7 @@ pub struct AttentionPlan {
     /// Không có indexer (`qwen35moe`): mọi hàng nhìn cả prefix, lô theo cửa sổ dài tới giới
     /// hạn split-K của `attention_dense`.
     full: bool,
-    /// `attn_full.ptx`: head 128 không cổng, nhìn cả prefix, không giới hạn số vị trí.
+    /// `attn_full.ptx`: head 128 hoặc 64 không cổng, nhìn cả prefix, không giới hạn số vị trí.
     prefix: Option<crate::gpu::FullShape>,
 }
 
@@ -212,7 +212,7 @@ impl ExecutionPlan {
             && (cfg.n_q, cfg.n_kv, cfg.head_dim) == (16, 2, 256);
         let whole = self.gpu && cfg.indexer_dim == 0 && compress <= 1 && !cfg.attn_gate;
         let heads = (cfg.n_q, cfg.n_kv, cfg.head_dim);
-        let prefix = crate::gpu::FullShape::of(heads, cfg.hidden, cfg.rope_pairs);
+        let prefix = crate::gpu::FullShape::of(heads, cfg.hidden, cfg.rope_pairs, cfg.qkv_bias);
         let prefix = prefix.filter(|_| whole);
         AttentionPlan {
             compress,
@@ -346,7 +346,7 @@ mod tests {
         plan.full = false;
         assert_eq!(plan.select(2048, false), Dense);
         assert_eq!(plan.select(2049, false), HostDense);
-        plan.prefix = crate::gpu::FullShape::of((16, 8, 128), 1024, false);
+        plan.prefix = crate::gpu::FullShape::of((16, 8, 128), 1024, false, false);
         assert_eq!(plan.select(100_000, false), Dense);
     }
 

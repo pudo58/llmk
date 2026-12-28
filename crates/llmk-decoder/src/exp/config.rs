@@ -3,6 +3,8 @@ use llmk_core::{GgmlType, GgufIndex};
 
 use crate::moe::ggml_gemv_dtype;
 
+mod check;
+use check::*;
 mod dense;
 mod qwen3;
 mod qwen35;
@@ -67,6 +69,8 @@ pub struct ExpConfig {
     pub qk_norm: bool,
     /// RoPE xoay cặp chiều liền nhau `(2i, 2i + 1)` (`llama`) thay vì `(i, i + d/2)`.
     pub rope_pairs: bool,
+    /// q, k, v cộng bias sau phép chiếu (`qwen2`).
+    pub qkv_bias: bool,
     /// Số chia tần số RoPE của từng cặp (`rope_freqs.weight`), trống khi không kéo giãn.
     pub rope_freqs: Vec<f32>,
     pub hidden: usize,
@@ -184,7 +188,7 @@ impl ExpConfig {
             Some(arch) if arch.dense() => dense::load(index, arch.name()),
             Some(llmk_core::Arch::Qwen4Exp) => Self::load_qwen4(index),
             _ => Err(format!(
-                "architecture {name}, cần qwen4exp, qwen35moe, qwen3moe, qwen3 hoặc llama"
+                "architecture {name}, cần qwen4exp, qwen35moe, qwen3moe, qwen3, qwen2 hoặc llama"
             )),
         }
     }
@@ -283,6 +287,7 @@ impl ExpConfig {
             shared: true,
             qk_norm: true,
             rope_pairs: false,
+            qkv_bias: false,
             rope_freqs: Vec::new(),
             hidden,
             vocab,
@@ -482,49 +487,13 @@ fn check_ffn(index: &GgufIndex, cfg: &ExpConfig, layer: usize) -> Result<(), Str
     Ok(())
 }
 
-/// q (kèm cổng nếu có), k, v, norm q/k và output của một lớp attention đầy đủ.
-fn check_attn(index: &GgufIndex, cfg: &ExpConfig, layer: usize) -> Result<(), String> {
-    let h = cfg.hidden as u64;
-    let p = |rest: &str| format!("blk.{layer}.{rest}");
-    expect(
-        index,
-        &p("attn_q.weight"),
-        &[h, cfg.q_rows() as u64],
-        Kind::Mat,
-    )?;
-    expect(
-        index,
-        &p("attn_k.weight"),
-        &[h, cfg.n_kv as u64 * cfg.head_dim as u64],
-        Kind::Mat,
-    )?;
-    expect(
-        index,
-        &p("attn_v.weight"),
-        &[h, cfg.n_kv as u64 * cfg.head_dim as u64],
-        Kind::Mat,
-    )?;
-    if cfg.qk_norm {
-        for name in ["attn_q_norm.weight", "attn_k_norm.weight"] {
-            expect(index, &p(name), &[cfg.head_dim as u64], Kind::F32)?;
-        }
-    }
-    expect(
-        index,
-        &p("attn_output.weight"),
-        &[cfg.n_q as u64 * cfg.head_dim as u64, h],
-        Kind::Mat,
-    )?;
-    Ok(())
-}
-
 /// Byte K/V (FP16) trên card của một vị trí ở mọi lớp model FFN thường; 0 với model khác, kể cả khi
 /// attention tính trên CPU.
 pub(crate) fn dense_kv_row(index: &GgufIndex) -> u64 {
     match ExpConfig::load(index) {
         Ok(cfg) if cfg.dense() => {
             let heads = (cfg.n_q, cfg.n_kv, cfg.head_dim);
-            let shape = crate::gpu::FullShape::of(heads, cfg.hidden, cfg.rope_pairs);
+            let shape = crate::gpu::FullShape::of(heads, cfg.hidden, cfg.rope_pairs, cfg.qkv_bias);
             shape.map_or(0, |_| cfg.n_layers * cfg.n_kv * cfg.head_dim * 4) as u64
         }
         _ => 0,
@@ -538,36 +507,6 @@ pub fn runtime_state_bytes(index: &GgufIndex, ctx: u64, gpu: bool) -> u64 {
     ExpConfig::load(index)
         .map(|cfg| cfg.state_bytes(ctx.max(LEAST), gpu))
         .unwrap_or(0)
-}
-
-enum Kind {
-    Mat,
-    F32,
-    Conv,
-}
-
-fn expect(index: &GgufIndex, name: &str, dims: &[u64], kind: Kind) -> Result<(), String> {
-    let tensor = index
-        .tensors
-        .iter()
-        .find(|t| t.name == name)
-        .ok_or_else(|| format!("thiếu tensor {name}"))?;
-    if tensor.dims.as_slice() != dims {
-        return Err(format!("{name} shape {:?}, cần {dims:?}", tensor.dims));
-    }
-    match kind {
-        Kind::F32 if tensor.ty != GgmlType::F32 => {
-            return Err(format!("{name} cần f32"));
-        }
-        Kind::Conv if tensor.ty != GgmlType::F32 && tensor.ty != GgmlType::F16 => {
-            return Err(format!("{name} cần f32 hoặc f16"));
-        }
-        Kind::Mat if ggml_gemv_dtype(tensor.ty).is_none() => {
-            return Err(format!("{name} dtype {:?} chưa có GEMV", tensor.ty));
-        }
-        _ => {}
-    }
-    Ok(())
 }
 
 fn need_u64(index: &GgufIndex, key: &str) -> Result<u64, String> {

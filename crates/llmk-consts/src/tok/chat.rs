@@ -11,6 +11,20 @@ pub const QWEN3: (usize, u64) = (4_100, 0x25c5_3352_722a_3ce6);
 /// Llama-3.2-3B-Instruct-GGUF của bartowski, đúng template của Meta.
 pub const LLAMA3: (usize, u64) = (3_827, 0x0ac2_9b95_38e2_befa);
 
+/// Meta-Llama-3.1-8B-Instruct-GGUF của bartowski: như trên, ngày cố định.
+pub const LLAMA31: (usize, u64) = (4_614, 0x6084_8a05_837c_e656);
+pub const LLAMA31_DATE: &str = "26 Jul 2024";
+
+/// Qwen2.5-Instruct-GGUF của bartowski, chung cho mọi cỡ.
+pub const QWEN25: (usize, u64) = (2_507, 0xc2b2_7ee6_0f1b_8775);
+pub const QWEN25_SYSTEM: &str =
+    "You are Qwen, created by Alibaba Cloud. You are a helpful assistant.";
+
+/// Mistral-7B-Instruct-v0.3-GGUF của bartowski.
+pub const MISTRAL: (usize, u64) = (470, 0x8c73_4b90_b4f8_d84d);
+pub const INST: &str = "[INST]";
+pub const INST_END: &str = "[/INST]";
+
 pub const HEADER: &str = "<|start_header_id|>";
 pub const HEADER_END: &str = "<|end_header_id|>";
 pub const EOT: &str = "<|eot_id|>";

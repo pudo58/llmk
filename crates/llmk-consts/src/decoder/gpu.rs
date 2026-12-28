@@ -108,16 +108,16 @@ pub mod drv {
         /// Head q, head k/v mà các kernel `full_*` đóng sẵn. Số head khác dùng `span_*`.
         pub const FIXED: (usize, usize) = (32, 4);
 
-        /// Độ rộng head của `attn_full.ptx`, và số head q tối đa mỗi nhóm.
-        pub const HEAD: usize = 128;
+        /// Các độ rộng head của `attn_full.ptx` và `attn_wide.ptx`, và số head q tối đa mỗi nhóm.
+        pub const HEADS: [usize; 2] = [128, 64];
         pub const GROUP_MAX: usize = 8;
 
-        /// Số token mỗi khối, số phần (warp) mỗi khối, và số f32 mỗi phần của một head:
-        /// `[max, tổng, đệm 2, 128 giá trị]`.
+        /// Số token mỗi khối, số phần (warp) mỗi khối, và số f32 đứng trước các giá trị của một phần:
+        /// `[max, tổng, đệm 2]`.
         /// Nhóm ít head thì một khối `span_*` nhận nhiều token hơn (`FullShape::tile`).
         pub const TILE: usize = 4;
         pub const WARPS: usize = 8;
-        pub const PART: usize = 128 + 4;
+        pub const PART_HEAD: usize = 4;
 
         /// Lúc viết: cứ chừng này vị trí thêm một khối, tối đa `SPLIT_MAX`.
         pub const SPLIT_POS: usize = 256;

@@ -75,6 +75,30 @@ pub(super) fn tiny(
     ])
 }
 
+/// GGUF kiểu SentencePiece: `<unk>`, `<s>`, `</s>`, hai thẻ `[INST]`, 256 byte, rồi `normal` (mảnh, điểm).
+pub(super) fn spm_meta(normal: &[(&str, f32)]) -> Vec<(String, OutValue)> {
+    let mut tokens: Vec<String> = ["<unk>", "<s>", "</s>", "[INST]", "[/INST]"]
+        .map(String::from)
+        .into();
+    let mut types = vec![2, 3, 3, 3, 3];
+    tokens.extend((0..=255).map(|b| format!("<0x{b:02X}>")));
+    types.resize(tokens.len(), 6);
+    let mut scores = vec![0.0; tokens.len()];
+    for (piece, score) in normal {
+        tokens.push((*piece).into());
+        types.push(1);
+        scores.push(*score);
+    }
+    vec![
+        (MODEL.into(), OutValue::Str("llama".into())),
+        (TOKENS.into(), OutValue::StrArray(tokens)),
+        (TOKEN_TYPE.into(), OutValue::I32Array(types)),
+        (SCORES.into(), OutValue::F32Array(scores)),
+        (BOS.into(), OutValue::U32(1)),
+        (EOS.into(), OutValue::U32(2)),
+    ]
+}
+
 pub(super) fn random(mut seed: u32) -> impl FnMut(usize) -> usize {
     move |bound| {
         seed ^= seed << 13;
@@ -226,7 +250,7 @@ fn decode_across_ids_and_eos() {
 #[test]
 fn rejects_unsupported_settings() {
     for (key, value) in [
-        (MODEL, OutValue::Str("llama".into())),
+        (MODEL, OutValue::Str("bert".into())),
         (PRE, OutValue::Str("qwen".into())),
         (ADD_BOS, OutValue::Bool(true)),
         (ADD_EOS, OutValue::Bool(true)),

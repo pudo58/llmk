@@ -43,13 +43,15 @@ pub(crate) fn host_batch(
     crate::gpu::dev_read(inject.0, inject.1)?;
     let base = state.k_cache[slot].len() / kv_dim;
     let mut rows = Vec::with_capacity(n);
-    for (t, (qt, kt)) in qg
-        .chunks_exact(cfg.q_rows())
+    for (t, ((qt, kt), vt)) in qg
+        .chunks_exact_mut(cfg.q_rows())
         .zip(k.chunks_exact_mut(kv_dim))
+        .zip(v.chunks_exact_mut(kv_dim))
         .enumerate()
     {
         let pos = (base + t) as u32;
         let table = cfg.rope_at(pos);
+        add_bias(w, qt, kt, vt);
         rows.push(norm_rope(cfg, w, qt, kt, &table)?);
         push_lanes(&mut state.k_lanes[slot], kt, base + t, head);
     }

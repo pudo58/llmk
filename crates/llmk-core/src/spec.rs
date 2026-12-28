@@ -15,11 +15,12 @@ pub enum Arch {
     Qwen35Moe,
     Qwen3Moe,
     Qwen3,
+    Qwen2,
 }
 
 impl Arch {
     /// Thứ tự dò tiền tố metadata, như các tra cứu cũ.
-    fn all() -> [Arch; 6] {
+    fn all() -> [Arch; 7] {
         [
             Arch::Llama,
             Arch::Qwen4,
@@ -27,6 +28,7 @@ impl Arch {
             Arch::Qwen35Moe,
             Arch::Qwen3Moe,
             Arch::Qwen3,
+            Arch::Qwen2,
         ]
     }
 
@@ -39,6 +41,7 @@ impl Arch {
             Arch::Qwen35Moe => "qwen35moe",
             Arch::Qwen3Moe => "qwen3moe",
             Arch::Qwen3 => "qwen3",
+            Arch::Qwen2 => "qwen2",
         }
     }
 
@@ -58,7 +61,7 @@ impl Arch {
 
     /// Model FFN thường, không có expert.
     pub fn dense(self) -> bool {
-        matches!(self, Arch::Llama | Arch::Qwen3)
+        matches!(self, Arch::Llama | Arch::Qwen3 | Arch::Qwen2)
     }
 }
 

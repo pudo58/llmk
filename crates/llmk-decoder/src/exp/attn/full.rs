@@ -1,4 +1,4 @@
-//! Attention prefill theo lô khi mọi lớp nhìn cả prefix và card có kernel cho head 128 (`qwen3moe`).
+//! Attention prefill theo lô khi mọi lớp nhìn cả prefix và card có kernel cho độ rộng head (`FullShape`).
 
 use super::*;
 

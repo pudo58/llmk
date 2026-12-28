@@ -90,11 +90,11 @@ CI 检查的代码规则见 [CLAUDE.md](../CLAUDE.md)（越南语）。在宣布
 
 读取提示词时，`moe_route_128`（`route_plain.ptx`）直接在显卡上从 128 个专家中选 8 个，softmax 和同分规则与 `moe_route_b` 相同；之后像 Qwen4 一样提前复制专家。这就是 `CardRows` 计划：某一层显卡不接受时改由 CPU 选择，再不行就逐个 token 计算。每批的第一层会一次分配全部 48 层的 K/V。若逐层分配，专家会先占满显卡，Windows 随后把显存移到内存且不报错：最后三层每层耗时 1.1 秒，而不是 21 毫秒。
 
-**普通 FFN 模型**（`qwen3`、`llama`）没有路由：`FfnWeights::router` 为空，gate、up、down 放在 `shared` 中，系数为 1。读取提示词时（`Prefill::Dense`），`ffn_lot` 以每块 512 token 计算这三个乘法。这些乘法和注意力的投影使用 8 位整数（`proj_int.ptx`、`Gemm::Int8`）：每行切成 64 个值一段，每段一个缩放系数，因此异常值只会让自己那一段变粗。速度为 54–63 TFLOPS，而 FP16 为 27–29；logits 偏移 0.04–0.06 rms，小于 CPU 自身的舍入误差。`LLMK_GPU_INT8=0` 可恢复 FP16。输出时显卡在层与层之间不必等待 CPU。达到 32 个 token 时，注意力使用 `attn_wide.ptx`：一个块处理同一 k/v 头的 128 行 q，4 个 warp 通过共享内存共用每段 32 个位置，因此每 128 行只需从显存读取一次 K/V，也不需要合并。共享内存按 16 × 16 的单元排列；若按 256 字节的整行排列，`ldmatrix` 会集中访问同一个存储体，速度损失三分之一。token 更少时使用 `attn_full.ptx` 的 `span_*` 核。两者的头数都由参数给出（头宽 128，每个 k/v 头最多 8 个 q 头）。Llama 旋转相邻的数值对，并可能带有 `rope_freqs.weight`；K 缓存仍按 `(i, i + 64)` 存放。文件没有 `output.weight` 时，嵌入表同时作为 LM head。使用 FP16 乘法时，显卡上的 logits 与 FP32 的 rms 偏差不超过 0.002，而 CPU 的舍入为 0.07–0.16。K/V 通过单独的流传回主机，写入两个锁页缓冲区（`drv/dense/kv_back.rs`）；主机在下一层开始后才接收上一层的 K/V，因此显卡不必等待 FP16 到 f32 的转换。Qwen3 MoE 仍在计算流上复制：第二个流会与专家上传争用总线，使提示词读取慢 25%。显卡上的 K/V 是 FP16，正是核做乘法时使用的格式，因此与 FP32 存储逐位一致，而只占一半空间（Qwen3-4B 每个 token 144 KiB）；Qwen3 MoE 也这样存放。内存中的副本仍是 FP32。其他头宽（例如 Llama-3.2-1B 的 64）在 CPU 上计算注意力。
+**普通 FFN 模型**（`qwen3`、`qwen2`、`llama`）没有路由：`FfnWeights::router` 为空，gate、up、down 放在 `shared` 中，系数为 1。读取提示词时（`Prefill::Dense`），`ffn_lot` 以每块 512 token 计算这三个乘法。这些乘法和注意力的投影使用 8 位整数（`proj_int.ptx`、`Gemm::Int8`）：每行切成 64 个值一段，每段一个缩放系数，因此异常值只会让自己那一段变粗。速度为 54–63 TFLOPS，而 FP16 为 27–29；logits 偏移 0.04–0.06 rms，小于 CPU 自身的舍入误差。`LLMK_GPU_INT8=0` 可恢复 FP16。输出时显卡在层与层之间不必等待 CPU。达到 32 个 token 时，注意力使用 `attn_wide.ptx`：一个块处理同一 k/v 头的 128 行 q，4 个 warp 通过共享内存共用每段 32 个位置，因此每 128 行只需从显存读取一次 K/V，也不需要合并。共享内存按 16 × 16 的单元排列；若按 256 字节的整行排列，`ldmatrix` 会集中访问同一个存储体，速度损失三分之一。token 更少时使用 `attn_full.ptx` 的 `span_*` 核。两者的头数都由参数给出（每个 k/v 头最多 8 个 q 头）；`span64_*` 和 `wide64_part` 是头宽 64（Llama-3.2-1B）的同一组核。Llama 旋转相邻的数值对，并可能带有 `rope_freqs.weight`；K 缓存仍按 `(i, i + head / 2)` 存放。Qwen2.5 没有 q/k 归一化，而是给 q、k、v 加偏置；`span_prep` 在旋转之前相加，偏置行的排列与投影后的 q、k、v 相同。Mistral 是使用 SentencePiece 分词器的 `llama` 文件（`Pre::Spm`、`encode/spm.rs`）：不切分文本，合并后得分最高的相邻片段先合并。文件没有 `output.weight` 时，嵌入表同时作为 LM head。使用 FP16 乘法时，显卡上的 logits 与 FP32 的 rms 偏差不超过 0.002，而 CPU 的舍入为 0.07–0.16。K/V 通过单独的流传回主机，写入两个锁页缓冲区（`drv/dense/kv_back.rs`）；主机在下一层开始后才接收上一层的 K/V，因此显卡不必等待 FP16 到 f32 的转换。Qwen3 MoE 仍在计算流上复制：第二个流会与专家上传争用总线，使提示词读取慢 25%。显卡上的 K/V 是 FP16，正是核做乘法时使用的格式，因此与 FP32 存储逐位一致，而只占一半空间（Qwen3-4B 每个 token 144 KiB）；Qwen3 MoE 也这样存放。内存中的副本仍是 FP32。其他头宽在 CPU 上计算注意力。
 
 ## 读取提示词
 
-整批（默认 4,096 token）经过一层之后才进入下一层。对于 `qwen3moe`、`qwen3` 和 `llama`，不超过 1,024 token 的零头并入最后一批，因为短批的开销几乎与整批相同；其他模型保持原来的划分，因为回到之前的轮次需要批边界。代码位于 `exp/forward/`：
+整批（默认 4,096 token）经过一层之后才进入下一层。对于 `qwen3moe`、`qwen3`、`qwen2` 和 `llama`，不超过 1,024 token 的零头并入最后一批，因为短批的开销几乎与整批相同；其他模型保持原来的划分，因为回到之前的轮次需要批边界。代码位于 `exp/forward/`：
 
 | 文件 | 内容 |
 | --- | --- |
@@ -234,10 +234,11 @@ python -X utf8 ref/check.py
 
 ## 分词器与聊天
 
-- 用于 `gpt2` GGUF 的字节级 BPE，`pre` 为 `qwen4`、`qwen35` 或 `qwen2`。切分为手写实现，Unicode 表由 `ref/gen_tok_unicode.py` 生成。
-- `qwen4` 先在词表中查找整段，找不到才合并；`qwen35` 总是合并；`qwen2`（Qwen3）总是合并，并且不把组合符号当作字母。
-- 三个聊天模板写死在代码中，通过文件内模板的哈希识别。llmk 不运行 Jinja：不完整的支持会悄悄产生错误的提示词。遇到未知模板会报错。
+- 用于 `gpt2` GGUF 的字节级 BPE，`pre` 为 `qwen4`、`qwen35`、`qwen2` 或 `llama-bpe`；`llama` 文件（Mistral）使用 SentencePiece。切分为手写实现，Unicode 表由 `ref/gen_tok_unicode.py` 生成。
+- `qwen4` 先在词表中查找整段，找不到才合并；`qwen35` 总是合并；`qwen2`（Qwen3、Qwen2.5）总是合并，并且不把组合符号当作字母。
+- 七个聊天模板（Qwen4、3.6、3 和 2.5，Llama 3.1 和 3.2，Mistral v0.3）写死在代码中，通过文件内模板的哈希识别。llmk 不运行 Jinja：不完整的支持会悄悄产生错误的提示词。遇到未知模板会报错。
 - Qwen3.6 会丢弃最后一个问题之前的思考内容，并且只接受开头的 `system`。
+- 对 Mistral，`system` 放在第一个问题之前，与 llama.cpp 相同；文件内的模板会拒绝它。
 - 尚不支持 NFC 规范化和图片。
 - 115 个切分样例在 CI 中运行。取自 `llama-tokenize` 的 498 个样例需要模型文件。
 

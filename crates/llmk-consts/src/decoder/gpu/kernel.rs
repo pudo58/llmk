@@ -249,7 +249,13 @@ pub const K_WIDE_PART: usize = 116;
 /// SwiGLU ra thẳng int8 (`proj_int.ptx`).
 pub const K_INT_SWIGLU: usize = 117;
 
-pub const KERNEL_NAMES: [&CStr; 118] = [
+/// Như `span_*` và `wide_part` cho head 64.
+pub const K_SPAN64_PREP: usize = 118;
+pub const K_SPAN64_PART: usize = 119;
+pub const K_SPAN64_MERGE: usize = 120;
+pub const K_WIDE64_PART: usize = 121;
+
+pub const KERNEL_NAMES: [&CStr; 122] = [
     c"gemv",
     c"dequant",
     c"q4gemv",
@@ -368,4 +374,8 @@ pub const KERNEL_NAMES: [&CStr; 118] = [
     c"int_proj_t64",
     c"wide_part",
     c"int_swiglu",
+    c"span64_prep",
+    c"span64_part",
+    c"span64_merge",
+    c"wide64_part",
 ];

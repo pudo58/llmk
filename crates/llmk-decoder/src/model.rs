@@ -54,6 +54,7 @@ pub fn stack_config_from_index(index: &GgufIndex) -> Result<QwenStackConfig, Mod
             "qwen35moe.block_count",
             "qwen3moe.block_count",
             "qwen3.block_count",
+            "qwen2.block_count",
         ])
         .and_then(|n| u32::try_from(n).ok())
         .unwrap_or(0);

@@ -1,10 +1,11 @@
-//! Ghép hội thoại theo template của model: ChatML (Qwen) hoặc `<|start_header_id|>` (Llama 3). Chỉ nhận
+//! Ghép hội thoại theo template của model: ChatML (Qwen), `<|start_header_id|>` (Llama 3) hoặc `[INST]` (Mistral). Chỉ nhận
 //! đúng các template đã kiểm trên GGUF. Tool mới có cho Qwen4, ảnh chưa có.
 
 use super::*;
 use llmk_consts::tok::chat::*;
 
 mod llama;
+mod mistral;
 
 #[cfg(test)]
 mod real_tests;
@@ -85,8 +86,18 @@ pub(super) enum ChatKind {
     Qwen4,
     Qwen36,
     Qwen3,
-    /// Không có thinking: mức thinking được yêu cầu không có tác dụng.
+    // Từ đây trở đi không có thinking: mức thinking được yêu cầu không có tác dụng.
+    Qwen25,
     Llama3,
+    /// Llama 3.1: như `Llama3`, ngày trong lượt system cố định.
+    Llama31,
+    Mistral,
+}
+
+impl ChatKind {
+    fn thinks(self) -> bool {
+        matches!(self, Self::Qwen4 | Self::Qwen36 | Self::Qwen3)
+    }
 }
 
 fn fingerprint(text: &str) -> (usize, u64) {
@@ -105,7 +116,10 @@ pub(super) fn identify(index: &GgufIndex) -> Option<ChatKind> {
         QWEN4 => Some(ChatKind::Qwen4),
         QWEN36 => Some(ChatKind::Qwen36),
         QWEN3 => Some(ChatKind::Qwen3),
+        QWEN25 => Some(ChatKind::Qwen25),
         LLAMA3 => Some(ChatKind::Llama3),
+        LLAMA31 => Some(ChatKind::Llama31),
+        MISTRAL => Some(ChatKind::Mistral),
         _ => None,
     }
 }
@@ -159,9 +173,9 @@ impl Tokenizer {
 
     /// Số token của `ids` (từ `chat_messages`) tới hết phần không phụ thuộc câu trả lời kế: ngay trước
     /// thẻ mở thinking của lượt assistant vừa mở. Yêu cầu sau của cùng hội thoại bắt đầu bằng đúng
-    /// phần này. Llama không có thẻ thinking: cả `ids`.
+    /// phần này. Model không có thinking: cả `ids`.
     pub fn answer_start(&self, ids: &[u32]) -> Result<usize, TokError> {
-        if self.chat_kind == Some(ChatKind::Llama3) {
+        if self.chat_kind.is_some_and(|kind| !kind.thinks()) {
             return Ok(ids.len());
         }
         let think = special_id(self, THINK_START)?;
@@ -171,6 +185,10 @@ impl Tokenizer {
     /// Số token của `ids` (từ `chat_messages`) tới trước câu hỏi đầu tiên: phần `system` và khai báo tool,
     /// thường giống nhau giữa các cuộc chat.
     pub fn first_question(&self, ids: &[u32]) -> Result<usize, TokError> {
+        if self.chat_kind == Some(ChatKind::Mistral) {
+            let open = turn_id(self)?;
+            return Ok(ids.iter().position(|&id| id == open).unwrap_or(0));
+        }
         let open = [turn_id(self)?, normal_id(self, USER)?];
         Ok(ids.windows(2).position(|pair| pair == open).unwrap_or(0))
     }
@@ -184,7 +202,7 @@ impl Tokenizer {
     /// `None` khi model không có thinking: mọi chữ sinh ra là câu trả lời.
     pub fn thinking_boundary(&self) -> Result<Option<ThinkingBoundary>, TokError> {
         let kind = self.chat_kind()?;
-        if kind == ChatKind::Llama3 {
+        if !kind.thinks() {
             return Ok(None);
         }
         Ok(Some(ThinkingBoundary {
@@ -199,8 +217,12 @@ impl Tokenizer {
 
 /// Token mở một lượt.
 fn turn_id(tok: &Tokenizer) -> Result<u32, TokError> {
-    let llama = tok.chat_kind == Some(ChatKind::Llama3);
-    special_id(tok, if llama { HEADER } else { IM_START })
+    let name = match tok.chat_kind {
+        Some(ChatKind::Llama3 | ChatKind::Llama31) => HEADER,
+        Some(ChatKind::Mistral) => INST,
+        _ => IM_START,
+    };
+    special_id(tok, name)
 }
 
 fn special_id(tok: &Tokenizer, name: &'static str) -> Result<u32, TokError> {
@@ -221,6 +243,7 @@ struct Frame<'a> {
     tok: &'a Tokenizer,
     start: u32,
     end: u32,
+    /// Hai thẻ thinking; 0 ở Qwen2.5, là model không có hai thẻ này.
     think: u32,
     close: u32,
     lf: u32,
@@ -228,13 +251,20 @@ struct Frame<'a> {
 }
 
 impl<'a> Frame<'a> {
-    fn new(tok: &'a Tokenizer) -> Result<Self, TokError> {
+    fn new(tok: &'a Tokenizer, kind: ChatKind) -> Result<Self, TokError> {
+        let tag = |name| {
+            if kind.thinks() {
+                special_id(tok, name)
+            } else {
+                Ok(0)
+            }
+        };
         Ok(Self {
             tok,
             start: special_id(tok, IM_START)?,
             end: special_id(tok, IM_END)?,
-            think: special_id(tok, THINK_START)?,
-            close: special_id(tok, THINK_END)?,
+            think: tag(THINK_START)?,
+            close: tag(THINK_END)?,
             lf: normal_id(tok, LF)?,
             ids: Vec::new(),
         })
@@ -414,6 +444,25 @@ fn qwen3_turns(frame: &mut Frame<'_>, messages: &[ChatMessage<'_>]) -> Result<()
     Ok(())
 }
 
+/// Luật của template Qwen2.5: nội dung giữ nguyên, thiếu system thì dùng câu mặc định, và mở lượt assistant
+/// không kèm thẻ nào.
+fn qwen25_turns(frame: &mut Frame<'_>, messages: &[ChatMessage<'_>]) -> Result<(), TokError> {
+    if messages[0].role != Role::System {
+        frame.message(SYSTEM, QWEN25_SYSTEM)?;
+    }
+    for message in messages {
+        let role = match message.role {
+            Role::System => SYSTEM,
+            Role::User => USER,
+            Role::Assistant => ASSISTANT,
+            Role::Tool => return Err(TokError::Chat(NO_TOOLS)),
+        };
+        frame.message(role, message.content)?;
+    }
+    let role = normal_id(frame.tok, ASSISTANT)?;
+    frame.put(&[frame.start, role, frame.lf])
+}
+
 fn normal_id(tok: &Tokenizer, name: &'static str) -> Result<u32, TokError> {
     tok.whole(name.as_bytes())
         .ok_or(TokError::MissingChatToken(name))
@@ -429,10 +478,13 @@ fn build(
     if messages.is_empty() {
         return Err(TokError::Chat("hội thoại rỗng"));
     }
-    if kind == ChatKind::Llama3 {
-        return llama::build(tok, messages, tools, &llama::today());
+    match kind {
+        ChatKind::Llama3 => return llama::build(tok, messages, tools, &llama::today()),
+        ChatKind::Llama31 => return llama::build(tok, messages, tools, LLAMA31_DATE),
+        ChatKind::Mistral => return mistral::build(tok, messages, tools),
+        _ => {}
     }
-    let mut frame = Frame::new(tok)?;
+    let mut frame = Frame::new(tok, kind)?;
     match kind {
         ChatKind::Qwen4 => {
             let effort = match thinking {
@@ -452,11 +504,15 @@ fn build(
             }
         }
         _ => {
-            if matches!(thinking, Thinking::On(Effort::XHigh | Effort::Low)) {
+            if kind.thinks() && matches!(thinking, Thinking::On(Effort::XHigh | Effort::Low)) {
                 return Err(TokError::Chat("chỉ Qwen4 hỗ trợ --effort khác high"));
             }
             if !tools.is_empty() || messages.iter().any(|m| !m.calls.is_empty()) {
                 return Err(TokError::Chat(NO_TOOLS));
+            }
+            if kind == ChatKind::Qwen25 {
+                qwen25_turns(&mut frame, messages)?;
+                return Ok(frame.ids);
             }
             if kind == ChatKind::Qwen3 {
                 qwen3_turns(&mut frame, messages)?;

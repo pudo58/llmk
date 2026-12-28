@@ -31,6 +31,7 @@ pub(super) fn load(index: &GgufIndex) -> Result<ExpConfig, String> {
         shared: false,
         qk_norm: true,
         rope_pairs: false,
+        qkv_bias: false,
         rope_freqs: Vec::new(),
         hidden: need("embedding_length")?,
         vocab: vocab_of(index)?,
