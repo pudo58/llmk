@@ -13,12 +13,21 @@ pub enum Arch {
     Qwen4,
     Qwen4Exp,
     Qwen35Moe,
+    Qwen3Moe,
+    Qwen3,
 }
 
 impl Arch {
     /// Thứ tự dò tiền tố metadata, như các tra cứu cũ.
-    fn all() -> [Arch; 4] {
-        [Arch::Llama, Arch::Qwen4, Arch::Qwen4Exp, Arch::Qwen35Moe]
+    fn all() -> [Arch; 6] {
+        [
+            Arch::Llama,
+            Arch::Qwen4,
+            Arch::Qwen4Exp,
+            Arch::Qwen35Moe,
+            Arch::Qwen3Moe,
+            Arch::Qwen3,
+        ]
     }
 
     /// Tên trong `general.architecture`, cũng là tiền tố metadata.
@@ -28,6 +37,8 @@ impl Arch {
             Arch::Qwen4 => "qwen4",
             Arch::Qwen4Exp => "qwen4exp",
             Arch::Qwen35Moe => "qwen35moe",
+            Arch::Qwen3Moe => "qwen3moe",
+            Arch::Qwen3 => "qwen3",
         }
     }
 
@@ -42,7 +53,12 @@ impl Arch {
 
     /// Chạy bằng forward `exp` của llmk-decoder.
     pub fn runs_exp(self) -> bool {
-        matches!(self, Arch::Qwen4Exp | Arch::Qwen35Moe)
+        self != Arch::Qwen4
+    }
+
+    /// Model FFN thường, không có expert.
+    pub fn dense(self) -> bool {
+        matches!(self, Arch::Llama | Arch::Qwen3)
     }
 }
 

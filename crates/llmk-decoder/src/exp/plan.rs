@@ -7,21 +7,25 @@ use llmk_consts::decoder::gpu::drv::attn::ATTN_SPLIT_MAX;
 
 /// Lịch prefill theo lô. `Fixed`: router 256/8 trên card (A2, many, M3). `HostRows`: router khác
 /// hình dạng; chiếu router cả lô một lần trên card, chọn trên CPU, rồi đi đường expert trượt
-/// theo lô. Lớp nào card không nhận thì FFN của lớp đó đi từng token (`LayerRun::ffn_tokens`).
+/// theo lô. `CardRows`: router 128/8 không shared, chọn trên card (`moe_route_128`), không được thì như
+/// `HostRows`. `Dense`: FFN thường cả lô (`dense_lot`). Ba lịch sau: lớp nào card không nhận thì FFN của lớp đó đi từng token (`LayerRun::ffn_tokens`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Prefill {
     Off,
     Fixed,
     HostRows,
+    CardRows,
+    Dense,
 }
 
 impl Prefill {
     /// `shape8`: router đúng 256 expert chọn 8 theo luật `softmax_norm`, thứ duy nhất kernel
-    /// router trên card nhận.
-    fn of(gpu: bool, shape8: bool) -> Self {
-        match (gpu, shape8) {
-            (false, _) => Self::Off,
-            (_, true) => Self::Fixed,
+    /// router trên card nhận. `plain8`: 128 chọn 8, không có shared.
+    fn of(gpu: bool, shape8: bool, plain8: bool) -> Self {
+        match (gpu, shape8, plain8) {
+            (false, ..) => Self::Off,
+            (_, true, _) => Self::Fixed,
+            (.., true) => Self::CardRows,
             _ => Self::HostRows,
         }
     }
@@ -55,6 +59,8 @@ pub struct AttentionPlan {
     /// Không có indexer (`qwen35moe`): mọi hàng nhìn cả prefix, lô theo cửa sổ dài tới giới
     /// hạn split-K của `attention_dense`.
     full: bool,
+    /// `attn_full.ptx`: head 128 không cổng, nhìn cả prefix, không giới hạn số vị trí.
+    prefix: Option<crate::gpu::FullShape>,
 }
 
 impl AttentionPlan {
@@ -65,6 +71,9 @@ impl AttentionPlan {
                 Pipeline if precomputed => Gather,
                 kernel => kernel,
             };
+        }
+        if self.prefix.is_some() {
+            return Dense;
         }
         // Attention đầy đủ (không indexer) chia split-K tới `ATTN_SPLIT_MAX` phần, mỗi phần tối
         // đa `ATTN_MAX_POS` vị trí; attention có indexer chỉ tới `ATTN_MAX_POS` (vượt thì sparse).
@@ -78,6 +87,20 @@ impl AttentionPlan {
         } else {
             HostDense
         }
+    }
+
+    /// Lô đi `attn::full_batch`.
+    pub fn full_batch(&self) -> bool {
+        self.prefix.is_some()
+    }
+
+    pub(crate) fn full_shape(&self) -> Option<crate::gpu::FullShape> {
+        self.prefix
+    }
+
+    /// Lô đi được `attn::host_batch`: đường lùi khi card không có kernel hay không đủ chỗ.
+    pub fn host_batch(&self) -> bool {
+        !self.dense && !self.batch && self.compress <= 1
     }
 
     pub fn batch_allowed(&self, end: usize) -> bool {
@@ -114,7 +137,10 @@ impl ExecutionPlan {
     pub fn load(cfg: &ExpConfig, gpu: bool) -> Self {
         Self {
             gpu,
-            prefill: Prefill::of(gpu, ffn::router_shape8(cfg)),
+            prefill: match gpu && cfg.dense() {
+                true => Prefill::Dense,
+                _ => Prefill::of(gpu, ffn::router_shape8(cfg), ffn::router_plain8(cfg)),
+            },
             hc_mma: gpu && hc_mma_from(llmk_env::GPU_HC_MMA.parse()),
             window: crate::gpu::dense_window(),
             bytes: Workspace {
@@ -126,9 +152,30 @@ impl ExecutionPlan {
         }
     }
 
+    /// Số f32 mà K (hoặc V) của một vị trí chiếm trên card: `attn_full.ptx` giữ FP16.
+    pub fn kv_words(&self, cfg: &ExpConfig) -> usize {
+        let half = (0..cfg.n_layers)
+            .find(|&layer| !cfg.recurrent[layer])
+            .is_some_and(|layer| self.attention(cfg, layer).full_batch());
+        cfg.n_kv * cfg.head_dim / if half { 2 } else { 1 }
+    }
+
     /// Router 256/8 chọn expert trên card. Lượt kiểm nhiều token (D5) chỉ có trên đường này.
     pub fn card_router(&self) -> bool {
         self.prefill == Prefill::Fixed
+    }
+
+    /// Lô prefill chọn expert trên card và coi mọi expert là trượt: nạp trước expert lớp kế được.
+    pub fn lot_router(&self) -> bool {
+        matches!(self.prefill, Prefill::Fixed | Prefill::CardRows)
+    }
+
+    /// Mỗi lớp tự xét card và RAM, không được thì FFN của lớp đó đi từng token.
+    pub fn layer_fallback(&self) -> bool {
+        matches!(
+            self.prefill,
+            Prefill::HostRows | Prefill::CardRows | Prefill::Dense
+        )
     }
 
     pub fn dense_delta(&self, cfg: &ExpConfig, types: [llmk_cpu::GemvDType; 3]) -> bool {
@@ -163,8 +210,13 @@ impl ExecutionPlan {
         let full = cfg.indexer_dim == 0
             && compress <= 1
             && (cfg.n_q, cfg.n_kv, cfg.head_dim) == (16, 2, 256);
+        let whole = self.gpu && cfg.indexer_dim == 0 && compress <= 1 && !cfg.attn_gate;
+        let heads = (cfg.n_q, cfg.n_kv, cfg.head_dim);
+        let prefix = crate::gpu::FullShape::of(heads, cfg.hidden, cfg.rope_pairs);
+        let prefix = prefix.filter(|_| whole);
         AttentionPlan {
             compress,
+            prefix,
             topk: cfg.indexer_topk,
             dense,
             batch: dense && (special || full) && cfg.hidden == 2048,
@@ -204,6 +256,10 @@ impl ExecutionPlan {
                 BlockWeights::Attn(w) => (
                     if w.plan.batch {
                         "attention_dense>token"
+                    } else if w.plan.full_batch() {
+                        "attention_full>attention_host>token"
+                    } else if self.gpu && w.plan.host_batch() && w.idx_k.is_none() {
+                        "attention_host>token"
                     } else {
                         "token"
                     },
@@ -224,7 +280,9 @@ impl ExecutionPlan {
             } else {
                 "gemv"
             };
-            let moe = if l.ffn.gpu_route {
+            let moe = if l.ffn.router.is_none() {
+                "dense"
+            } else if l.ffn.gpu_route {
                 "moe_route>host_route"
             } else {
                 "host_route"
@@ -265,6 +323,7 @@ mod tests {
             batch: true,
             sparse: Pipeline,
             full: false,
+            prefix: None,
         };
         assert_eq!(plan.select(2048, false), Dense);
         assert_eq!(plan.select(2049, false), Pipeline);
@@ -287,6 +346,8 @@ mod tests {
         plan.full = false;
         assert_eq!(plan.select(2048, false), Dense);
         assert_eq!(plan.select(2049, false), HostDense);
+        plan.prefix = crate::gpu::FullShape::of((16, 8, 128), 1024, false);
+        assert_eq!(plan.select(100_000, false), Dense);
     }
 
     #[test]
@@ -312,9 +373,10 @@ mod tests {
     #[test]
     fn schedule_follows_card_and_router_shape() {
         use super::Prefill;
-        assert_eq!(Prefill::of(true, true), Prefill::Fixed);
-        assert_eq!(Prefill::of(true, false), Prefill::HostRows);
-        assert_eq!(Prefill::of(false, true), Prefill::Off);
-        assert_eq!(Prefill::of(false, false), Prefill::Off);
+        assert_eq!(Prefill::of(true, true, false), Prefill::Fixed);
+        assert_eq!(Prefill::of(true, false, true), Prefill::CardRows);
+        assert_eq!(Prefill::of(true, false, false), Prefill::HostRows);
+        assert_eq!(Prefill::of(false, true, false), Prefill::Off);
+        assert_eq!(Prefill::of(false, false, true), Prefill::Off);
     }
 }

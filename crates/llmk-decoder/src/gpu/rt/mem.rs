@@ -185,13 +185,17 @@ pub(crate) fn attention_dense(
     run.map_err(|e| GemvError::Device(e.msg))
 }
 
-pub(crate) fn attention_kv_take(k: &mut Vec<f32>, v: &mut Vec<f32>) -> Result<(), GemvError> {
+pub(crate) fn attention_kv_take(
+    k: &mut Vec<f32>,
+    v: &mut Vec<f32>,
+    later: usize,
+) -> Result<(), GemvError> {
     let mut slot = access();
     let Some(rt) = slot.as_mut() else {
         return Err(GemvError::Device("GPU đã tắt giữa lô".into()));
     };
     rt.dev
-        .kv_back_take([k, v])
+        .kv_back_take([k, v], later)
         .map_err(|err| GemvError::Device(err.msg))
 }
 

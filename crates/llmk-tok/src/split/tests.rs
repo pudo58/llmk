@@ -12,7 +12,7 @@ fn measured_boundaries() {
             .map(|j| u8::from_str_radix(&hex[j..j + 2], 16).unwrap())
             .collect();
         let text = String::from_utf8(bytes).unwrap();
-        let mut parts = split(&text);
+        let mut parts = split(&text, true);
         let mut joined = String::new();
         for (j, len) in lengths.split_ascii_whitespace().enumerate() {
             let start = joined.len();
@@ -72,17 +72,17 @@ fn edge_cases() {
         ("a'rEad", &["a", "'rE", "ad"]),
     ];
     for &(text, expected) in cases {
-        assert_eq!(split(text).collect::<Vec<_>>(), expected, "{text:?}");
+        assert_eq!(split(text, true).collect::<Vec<_>>(), expected, "{text:?}");
     }
 }
 
 #[test]
 fn long_runs() {
     for text in ["a".repeat(129), " ".repeat(129)] {
-        assert!(split(&text).eq([text.as_str()]));
+        assert!(split(&text, true).eq([text.as_str()]));
     }
     let text = format!("\r{}a", " ".repeat(129));
-    assert!(split(&text).map(str::len).eq([1, 128, 2]));
+    assert!(split(&text, true).map(str::len).eq([1, 128, 2]));
 }
 
 #[test]
@@ -104,14 +104,14 @@ fn unicode_ranges_and_classes() {
         (P, "!\0\x1c\x1d\x1e\x1f\u{feff}\u{200b}🙂"),
     ] {
         for c in chars.chars() {
-            assert_eq!(class_of(c), class, "{c:?}");
+            assert_eq!(class_of(c, true), class, "{c:?}");
         }
     }
     for c in '\0'..='\x7f' {
         let code = c as u32;
-        assert_eq!(contains(LETTER_MARK, code), class_of(c) == A);
-        assert_eq!(contains(NUMBER, code), class_of(c) == N);
-        assert_eq!(contains(WHITE, code), matches!(class_of(c), R | W));
+        assert_eq!(contains(LETTER_MARK, code), class_of(c, true) == A);
+        assert_eq!(contains(NUMBER, code), class_of(c, true) == N);
+        assert_eq!(contains(WHITE, code), matches!(class_of(c, true), R | W));
     }
 }
 
@@ -135,7 +135,7 @@ fn random_utf8_coverage() {
             .map(|_| alphabet[next() % alphabet.len()])
             .collect();
         let mut pos = 0;
-        for part in split(&text) {
+        for part in split(&text, true) {
             assert!(!part.is_empty(), "mẫu {case}, {text:?}");
             let end = pos + part.len();
             assert!(text.is_char_boundary(end), "mẫu {case}, {text:?}");
@@ -145,4 +145,28 @@ fn random_utf8_coverage() {
         }
         assert_eq!(pos, text.len(), "mẫu {case}, {text:?}");
     }
+}
+
+#[test]
+fn marks_leave_the_letters_for_qwen2() {
+    // `e` + U+0301: hai đoạn khi dấu không phải là chữ; dấu đứng trước chữ thì đi cùng chữ đó.
+    let parts = |marks| split("xe\u{301}m a\u{301} \u{301}", marks).collect::<Vec<_>>();
+    assert_eq!(parts(true), ["xe\u{301}m", " a\u{301}", " \u{301}"]);
+    assert_eq!(
+        parts(false),
+        ["xe", "\u{301}m", " a", "\u{301}", " \u{301}"]
+    );
+    // Chữ dựng sẵn không đổi.
+    assert_eq!(split("xém", false).collect::<Vec<_>>(), ["xém"]);
+}
+
+#[test]
+fn llama3_groups_up_to_three_digits() {
+    let parts = |text| split(text, false).digits(3).collect::<Vec<_>>();
+    assert_eq!(
+        parts("a1234567 12.5"),
+        ["a", "123", "456", "7", " ", "12", ".", "5"]
+    );
+    assert_eq!(parts("\u{663}\u{664}5x"), ["\u{663}\u{664}5", "x"]);
+    assert_eq!(split("1234", false).count(), 4);
 }

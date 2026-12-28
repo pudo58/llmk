@@ -275,8 +275,26 @@ pub(super) fn open_with_limit(
         spec: crate::ModelSpec::default(),
     };
     index.spec = crate::ModelSpec::read(&index);
+    tie_output(&mut index);
     mark_mtp_blocks(&mut index);
     Ok(index)
+}
+
+/// Model dense hay dùng chung bảng embedding làm LM head và không ghi `output.weight`: thêm một tên
+/// thứ hai cho cùng vùng byte. Embedding vẫn đọc theo hàng, còn tên mới là tensor resident.
+fn tie_output(index: &mut GgufIndex) {
+    const OUTPUT: &str = "output.weight";
+    if !index.spec.arch.is_some_and(crate::Arch::dense)
+        || index.tensors.iter().any(|t| t.name == OUTPUT)
+    {
+        return;
+    }
+    if let Some(embed) = index.tensors.iter().find(|t| t.name == "token_embd.weight") {
+        let mut output = embed.clone();
+        output.name = OUTPUT.into();
+        output.class = classify(OUTPUT);
+        index.tensors.push(output);
+    }
 }
 
 /// `nextn_predict_layers` lớp cuối (kiến trúc có MTP), gồm expert của `blk.40`, là MTP.

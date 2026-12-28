@@ -1,5 +1,6 @@
 //! Các bước của một lần `attn_step`: chiếu q/k/v, ghi K/V, chọn vị trí, lõi split-K, chiếu ra.
 
+use super::super::attn_full::{FullCore, FullPrep, full_part_len, full_splits};
 use super::*;
 use crate::gpu::ATTN_MAX_POS;
 
@@ -22,6 +23,8 @@ struct Tmp {
     query: usize,
     /// Bước 3B: có `sel` thì lõi chạy trên bản K/V gom gọn `n_att` hàng.
     n_att: usize,
+    /// Head 128 không cổng: `attn_full.ptx` với chừng này khối.
+    full: Option<usize>,
     /// L12: split-K khi đủ vị trí; mỗi (head, phần) ghi (max, sum, pad, pad, acc[256]).
     splits: usize,
 }
@@ -45,7 +48,11 @@ impl Tmp {
             .max(n_att.div_ceil(ATTN_MAX_POS));
         let part = tab + r4(j.table.len().max(4));
         let reserved = if j.direct { ATTN_SPLIT_MAX } else { splits };
-        let sel = part + j.n_q * reserved * 260;
+        let full = j.full.map(|_| full_splits(1, n_pos));
+        let parts = full.map_or(j.n_q * reserved * 260, |splits| {
+            full_part_len(j.n_q, 1, splits)
+        });
+        let sel = part + parts;
         let gk = sel + r4(j.sel.len());
         let gv = gk + j.sel.len() * kv_dim;
         let total = if j.direct {
@@ -69,6 +76,7 @@ impl Tmp {
             total,
             query,
             n_att,
+            full,
             splits,
         }
     }
@@ -89,8 +97,9 @@ struct Cache {
 }
 
 impl Cache {
-    fn new((ptr, cap, have): (u64, usize, usize), kv_dim: usize) -> Self {
-        let row = kv_dim as u64 * 4;
+    /// `size`: số byte mỗi giá trị, 2 khi lõi đi `attn_full.ptx`.
+    fn new((ptr, cap, have): (u64, usize, usize), kv_dim: usize, size: usize) -> Self {
+        let row = (kv_dim * size) as u64;
         Self {
             k: ptr,
             v: ptr + cap as u64 * row,
@@ -114,18 +123,19 @@ fn fits(dev: &Device, j: &AttnLaunch<'_>, (ptr, cap, have): (u64, usize, usize))
     let n_pos = have + 1;
     let most = ATTN_SPLIT_MAX * ATTN_MAX_POS;
     let picks = pipeline || !j.sel.is_empty();
-    j.head == 256
+    let full = j.full.is_some();
+    (full || j.head == 256)
         && j.n_q != 0
         && j.n_kv != 0
         && j.n_q.is_multiple_of(j.n_kv)
         && ptr != 0
         && n_pos <= cap
-        && (picks || n_pos <= most)
+        && (full || picks || n_pos <= most)
         && (!j.direct || (j.n_q == 16 && j.n_kv == 2 && picks))
         && (!pipeline || (j.direct && mi.rows == 128 && j.sel.is_empty()))
         && j.sel.len() <= most
         && j.sel.iter().all(|&p| (p as usize) < n_pos)
-        && mq.rows == j.n_q * j.head * 2
+        && mq.rows == j.n_q * j.head * if full { 1 } else { 2 }
         && mk.rows == kv_dim
         && mv.rows == kv_dim
         && j.out.cols == j.n_q * j.head
@@ -150,7 +160,7 @@ pub(super) fn run(
     }
     dev.bind()?;
     let t = Tmp::new(j, entry.2 + 1);
-    let kv = Cache::new(entry, t.kv_dim);
+    let kv = Cache::new(entry, t.kv_dim, if j.full.is_some() { 2 } else { 4 });
     dev.grow_scratch(t.total.saturating_mul(4))?;
     dev.grow_y(j.out.rows.saturating_mul(4))?;
     if !j.table.is_empty() {
@@ -202,7 +212,16 @@ pub(super) fn run(
     // SAFETY: event cuối xác nhận đủ KV, K indexer, Q tùy chọn và inject.
     let back =
         unsafe { std::slice::from_raw_parts(host as *const f32, n_new + t.query + j.inject.len()) };
-    j.kv_new.copy_from_slice(&back[..n_new]);
+    if j.full.is_some() {
+        // K rồi V dạng FP16, liền nhau ở đầu vùng nhận.
+        // SAFETY: `n_new` giá trị u16 nằm trong `n_new` f32 vừa đọc về.
+        let half = unsafe { std::slice::from_raw_parts(host as *const u16, n_new) };
+        let mut row = Vec::with_capacity(n_new);
+        llmk_cpu::widen_half(half, &mut row);
+        j.kv_new.copy_from_slice(&row);
+    } else {
+        j.kv_new.copy_from_slice(&back[..n_new]);
+    }
     j.inject.copy_from_slice(&back[n_new + t.query..]);
     Ok(dev.y)
 }
@@ -233,6 +252,19 @@ fn project(dev: &mut Device, j: &AttnLaunch<'_>, t: &Tmp) -> Result<(), GpuError
 
 /// Norm và RoPE cho q, k; ghi K/V của vị trí mới vào cache.
 fn prepare(dev: &mut Device, j: &AttnLaunch<'_>, t: &Tmp, kv: &Cache) -> Result<(), GpuError> {
+    if let Some(shape) = j.full {
+        let (keys, values) = kv.new_row();
+        return dev.full_prep(&FullPrep {
+            shape,
+            raw: [dev.at(t.qg), dev.at(t.k), dev.at(t.v)],
+            norms: [j.q_norm, j.k_norm],
+            table: dev.at(t.tab),
+            q: dev.at(t.qn),
+            new: [keys, values],
+            tokens: 1,
+            eps: j.eps,
+        });
+    }
     let mut pqg = dev.at(t.qg);
     let mut pk = dev.at(t.k);
     let mut pv = dev.at(t.v);
@@ -244,8 +276,8 @@ fn prepare(dev: &mut Device, j: &AttnLaunch<'_>, t: &Tmp, kv: &Cache) -> Result<
     let (mut pko, mut pvo) = kv.new_row();
     let mut peps = j.eps;
     let mut pnq = j.n_q as u32;
-    let mut args = args![pqg, pk, pv, pqw, pkw, ptab, phalf, pqo, pko, pvo, peps, pnq];
     let grid = (j.n_q + j.n_kv) as u32;
+    let mut args = args![pqg, pk, pv, pqw, pkw, ptab, phalf, pqo, pko, pvo, peps, pnq];
     dev.enqueue(dev.kernels[K_ATTN_PREP], grid, 256, &mut args)
 }
 
@@ -253,18 +285,23 @@ fn prepare(dev: &mut Device, j: &AttnLaunch<'_>, t: &Tmp, kv: &Cache) -> Result<
 fn read_back(dev: &mut Device, j: &AttnLaunch<'_>, t: &Tmp, kv: &Cache) -> Result<usize, GpuError> {
     let pipeline = j.index.is_some();
     let kv_bytes = t.kv_dim * 4;
+    let row = kv.row as usize;
     let idx = j.mats[3].rows;
     let inj_host = dev.rb_host + 2 * kv_bytes + t.index_bytes(j);
     let host = if j.flow {
-        dev.flow_kv(j.slot, 2 * t.kv_dim + if pipeline { 0 } else { idx })?
+        dev.flow_kv(
+            j.slot,
+            2 * t.kv_dim + if pipeline { 0 } else { idx },
+            j.full.is_some(),
+        )?
     } else {
         dev.rb_host
     };
     let (k, v) = kv.new_row();
     let inject = dev.hcb + (dev.hc_shape.1.saturating_mul(4) as u64);
     let copies = [
-        (host, k, kv_bytes),
-        (host + kv_bytes, v, kv_bytes),
+        (host, k, row),
+        (host + row, v, row),
         // Khi host chọn vị trí thì `project` đã đọc khoá.
         (
             host + 2 * kv_bytes,
@@ -317,6 +354,19 @@ fn pick(
 
 /// Lõi attention của một token trên mọi vị trí, hoặc trên các hàng `sel` gom gọn.
 fn core(dev: &mut Device, j: &AttnLaunch<'_>, t: &Tmp, kv: &Cache) -> Result<(), GpuError> {
+    if let Some((shape, splits)) = j.full.zip(t.full) {
+        return dev.full_core(&FullCore {
+            shape,
+            q: dev.at(t.qn),
+            k: kv.k,
+            v: kv.v,
+            part: dev.at(t.part),
+            out: dev.at(t.att),
+            base: kv.have,
+            tokens: 1,
+            splits,
+        });
+    }
     let mut pkvd = t.kv_dim as u32;
     let (mut pk, mut pv) = (kv.k, kv.v);
     if !j.sel.is_empty() {

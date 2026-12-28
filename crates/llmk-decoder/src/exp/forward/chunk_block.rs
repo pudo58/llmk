@@ -29,7 +29,7 @@ impl LayerRun<'_> {
         if pass.block_done {
             return Ok(BlockPath::DeltaBatch);
         }
-        if self.attn_lot(cx, seq, session)? {
+        if self.attn_lot(cx, seq, session)? || self.attn_host_lot(cx, seq, session)? {
             return Ok(BlockPath::AttnBatch);
         }
         if let (Some(all), BlockWeights::Delta(w)) = (pass.d2.as_deref(), &self.lw.block) {

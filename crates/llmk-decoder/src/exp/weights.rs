@@ -85,13 +85,13 @@ impl DeltaWeights {
 }
 
 pub struct AttnWeights {
-    /// q (kèm cổng), k, v: cùng đọc `x`, gộp một lần đợi card.
+    /// q (kèm cổng khi `attn_gate`), k, v: cùng đọc `x`, gộp một lần đợi card.
     pub proj: [Matrix; 3],
     /// Khoá indexer, cũng đọc `x`. Trống ở model không có indexer.
     pub idx_k: Option<Matrix>,
     pub out: Matrix,
-    pub q_norm: ResidentId,
-    pub k_norm: ResidentId,
+    /// Trống khi model không chuẩn hoá q/k.
+    pub qk_norm: Option<[ResidentId; 2]>,
     pub q_norm_f32: Vec<f32>,
     pub k_norm_f32: Vec<f32>,
     pub indexer: Option<Indexer>,
@@ -105,6 +105,12 @@ pub struct Indexer {
 }
 
 impl AttnWeights {
+    /// Byte norm q, k; rỗng khi model không có.
+    pub fn norms<'a>(&self, session: &'a Session) -> [&'a [u8]; 2] {
+        self.qk_norm
+            .map_or([&[]; 2], |ids| ids.map(|id| session.resident(id)))
+    }
+
     /// q, k, v và khoá indexer theo thứ tự các đường card dùng.
     pub fn proj4(&self) -> Result<[Matrix; 4], ExpError> {
         let [q, k, v] = self.proj;
@@ -126,14 +132,28 @@ pub enum BlockWeights {
     Attn(AttnWeights),
 }
 
+pub struct SharedWeights {
+    /// Gate, up, down.
+    pub mats: [Matrix; 3],
+    /// `ffn_gate_inp_shexp`: cổng sigmoid. Rỗng ở FFN thường: hệ số 1.
+    pub gate: Vec<f32>,
+}
+
 pub struct FfnWeights {
-    pub router: Matrix,
+    /// Trống ở FFN thường.
+    pub router: Option<Matrix>,
     pub gpu_route: bool,
-    pub shared: [Matrix; 3],
-    /// `ffn_gate_inp_shexp`: cổng sigmoid của shared expert.
-    pub shared_gate: Vec<f32>,
+    /// Trống ở model không có shared expert (`qwen3moe`). FFN thường nằm ở đây, không cổng.
+    pub shared: Option<SharedWeights>,
     pub types: [GemvDType; 3],
     pub part_lens: Vec<usize>,
+}
+
+impl FfnWeights {
+    /// Byte router; rỗng ở FFN thường, card và CPU đều từ chối ma trận rỗng.
+    pub fn router_bytes<'a>(&self, session: &'a Session) -> &'a [u8] {
+        self.router.map_or(&[], |m| m.bytes(session))
+    }
 }
 
 pub struct LayerWeights {
@@ -181,7 +201,7 @@ impl Weights {
                 hc_attn: hc(layer, "attn")?,
                 block: load_block(session, cfg, plan, layer)?,
                 hc_ffn: hc(layer, "ffn")?,
-                ffn: load_ffn(session, plan, layer)?,
+                ffn: load_ffn(session, cfg, plan, layer)?,
             });
         }
         let head = HcWeights {
@@ -195,8 +215,8 @@ impl Weights {
         Ok(Self { layers, head })
     }
 
-    /// Model một luồng (`qwen35moe`): HC chỉ còn RMSNorm `attn_norm` trước khối,
-    /// `post_attention_norm` trước MoE và `output_norm` ở đầu ra; không PLE.
+    /// Model một luồng (`qwen35moe`, `qwen3moe`, `qwen3`, `llama`): HC chỉ còn RMSNorm `attn_norm` trước khối,
+    /// `post_attention_norm` hoặc `ffn_norm` trước MoE và `output_norm` ở đầu ra; không PLE.
     fn load_plain(
         session: &Session,
         cfg: &ExpConfig,
@@ -205,12 +225,17 @@ impl Weights {
         let mut layers = Vec::with_capacity(cfg.n_layers);
         for layer in 0..cfg.n_layers {
             let name = |rest: &str| format!("blk.{layer}.{rest}");
+            let ffn_norm = ["post_attention_norm.weight", "ffn_norm.weight"]
+                .map(name)
+                .into_iter()
+                .find(|name| has(session, name))
+                .ok_or_else(|| ExpError::Layout(format!("thiếu norm trước MoE lớp {layer}")))?;
             layers.push(LayerWeights {
                 ple: None,
                 hc_attn: HcWeights::plain(session, &name("attn_norm.weight"))?,
                 block: load_block(session, cfg, plan, layer)?,
-                hc_ffn: HcWeights::plain(session, &name("post_attention_norm.weight"))?,
-                ffn: load_ffn(session, plan, layer)?,
+                hc_ffn: HcWeights::plain(session, &ffn_norm)?,
+                ffn: load_ffn(session, cfg, plan, layer)?,
             });
         }
         Ok(Self {
@@ -286,14 +311,20 @@ pub(super) fn load_block(
     } else {
         None
     };
+    let (mut qk_norm, mut q_norm_f32, mut k_norm_f32) = (None, Vec::new(), Vec::new());
+    if cfg.qk_norm {
+        let [q, k] = ["attn_q_norm.weight", "attn_k_norm.weight"].map(name);
+        qk_norm = Some([session.resident_id(&q)?, session.resident_id(&k)?]);
+        q_norm_f32 = f32_named(session, &q)?;
+        k_norm_f32 = f32_named(session, &k)?;
+    }
     let idx_k = name("indexer.k_proj.weight");
     Ok(BlockWeights::Attn(AttnWeights {
         plan: attention,
         indexer,
-        q_norm: session.resident_id(&name("attn_q_norm.weight"))?,
-        k_norm: session.resident_id(&name("attn_k_norm.weight"))?,
-        q_norm_f32: f32_named(session, &name("attn_q_norm.weight"))?,
-        k_norm_f32: f32_named(session, &name("attn_k_norm.weight"))?,
+        qk_norm,
+        q_norm_f32,
+        k_norm_f32,
         proj: [
             id(name("attn_q.weight"))?,
             id(name("attn_k.weight"))?,
@@ -307,25 +338,47 @@ pub(super) fn load_block(
 /// Router, shared expert và dtype expert trượt của lớp `layer`.
 pub(super) fn load_ffn(
     session: &Session,
+    cfg: &ExpConfig,
     plan: &ExecutionPlan,
     layer: usize,
 ) -> Result<FfnWeights, ExpError> {
     let id = |name: String| Matrix::load(session, &name);
     let name = |rest: &str| format!("blk.{layer}.{rest}");
+    if cfg.dense() {
+        let [gate, up, down] = ["ffn_gate.weight", "ffn_up.weight", "ffn_down.weight"].map(name);
+        let mats = [id(gate)?, id(up)?, id(down)?];
+        return Ok(FfnWeights {
+            router: None,
+            gpu_route: false,
+            types: mats.map(|m| m.ty),
+            shared: Some(SharedWeights {
+                mats,
+                gate: Vec::new(),
+            }),
+            part_lens: Vec::new(),
+        });
+    }
     let types = [
         dtype_named(session, &name("ffn_gate_exps.weight"))?,
         dtype_named(session, &name("ffn_up_exps.weight"))?,
         dtype_named(session, &name("ffn_down_exps.weight"))?,
     ];
+    let shared = if cfg.shared {
+        Some(SharedWeights {
+            mats: [
+                id(name("ffn_gate_shexp.weight"))?,
+                id(name("ffn_up_shexp.weight"))?,
+                id(name("ffn_down_shexp.weight"))?,
+            ],
+            gate: f32_named(session, &name("ffn_gate_inp_shexp.weight"))?,
+        })
+    } else {
+        None
+    };
     Ok(FfnWeights {
         gpu_route: plan.card_router() && super::plan::batched_experts(types),
-        router: id(name("ffn_gate_inp.weight"))?,
-        shared: [
-            id(name("ffn_gate_shexp.weight"))?,
-            id(name("ffn_up_shexp.weight"))?,
-            id(name("ffn_down_shexp.weight"))?,
-        ],
-        shared_gate: f32_named(session, &name("ffn_gate_inp_shexp.weight"))?,
+        router: Some(id(name("ffn_gate_inp.weight"))?),
+        shared,
         types,
         part_lens: session.catalog()?.part_byte_lens(layer as u32)?,
     })

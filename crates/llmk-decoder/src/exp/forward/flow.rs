@@ -52,7 +52,7 @@ impl FlowLayers for ExpModel {
             (
                 state.k_cache.len(),
                 state.tokens.len() + rows,
-                cfg.n_kv * cfg.head_dim,
+                self.plan.kv_words(cfg),
             ),
         )?;
         Ok(FlowToken {
@@ -117,10 +117,16 @@ impl FlowLayers for ExpModel {
         layer: usize,
         x_dev: u64,
     ) -> Result<bool, ExpError> {
+        let w = &self.weights.layers[layer].ffn;
+        if flow.mode.block
+            && let Some(y) = super::super::ffn::dense_step(session, &self.cfg, w, x_dev)?
+        {
+            crate::gpu::flow_combine(y, self.cfg.hidden)?;
+            return Ok(true);
+        }
         if !flow.mode.moe {
             return Ok(false);
         }
-        let w = &self.weights.layers[layer].ffn;
         let Some(y) = super::super::ffn::step_flow(session, &self.cfg, layer, w, x_dev)? else {
             return Ok(false);
         };
@@ -160,6 +166,12 @@ impl ExpModel {
     /// Card đang giữ mọi expert của model (gọi trong `Owner::install`).
     pub(crate) fn on_card(&self) -> bool {
         crate::gpu::card_holds(self.cfg.n_layers * self.cfg.experts)
+    }
+
+    /// Lô prefill cuối nhận thêm phần lẻ của prompt. Model có DeltaNet giữ cỡ lô cũ: mốc quay lại của hội
+    /// thoại nằm ở ranh giới lô.
+    pub(crate) fn joins_tail(&self) -> bool {
+        self.plan.layer_fallback()
     }
 
     /// Xem `ffn::fill_card`.

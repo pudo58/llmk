@@ -44,6 +44,11 @@ pub(super) fn load(index: &GgufIndex) -> Result<ExpConfig, String> {
         residual: Residual::Single,
         delta_gate: Gate::Silu,
         router: crate::exp::ffn::RouterSpec::softmax_norm(),
+        attn_gate: true,
+        shared: true,
+        qk_norm: true,
+        rope_pairs: false,
+        rope_freqs: Vec::new(),
         hidden,
         vocab: vocab_of(index)?,
         n_layers,
@@ -69,18 +74,7 @@ pub(super) fn load(index: &GgufIndex) -> Result<ExpConfig, String> {
         indexer_topk: 0,
         compress: vec![1; n_layers],
         ple_layers: Vec::new(),
-        ple: PleMeta {
-            ngram: 0,
-            per_gram: 0,
-            heads: 0,
-            conv_k: 0,
-            eos: 0,
-            head_dim: 0,
-            multipliers: Vec::new(),
-            offsets: Vec::new(),
-            vocabs: Vec::new(),
-            table: String::new(),
-        },
+        ple: PleMeta::none(),
     };
     if cfg.top_k == 0 || cfg.top_k > 8 || cfg.top_k > cfg.experts {
         return Err("expert_used_count phải từ 1 đến 8".into());

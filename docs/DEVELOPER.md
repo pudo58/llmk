@@ -86,9 +86,15 @@ Details that are easy to get wrong:
 
 **Qwen3.5/3.6** (`qwen35moe`) runs through the same code as HC with one stream and no mixing, without PLE or indexer, and with a SiLU gate in DeltaNet. Its dense Q8_0 weights stay Q8_0 on the card. Attention sees every position, on the card up to 16,384.
 
+**Qwen3 MoE** (`qwen3moe`) also has one stream. Every layer is full attention without an output gate (32 q heads, 4 k/v heads, `d` = 128), and the MoE has no shared expert (`FfnWeights::shared` is empty). `attn_full.ptx` does attention on the card, for prompts (`attn/full.rs`) and single tokens (`attn/step.rs`): one block takes 4 tokens × 8 heads, each warp keeps a running softmax over its own runs of 16 positions, and `full_merge` joins them. Scores and values are multiplied in FP16 and summed in FP32. On a 1,347-token prompt the logits differ from FP32 by 0.07 rms, against 0.23 for the CPU's Q8_K rounding. Splitting Q and K into high and low halves made the kernel more exact but did not lower the KL. If the card has no room, `attn/host_batch.rs` runs the softmax on the CPU.
+
+For prompts, `moe_route_128` (`route_plain.ptx`) picks 8 of 128 experts on the card, with the same softmax and tie rule as `moe_route_b`; experts are then copied ahead as for Qwen4. This is the `CardRows` schedule: a layer the card refuses falls back to picking on the CPU, then to one token at a time. The first layer of a batch allocates K/V for all 48 layers. Allocating them layer by layer let experts fill the card first, and Windows then moved VRAM to RAM without an error: the last three layers took 1.1 s each instead of 21 ms.
+
+**Dense models** (`qwen3`, `llama`) have no router: `FfnWeights::router` is empty, and gate, up and down sit in `shared` with gain 1. For prompts (`Prefill::Dense`), `ffn_lot` runs all three in blocks of 512 tokens. These products and the attention projections use 8-bit integers (`proj_int.ptx`, `Gemm::Int8`): each row is cut into runs of 64 values with one scale per run, so an outlier only coarsens its own run. That runs at 54–63 TFLOPS against 27–29 for FP16 and moves logits by 0.04–0.06 rms, less than the CPU's own rounding. `LLMK_GPU_INT8=0` goes back to FP16. One token never waits for the CPU between layers. From 32 tokens up, attention uses `attn_wide.ptx`: one block holds 128 q rows of one k/v head, and its 4 warps share each run of 32 positions through shared memory, so K/V is read from the card once per 128 rows and nothing has to be merged. Shared memory is laid out in 16 × 16 cells; storing whole 256-byte rows made `ldmatrix` hit the same bank and cost a third of the speed. Fewer tokens use the `span_*` kernels of `attn_full.ptx`. Both take the head counts as parameters (head width 128, up to 8 q heads per k/v head). Llama rotates neighbouring pairs of values and may have `rope_freqs.weight`; the K cache still stores pairs as `(i, i + 64)`. Without `output.weight`, the embedding table is also the LM head. With FP16 products, logits on the card are within 0.002 rms of FP32, against 0.07–0.16 for the CPU's rounding. K/V goes back to the host on a stream of its own into two pinned buffers (`drv/dense/kv_back.rs`), and the host collects a layer only after the next one has started, so the card never waits for the FP16 to f32 conversion. Qwen3 MoE copies on the compute stream instead: a second stream competes with expert uploads and made prompts 25% slower. K/V on the card is FP16, the form the kernel multiplies, so it gives the same bits as FP32 storage with half the memory (144 KiB per token for Qwen3-4B); Qwen3 MoE uses it too. The host copy stays FP32. Other head widths, such as 64 in Llama-3.2-1B, compute attention on the CPU.
+
 ## Reading a prompt
 
-A whole batch (4,096 tokens by default) passes through one layer before moving to the next. The code is in `exp/forward/`:
+A whole batch (4,096 tokens by default) passes through one layer before moving to the next. For `qwen3moe`, `qwen3` and `llama`, a remainder of up to 1,024 tokens joins the last batch, because a short batch costs almost as much as a full one; other models keep the split, since returning to an earlier turn needs a batch boundary. The code is in `exp/forward/`:
 
 | File | Contents |
 | --- | --- |
@@ -109,7 +115,7 @@ A whole batch (4,096 tokens by default) passes through one layer before moving t
 4. **Router and shared expert** for the whole batch. The router runs on the card and treats every expert as missing.
 5. **Experts.** Experts with fewer than 16 tokens run first and overwrite the token's row. Experts with 16 or more run as FP16 GEMM in groups of up to 3 and are added afterwards in a fixed order. The card computes one expert while the next is being copied.
 
-**Copying ahead.** At the end of layer L a helper thread copies the experts of layers L+1 and L+2 into the card's cache, over the oldest experts but keeping those used at the end of the prompt. This needs the last batch of the prompt, at least 1,024 tokens, a 256/8 router, all experts in RAM and at least 1,024 slots on the card. Otherwise up to 128 experts of the next layer are copied into a separate area.
+**Copying ahead.** At the end of layer L a helper thread copies the experts of layers L+1 and L+2 into the card's cache, over the oldest experts but keeping those used at the end of the prompt. This needs the last batch of the prompt, at least 1,024 tokens, a router that runs on the card (256/8, or 128/8 without a shared expert), all experts in RAM and room on the card for four layers of experts (1,024 slots for Qwen4). Otherwise up to 128 experts of the next layer are copied into a separate area.
 
 **End of the batch.** The card's cache shrinks to the size used for writing, then receives the experts used most in the last 128 tokens.
 
@@ -198,7 +204,7 @@ Pick groups by name, as in `ref/check.py code unit`, and texts with `--only docs
 
 **Other machines.** Hashes are tied to the card and CPU. On a machine without hashes, compare with a build of `main`: `ref/check.py prompts configs --old llmk-main.exe`.
 
-**Not covered automatically:** Qwen3.6, CPU runs, routers other than 256/8, and the GPU on Linux. If you change shared code, compare these by hand. `ref/sub/make_sub.py` cuts small models for testing.
+**Not covered automatically:** Qwen3.6, dense models, CPU runs, routers other than 256/8, and the GPU on Linux. If you change shared code, compare these by hand. `ref/sub/make_sub.py` cuts small models for testing, and `ref/sub/make_qwen3.py` makes a random-weight `qwen3moe` model.
 
 Tests that need the real model are `#[ignore]`, and the reason string names the variables to set. The forced-sequence test against llama.cpp needs `ref/fixtures/greedy_128_ids.txt`, which you create by following [ref/LLAMACPP_BASELINE.md](../ref/LLAMACPP_BASELINE.md).
 
@@ -222,15 +228,15 @@ Tests that need the real model are `#[ignore]`, and the reason string names the 
 
 **Constraints.** Every layer is a MoE with a gated shared expert, 1–8 experts are chosen, the card holds at most 256 experts and 64 layers, and there is a separate `output.weight`.
 
-**The fast path needs** a router that picks 8 of 256; gate, up and down in Q4_K or Q6_K; and the DeltaNet and attention sizes listed above. Other routers still run on the card, but the CPU picks the experts and several tokens are not guessed at once.
+**The fast path needs** a router that picks 8 of 256; gate, up and down in Q4_K or Q6_K; and the DeltaNet and attention sizes listed above. A 128/8 router without a shared expert is picked on the card for prompts only. Other routers still run on the card, but the CPU picks the experts and several tokens are not guessed at once.
 
 **Checking.** `LLMK_PLAN=1` prints the path of each layer and how many tokens took each path; falling off the expected batch path is a failure even if the logits are right. Compare the CPU with llama.cpp on a forced sequence first, then the card with the CPU. Try odd batch sizes, both sides of position 2,048, warm and cold caches, and a rerun after reset.
 
 ## Tokenizer and chat
 
-- Byte-level BPE for `gpt2` GGUF files with `pre` set to `qwen4` or `qwen35`. Splitting is hand-written; the Unicode tables come from `ref/gen_tok_unicode.py`.
-- `qwen4` looks up the whole piece in the vocabulary first and merges only if it is missing; `qwen35` always merges.
-- Two chat templates are hard-coded and recognized by a hash of the template in the file. llmk does not run Jinja: partial support would produce wrong prompts silently. An unknown template is an error.
+- Byte-level BPE for `gpt2` GGUF files with `pre` set to `qwen4`, `qwen35` or `qwen2`. Splitting is hand-written; the Unicode tables come from `ref/gen_tok_unicode.py`.
+- `qwen4` looks up the whole piece in the vocabulary first and merges only if it is missing; `qwen35` always merges; `qwen2` (Qwen3) always merges and does not treat combining marks as letters.
+- Three chat templates are hard-coded and recognized by a hash of the template in the file. llmk does not run Jinja: partial support would produce wrong prompts silently. An unknown template is an error.
 - Qwen3.6 drops reasoning from before the last question and accepts `system` only at the start.
 - NFC normalization and images are not supported.
 - 115 splitting cases run in CI. 498 cases taken from `llama-tokenize` need the model files.
@@ -350,7 +356,7 @@ Read this before trying a new idea. Numbers are tokens/s unless noted.
 - On the relay path `LLMK_PROFILE` prints only `relay_ms`, so `ref/decode_cache_check.py --profile` may fail to parse it. Inferred from the code, not run.
 - Constants tuned on the RTX 4060 (PLE reader threads, window size, experts copied ahead) have not been measured on larger cards.
 - Not measured: the current prompt reader on Linux, unbuffered opening on a spinning disk, Qwen3.6 after 17 December.
-- Cards before Ampere, several cards, tools for Qwen3.6, images, NFC, models with ordinary FFN layers.
+- Cards before Ampere, several cards, tools for Qwen3.6, images, NFC.
 - The `llmk tune` key does not include `--ctx`.
 
 ## Origins and old documents

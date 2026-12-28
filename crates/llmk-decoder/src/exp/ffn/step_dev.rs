@@ -17,20 +17,26 @@ pub(crate) fn step_dev(
         admission.clock += 1;
     }
     let w = &layers[layer].ffn;
+    if let Some(y) = dense_step(session, cfg, w, x_dev)? {
+        // Một luồng residual: inject luôn bằng 0, không cần đọc về.
+        inject.fill(0.0);
+        return Ok(DevFfn::Queued { y, cpu: None });
+    }
     let mut logits = vec![0f32; cfg.experts];
     let mut x = vec![0f32; cfg.hidden];
     let mut since = std::time::Instant::now();
     // L16: chọn expert trên card, expert trúng + shared xếp ngay không đợi host.
     if w.gpu_route
         && let Some(shared) = shared_mats(session, cfg, w)
+        && let Some(SharedWeights { gate, .. }) = &w.shared
     {
         let routed = crate::gpu::moe_gpu_dev(
-            w.router.bytes(session),
+            w.router_bytes(session),
             layer,
             x_dev,
             cfg.hidden,
             shared,
-            &w.shared_gate,
+            gate,
             w.types,
             inject,
             &mut x,
@@ -43,14 +49,14 @@ pub(crate) fn step_dev(
             return Ok(DevFfn::Queued { y, cpu });
         }
     }
-    let router = [(w.router.bytes(session), cfg.experts)];
+    let router = [(w.router_bytes(session), cfg.experts)];
     let routed = crate::gpu::try_gemv_many_dev(&router, x_dev, cfg.hidden, &mut [&mut logits])?;
     crate::gpu::mix_read(inject, Some(&mut x))?;
     moe_tick(0, &mut since);
     if !routed {
         return Ok(DevFfn::Host { x });
     }
-    let Some(shared) = shared_mats(session, cfg, w) else {
+    let Some(shared) = shared_job(session, cfg, w, &x) else {
         return Ok(DevFfn::Host { x });
     };
     let ids = route(cfg, &mut logits)?;
@@ -60,7 +66,6 @@ pub(crate) fn step_dev(
         logits: &logits,
         x: &x,
     };
-    let shared = (shared, gate_dot(&w.shared_gate, &x));
     let queued = session.with_experts(&token.keys(), |blobs| {
         token.queue(blobs, x_dev, shared, admission, &mut since)
     })?;

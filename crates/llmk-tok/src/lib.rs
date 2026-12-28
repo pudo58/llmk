@@ -27,8 +27,26 @@ mod tests;
 /// Cách chọn ID sau khi tách đoạn.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Pre {
+    /// `qwen4`: tra nguyên đoạn trong vocab trước, không có mới ghép.
     WholeFirst,
+    /// `qwen35`: luôn ghép.
     MergeOnly,
+    /// `qwen2` (Qwen3): luôn ghép, và dấu tổ hợp không thuộc đoạn chữ.
+    MergeNoMarks,
+    /// `llama-bpe` (Llama 3): tra nguyên đoạn trước, dấu tổ hợp không thuộc đoạn chữ, và tối đa ba chữ số
+    /// một đoạn.
+    Llama3,
+}
+
+impl Pre {
+    fn split(self, text: &str) -> split::Splits<'_> {
+        let marks = !matches!(self, Self::MergeNoMarks | Self::Llama3);
+        split::split(text, marks).digits(if self == Self::Llama3 { 3 } else { 1 })
+    }
+
+    fn whole_first(self) -> bool {
+        matches!(self, Self::WholeFirst | Self::Llama3)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -56,6 +74,7 @@ pub struct Tokenizer {
     profile: Profile,
     chat_kind: Option<chat::ChatKind>,
     eos: u32,
+    bos: Option<u32>,
     // EOS và các token control tên trong END_NAMES.
     ends: Vec<u32>,
     pieces: Vec<u8>,
@@ -77,6 +96,11 @@ pub fn open(path: impl AsRef<Path>) -> Result<Tokenizer, TokError> {
     Tokenizer::from_index(&index)
 }
 
+/// Token mở đầu mọi prompt thô (Llama). Mẫu chat tự đặt token này.
+pub fn bos_id(tok: &Tokenizer) -> Option<u32> {
+    tok.bos
+}
+
 impl Tokenizer {
     /// Index phải giữ cả tokens và merges. Có thể thả index ngay sau khi dựng.
     pub fn from_index(index: &GgufIndex) -> Result<Self, TokError> {
@@ -91,7 +115,7 @@ impl Tokenizer {
         self.eos
     }
 
-    /// ID làm phần sinh dừng: EOS của GGUF, `<|im_end|>` hoặc `<|endoftext|>`.
+    /// ID làm phần sinh dừng: EOS của GGUF hoặc token control tên trong `END_NAMES`.
     pub fn is_end(&self, id: u32) -> bool {
         self.ends.contains(&id)
     }

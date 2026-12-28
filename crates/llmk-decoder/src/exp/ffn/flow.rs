@@ -14,19 +14,19 @@ pub(crate) fn step_flow(
     if !w.gpu_route {
         return Ok(None);
     }
-    let Some(shared) = shared_mats(session, cfg, w) else {
+    let Some((shared, gate)) = shared_mats(session, cfg, w).zip(w.shared.as_ref()) else {
         return Ok(None);
     };
     let mut inject = vec![0f32; cfg.hc];
     let mut x = vec![0f32; cfg.hidden];
     crate::gpu::flow_route(Some(layer))?;
     let routed = crate::gpu::moe_gpu_dev(
-        w.router.bytes(session),
+        w.router_bytes(session),
         layer,
         x_dev,
         cfg.hidden,
         shared,
-        &w.shared_gate,
+        &gate.gate,
         w.types,
         &mut inject,
         &mut x,

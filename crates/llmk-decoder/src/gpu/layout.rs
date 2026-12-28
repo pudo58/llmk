@@ -151,6 +151,7 @@ pub(super) fn report_from(name: String, free: u64, total: u64, layout: &VramLayo
             expert_shortfall_bytes: decision.expert_shortfall_bytes,
             ngram_cache_bytes: 0,
             arch: None,
+            kv_row: 0,
         },
         Err(_) => VramReport {
             name,
@@ -164,6 +165,7 @@ pub(super) fn report_from(name: String, free: u64, total: u64, layout: &VramLayo
             expert_shortfall_bytes: 0,
             ngram_cache_bytes: 0,
             arch: None,
+            kv_row: 0,
         },
     }
 }

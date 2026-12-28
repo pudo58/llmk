@@ -371,7 +371,15 @@ fn ptx_text() -> &'static str {
         "\n",
         include_str!("../sketch.ptx"),
         "\n",
-        include_str!("../long.ptx")
+        include_str!("../long.ptx"),
+        "\n",
+        include_str!("../attn_full.ptx"),
+        "\n",
+        include_str!("../route_plain.ptx"),
+        "\n",
+        include_str!("../proj_int.ptx"),
+        "\n",
+        include_str!("../attn_wide.ptx")
     )
 }
 

@@ -10,7 +10,7 @@ use super::copy_plan::{
     miss_path, x_contiguous,
 };
 use super::math::sigmoid;
-use super::weights::FfnWeights;
+use super::weights::{FfnWeights, SharedWeights};
 use crate::moe::{add_routed, expert_weights_from_packed, swiglu_parts, top_k_indices};
 use llmk_consts::decoder::exp::ffn::{
     GROUP_LEGACY, GROUP_SKIP, MOE_LAYER_MAX, ROUTE_SLOTS, ROUTE_WORDS, TASK_BYTES,
@@ -34,6 +34,8 @@ mod miss;
 pub(crate) use miss::*;
 mod miss_card;
 use miss_card::*;
+mod dense;
+pub(crate) use dense::*;
 mod prefetch;
 pub(crate) use prefetch::*;
 mod flow;

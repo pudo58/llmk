@@ -1,11 +1,11 @@
 //! Router CPU cho cả lô prefill (lịch `HostRows`, model khác 256/8): chiếu router mọi token
-//! một lần trên card, chọn top-k trên CPU, xếp shared từng token, rồi giao danh sách cho đường
+//! một lần trên card, chọn top-k trên CPU, xếp shared (nếu có) từng token, rồi giao danh sách cho đường
 //! expert trượt (`chunk_cpu`) như router theo lô A2.
 
 use super::*;
 
 /// `bufs = (x, inj, ys)` trên card như A2: `x` `[n, hidden]` (mixed của HC theo lô), `inj`
-/// `[n, hc]`; `ys` nhận shared đã nhân cổng của từng token. `inject` (`[n, hc]`) cho combine.
+/// `[n, hc]`; `ys` nhận shared đã nhân cổng của từng token, hoặc 0 khi model không có shared. `inject` (`[n, hc]`) cho combine.
 /// `None` khi card không nhận phép chiếu hay shared, trước khi đổi residual; caller về
 /// đường từng token. Mọi expert routed báo trượt.
 pub(crate) fn chunk_route_host(
@@ -20,12 +20,12 @@ pub(crate) fn chunk_route_host(
     let hidden = cfg.hidden;
     let experts = cfg.experts;
     let mut since = std::time::Instant::now();
-    let Some(shared) = shared_mats(session, cfg, w) else {
+    if w.shared.is_some() && shared_mats(session, cfg, w).is_none() {
         return Ok(None);
-    };
+    }
     let too_big = || ExpError::Layout("lô prefill quá lớn".into());
     let mut logits = vec![0f32; n.checked_mul(experts).ok_or_else(too_big)?];
-    let router = w.router.bytes(session);
+    let router = w.router_bytes(session);
     if !crate::gpu::try_gemv_rows_dev(
         &[(router, experts)],
         hidden,
@@ -38,6 +38,9 @@ pub(crate) fn chunk_route_host(
     crate::gpu::dev_read(x, &mut mixed)?;
     crate::gpu::dev_read(inj, inject)?;
     moe_tick(0, &mut since);
+    if w.shared.is_none() {
+        crate::gpu::dev_zero(ys, n * hidden * 4)?;
+    }
     let mut picked = vec![0u32; cfg.top_k];
     let mut toks = Vec::with_capacity(n);
     for (t, (row, xt)) in logits
@@ -46,14 +49,15 @@ pub(crate) fn chunk_route_host(
         .enumerate()
     {
         select_row(cfg.router, row, &mut picked)?;
-        let gain = gate_dot(&w.shared_gate, xt);
         let xd = x + (t * hidden * 4) as u64;
-        let y =
-            crate::gpu::moe_routed_begin(&[], &[], xt, xd, hidden, cfg.ffn, Some((shared, gain)))?
-                .ok_or_else(|| ExpError::Layout(format!("shared lớp {layer} rời card")))?;
-        // Scratch đầu ra bị token kế ghi đè: chép sang hàng của token này.
         let yt = ys + (t * hidden * 4) as u64;
-        crate::gpu::dev_copy(yt, y, hidden * 4)?;
+        let gone = || ExpError::Layout(format!("shared lớp {layer} rời card"));
+        if let Some(job) = shared_job(session, cfg, w, xt).ok_or_else(gone)? {
+            let y = crate::gpu::moe_routed_begin(&[], &[], xt, xd, hidden, cfg.ffn, Some(job))?
+                .ok_or_else(gone)?;
+            // Scratch đầu ra bị token kế ghi đè: chép sang hàng của token này.
+            crate::gpu::dev_copy(yt, y, hidden * 4)?;
+        }
         toks.push(ChunkTok {
             y: yt,
             rb: pack_route(&picked, row),

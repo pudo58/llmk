@@ -2,6 +2,14 @@
 
 use super::*;
 
+/// Như `Runtime::pinned_vec`, 0 khi model không có vector này.
+pub(super) fn norm_vec(rt: &mut Runtime, bytes: &[u8]) -> Result<u64, GpuError> {
+    if bytes.is_empty() {
+        return Ok(0);
+    }
+    rt.pinned_vec(bytes)
+}
+
 impl Runtime {
     /// `LLMK_GPU_PIN_RAM`: ghim RAM chứa expert đã preload, để card đọc thẳng qua DMA thay vì
     /// CPU chép sang buffer ghim trung gian. Chế độ LRU không có expert preload nên không ghim.
@@ -375,8 +383,8 @@ impl Runtime {
             }
             None => None,
         };
-        let q_norm = self.pinned_vec(job.q_norm)?;
-        let k_norm = self.pinned_vec(job.k_norm)?;
+        let q_norm = norm_vec(self, job.q_norm)?;
+        let k_norm = norm_vec(self, job.k_norm)?;
         let kv_dim = job.n_kv * job.head;
         let need = job.k_cache.len() / kv_dim.max(1) + 1;
         if let Some(put) = job.put {
@@ -384,7 +392,12 @@ impl Runtime {
         }
         // KV cache cần chỗ: thiếu VRAM thì đẩy expert LRU ra tới khi đủ.
         while job.put.is_none() {
-            match self.dev.attn_kv_reserve(job.slot, need, kv_dim, job.direct) {
+            // `attn_full.ptx` giữ K/V dạng FP16.
+            let (row, keep) = match job.full {
+                Some(_) => (kv_dim / 2, true),
+                None => (kv_dim, job.direct),
+            };
+            match self.dev.attn_kv_reserve(job.slot, need, row, keep) {
                 Ok(()) => break,
                 Err(err) if err.code == CUDA_OOM => {
                     if !self.evict_vram()? {
@@ -395,8 +408,11 @@ impl Runtime {
             }
         }
         if job.put.is_none() {
-            self.dev
-                .attn_kv_sync(job.slot, job.k_cache, job.v_cache, kv_dim)?;
+            let (k, v) = (job.k_cache, job.v_cache);
+            match job.full {
+                Some(_) => self.dev.half_kv_sync(job.slot, k, v, kv_dim)?,
+                None => self.dev.attn_kv_sync(job.slot, k, v, kv_dim)?,
+            }
         }
         let y = self.dev.attn_step(&mut super::super::drv::AttnLaunch {
             mats: [mats[0], mats[1], mats[2], mats[3]],
@@ -404,6 +420,7 @@ impl Runtime {
             x_dev: job.x_dev,
             q_norm,
             k_norm,
+            full: job.full,
             table: job.table,
             slot: job.slot,
             n_q: job.n_q,

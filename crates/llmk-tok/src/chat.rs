@@ -1,8 +1,10 @@
-//! Ghép hội thoại thành ChatML. Chỉ nhận đúng hai template đã kiểm trên GGUF. Tool mới có cho Qwen4, ảnh
-//! chưa có.
+//! Ghép hội thoại theo template của model: ChatML (Qwen) hoặc `<|start_header_id|>` (Llama 3). Chỉ nhận
+//! đúng các template đã kiểm trên GGUF. Tool mới có cho Qwen4, ảnh chưa có.
 
 use super::*;
 use llmk_consts::tok::chat::*;
+
+mod llama;
 
 #[cfg(test)]
 mod real_tests;
@@ -82,6 +84,9 @@ pub struct ThinkingBoundary {
 pub(super) enum ChatKind {
     Qwen4,
     Qwen36,
+    Qwen3,
+    /// Không có thinking: mức thinking được yêu cầu không có tác dụng.
+    Llama3,
 }
 
 fn fingerprint(text: &str) -> (usize, u64) {
@@ -99,6 +104,8 @@ pub(super) fn identify(index: &GgufIndex) -> Option<ChatKind> {
     match fingerprint(text) {
         QWEN4 => Some(ChatKind::Qwen4),
         QWEN36 => Some(ChatKind::Qwen36),
+        QWEN3 => Some(ChatKind::Qwen3),
+        LLAMA3 => Some(ChatKind::Llama3),
         _ => None,
     }
 }
@@ -152,8 +159,11 @@ impl Tokenizer {
 
     /// Số token của `ids` (từ `chat_messages`) tới hết phần không phụ thuộc câu trả lời kế: ngay trước
     /// thẻ mở thinking của lượt assistant vừa mở. Yêu cầu sau của cùng hội thoại bắt đầu bằng đúng
-    /// phần này.
+    /// phần này. Llama không có thẻ thinking: cả `ids`.
     pub fn answer_start(&self, ids: &[u32]) -> Result<usize, TokError> {
+        if self.chat_kind == Some(ChatKind::Llama3) {
+            return Ok(ids.len());
+        }
         let think = special_id(self, THINK_START)?;
         Ok(ids.iter().rposition(|&id| id == think).unwrap_or(ids.len()))
     }
@@ -161,26 +171,36 @@ impl Tokenizer {
     /// Số token của `ids` (từ `chat_messages`) tới trước câu hỏi đầu tiên: phần `system` và khai báo tool,
     /// thường giống nhau giữa các cuộc chat.
     pub fn first_question(&self, ids: &[u32]) -> Result<usize, TokError> {
-        let open = [special_id(self, IM_START)?, normal_id(self, USER)?];
+        let open = [turn_id(self)?, normal_id(self, USER)?];
         Ok(ids.windows(2).position(|pair| pair == open).unwrap_or(0))
     }
 
     /// Số token của `ids` (từ `chat_messages`) tới trước lượt cuối cùng được mở.
     pub fn last_turn(&self, ids: &[u32]) -> Result<usize, TokError> {
-        let start = special_id(self, IM_START)?;
+        let start = turn_id(self)?;
         Ok(ids.iter().rposition(|&id| id == start).unwrap_or(0))
     }
 
-    pub fn thinking_boundary(&self) -> Result<ThinkingBoundary, TokError> {
+    /// `None` khi model không có thinking: mọi chữ sinh ra là câu trả lời.
+    pub fn thinking_boundary(&self) -> Result<Option<ThinkingBoundary>, TokError> {
         let kind = self.chat_kind()?;
-        Ok(ThinkingBoundary {
+        if kind == ChatKind::Llama3 {
+            return Ok(None);
+        }
+        Ok(Some(ThinkingBoundary {
             end_id: special_id(self, THINK_END)?,
             separator: match kind {
                 ChatKind::Qwen4 => "",
-                ChatKind::Qwen36 => DOUBLE_LF,
+                _ => DOUBLE_LF,
             },
-        })
+        }))
     }
+}
+
+/// Token mở một lượt.
+fn turn_id(tok: &Tokenizer) -> Result<u32, TokError> {
+    let llama = tok.chat_kind == Some(ChatKind::Llama3);
+    special_id(tok, if llama { HEADER } else { IM_START })
 }
 
 fn special_id(tok: &Tokenizer, name: &'static str) -> Result<u32, TokError> {
@@ -235,13 +255,13 @@ impl<'a> Frame<'a> {
         self.put(&body)
     }
 
-    /// Lượt system hoặc user.
+    /// Một lượt chỉ có nội dung.
     fn message(&mut self, role: &'static str, mut content: &str) -> Result<(), TokError> {
         self.put(&[self.start, normal_id(self.tok, role)?])?;
         // LF sau tên vai có thể ghép với đoạn trắng đầu của Qwen4.
         // Ví dụ user bắt đầu bằng LF thì hai LF dùng chung một ID.
         if content.starts_with(char::is_whitespace)
-            && let Some(head) = split::split(content).next()
+            && let Some(head) = self.tok.profile.pre.split(content).next()
             && head.ends_with(['\r', '\n'])
         {
             let mut prefix = String::new();
@@ -345,7 +365,50 @@ fn qwen36_turns(frame: &mut Frame<'_>, messages: &[ChatMessage<'_>]) -> Result<(
                 }
                 frame.put(&[frame.end, frame.lf])?;
             }
-            Role::Tool => return Err(TokError::Chat(NO_TOOLS_36)),
+            Role::Tool => return Err(TokError::Chat(NO_TOOLS)),
+        }
+    }
+    Ok(())
+}
+
+/// Luật của template Qwen3: nội dung giữ nguyên khoảng trắng, và chỉ các lượt assistant sau câu hỏi
+/// cuối giữ thinking.
+fn qwen3_turns(frame: &mut Frame<'_>, messages: &[ChatMessage<'_>]) -> Result<(), TokError> {
+    let asks = |message: &ChatMessage<'_>| {
+        let text = message.content;
+        message.role == Role::User
+            && !(text.contains(TOOL_RESPONSE) && text.contains(TOOL_RESPONSE_END))
+    };
+    let last = messages.len() - 1;
+    let last_query = messages.iter().rposition(asks).unwrap_or(last);
+    for (at, message) in messages.iter().enumerate() {
+        let mut content = message.content;
+        match message.role {
+            Role::System => frame.message(SYSTEM, content)?,
+            Role::User => frame.message(USER, content)?,
+            Role::Assistant => {
+                let mut reasoning = message.reasoning;
+                if reasoning.is_empty()
+                    && let Some((head, _)) = content.split_once(THINK_END)
+                {
+                    let head = head.trim_end_matches('\n');
+                    reasoning = head.rsplit(THINK_START).next().unwrap_or(head);
+                    let tail = content.rsplit(THINK_END).next().unwrap_or(content);
+                    content = tail.trim_start_matches('\n');
+                }
+                let reasoning = reasoning.trim_matches('\n');
+                if at <= last_query || (at < last && reasoning.is_empty()) {
+                    frame.message(ASSISTANT, content)?;
+                    continue;
+                }
+                let role = normal_id(frame.tok, ASSISTANT)?;
+                frame.put(&[frame.start, role, frame.lf, frame.think])?;
+                frame.text(&format!("\n{reasoning}\n"))?;
+                frame.put(&[frame.close])?;
+                frame.text(&format!("\n\n{}", content.trim_start_matches('\n')))?;
+                frame.put(&[frame.end, frame.lf])?;
+            }
+            Role::Tool => return Err(TokError::Chat(NO_TOOLS)),
         }
     }
     Ok(())
@@ -366,6 +429,9 @@ fn build(
     if messages.is_empty() {
         return Err(TokError::Chat("hội thoại rỗng"));
     }
+    if kind == ChatKind::Llama3 {
+        return llama::build(tok, messages, tools, &llama::today());
+    }
     let mut frame = Frame::new(tok)?;
     match kind {
         ChatKind::Qwen4 => {
@@ -385,23 +451,29 @@ fn build(
                 }
             }
         }
-        ChatKind::Qwen36 => {
+        _ => {
             if matches!(thinking, Thinking::On(Effort::XHigh | Effort::Low)) {
-                return Err(TokError::Chat("Qwen3.6 không hỗ trợ --effort khác high"));
+                return Err(TokError::Chat("chỉ Qwen4 hỗ trợ --effort khác high"));
             }
             if !tools.is_empty() || messages.iter().any(|m| !m.calls.is_empty()) {
-                return Err(TokError::Chat(NO_TOOLS_36));
+                return Err(TokError::Chat(NO_TOOLS));
             }
-            qwen36_turns(&mut frame, messages)?;
+            if kind == ChatKind::Qwen3 {
+                qwen3_turns(&mut frame, messages)?;
+            } else {
+                qwen36_turns(&mut frame, messages)?;
+            }
         }
     }
+    // Template Qwen3 để model tự viết `<think>` khi bật thinking. Mở sẵn thẻ đó cho ra cùng dãy ID mà
+    // mọi nơi đọc câu trả lời dùng chung một quy ước.
     let role = normal_id(tok, ASSISTANT)?;
     frame.put(&[frame.start, role, frame.lf, frame.think])?;
     match (kind, thinking) {
         (ChatKind::Qwen4, Thinking::On(_)) => {}
         (ChatKind::Qwen4, Thinking::Off) => frame.put(&[frame.close])?,
-        (ChatKind::Qwen36, Thinking::On(_)) => frame.put(&[frame.lf])?,
-        (ChatKind::Qwen36, Thinking::Off) => {
+        (_, Thinking::On(_)) => frame.put(&[frame.lf])?,
+        (_, Thinking::Off) => {
             let pair = normal_id(tok, DOUBLE_LF)?;
             frame.put(&[pair, frame.close, pair])?;
         }

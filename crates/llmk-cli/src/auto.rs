@@ -94,6 +94,7 @@ fn pick_card(job: &mut Job, index: &GgufIndex) -> Option<VramReport> {
 fn card_line(report: &VramReport) -> String {
     let total = report.total_bytes as f64 / GIB;
     let experts = match report.mode {
+        _ if report.expert_slot_bytes == 0 => "chứa cả model".to_string(),
         ExpertMode::Preload => "giữ được mọi expert".to_string(),
         ExpertMode::Lru => format!(
             "giữ được khoảng {} expert, phần còn lại lấy từ RAM",
@@ -119,12 +120,22 @@ fn pick_budget(
         let need = RamNeed::of(&plan, card.map_or(0, |card| card.pinned_bytes));
         pick_ram(&need, &Machine::from_status(&status)).map_err(fail)
     };
+    let most = card.and_then(VramReport::context_limit).unwrap_or(u32::MAX);
+    if open && job.auto.ctx {
+        job.ctx = job.ctx.min(most.max(CTX_STEP));
+    }
     let mut got = budget(job.ctx)?;
-    if open && job.auto.ctx && job.gpu {
-        let wide = budget(SERVE_WIDE)?;
+    let wide_ctx = SERVE_WIDE.min(most);
+    if open && job.auto.ctx && job.gpu && wide_ctx > job.ctx {
+        let wide = budget(wide_ctx)?;
         if wide.mode == ExpertMode::Preload {
-            (got, job.ctx) = (wide, SERVE_WIDE);
+            (got, job.ctx) = (wide, wide_ctx);
         }
+    }
+    if job.gpu && job.ctx > most {
+        eprintln!(
+            "llmk: card chỉ chứa khoảng {most} token ngữ cảnh cùng model này, dài hơn sẽ chậm đi nhiều lần"
+        );
     }
     job.ram = got.budget;
     eprintln!("llmk: tự chọn: {}, ngữ cảnh {}", ram_line(&got), job.ctx);

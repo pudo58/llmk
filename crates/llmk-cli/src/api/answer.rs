@@ -188,14 +188,15 @@ impl<'a> Live<'a> {
             calls: 0,
             broken: None,
         };
-        if thinking == Thinking::Off {
+        let boundary = tok.thinking_boundary().map_err(bad)?;
+        if thinking == Thinking::Off || boundary.is_none() {
             if let Some((more, text)) = head.take() {
                 ids.extend(more);
                 writer.open(&text);
             }
         } else if head.is_some() {
             // Để model nghĩ xong rồi mới mở lời gọi.
-            writer.pause = Some(tok.thinking_boundary().map_err(bad)?.end_id);
+            writer.pause = boundary.map(|b| b.end_id);
         }
         // Câu trả lời cũ không tính: chữ lẫn vào một lần rồi thì không được mở khoá cho lần sau.
         let asked = chat.messages.iter().filter(|m| m.role != Role::Assistant);

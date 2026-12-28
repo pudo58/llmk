@@ -274,6 +274,9 @@ fn feed(
     if batch == PREFILL_BATCH_DEFAULT && !llmk_env::PREFILL_BATCH.is_set() {
         batch = wide.unwrap_or(batch);
     }
+    // Lô cuối ngắn vẫn tốn gần như một lô đủ (chép lại expert, giải lại trọng số): gộp vào lô trước.
+    let joins = batch > 1 && !llmk_env::PREFILL_BATCH.is_set() && crate::decoder::joins_tail(dec);
+    let slack = if joins { batch / 4 } else { 0 };
     let tail = prefill_tail_for(dec);
     // Đuôi prompt nạp từng token: cache RAM/VRAM về lại thứ tự "theo token" trước decode.
     let batched_end = if batch > 1 {
@@ -303,8 +306,9 @@ fn feed(
         if room == 0 {
             break;
         }
-        let mut take = batch.min(batched_end.saturating_sub(at)).min(room);
-        if take > LONG_GAP && at + take == prompt.len() {
+        let left = batched_end.saturating_sub(at);
+        let mut take = if left <= batch + slack { left } else { batch }.min(room);
+        if slack == 0 && take > LONG_GAP && at + take == prompt.len() {
             // Lô lớn chừa đuôi tối đa `LONG_GAP` token, để mốc dưới đây sát cuối tài liệu.
             take = (take - 1) / LONG_GAP * LONG_GAP;
         }

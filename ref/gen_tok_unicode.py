@@ -9,23 +9,26 @@ VERSION = "15.0.0"
 
 
 def tables():
-    groups = {"LETTER_MARK": [], "NUMBER": [], "WHITE": []}
-    for code in range(0x110000):
-        category = unicodedata.category(chr(code))[0]
-        if category in "LM":
-            ranges = groups["LETTER_MARK"]
-        elif category == "N":
-            ranges = groups["NUMBER"]
-        # isspace() nhận cả U+001C–001F. Phép đo cho thấy chúng đi cùng dấu !.
-        elif category == "Z" or 0x09 <= code <= 0x0D or code == 0x85:
-            ranges = groups["WHITE"]
-        else:
-            continue
+    groups = {"LETTER_MARK": [], "MARK": [], "NUMBER": [], "WHITE": []}
 
+    def add(ranges, code):
         if ranges and ranges[-1][1] + 1 == code:
             ranges[-1] = (ranges[-1][0], code)
         else:
             ranges.append((code, code))
+
+    for code in range(0x110000):
+        category = unicodedata.category(chr(code))[0]
+        if category in "LM":
+            add(groups["LETTER_MARK"], code)
+            # `qwen2` không coi dấu tổ hợp là chữ.
+            if category == "M":
+                add(groups["MARK"], code)
+        elif category == "N":
+            add(groups["NUMBER"], code)
+        # isspace() nhận cả U+001C–001F. Phép đo cho thấy chúng đi cùng dấu !.
+        elif category == "Z" or 0x09 <= code <= 0x0D or code == 0x85:
+            add(groups["WHITE"], code)
     return groups
 
 

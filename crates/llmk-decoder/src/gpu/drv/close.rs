@@ -39,18 +39,10 @@ impl Drop for Device {
         self.pick_free();
         self.lot_free();
         self.tape_free();
-        if self.kv_back.host != 0 {
-            // SAFETY: buffer ghim do kv_back_start cấp; stream đã sync phía trên.
-            unsafe { (self.api.host_free)(self.kv_back.host as *mut c_void) };
-        }
-        for event in [
-            self.copy_done,
-            self.compute_done,
-            self.rb_event,
-            self.kv_back.event,
-        ]
-        .into_iter()
-        .chain(self.slot_done)
+        self.kv_back_free();
+        for event in [self.copy_done, self.compute_done, self.rb_event]
+            .into_iter()
+            .chain(self.slot_done)
         {
             if event != 0 {
                 // SAFETY: event do ensure_copy_stream tạo.

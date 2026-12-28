@@ -26,7 +26,9 @@ use llmk_consts::decoder::gpu::rt::{
     REGROW_BYTES, SSM_BUDGET, VICTIM_QUEUE,
 };
 
+mod attn_full;
 mod gemv;
+pub(crate) use attn_full::attention_full;
 pub(crate) use gemv::*;
 mod moe;
 pub(crate) use moe::*;

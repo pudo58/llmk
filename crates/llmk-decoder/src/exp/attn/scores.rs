@@ -200,10 +200,14 @@ pub(super) fn dot(a: &[f32], b: &[f32]) -> f32 {
     a.iter().zip(b).map(|(u, v)| u * v).sum()
 }
 
-/// Ghi K của vị trí `p` (mọi kv head, `k.len() = n_kv * head`) vào bản xếp làn.
+/// Ghi K của vị trí `p` (mọi kv head, `k.len() = n_kv * head`) vào bản xếp làn. Bản đang thiếu vị trí
+/// trước `p` (`KvLate::lanes`) thì để nguyên: nối vào sẽ để lại chỗ trống bằng 0 ở giữa.
 pub(super) fn push_lanes(lanes: &mut Vec<f32>, k: &[f32], p: usize, head: usize) {
     let blk_len = k.len() * DOT_LANES;
     let (blk, lane) = (p / DOT_LANES, p % DOT_LANES);
+    if lanes.len() < p.div_ceil(DOT_LANES) * blk_len {
+        return;
+    }
     if lanes.len() < (blk + 1) * blk_len {
         lanes.resize((blk + 1) * blk_len, 0.0);
     }

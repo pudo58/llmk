@@ -34,11 +34,11 @@ impl Tokenizer {
         while !rest.is_empty() {
             let found = special::find(self, rest, options.special);
             let end = found.map_or(rest.len(), |(pos, _)| pos);
-            for part in split::split(&rest[..end]) {
+            for part in self.profile.pre.split(&rest[..end]) {
                 let bytes = part.as_bytes();
                 if let &[byte] = bytes {
                     emit(self.byte_id(byte))?;
-                } else if self.profile.pre == Pre::WholeFirst
+                } else if self.profile.pre.whole_first()
                     && bytes.len() <= self.max_piece_len
                     && let Some(id) = self.whole(bytes)
                 {

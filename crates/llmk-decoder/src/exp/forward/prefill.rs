@@ -206,9 +206,9 @@ impl ExpModel {
         purpose: ChunkPurpose,
     ) -> Result<bool, ExpError> {
         let n = tokens.len();
-        // Lượt kiểm (Decode) chỉ có trên đường router 256/8 cố định. Lịch router CPU còn chặn lô
+        // Lượt kiểm (Decode) chỉ có trên đường router 256/8 cố định. Lịch có đường lùi còn chặn lô
         // vượt cỡ lưới kernel HC/combine theo lô, trước khi đổi residual.
-        let host = self.plan.prefill == Prefill::HostRows;
+        let host = self.plan.layer_fallback();
         let grid = n <= 65_535
             && n.checked_mul(self.cfg.hc * self.cfg.hidden)
                 .is_some_and(|v| v <= u32::MAX as usize);
@@ -223,7 +223,7 @@ impl ExpModel {
             return Err(ExpError::Layout("embedding không khớp hidden".into()));
         }
         // MoE theo lô giữ mọi expert của một lớp trong RAM cùng lúc; đi từng token chỉ giữ k ô.
-        // `HostRows` tự xét ở từng lớp.
+        // Lịch có đường lùi tự xét ở từng lớp.
         let unique = self.cfg.experts.min(n.saturating_mul(self.cfg.top_k));
         if !host && unique > session.expert_cache().available() {
             return Ok(false);
@@ -315,8 +315,8 @@ impl ExpModel {
             };
             seq.warm_keys.clone_from(order);
         }
-        // G1 chỉ hiểu router 256/8 (ID 8 bit, ngưỡng theo 8 ô): lịch router CPU không dùng.
-        seq.decode_cache = if self.plan.prefill == Prefill::HostRows {
+        // G1 chỉ hiểu router 256/8 (ID 8 bit, ngưỡng theo 8 ô): lịch khác không dùng.
+        seq.decode_cache = if self.plan.layer_fallback() {
             None
         } else {
             super::super::copy_plan::DecodeCache::configured(

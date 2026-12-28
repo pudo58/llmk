@@ -15,6 +15,42 @@ pub(crate) struct DenseBatch {
     pub on: bool,
     pub window: usize,
     pub(super) ptr: u64,
+    /// Attention nhìn cả prefix ngoài Qwen3-30B: vùng tạm cấp theo hình dạng này.
+    pub(super) span: Option<FullShape>,
+}
+
+/// Hình dạng attention mà `attn_full.ptx` nhận: head 128, nhìn cả prefix, không cổng.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct FullShape {
+    pub n_q: usize,
+    pub n_kv: usize,
+    pub hidden: usize,
+    /// RoPE xoay cặp chiều liền nhau (`llama`).
+    pub pairs: bool,
+}
+
+impl FullShape {
+    pub(crate) fn of(
+        (n_q, n_kv, head): (usize, usize, usize),
+        hidden: usize,
+        pairs: bool,
+    ) -> Option<Self> {
+        use llmk_consts::decoder::gpu::drv::attn_full::{GROUP_MAX, HEAD};
+        let fits = head == HEAD
+            && n_kv > 0
+            && n_q > 0
+            && n_q.is_multiple_of(n_kv)
+            && n_q / n_kv <= GROUP_MAX
+            && (n_q * head).is_multiple_of(256)
+            && hidden > 0
+            && hidden.is_multiple_of(256);
+        fits.then_some(Self {
+            n_q,
+            n_kv,
+            hidden,
+            pairs,
+        })
+    }
 }
 
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -57,11 +93,56 @@ pub(crate) fn attention_dense(
     }
 }
 
-/// Đợi K, V mới của lớp attention vừa xếp rồi nối vào cuối `k` và `v`.
-pub(crate) fn attention_kv_take(k: &mut Vec<f32>, v: &mut Vec<f32>) -> Result<(), GemvError> {
+/// Attention nhìn cả prefix của một lô `n` token, head 128 (`attn_full.ptx`).
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) struct FullAttention<'a> {
+    /// q, k, v, output.
+    pub weights: [&'a [u8]; 4],
+    /// Rỗng khi model không chuẩn hoá q/k.
+    pub norms: [&'a [u8]; 2],
+    pub slot: usize,
+    /// Số lớp attention của model và số vị trí nên chừa: K/V của mọi lớp được cấp cùng lúc.
+    pub slots: usize,
+    pub room: usize,
+    /// `[n, hidden]` vào và ra, trên card.
+    pub x: u64,
+    pub out: u64,
+    pub n: usize,
+    pub shape: FullShape,
+    /// `[n, 64]` cặp `(sin, cos)`.
+    pub table: &'a [f32],
+    pub eps: f32,
+    /// K, V của mọi vị trí trước lô.
+    pub keys: &'a [f32],
+    pub values: &'a [f32],
+}
+
+/// Xếp attention của cả lô lên card và lệnh đọc K/V mới (lấy bằng `attention_kv_take`). `false`: card
+/// không nhận, chưa xếp gì.
+pub(crate) fn attention_full(
+    plan: &mut DenseBatch,
+    job: &FullAttention<'_>,
+) -> Result<bool, GemvError> {
     #[cfg(any(windows, target_os = "linux"))]
     {
-        rt::attention_kv_take(k, v)
+        rt::attention_full(plan, job)
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        let _ = (plan, job);
+        Ok(false)
+    }
+}
+
+/// Đợi K, V mới của lớp attention vừa xếp rồi nối vào cuối `k` và `v`.
+pub(crate) fn attention_kv_take(
+    k: &mut Vec<f32>,
+    v: &mut Vec<f32>,
+    later: usize,
+) -> Result<(), GemvError> {
+    #[cfg(any(windows, target_os = "linux"))]
+    {
+        rt::attention_kv_take(k, v, later)
     }
     #[cfg(not(any(windows, target_os = "linux")))]
     {

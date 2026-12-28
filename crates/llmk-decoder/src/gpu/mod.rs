@@ -107,9 +107,23 @@ pub struct VramReport {
     pub ngram_cache_bytes: u64,
     /// Kiến trúc card như `sm_XY`; `None` khi driver không báo.
     pub arch: Option<u32>,
+    /// Byte K/V trên card của mỗi vị trí, 0 khi model có expert nhường chỗ được.
+    pub kv_row: u64,
 }
 
 impl VramReport {
+    /// Số token ngữ cảnh card chứa được cùng model FFN thường. Vượt quá thì Windows đẩy VRAM sang RAM
+    /// và chậm đi hàng chục lần.
+    pub fn context_limit(&self) -> Option<u32> {
+        // Vùng tạm của lô prefill và của trọng số FP16 đang giải.
+        const WORK: u64 = 1 << 30;
+        let room = self
+            .free_bytes
+            .saturating_sub(self.pinned_bytes + RESERVE + WORK);
+        let rows = room.checked_div(self.kv_row)? / 256 * 256;
+        Some(u32::try_from(rows).unwrap_or(u32::MAX))
+    }
+
     pub fn pinned_fits(&self) -> bool {
         self.shortfall_bytes == 0
     }
@@ -139,6 +153,7 @@ pub fn vram_report(index: &GgufIndex) -> Result<VramReport, String> {
     let layout = vram_layout(index)?;
     let mut report = report_from(name, free, total, &layout);
     report.arch = arch;
+    report.kv_row = crate::exp::dense_kv_row(index);
     Ok(report)
 }
 
@@ -187,8 +202,11 @@ pub(crate) struct AttnJob<'a> {
     pub out: &'a [u8],
     pub hidden: usize,
     pub x_dev: u64,
+    /// Rỗng khi model không chuẩn hoá q/k.
     pub q_norm: &'a [u8],
     pub k_norm: &'a [u8],
+    /// Có khi lõi đi `attn_full.ptx`.
+    pub full: Option<FullShape>,
     pub table: &'a [f32],
     pub slot: usize,
     pub n_q: usize,
@@ -362,6 +380,7 @@ impl DenseBatch {
             on: (16..=32768).contains(&n),
             window: window.min(n).next_multiple_of(64),
             ptr: 0,
+            span: None,
         }
     }
 }

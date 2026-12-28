@@ -85,7 +85,7 @@ impl ExpModel {
             // Chỉ còn khi một lớp lỗi: thả slot RAM nguồn trước khi báo lỗi đó.
             let _ = run.finish(session);
         }
-        let kept = cx.kv_done(&mut seq.state);
+        let kept = cx.kv_done(&mut seq.state, 0);
         ran?;
         kept?;
         crate::gpu::prefetch_release()?;
@@ -121,8 +121,8 @@ impl ExpModel {
         let weights = &self.weights;
         let (n, profile) = (cx.n, cx.profile);
         let (tokens, slots, bytes) = (cx.tokens, cx.slots, cx.bytes);
-        // Nạp sẵn chỉ có ở lịch router cố định.
-        let fixed = self.plan.card_router();
+        // Nạp sẵn chỉ có khi router của lô chạy trên card.
+        let fixed = self.plan.lot_router();
         let ffns: Vec<_> = weights.layers.iter().map(|w| &w.ffn).collect();
         // Lớp 1 đã cộng PLE theo đoạn trong lúc gom hàng (`ple_stream`).
         let mut ple_pre = false;

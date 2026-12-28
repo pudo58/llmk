@@ -395,6 +395,7 @@ fn sparse_decode_pipeline_matches_gather_bitwise() {
                 x_dev: x,
                 q_norm: norm,
                 k_norm: norm,
+                full: None,
                 table: &[],
                 slot: 0,
                 n_q: 16,

@@ -1,4 +1,5 @@
-//! Forward Qwen4-35B-A3B (`general.architecture = qwen4exp`) và Qwen3.5/3.6 MoE (`qwen35moe`).
+//! Forward Qwen4-35B-A3B (`general.architecture = qwen4exp`), Qwen3.5/3.6 MoE (`qwen35moe`),
+//! Qwen3 MoE (`qwen3moe`), và model FFN thường (`qwen3`, `llama`).
 //! Bản thu nhỏ `llmk.block_group` giữ nguyên ở các module bên ngoài.
 
 mod attn;
@@ -19,6 +20,7 @@ mod state;
 mod tensor;
 mod weights;
 
+pub(crate) use config::dense_kv_row;
 pub use config::runtime_state_bytes;
 #[cfg(test)]
 pub(crate) use deltanet::gdn;

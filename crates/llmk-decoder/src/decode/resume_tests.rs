@@ -123,7 +123,7 @@ fn reading_ahead_matches_a_full_read() {
 }
 
 /// Hai cuộc chat xen kẽ, một cuộc mới chung phần đầu, rồi quay lại từng cuộc: lần nào cũng giữ được phần đã
-/// đọc, và logits trùng với đọc một mạch.
+/// đọc, và logits trùng với đọc một mạch. Máy thiếu RAM thì các cuộc ngắn bị bỏ.
 #[test]
 #[ignore = "LLMK_GGUF, thêm LLMK_TEST_GPU để chạy card"]
 fn conversations_survive_each_other() {
@@ -147,6 +147,7 @@ fn conversations_survive_each_other() {
         let (all, timing) = case.session.close(talk).unwrap();
         (all, timing.kept_tokens as usize)
     };
+    case.session.dec.shelf.free_ram = Some(u64::MAX);
     let (a, kept) = ask(&mut case, &talk(300));
     assert_eq!(kept, 0);
     // Cuộc thứ hai chung phần đầu: sao từ mốc, không đụng cuộc thứ nhất.
@@ -174,6 +175,11 @@ fn conversations_survive_each_other() {
         assert_eq!(case.ask(fed, fed.len() - 1, 1).1, 0);
         assert!(case.logits(7) == got, "lệch với đọc một mạch");
     }
+    case.session.dec.shelf.free_ram = Some(0);
+    ask(&mut case, odd);
+    assert!(case.session.dec.shelf.is_empty());
+    let next = [&a[..], &ids[5..9]].concat();
+    assert_eq!(ask(&mut case, &next).1, 0);
 }
 
 /// Hai câu trả lời viết xen kẽ từng nhịp phải giống hệt khi viết riêng từng câu.

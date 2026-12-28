@@ -13,6 +13,7 @@ pub(crate) struct AttnLaunch<'a> {
     pub x_dev: u64,
     pub q_norm: u64,
     pub k_norm: u64,
+    pub full: Option<super::super::FullShape>,
     /// `(sin, cos)` IMRoPE phẳng: `[s0, c0, s1, c1, ..]`.
     pub table: &'a [f32],
     pub slot: usize,
@@ -64,6 +65,16 @@ pub(crate) trait AttnOps {
         kv_dim: usize,
     ) -> Result<(), GpuError>;
 
+    /// Như `attn_kv_sync` khi K/V trên card là FP16 (`attn_full.ptx`): `k`, `v` là f32, `kv_dim` số giá trị
+    /// mỗi hàng. Vùng được cấp với hàng `kv_dim / 2` f32.
+    fn half_kv_sync(
+        &mut self,
+        slot: usize,
+        k: &[f32],
+        v: &[f32],
+        kv_dim: usize,
+    ) -> Result<(), GpuError>;
+
     /// L11: q/k/v/indexer GEMV, norm + RoPE, ghi KV, attention decode, GEMV output — tất cả
     /// trên card. Đọc sớm (buffer ghim + event) k/v/khoá indexer mới và `inject` của HC;
     /// chỉ đợi tới đó, decode + output vẫn chạy khi host làm tiếp. Trả con trỏ output.
@@ -81,6 +92,16 @@ pub(crate) fn kv_growth(dev: &Device, positions: usize) -> u64 {
         copy = copy.max(old);
     }
     grow + copy
+}
+
+/// Như `kv_growth` cho `slots` lớp hàng `kv_dim`, tính cả lớp chưa cấp lần nào.
+pub(crate) fn kv_missing(dev: &Device, slots: usize, positions: usize, kv_dim: usize) -> u64 {
+    let want = positions.next_multiple_of(256);
+    let bytes = |rows: usize| (rows * kv_dim * 8) as u64;
+    let caps = (0..slots).map(|slot| dev.attn_kv.get(slot).map_or(0, |kv| kv.1));
+    let short: Vec<usize> = caps.filter(|&cap| cap < want).collect();
+    let grow: u64 = short.iter().map(|&cap| bytes(want - cap)).sum();
+    grow + bytes(short.into_iter().max().unwrap_or(0))
 }
 
 impl AttnOps for Device {
@@ -172,6 +193,35 @@ impl AttnOps for Device {
             let span = from * kv_dim..host_n * kv_dim;
             self.htod_bytes(ptr + from as u64 * row, f32_bytes(&k[span.clone()]))?;
             self.htod_bytes(ptr + (cap + from) as u64 * row, f32_bytes(&v[span]))?;
+        }
+        self.attn_kv[slot].2 = host_n;
+        Ok(())
+    }
+
+    fn half_kv_sync(
+        &mut self,
+        slot: usize,
+        k: &[f32],
+        v: &[f32],
+        kv_dim: usize,
+    ) -> Result<(), GpuError> {
+        let Some(&(ptr, cap, have)) = self.attn_kv.get(slot) else {
+            return Err(GpuError::msg("KV attention chưa cấp"));
+        };
+        let host_n = k.len() / kv_dim.max(1);
+        if ptr == 0 || host_n > cap || v.len() != k.len() {
+            return Err(GpuError::msg("KV attention lệch kích thước"));
+        }
+        let from = if have > host_n { 0 } else { have };
+        if from < host_n {
+            self.bind()?;
+            for (rows, at) in [(k, from), (v, cap + from)] {
+                let half = llmk_cpu::narrow_half(&rows[from * kv_dim..host_n * kv_dim]);
+                // SAFETY: u16 không có padding, đọc đúng số byte của vec; `htod_bytes` giữ bản sao.
+                let bytes =
+                    unsafe { std::slice::from_raw_parts(half.as_ptr().cast(), half.len() * 2) };
+                self.htod_bytes(ptr + (at * kv_dim * 2) as u64, bytes)?;
+            }
         }
         self.attn_kv[slot].2 = host_n;
         Ok(())

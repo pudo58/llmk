@@ -131,7 +131,8 @@ fn card_core(
     let (head, kv_dim) = (cfg.head_dim, cfg.n_kv * cfg.head_dim);
     let pipeline = card.kernel == AttentionKernel::Pipeline;
     let pos = state.tokens.len() as u32;
-    let table: Vec<f32> = imrope_table(head, pos, cfg.rope_dim, cfg.rope_base, cfg.rope_sections)
+    let table: Vec<f32> = cfg
+        .rope_at(pos)
         .into_iter()
         .flat_map(|(s, c)| [s, c])
         .collect();
@@ -166,8 +167,9 @@ fn card_core(
         out: w.out.bytes(session),
         hidden: cfg.hidden,
         x_dev,
-        q_norm: session.resident(w.q_norm),
-        k_norm: session.resident(w.k_norm),
+        q_norm: w.norms(session)[0],
+        k_norm: w.norms(session)[1],
+        full: w.plan.full_shape(),
         table: &table,
         slot,
         n_q: cfg.n_q,
@@ -219,7 +221,7 @@ fn host_core(
     let weights = proj_rows(session, cfg, w);
     // Không có khoá indexer thì bỏ GEMV thứ tư.
     let count = if w.idx_k.is_some() { 4 } else { 3 };
-    let mut qg = vec![0f32; cfg.n_q * cfg.head_dim * 2];
+    let mut qg = vec![0f32; cfg.q_rows()];
     let mut k = vec![0f32; kv_dim];
     let mut v = vec![0f32; kv_dim];
     let mut idx_raw = vec![0f32; cfg.indexer_dim];

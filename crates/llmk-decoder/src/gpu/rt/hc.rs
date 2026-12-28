@@ -214,7 +214,8 @@ pub(crate) fn mix_read(inject: &mut [f32], mixed: Option<&mut [f32]>) -> Result<
         .map_err(|err| GemvError::Device(err.msg))
 }
 
-/// `R[s] += (src + extra) * gains[s]` trên card. `src = 0` thì khối lấy từ `host`.
+/// `R[s] += (src + extra) * gains[s]` trên card. `src = 0` thì khối lấy từ `host`. Không có cả hai
+/// thì khối chỉ gồm `extra`.
 pub(crate) fn combine(
     src: u64,
     host: Option<&[f32]>,
@@ -225,6 +226,10 @@ pub(crate) fn combine(
     let mut slot = access();
     let Some(rt) = slot.as_mut() else {
         return Err(GemvError::Device("GPU đã tắt giữa token".into()));
+    };
+    let (host, extra) = match (src, host) {
+        (0, None) => (extra, None),
+        _ => (host, extra),
     };
     rt.dev
         .hc_combine(src, host, extra, gains, hidden)

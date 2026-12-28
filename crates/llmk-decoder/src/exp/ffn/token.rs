@@ -78,7 +78,8 @@ struct OnCard {
     missed: Vec<usize>,
 }
 
-/// Con trỏ đầu ra trên card (shared và expert có sẵn) và phần trượt tính trên CPU.
+/// Con trỏ đầu ra trên card (shared và expert có sẵn; 0 khi không có gì chạy trên card) và phần trượt
+/// tính trên CPU.
 pub(super) type Queued = (u64, Option<Vec<f32>>);
 
 impl Picked<'_> {
@@ -112,13 +113,17 @@ impl Picked<'_> {
         Ok(card)
     }
 
-    /// Xếp shared và phần `card` của token lên card. Trả con trỏ đầu ra, `None` khi card không nhận.
+    /// Xếp shared và phần `card` của token lên card. Trả con trỏ đầu ra, 0 khi không có gì để xếp,
+    /// `None` khi card không nhận.
     fn begin(
         &self,
         card: &OnCard,
         x_dev: u64,
         shared: Option<(SharedMats, f32)>,
     ) -> Result<Option<u64>, SessionError> {
+        if card.keys.is_empty() && shared.is_none() {
+            return Ok(Some(0));
+        }
         crate::gpu::moe_routed_begin(
             &card.keys,
             &card.scales,
@@ -157,13 +162,13 @@ impl Picked<'_> {
         &self,
         blobs: &[&[u8]],
         x_dev: u64,
-        shared: (SharedMats, f32),
+        shared: Option<(SharedMats, f32)>,
         admission: &mut Admission,
         since: &mut std::time::Instant,
     ) -> Result<Option<Queued>, SessionError> {
         let card = self.split(blobs)?;
         moe_tick(1, since);
-        let Some(y) = self.begin(&card, x_dev, Some(shared))? else {
+        let Some(y) = self.begin(&card, x_dev, shared)? else {
             return Ok(None);
         };
         moe_tick(2, since);
@@ -217,10 +222,14 @@ impl Picked<'_> {
         {
             // Card vẫn đang chạy trên scratch; đợi xong trước khi trả lỗi.
             let mut sink = vec![0f32; self.shape.hidden];
-            let _ = crate::gpu::moe_routed_finish(y, &mut sink);
+            if y != 0 {
+                let _ = crate::gpu::moe_routed_finish(y, &mut sink);
+            }
             return Err(err);
         }
-        crate::gpu::moe_routed_finish(y, out).map_err(layout_err)?;
+        if y != 0 {
+            crate::gpu::moe_routed_finish(y, out).map_err(layout_err)?;
+        }
         drop(card.holds);
         for (slot, value) in out.iter_mut().zip(&cpu) {
             *slot += value;
@@ -275,28 +284,47 @@ impl Picked<'_> {
     }
 }
 
-/// Ba ma trận shared của lớp trên card, nếu đã ghim ở đó.
+/// Ba ma trận shared của lớp trên card. `None` khi chưa ghim ở đó hoặc model không có shared.
 pub(super) fn shared_mats(
     session: &Session,
     cfg: &ExpConfig,
     w: &FfnWeights,
 ) -> Option<SharedMats> {
-    let [gate, up, down] = w.shared.map(|m| m.bytes(session));
+    let [gate, up, down] = w.shared.as_ref()?.mats.map(|m| m.bytes(session));
     crate::gpu::lookup_shared(gate, up, down, cfg.ffn, cfg.hidden)
 }
 
-/// Như `shared_mats`, cho đường đã chọn chạy trên card: thiếu là lỗi.
-pub(super) fn shared_on_card(
+/// Shared của một token cho `Picked`: `Some(None)` khi model không có shared, `Some(Some(..))` là ma
+/// trận trên card và cổng tại `x`. `None`: model có shared nhưng nó không ở card.
+pub(super) fn shared_job(
     session: &Session,
     cfg: &ExpConfig,
     w: &FfnWeights,
+    x: &[f32],
+) -> Option<Option<(SharedMats, f32)>> {
+    let Some(shared) = &w.shared else {
+        return Some(None);
+    };
+    shared_mats(session, cfg, w).map(|mats| Some((mats, gate_dot(&shared.gate, x))))
+}
+
+/// Như `shared_mats` kèm cổng, cho đường đã chọn chạy trên card: thiếu là lỗi.
+pub(super) fn shared_on_card<'a>(
+    session: &Session,
+    cfg: &ExpConfig,
+    w: &'a FfnWeights,
     layer: usize,
-) -> Result<SharedMats, ExpError> {
+) -> Result<(SharedMats, &'a [f32]), ExpError> {
     shared_mats(session, cfg, w)
+        .zip(w.shared.as_ref().map(|shared| shared.gate.as_slice()))
         .ok_or_else(|| ExpError::Layout(format!("shared expert lớp {layer} không ở card")))
 }
 
+/// Cổng sigmoid tại `x`; 1 khi không có cổng (FFN thường).
 pub(super) fn gate_dot(gate_vec: &[f32], x: &[f32]) -> f32 {
+    if gate_vec.is_empty() {
+        return 1.0;
+    }
     let mut dot = 0.0f32;
     for (w, v) in gate_vec.iter().zip(x) {
         dot += w * v;

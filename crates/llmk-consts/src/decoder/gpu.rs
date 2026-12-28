@@ -104,6 +104,30 @@ pub mod drv {
         pub const DENSE_MAX: usize = ATTN_SPLIT_MAX * super::super::ATTN_MAX_POS;
     }
 
+    pub mod attn_full {
+        /// Head q, head k/v mà các kernel `full_*` đóng sẵn. Số head khác dùng `span_*`.
+        pub const FIXED: (usize, usize) = (32, 4);
+
+        /// Độ rộng head của `attn_full.ptx`, và số head q tối đa mỗi nhóm.
+        pub const HEAD: usize = 128;
+        pub const GROUP_MAX: usize = 8;
+
+        /// Số token mỗi khối, số phần (warp) mỗi khối, và số f32 mỗi phần của một head:
+        /// `[max, tổng, đệm 2, 128 giá trị]`.
+        /// Nhóm ít head thì một khối `span_*` nhận nhiều token hơn (`FullShape::tile`).
+        pub const TILE: usize = 4;
+        pub const WARPS: usize = 8;
+        pub const PART: usize = 128 + 4;
+
+        /// Lúc viết: cứ chừng này vị trí thêm một khối, tối đa `SPLIT_MAX`.
+        pub const SPLIT_POS: usize = 256;
+        pub const SPLIT_MAX: usize = 8;
+
+        /// Từ chừng này token thì dùng `wide_part`, mỗi khối `WIDE_ROWS` hàng q.
+        pub const WIDE_MIN: usize = 32;
+        pub const WIDE_ROWS: usize = 128;
+    }
+
     pub mod long {
         /// K rồi V của một vị trí trên card, f32.
         pub const KV_BYTES: usize = 4096;
@@ -144,6 +168,9 @@ pub mod drv {
 
         pub const PROJ_W: usize = 2048 * 4096 * 2;
 
+        /// Số hàng mỗi khối của `int_rows`, `int_mat`, `int_swiglu` (`BAND` trong `gen_proj_int.py`).
+        pub const INT_BAND: u32 = 8;
+
         /// Số vị trí tối đa của một đoạn để `part_rows8` giữ điểm số trong bộ nhớ chia sẻ
         /// (`CAP` trong `gen_attn.py`).
         pub const GROUP_CAP: usize = 1024;
@@ -171,6 +198,9 @@ pub mod drv {
     pub mod moe {
         /// Bước A2: số token mỗi khối của `moe_route_batch` (buffer tạm ~3 MB với shared 512).
         pub const ROUTE_BATCH_TILE: usize = 256;
+
+        /// Số token mỗi khối của `ffn_lot`.
+        pub const FFN_TILE: usize = 512;
 
         /// Số cặp tối đa mỗi lần xếp của `moe_cold`: vùng tạm khoảng 7 MiB với intermediate 512 và
         /// hidden 2048. Lô 4K văn bản thường có trung bình khoảng 420 cặp mỗi lớp.

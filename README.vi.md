@@ -39,6 +39,8 @@ Runtime suy luận lai CPU + CUDA cho Qwen4 MoE và Qwen3.5/3.6 MoE, viết bằ
 | --- | --- | --- |
 | `qwen4exp` | Qwen4-35B-A3B | Mục tiêu chính, dùng được mọi tính năng |
 | `qwen35moe` | Qwen3.5/3.6-35B-A3B | Chat và API trên CPU và card, chưa có gọi tool. Quá 16.384 token thì attention về CPU và chậm đi vài lần |
+| `qwen3moe` | Qwen3-30B-A3B | Thử nghiệm: chat và API, chưa có gọi tool. Đọc prompt dài nhanh ngang Qwen4 trên RTX 4060 |
+| `qwen3`, `llama` | Qwen3 0.6B–14B, Llama 3.2 | Thử nghiệm: chat và API, chưa có gọi tool. Card phải chứa được cả model, không thì chạy bằng CPU. Đã thử với Qwen3-0.6B, Qwen3-4B và Llama-3.2-3B |
 
 Kiến trúc khác bị từ chối khi mở model.
 

@@ -1,3 +1,5 @@
+use std::mem::MaybeUninit;
+
 pub fn f16_to_f32(h: u16) -> f32 {
     let sign = ((h & 0x8000) as u32) << 16;
     let exp = ((h >> 10) & 0x1f) as u32;
@@ -58,9 +60,108 @@ pub fn f32_to_f16(val: f32) -> u16 {
     sign | ((exp16 as u16) << 10) | (mantissa as u16)
 }
 
+/// Nối `src` (f16) vào `dst`, đúng từng giá trị.
+pub fn widen_half(src: &[u16], dst: &mut Vec<f32>) {
+    // Mỗi phần 64 nghìn giá trị một luồng. Vùng mới của `dst` thường chưa chạm lần nào, nên phần lớn thời
+    // gian là hệ điều hành cấp trang: chia luồng cũng chia việc đó.
+    const PART: usize = 1 << 16;
+    dst.reserve(src.len());
+    let out = dst.spare_capacity_mut()[..src.len()].as_mut_ptr() as usize;
+    crate::parallel_for(src.len().div_ceil(PART), &|from, to| {
+        let (from, to) = (from * PART, (to * PART).min(src.len()));
+        // SAFETY: các phần không chồng nhau, nằm trong chỗ vừa chừa.
+        let out = unsafe {
+            std::slice::from_raw_parts_mut((out as *mut MaybeUninit<f32>).add(from), to - from)
+        };
+        widen_part(&src[from..to], out);
+    });
+    // SAFETY: mọi phần đã ghi đủ `src.len()` giá trị.
+    unsafe { dst.set_len(dst.len() + src.len()) };
+}
+
+/// Ghi mọi ô của `out` (dài bằng `src`).
+fn widen_part(src: &[u16], out: &mut [MaybeUninit<f32>]) {
+    let mut done = 0;
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("f16c") && std::arch::is_x86_feature_detected!("avx") {
+        // SAFETY: vừa kiểm F16C và AVX.
+        done = unsafe { half::widen(src, out) };
+    }
+    for (x, y) in src[done..].iter().zip(&mut out[done..]) {
+        y.write(f16_to_f32(*x));
+    }
+}
+
+/// Làm tròn `src` về f16 như card (`cvt.rn`). CPU không có F16C thì theo `f32_to_f16`.
+pub fn narrow_half(src: &[f32]) -> Vec<u16> {
+    let mut out = vec![0u16; src.len()];
+    let mut done = 0;
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("f16c") && std::arch::is_x86_feature_detected!("avx") {
+        // SAFETY: vừa kiểm F16C và AVX.
+        done = unsafe { half::narrow(src, &mut out) };
+    }
+    for (x, y) in src[done..].iter().zip(&mut out[done..]) {
+        *y = f32_to_f16(*x);
+    }
+    out
+}
+
+/// Tám giá trị một lần. Trả số phần tử đã đổi; phần lẻ để nơi gọi làm.
+#[cfg(target_arch = "x86_64")]
+mod half {
+    use std::arch::x86_64::*;
+    use std::mem::MaybeUninit;
+
+    #[target_feature(enable = "avx,f16c")]
+    pub(super) unsafe fn widen(src: &[u16], dst: &mut [MaybeUninit<f32>]) -> usize {
+        let (from, _) = src.as_chunks::<8>();
+        let (to, _) = dst.as_chunks_mut::<8>();
+        for (x, y) in from.iter().zip(to) {
+            // SAFETY: hai mảng tám phần tử, không cần căn.
+            unsafe {
+                _mm256_storeu_ps(
+                    y.as_mut_ptr().cast(),
+                    _mm256_cvtph_ps(_mm_loadu_si128(x.as_ptr().cast())),
+                )
+            };
+        }
+        from.len() * 8
+    }
+
+    #[target_feature(enable = "avx,f16c")]
+    pub(super) unsafe fn narrow(src: &[f32], dst: &mut [u16]) -> usize {
+        let (from, _) = src.as_chunks::<8>();
+        let (to, _) = dst.as_chunks_mut::<8>();
+        for (x, y) in from.iter().zip(to) {
+            // SAFETY: như trên.
+            unsafe {
+                let half =
+                    _mm256_cvtps_ph::<{ _MM_FROUND_TO_NEAREST_INT }>(_mm256_loadu_ps(x.as_ptr()));
+                _mm_storeu_si128(y.as_mut_ptr().cast(), half);
+            }
+        }
+        from.len() * 8
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn half_slices_round_trip_every_finite_value() {
+        let all: Vec<u16> = (0..=u16::MAX).filter(|h| (h >> 10) & 0x1f != 31).collect();
+        let mut wide = vec![7.0];
+        widen_half(&all, &mut wide);
+        assert_eq!(wide[0], 7.0);
+        for (h, w) in all.iter().zip(&wide[1..]) {
+            assert_eq!(w.to_bits(), f16_to_f32(*h).to_bits());
+        }
+        assert_eq!(narrow_half(&wide[1..]), all);
+        // Giữa hai giá trị thì về số chẵn.
+        assert_eq!(narrow_half(&[1.0 + 2f32.powi(-11); 9]), [0x3c00; 9]);
+    }
 
     #[test]
     fn subnormal_ties_round_up() {
