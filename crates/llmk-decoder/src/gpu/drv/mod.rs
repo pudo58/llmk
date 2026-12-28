@@ -222,6 +222,10 @@ pub(crate) struct Device {
     /// Đầu ra HC trên card: `y` (down_rows, inject = `y[rank..]`) rồi `mixed` căn 16 byte.
     hcb: u64,
     hcb_cap: usize,
+    /// Bằng `hcb` khi phần `inject` của HC một luồng (`plain_res`) đã được xoá về 0 và không ai ghi lại.
+    hcb_zero: u64,
+    /// Bảng RoPE của token chạy liền trên card, và byte đã chép.
+    rope: (u64, Vec<u8>),
     /// Offset f32 của `mixed` trong `hcb` và `rank`, `hc`, `hidden` của lần HC gần nhất.
     hc_shape: (usize, usize, usize, usize),
     /// Buffer cho khối và gain do host đẩy lên trước `hc_combine`.

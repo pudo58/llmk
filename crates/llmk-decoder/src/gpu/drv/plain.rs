@@ -3,7 +3,8 @@
 
 use super::ops::*;
 use super::{Device, GpuError, K_HCB_RMS};
-use llmk_consts::decoder::gpu::drv::plain::MIXED_AT;
+use llmk_consts::decoder::gpu::drv::plain::{MIXED_AT, STEP_MAX};
+use llmk_consts::decoder::gpu::kernel::K_PLAIN_STEP;
 
 pub(crate) trait PlainOps {
     /// Như `hc_res` với `hc = 1` và không trộn: `mixed = RMSNorm(residual) · norm` vào `hcb`,
@@ -40,12 +41,35 @@ impl PlainOps for Device {
         if hidden == 0 || norm_dev == 0 || hidden.saturating_mul(4) > self.res_cap {
             return Err(GpuError::msg("HC một luồng lệch kích thước"));
         }
-        // `bind` chạy combine đang treo trước khi đọc residual.
+        // Combine đang treo gộp vào bước chuẩn hoá nếu khớp hình dạng; không thì `bind` chạy nó trước.
+        let fused = match self.comb_pending.get() {
+            Some((_, _, _, h, total)) if h as usize == hidden && total as usize == hidden => {
+                self.comb_pending.take()
+            }
+            _ => None,
+        };
         self.bind()?;
         plain_hcb(self, hidden)?;
         let mixed = self.hcb + (MIXED_AT * 4) as u64;
-        self.memset_zero(self.hcb, MIXED_AT * 4)?;
-        self.launch_rms(self.res, norm_dev, mixed, hidden, 1, eps)?;
+        if self.hcb_zero != self.hcb {
+            self.memset_zero(self.hcb, MIXED_AT * 4)?;
+            self.hcb_zero = self.hcb;
+        }
+        match fused {
+            // Gain là hằng 1 và chỉ có một nguồn: cộng và chuẩn hoá trong một lượt đọc.
+            Some((src, 0, gain, _, _))
+                if self.flow_one() == gain && hidden.is_multiple_of(256) && hidden <= STEP_MAX =>
+            {
+                let (mut psrc, mut pres, mut pw, mut pout) = (src, self.res, norm_dev, mixed);
+                let (mut plen, mut peps) = (hidden as u32, eps);
+                let mut args = args![psrc, pres, pw, pout, plen, peps];
+                self.enqueue(self.kernels[K_PLAIN_STEP], 1, 256, &mut args)?
+            }
+            Some((src, extra, gain, _, _)) => {
+                self.launch_comb_rms(src, extra, gain, norm_dev, mixed, hidden, 1, eps)?
+            }
+            None => self.launch_rms(self.res, norm_dev, mixed, hidden, 1, eps)?,
+        }
         self.hc_shape = (MIXED_AT, 0, usize::from(with_inject), hidden);
         Ok(mixed)
     }
@@ -96,6 +120,7 @@ fn plain_hcb(dev: &mut Device, hidden: usize) -> Result<(), GpuError> {
         let old = dev.hcb;
         dev.hcb = 0;
         dev.hcb_cap = 0;
+        dev.hcb_zero = 0;
         dev.free_ptr(old);
         dev.hcb = dev.alloc(need)?;
         dev.hcb_cap = need;

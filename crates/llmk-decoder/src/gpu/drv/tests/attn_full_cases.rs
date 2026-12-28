@@ -105,6 +105,8 @@ fn check(dev: &mut Device, shape: FullShape, (base, n, splits): (usize, usize, u
     let part = put(&vec![f32::NAN; full_part_len(shape, n, splits)]);
     let row = (kv * 4) as u64;
     let pk = praw + (nq * head * 4) as u64;
+    // Một token: kernel ghi thêm bản sao hàng K, V mới (vùng ghim khi chạy thật).
+    let copy = put(&vec![0.0; kv]);
     dev.full_prep(&FullPrep {
         shape,
         raw: [praw, pk, pk + row],
@@ -118,8 +120,19 @@ fn check(dev: &mut Device, shape: FullShape, (base, n, splits): (usize, usize, u
         new: [k, v].map(|p| p + base as u64 * row / 2),
         tokens: n,
         eps: 1e-6,
+        host: if n == 1 { copy } else { 0 },
     })
     .unwrap();
+    if n == 1 {
+        let row = (kv * 2) as u64;
+        let (mut have, mut want) = (vec![0u8; 2 * kv * 2], vec![0u8; kv * 2]);
+        dev.dtoh_bytes(&mut have, copy).unwrap();
+        for (cache, got) in [k, v].iter().zip(have.chunks(kv * 2)) {
+            dev.dtoh_bytes(&mut want, cache + base as u64 * row)
+                .unwrap();
+            assert!(got == want, "{shape:?}: bản sao K/V lệch cache");
+        }
+    }
     dev.full_core(&FullCore {
         shape,
         q: qo,
@@ -170,7 +183,7 @@ fn check(dev: &mut Device, shape: FullShape, (base, n, splits): (usize, usize, u
             }
         }
     }
-    for ptr in [praw, ones, shift, tab, k, v, qo, out, part] {
+    for ptr in [praw, ones, shift, copy, tab, k, v, qo, out, part] {
         dev.free_ptr(ptr);
     }
 }

@@ -255,7 +255,17 @@ pub const K_SPAN64_PART: usize = 119;
 pub const K_SPAN64_MERGE: usize = 120;
 pub const K_WIDE64_PART: usize = 121;
 
-pub const KERNEL_NAMES: [&CStr; 122] = [
+/// Như các kernel `sketch_*` cho LM head có số cột khác 2.048 (`sketch_any.ptx`).
+pub const K_SKETCH_ANY_SCAN: usize = 122;
+pub const K_SKETCH_ANY_SEED: usize = 123;
+pub const K_SKETCH_ANY_EXACT: usize = 124;
+pub const K_SKETCH_ANY_SEEDS: usize = 125;
+pub const K_SKETCH_ANY_LEAD: usize = 126;
+
+/// Cộng residual rồi RMSNorm của model một luồng (`plain_step.ptx`).
+pub const K_PLAIN_STEP: usize = 127;
+
+pub const KERNEL_NAMES: [&CStr; 128] = [
     c"gemv",
     c"dequant",
     c"q4gemv",
@@ -378,4 +388,10 @@ pub const KERNEL_NAMES: [&CStr; 122] = [
     c"span64_part",
     c"span64_merge",
     c"wide64_part",
+    c"sketch_any_scan",
+    c"sketch_any_seed",
+    c"sketch_any_exact",
+    c"sketch_any_seeds",
+    c"sketch_any_lead",
+    c"plain_step",
 ];

@@ -65,3 +65,44 @@ fn flow_gate_matches_host_bits() {
         dev.free_ptr(ptr);
     }
 }
+
+/// `plain_step` trùng bit với `comb_rms` khi gain bằng 1, ở residual lẫn đầu ra.
+#[test]
+fn plain_step_matches_the_two_pass_kernel() {
+    use llmk_consts::decoder::gpu::kernel::K_PLAIN_STEP;
+    let Some(mut dev) = open_or_skip() else {
+        return;
+    };
+    let wave = |n: usize, step: f32| -> Vec<f32> {
+        (0..n).map(|i| (i as f32 * step).sin() * 3.0).collect()
+    };
+    for hidden in [256, 1536, 2048, 3584, 4096, 8192] {
+        let mut put = |data: &[f32]| {
+            let ptr = dev.alloc(data.len() * 4).unwrap();
+            dev.upload(ptr, f32_bytes(data)).unwrap();
+            ptr
+        };
+        let (mut src, mut norm) = (put(&wave(hidden, 0.37)), put(&wave(hidden, 0.011)));
+        let old = wave(hidden, 1.93);
+        let (mut a, mut b) = (put(&old), put(&old));
+        let (mut out_a, mut out_b) = (put(&old), put(&old));
+        let mut one = put(&[1.0; 4]);
+        let (mut none, mut len, mut eps) = (0u64, hidden as u32, 1e-6f32);
+        let mut args = args![src, none, one, a, norm, out_a, len, eps];
+        let two_pass = dev.kernels[K_COMB_RMS];
+        dev.enqueue(two_pass, 1, 256, &mut args).unwrap();
+        let mut args = args![src, b, norm, out_b, len, eps];
+        let step = dev.kernels[K_PLAIN_STEP];
+        dev.enqueue(step, 1, 256, &mut args).unwrap();
+        let mut bits = |ptr: u64| {
+            let mut row = vec![0f32; hidden];
+            dev.read_f32(ptr, &mut row).unwrap();
+            row.into_iter().map(f32::to_bits).collect::<Vec<_>>()
+        };
+        assert_eq!(bits(a), bits(b), "{hidden}");
+        assert_eq!(bits(out_a), bits(out_b), "{hidden}");
+        for ptr in [src, norm, a, b, out_a, out_b, one] {
+            dev.free_ptr(ptr);
+        }
+    }
+}

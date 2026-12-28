@@ -61,6 +61,7 @@ impl Drop for Device {
         self.free_ptr(self.y);
         self.free_ptr(self.res);
         self.free_ptr(self.hcb);
+        self.free_ptr(self.rope.0);
         self.free_ptr(self.comb);
         self.flow_release();
         self.free_ptr(self.batch_tmp);

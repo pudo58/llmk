@@ -101,7 +101,7 @@ impl FullShape {
     }
 
     /// `full_*` đóng sẵn hình dạng này.
-    fn fixed(self) -> bool {
+    pub(super) fn fixed(self) -> bool {
         (self.n_q, self.n_kv, self.head) == (FIXED.0, FIXED.1, 128) && !self.pairs && !self.bias
     }
 
@@ -129,6 +129,9 @@ pub(crate) struct FullPrep {
     pub new: [u64; 2],
     pub tokens: usize,
     pub eps: f32,
+    /// Vùng ghim trong RAM nhận thêm bản sao hàng K rồi hàng V của token duy nhất, do chính kernel ghi; 0 là
+    /// không. `full_*` không có tham số này.
+    pub host: u64,
 }
 
 /// Con trỏ của một lần `full_core`.
@@ -176,7 +179,7 @@ impl AttnFullOps for Device {
         let (mut tab, mut qo, mut eps) = (job.table, job.q, job.eps);
         let mut half = (s.head / 2) as u32;
         let (cols, rows) = ((s.n_q + s.n_kv) as u32, job.tokens as u32);
-        if s.fixed() && qn != 0 {
+        if s.fixed() && qn != 0 && job.host == 0 {
             let mut args = args![raw, rk, rv, qn, kn, tab, half, qo, ko, vo, eps];
             return self.enqueue_2d(
                 self.kernels[K_FULL_PREP],
@@ -193,8 +196,9 @@ impl AttnFullOps for Device {
             (_, true) => 2,
         };
         let mut pairs = u32::from(s.pairs);
+        let mut host = job.host;
         let mut args = args![
-            raw, rk, rv, qn, kn, tab, half, qo, ko, vo, eps, nq, nkv, norm, pairs
+            raw, rk, rv, qn, kn, tab, half, qo, ko, vo, eps, nq, nkv, norm, pairs, host
         ];
         self.enqueue_2d(
             self.kernels[s.kernels()[0]],
@@ -304,6 +308,7 @@ fn lot(
             new: [k + old, v + old],
             tokens: m,
             eps: j.eps,
+            host: 0,
         })?;
         dev.full_core(&FullCore {
             shape,

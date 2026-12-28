@@ -126,6 +126,15 @@ pub(super) fn gemv_ty(ty: GgmlType) -> bool {
     )
 }
 
+/// Byte bản phác 2 bit của LM head Q6_K: các bit, `[scale, sai số]` và vùng làm việc của mỗi hàng.
+pub(super) fn sketch_bytes(index: &GgufIndex) -> u64 {
+    let head = index.tensors.iter().find(|t| t.name == "output.weight");
+    match head.map(|t| (t.ty, t.dims.as_slice())) {
+        Some((GgmlType::Q6K, &[cols, rows])) => rows * (cols / 4 + 16),
+        _ => 0,
+    }
+}
+
 pub(super) fn report_from(name: String, free: u64, total: u64, layout: &VramLayout) -> VramReport {
     let budget = free.saturating_sub(RESERVE);
     let decision = decide(
@@ -152,6 +161,7 @@ pub(super) fn report_from(name: String, free: u64, total: u64, layout: &VramLayo
             ngram_cache_bytes: 0,
             arch: None,
             kv_row: 0,
+            sketch_bytes: 0,
         },
         Err(_) => VramReport {
             name,
@@ -166,6 +176,7 @@ pub(super) fn report_from(name: String, free: u64, total: u64, layout: &VramLayo
             ngram_cache_bytes: 0,
             arch: None,
             kv_row: 0,
+            sketch_bytes: 0,
         },
     }
 }

@@ -109,6 +109,8 @@ pub struct VramReport {
     pub arch: Option<u32>,
     /// Byte K/V trên card của mỗi vị trí, 0 khi model có expert nhường chỗ được.
     pub kv_row: u64,
+    /// Byte bản phác LM head của model FFN thường (`rt::sketch`), 0 khi không dựng được.
+    pub sketch_bytes: u64,
 }
 
 impl VramReport {
@@ -119,7 +121,7 @@ impl VramReport {
         const WORK: u64 = 1 << 30;
         let room = self
             .free_bytes
-            .saturating_sub(self.pinned_bytes + RESERVE + WORK);
+            .saturating_sub(self.pinned_bytes + self.sketch_bytes + RESERVE + WORK);
         let rows = room.checked_div(self.kv_row)? / 256 * 256;
         Some(u32::try_from(rows).unwrap_or(u32::MAX))
     }
@@ -154,6 +156,9 @@ pub fn vram_report(index: &GgufIndex) -> Result<VramReport, String> {
     let mut report = report_from(name, free, total, &layout);
     report.arch = arch;
     report.kv_row = crate::exp::dense_kv_row(index);
+    if report.kv_row > 0 {
+        report.sketch_bytes = layout::sketch_bytes(index);
+    }
     Ok(report)
 }
 

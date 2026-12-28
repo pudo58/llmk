@@ -25,11 +25,11 @@ impl Rng {
 }
 
 /// Hàng Q6_K ngẫu nhiên, thang khác nhau giữa các hàng.
-fn matrix(rng: &mut Rng, rows: usize) -> Vec<u8> {
-    let mut raw = Vec::with_capacity(rows * COLS / 256 * 210);
+fn matrix(rng: &mut Rng, rows: usize, cols: usize) -> Vec<u8> {
+    let mut raw = Vec::with_capacity(rows * cols / 256 * 210);
     for _ in 0..rows {
         let scale = 0x1000 + (rng.next() % 0x200) as u16;
-        for _ in 0..COLS / 256 {
+        for _ in 0..cols / 256 {
             let q: Vec<u8> = (0..256)
                 .map(|_| (rng.normal() * 11.0).round().clamp(-32.0, 31.0) as i8 + 32)
                 .map(|v| v as u8)
@@ -55,19 +55,20 @@ fn matrix(rng: &mut Rng, rows: usize) -> Vec<u8> {
 }
 
 fn upload(dev: &mut crate::gpu::drv::Device, raw: &[u8], rows: usize) -> (DevMat, Sketch) {
+    let cols = raw.len() / rows / 210 * 256;
     let ptr = dev.alloc(raw.len()).unwrap();
     dev.upload(ptr, raw).unwrap();
     let mat = DevMat {
         ptr,
         rows,
-        cols: COLS,
+        cols,
         kind: DevKind::Q6,
     };
-    let (bits, meta) = sketch_rows(raw, rows).unwrap();
+    let (bits, meta) = sketch_rows(raw, rows, cols).unwrap();
     let bits: Vec<u8> = bits.iter().flat_map(|v| v.to_le_bytes()).collect();
     let meta: Vec<u8> = meta.iter().flat_map(|v| v.to_le_bytes()).collect();
     let at = dev
-        .alloc(bits.len() + meta.len() + 256 + Sketch::work_bytes(rows))
+        .alloc(bits.len() + meta.len() + 256 + Sketch::work_bytes(rows, cols))
         .unwrap();
     dev.upload(at, &bits).unwrap();
     dev.upload(at + bits.len() as u64, &meta).unwrap();
@@ -85,27 +86,34 @@ fn sketch_picks_the_same_token_as_a_full_scan() {
     let Some(mut dev) = open_or_skip() else {
         return;
     };
+    // Kernel đóng sẵn 2.048 cột, rồi `sketch_any_*`: dưới một đoạn, một đoạn lẻ, và nhiều đoạn.
+    for (cols, turns) in [(COLS, 200), (1536, 60), (2560, 60), (4096, 60)] {
+        same_token(&mut dev, cols, turns);
+    }
+}
+
+fn same_token(dev: &mut crate::gpu::drv::Device, cols: usize, turns: usize) {
     let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
     // Số hàng lệch cả nhóm 32 lẫn khối 256.
     let rows = BLOCK * 37 + 45;
-    let mut raw = matrix(&mut rng, rows);
+    let mut raw = matrix(&mut rng, rows, cols);
     // Hai hàng giống hệt: điểm bằng nhau, hàng lớn hơn phải thắng.
     let row = raw.len() / rows;
     let copy = raw[300 * row..301 * row].to_vec();
     raw[9000 * row..9001 * row].copy_from_slice(&copy);
-    let (mat, sketch) = upload(&mut dev, &raw, rows);
-    let mut twin = vec![0f32; COLS];
+    let (mat, sketch) = upload(dev, &raw, rows);
+    let mut twin = vec![0f32; cols];
     for (block, out) in copy.as_chunks::<210>().0.iter().zip(twin.chunks_mut(256)) {
         llmk_cpu::dequant_block_q6_k(block, out).unwrap();
     }
     assert_eq!(dev.greedy(mat, &twin).unwrap(), Some(9000));
     assert_eq!(dev.greedy_sketch(mat, sketch, &twin).unwrap(), Some(9000));
-    for turn in 0..200 {
-        let mut x: Vec<f32> = (0..COLS).map(|_| rng.normal()).collect();
+    for turn in 0..turns {
+        let mut x: Vec<f32> = (0..cols).map(|_| rng.normal()).collect();
         if turn % 4 == 1 {
             // Vài chiều rất lớn, như đầu ra thật của model.
             for _ in 0..3 {
-                x[(rng.next() % COLS as u64) as usize] *= 60.0;
+                x[(rng.next() % cols as u64) as usize] *= 60.0;
             }
         }
         if turn % 4 == 2 {
@@ -114,13 +122,17 @@ fn sketch_picks_the_same_token_as_a_full_scan() {
         }
         let want = dev.greedy(mat, &x).unwrap();
         assert!(want.is_some());
-        assert_eq!(dev.greedy_sketch(mat, sketch, &x).unwrap(), want, "{turn}");
+        assert_eq!(
+            dev.greedy_sketch(mat, sketch, &x).unwrap(),
+            want,
+            "{cols} {turn}"
+        );
     }
     assert_eq!(
-        dev.greedy_sketch(mat, sketch, &vec![0.0; COLS]).unwrap(),
-        dev.greedy(mat, &vec![0.0; COLS]).unwrap()
+        dev.greedy_sketch(mat, sketch, &vec![0.0; cols]).unwrap(),
+        dev.greedy(mat, &vec![0.0; cols]).unwrap()
     );
-    let mut bad = vec![1.0; COLS];
+    let mut bad = vec![1.0; cols];
     bad[7] = f32::NAN;
     assert_eq!(dev.greedy_sketch(mat, sketch, &bad).unwrap(), None);
     let other = Sketch { of: 1, ..sketch };
@@ -135,19 +147,25 @@ fn sketch_lists_the_same_leaders_as_the_full_logits() {
     let Some(mut dev) = open_or_skip() else {
         return;
     };
+    for (cols, turns) in [(COLS, 120), (1536, 36), (3584, 36)] {
+        same_leaders(&mut dev, cols, turns);
+    }
+}
+
+fn same_leaders(dev: &mut crate::gpu::drv::Device, cols: usize, turns: usize) {
     let mut rng = Rng(0x2545_f491_4f6c_dd1d);
     let rows = BLOCK * 37 + 45;
-    let mut raw = matrix(&mut rng, rows);
+    let mut raw = matrix(&mut rng, rows, cols);
     let row = raw.len() / rows;
     let copy = raw[300 * row..301 * row].to_vec();
     raw[9000 * row..9001 * row].copy_from_slice(&copy);
-    let (mat, sketch) = upload(&mut dev, &raw, rows);
+    let (mat, sketch) = upload(dev, &raw, rows);
     let mut logits = vec![0f32; rows];
-    for turn in 0..120 {
-        let mut x: Vec<f32> = (0..COLS).map(|_| rng.normal()).collect();
+    for turn in 0..turns {
+        let mut x: Vec<f32> = (0..cols).map(|_| rng.normal()).collect();
         if turn % 3 == 1 {
             for _ in 0..3 {
-                x[(rng.next() % COLS as u64) as usize] *= 60.0;
+                x[(rng.next() % cols as u64) as usize] *= 60.0;
             }
         }
         dev.gemv_kind(mat, &x, &mut logits).unwrap();
@@ -162,13 +180,13 @@ fn sketch_lists_the_same_leaders_as_the_full_logits() {
         assert_eq!(bits(&got), bits(&want[..got.len()]), "{turn}");
     }
     // Mọi điểm bằng nhau thì danh sách tràn; NaN, hoặc `k` lớn hơn số khối: để host lo.
-    let zero = vec![0.0; COLS];
+    let zero = vec![0.0; cols];
     assert_eq!(dev.top_sketch(mat, sketch, &zero, 20).unwrap(), None);
-    let mut bad = vec![1.0; COLS];
+    let mut bad = vec![1.0; cols];
     bad[7] = f32::NAN;
     assert_eq!(dev.top_sketch(mat, sketch, &bad, 20).unwrap(), None);
     assert_eq!(
-        dev.top_sketch(mat, sketch, &vec![1.0; COLS], 39).unwrap(),
+        dev.top_sketch(mat, sketch, &vec![1.0; cols], 39).unwrap(),
         None
     );
     dev.free_ptr(sketch.bits);
@@ -180,11 +198,11 @@ fn sketch_lists_the_same_leaders_as_the_full_logits() {
 fn sketch_timing() {
     let mut dev = open_or_skip().unwrap();
     let mut rng = Rng(77);
-    let unit = matrix(&mut rng, 4096);
+    let unit = matrix(&mut rng, 4096, COLS);
     let rows = 248_320;
     let raw: Vec<u8> = unit.iter().copied().cycle().take(rows * 1680).collect();
     let tick = std::time::Instant::now();
-    drop(sketch_rows(&raw, rows));
+    drop(sketch_rows(&raw, rows, COLS));
     eprintln!("dựng {:?}", tick.elapsed());
     let (mat, sketch) = upload(&mut dev, &raw, rows);
     let x: Vec<f32> = (0..COLS).map(|_| rng.normal()).collect();

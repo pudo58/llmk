@@ -90,7 +90,7 @@ pub(super) fn run(
     if flow.mode.block {
         crate::gpu::flow_close()?;
     }
-    crate::gpu::mix_read(&mut [], Some(&mut mixed))?;
+    crate::gpu::mix_ahead(&mut mixed)?;
     if flow.mode.block {
         model.flow_finish(&flow, &mut seq.state)?;
     }

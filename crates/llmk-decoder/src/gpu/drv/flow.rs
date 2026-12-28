@@ -27,6 +27,8 @@ pub(crate) struct Flow {
     route: Cell<u64>,
     /// `flow_delta` đã tính gain cho combine kế.
     gain: bool,
+    /// Ô f32 bằng 1 trên card: gain của HC một luồng, vì inject luôn bằng 0.
+    one: u64,
 }
 
 /// Trọng số và trạng thái một lớp DeltaNet, tất cả trên card.
@@ -97,6 +99,9 @@ pub(crate) trait FlowOps {
     /// Buffer gain và vector của combine, ít nhất `need` byte.
     fn comb_reserve(&mut self, need: usize) -> Result<(), GpuError>;
 
+    /// Ô f32 bằng 1 mà `flow_combine` dùng làm gain của HC một luồng; 0 khi chưa mở.
+    fn flow_one(&self) -> u64;
+
     fn flow_release(&mut self);
 }
 
@@ -114,6 +119,8 @@ impl FlowOps for Device {
             self.stream_sync()?;
             self.flow_release();
             self.flow.rows = self.alloc(rows)?;
+            self.flow.one = self.alloc(16)?;
+            self.htod_bytes(self.flow.one, &1f32.to_le_bytes())?;
             self.flow.layers = layers;
             let mut ptr: *mut c_void = std::ptr::null_mut();
             // SAFETY: context current; need > 0.
@@ -212,11 +219,17 @@ impl FlowOps for Device {
         }
         self.bind()?;
         self.comb_reserve((hc.next_multiple_of(4) + hidden) * 4)?;
-        if !std::mem::take(&mut self.flow.gain) {
-            self.flow_gate([0; 4], 0, self.comb)?;
-        }
+        let plain = self.hc_shape.1 == 0 && self.hcb_zero != 0 && self.hcb_zero == self.hcb;
+        let gain = match std::mem::take(&mut self.flow.gain) {
+            true => self.comb,
+            false if plain && hc == 1 && self.flow.one != 0 => self.flow.one,
+            false => {
+                self.flow_gate([0; 4], 0, self.comb)?;
+                self.comb
+            }
+        };
         self.comb_pending
-            .set(Some((src, 0, self.comb, hidden as u32, total as u32)));
+            .set(Some((src, 0, gain, hidden as u32, total as u32)));
         Ok(())
     }
 
@@ -334,9 +347,14 @@ impl FlowOps for Device {
         Ok(())
     }
 
+    fn flow_one(&self) -> u64 {
+        self.flow.one
+    }
+
     fn flow_release(&mut self) {
         let old = std::mem::take(&mut self.flow);
         self.free_ptr(old.rows);
+        self.free_ptr(old.one);
         if old.host != 0 {
             // SAFETY: buffer do `flow_open` cấp; caller đã đợi stream.
             unsafe { (self.api.host_free)(old.host as *mut c_void) };

@@ -8,6 +8,7 @@ pub(super) fn upload_mat(
     dev: &mut Device,
     mat: &MatSpec,
     raw: &[u8],
+    place: Option<u64>,
 ) -> Result<(DevKind, u64), GpuError> {
     let bytes = mat.bytes;
     let (kind, ptr) = if mat.form == DevForm::F32 {
@@ -24,9 +25,14 @@ pub(super) fn upload_mat(
         }
         (DevKind::F32, ptr)
     } else if matches!(mat.form, DevForm::Q4 | DevForm::Q6 | DevForm::Q8) {
-        let ptr = dev.alloc(bytes as usize)?;
+        let ptr = match place {
+            Some(ptr) => ptr,
+            None => dev.alloc(bytes as usize)?,
+        };
         if let Err(err) = dev.upload(ptr, raw) {
-            dev.free_ptr(ptr);
+            if place.is_none() {
+                dev.free_ptr(ptr);
+            }
             return Err(err);
         }
         if bytes >= 64 * 1024 * 1024 {

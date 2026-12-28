@@ -211,6 +211,9 @@ pub mod drv {
         /// Chỗ `mixed` trong `hcb` (số f32) của HC một luồng: `inject` ở `hcb[0]`, `mixed`
         /// căn 16 byte.
         pub const MIXED_AT: usize = 4;
+
+        /// Số cột tối đa của `plain_step`.
+        pub const STEP_MAX: usize = 8192;
     }
 
     pub mod moe_group {
@@ -291,9 +294,20 @@ pub mod rt {
 pub const MIN_ARCH: u32 = 80;
 
 /// Bản phác 2 bit của LM head, xem `gpu/gen_sketch.py`.
+/// Các ma trận cùng đọc một vector `x`, xếp theo thứ tự nối. Cạnh nhau, cùng dạng và cùng số cột thì nằm liền
+/// trong VRAM, để `GemvOps::launch_joined` nhân chúng như một ma trận.
+pub const TOGETHER: [&[&str]; 2] = [
+    &["attn_q.weight", "attn_k.weight", "attn_v.weight"],
+    &["ffn_gate.weight", "ffn_up.weight"],
+];
+
 pub mod sketch {
-    /// Kernel viết cho đúng số cột này.
+    /// Số cột đóng sẵn trong `sketch.ptx`. Số cột khác (bội số của 256, tới `COLS_MAX`) dùng `sketch_any.ptx`.
     pub const COLS: usize = 2048;
+    pub const COLS_MAX: usize = 8192;
+
+    /// Model không có expert: dựng bản phác xong phải còn trống chừng này VRAM cho K/V.
+    pub const DENSE_SPARE: u64 = 1 << 30;
 
     /// Số hàng một khối `sketch_scan` chấm.
     pub const BLOCK: usize = 256;

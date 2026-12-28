@@ -63,6 +63,10 @@ pub(crate) trait GemvOps {
 
     fn launch_kind(&self, mat: DevMat, x: u64, y: u64) -> Result<(), GpuError>;
 
+    /// `launch_kind` cho các ma trận cùng đọc `x`. Ma trận nằm liền nhau trong VRAM và có đầu ra liền nhau thì
+    /// chạy chung một lượt; mỗi hàng vẫn tính như cũ nên trùng bit.
+    fn launch_joined(&self, items: &[(DevMat, u64)], x: u64) -> Result<(), GpuError>;
+
     /// Q4_K/Q6_K GEMV bản 2 (`gemv2_vec.py`): 4 warp mỗi khối, `split` warp chia một hàng.
     /// `x` phải căn 16 byte.
     /// Gom các GEMV của mỗi pha thành nhóm cùng loại và hình dạng, ghi bảng con trỏ của mọi
@@ -354,6 +358,22 @@ impl GemvOps for Device {
                 self.enqueue(self.kernels[K_GEMV], rows, BLOCK, &mut args)
             }
         }
+    }
+
+    fn launch_joined(&self, items: &[(DevMat, u64)], x: u64) -> Result<(), GpuError> {
+        let next = |(a, ya): &(DevMat, u64), (b, yb): &(DevMat, u64)| {
+            matches!(a.kind, DevKind::Q4 | DevKind::Q6)
+                && a.kind as u32 == b.kind as u32
+                && a.cols == b.cols
+                && a.ptr + mat_bytes(a) == b.ptr
+                && ya + (a.rows * 4) as u64 == *yb
+        };
+        for run in items.chunk_by(next) {
+            let (mut mat, y) = run[0];
+            mat.rows = run.iter().map(|(m, _)| m.rows).sum();
+            self.launch_kind(mat, x, y)?;
+        }
+        Ok(())
     }
 
     fn batch_tables(

@@ -146,5 +146,37 @@ fn form_of(ty: GgmlType, rows: usize, cols: usize, src: u64) -> Result<(DevForm,
     Ok((DevForm::F16, times(2)?))
 }
 
+/// Chỗ của một ma trận trong khối chung: (ma trận đầu khối, byte từ đầu khối, byte cả khối).
+pub(crate) type Place = (usize, u64, u64);
+
+pub(crate) fn places(mats: &[MatSpec]) -> Vec<Option<Place>> {
+    let mut out = vec![None; mats.len()];
+    let names: std::collections::HashMap<&str, usize> = mats
+        .iter()
+        .enumerate()
+        .map(|(i, mat)| (mat.name.as_str(), i))
+        .collect();
+    let joins = |a: &MatSpec, b: &MatSpec| {
+        matches!(a.form, DevForm::Q4 | DevForm::Q6) && (a.form, a.cols) == (b.form, b.cols)
+    };
+    for group in llmk_consts::decoder::gpu::TOGETHER {
+        for stem in mats.iter().filter_map(|m| m.name.strip_suffix(group[0])) {
+            let found = group
+                .iter()
+                .map(|tail| names.get(&*format!("{stem}{tail}")));
+            let found: Vec<usize> = found.flatten().copied().collect();
+            for run in found.chunk_by(|&a, &b| joins(&mats[a], &mats[b])) {
+                let all = run.iter().map(|&i| mats[i].bytes).sum();
+                let mut at = 0;
+                for &i in run.iter().filter(|_| run.len() > 1) {
+                    out[i] = Some((run[0], at, all));
+                    at += mats[i].bytes;
+                }
+            }
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests;

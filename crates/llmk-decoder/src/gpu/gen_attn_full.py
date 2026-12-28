@@ -35,11 +35,13 @@ PREP = """
 .visible .entry <name>_prep(
     .param .u64 pqg, .param .u64 pk, .param .u64 pv, .param .u64 pqw, .param .u64 pkw, .param .u64 ptab,
     .param .u32 phalf, .param .u64 pqo, .param .u64 pko, .param .u64 pvo, .param .f32 peps
-?span|    , .param .u32 pnq, .param .u32 pnkv, .param .u32 pnorm, .param .u32 ppairs
+?span|    , .param .u32 pnq, .param .u32 pnkv, .param .u32 pnorm, .param .u32 ppairs, .param .u64 phost
 )
 {
 ?span|    // pnorm = 1: q/k RMSNorm. pnorm = 2: pqw holds one raw row (q, k, v) of bias to add. ppairs = 1: rotate (2i, 2i+1), stored as (i, i + half) like the rest.
+?span|    // phost: pinned host memory that also gets the new K row, then the V row (one token only). 0: none.
 ?span|    .reg .pred %flag;
+?span|    .reg .u64 %host, %first;
 ?span|    .reg .u32 %nq, %nkv, %raw, %kvrow, %qrow, %pairs;
 ?span|    ld.param.u32 %nq, [pnq];
 ?span|    ld.param.u32 %nkv, [pnkv];
@@ -104,6 +106,14 @@ FP_K:
 ?span|FP_VALUE:
     cvt.rn.f16.f32 %h, %x;
     st.global.b16 [%vb], %h;
+?span|    ld.param.u64 %host, [phost];
+?span|    setp.eq.u64 %flag, %host, 0;
+?span|    ld.param.u64 %first, [pvo];
+?span|    sub.u64 %first, %vb, %first;
+?span|    add.u64 %host, %host, %first;
+?span|    mul.wide.u32 %first, %kvrow, 1;
+?span|    add.u64 %host, %host, %first;
+?span|    @!%flag st.global.b16 [%host], %h;
 FP_LOAD:
     add.u64 %src, %src, %off;
     mul.wide.u32 %off, %tok, <raw>;
@@ -189,6 +199,12 @@ FP_OUT:
     @%isq ret;
     cvt.rn.f16.f32 %h, %x;
     st.global.b16 [%dst], %h;
+?span|    ld.param.u64 %host, [phost];
+?span|    setp.eq.u64 %flag, %host, 0;
+?span|    ld.param.u64 %first, [pko];
+?span|    sub.u64 %first, %dst, %first;
+?span|    add.u64 %host, %host, %first;
+?span|    @!%flag st.global.b16 [%host], %h;
     ret;
 }
 """

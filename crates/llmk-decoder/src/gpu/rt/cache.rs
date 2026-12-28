@@ -92,7 +92,9 @@ impl ExpertCache for Runtime {
     fn pin(&mut self, session: &Session, mats: &[MatSpec]) -> Result<(), GpuError> {
         let mut max_rows = 0usize;
         let mut max_cols = 0usize;
-        for mat in mats {
+        let places = super::super::places(mats);
+        let mut blocks: HashMap<usize, u64> = HashMap::new();
+        for (mat, place) in mats.iter().zip(places) {
             let first = session
                 .resident_tensor(&mat.name)
                 .map_err(|err| GpuError::msg(err.to_string()))?;
@@ -120,7 +122,19 @@ impl ExpertCache for Runtime {
                     mat.src_bytes
                 )));
             }
-            let (kind, ptr) = upload_mat(&mut self.dev, mat, raw)?;
+            let place = match place {
+                Some((head, at, bytes)) => {
+                    let block = match blocks.get(&head) {
+                        Some(&block) => block,
+                        None => *blocks
+                            .entry(head)
+                            .or_insert(self.dev.alloc(bytes as usize)?),
+                    };
+                    Some(block + at)
+                }
+                None => None,
+            };
+            let (kind, ptr) = upload_mat(&mut self.dev, mat, raw, place)?;
             self.resident.insert(
                 host,
                 Mat {
