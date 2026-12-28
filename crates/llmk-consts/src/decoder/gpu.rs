@@ -301,6 +301,18 @@ pub const TOGETHER: [&[&str]; 2] = [
     &["ffn_gate.weight", "ffn_up.weight"],
 ];
 
+/// Chia lớp của model FFN thường giữa card và CPU.
+pub mod split {
+    /// VRAM chừa cho vùng tạm của lô prefill và trọng số đang giải.
+    pub const WORK: u64 = 768 << 20;
+
+    /// Số vị trí K/V tính sẵn cho mỗi lớp trên card. Dài hơn thì các lớp cuối nhường chỗ.
+    pub const KV_ROWS: u64 = 4096;
+
+    /// Lô ít token hơn thì lớp ở RAM tính trên CPU: chép cả lớp lên card không đáng.
+    pub const LOT_MIN: usize = 16;
+}
+
 pub mod sketch {
     /// Số cột đóng sẵn trong `sketch.ptx`. Số cột khác (bội số của 256, tới `COLS_MAX`) dùng `sketch_any.ptx`.
     pub const COLS: usize = 2048;

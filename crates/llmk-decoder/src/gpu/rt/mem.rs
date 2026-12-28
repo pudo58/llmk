@@ -11,11 +11,13 @@ pub(crate) fn dev_alloc(bytes: usize) -> Result<u64, GemvError> {
     };
     // Bước 2: lô prefill lớn (2k-4k token) cần thêm vài trăm MB activation. Khi card đã đầy
     // expert, tạm gỡ expert LRU không ai giữ cho tới khi cấp được.
+    let device = |e: GpuError| GemvError::Device(e.msg);
     loop {
         match rt.dev.alloc(bytes) {
             Ok(ptr) => return Ok(ptr),
             Err(err) if err.code == CUDA_OOM => {
-                if !rt.evict_vram().map_err(|e| GemvError::Device(e.msg))? {
+                // Chưa ai giữ con trỏ trọng số nào ở đây.
+                if !(rt.evict_vram().map_err(device)? || rt.drop_part().map_err(device)?) {
                     return Err(GemvError::Device(err.msg));
                 }
                 rt.full = true;
@@ -46,14 +48,7 @@ pub(crate) fn prefill_reserve(bytes: u64, positions: usize, batch: usize) -> Res
     if batch >= LONG {
         rt.borrow(usize::try_from(need).unwrap_or(usize::MAX));
     }
-    while rt.dev.mem_info().map_err(err)?.0 < need {
-        if !rt.evict_vram().map_err(err)? {
-            break;
-        }
-        rt.full = true;
-        rt.shrunk = true;
-    }
-    Ok(())
+    rt.make_free(need).map_err(err)
 }
 
 /// D3: đợi mọi lệnh đã xếp (kể cả combine đang treo và copy expert) trước khi trả vùng tạm.

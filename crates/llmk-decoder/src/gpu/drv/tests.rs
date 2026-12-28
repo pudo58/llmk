@@ -6,6 +6,7 @@ mod delta_cases;
 mod flow_cases;
 mod gemv_cases;
 mod group_cases;
+mod guest_cases;
 mod hc_cases;
 mod host_cases;
 mod kv_back_cases;

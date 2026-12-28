@@ -52,6 +52,9 @@ fn shared_host(
     let Some(shared) = &w.shared else {
         return Ok(());
     };
+    if cfg.dense() && dense_host(session, cfg, &shared.mats, x, out)? {
+        return Ok(());
+    }
     let gain = gate_dot(&shared.gate, x);
     let [gate, up, down] = shared.mats.map(|m| m.bytes(session));
     let [gate_ty, up_ty, down_ty] = shared.mats.map(|m| m.ty);

@@ -19,6 +19,7 @@ mod flow;
 mod gdn;
 mod gemv;
 mod graph;
+mod guest;
 mod hc;
 mod launch;
 mod long;
@@ -75,6 +76,7 @@ pub(crate) mod ops {
     pub(crate) use super::flow::FlowOps;
     pub(crate) use super::gdn::{GdnKernelOps, GdnOps};
     pub(crate) use super::gemv::{GemvOps, GemvRowsOps};
+    pub(crate) use super::guest::GuestOps;
     pub(crate) use super::hc::{HcBatchOps, HcOps};
     pub(crate) use super::long::LongOps;
     pub(crate) use super::lot::LotOps;
@@ -202,6 +204,8 @@ pub(crate) struct Device {
     bulk: mem::Bulk,
     /// K/V mới của lớp attention prefill đang đọc về host.
     kv_back: dense::KvBack,
+    /// Ô trọng số cho các lớp không nằm sẵn trên card.
+    guest: guest::GuestPort,
     /// Hộp thư giữa card và CPU của token đang chạy.
     relay: relay::Relay,
     long: long::LongCard,
@@ -249,7 +253,7 @@ pub(crate) struct Device {
     comb_pending: Cell<Option<PendingComb>>,
     /// L11: KV cache attention trên card theo slot: `(ptr, cap vị trí, số vị trí đã có)`.
     /// K ở `ptr`, V ở `ptr + cap * kv_dim * 4`; hàng `kv_dim` f32.
-    attn_kv: Vec<(u64, usize, usize)>,
+    pub(in crate::gpu) attn_kv: Vec<(u64, usize, usize)>,
     /// Bước B: scratch của `mma_layer` (trọng số f16, activation f16, hàng/trọng số token).
     mma: u64,
     mma_cap: usize,

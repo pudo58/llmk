@@ -115,11 +115,11 @@ impl HotPool {
         })
     }
 
-    /// Trả RAM của các tensor đang ánh xạ; địa chỉ giữ nguyên và vẫn đọc được. Bản trong RAM thì
+    /// Trả RAM của các tensor đang ánh xạ mà `which` nhận tên; địa chỉ giữ nguyên và vẫn đọc được. Bản trong RAM thì
     /// không làm gì.
-    pub(crate) fn release_pages(&self) {
+    pub(crate) fn release_pages(&self, which: impl Fn(&str) -> bool) {
         if let Storage::Mapped(map) = &self.storage {
-            for range in self.index.values() {
+            for (_, range) in self.index.iter().filter(|(name, _)| which(name)) {
                 map.release(range.start, range.end);
             }
         }
@@ -215,7 +215,7 @@ mod tests {
         assert_eq!(mapped.len(), pool.len());
         assert_eq!(mapped.tensor("output.weight"), pool.tensor("output.weight"));
         let at = mapped.tensor("output.weight").unwrap().as_ptr();
-        mapped.release_pages();
+        mapped.release_pages(|_| true);
         let id = mapped.id("output.weight").unwrap();
         assert_eq!(mapped.get(id), pool.tensor("output.weight").unwrap());
         assert_eq!(mapped.get(id).as_ptr(), at);

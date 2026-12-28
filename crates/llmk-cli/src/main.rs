@@ -88,7 +88,7 @@ fn run() -> Result<(), Stop> {
             if gpu {
                 let report = vram_report(&index).map_err(Stop::Data)?;
                 print_vram(&report);
-                if !report.pinned_fits() {
+                if !report.pinned_fits() && report.split.is_none() {
                     return Err(Stop::Data("VRAM không chứa phần resident đã ghim".into()));
                 }
             }

@@ -131,6 +131,7 @@ impl ExpModel {
         if cx.ahead {
             super::super::ffn::load_ahead(session, cfg, &ffns, 0, &cx.heat)?;
         }
+        let (base, seq_room) = (cx.base, seq.expect + 256);
         for layer in 0..cfg.n_layers {
             let lw = &weights.layers[layer];
             let before = pending.take_if(|_| layer == 0);
@@ -207,6 +208,13 @@ impl ExpModel {
                 if let Some(t) = tick {
                     cx.ple_t += t.elapsed().saturating_sub(body);
                 }
+            } else if cfg.dense() && n >= llmk_consts::decoder::gpu::split::LOT_MIN {
+                let room = (seq_room.max(base + n), cfg.n_kv * cfg.head_dim);
+                crate::gpu::layer_enter(session, layer, room)?;
+                let ran = run(session);
+                // Cả khi lỗi: ô khách và K/V khách phải về chỗ.
+                crate::gpu::layer_leave(session, layer, ran.is_ok())?;
+                ran?;
             } else {
                 run(session)?;
             }

@@ -40,7 +40,7 @@ Từ lúc gõ lệnh tới chữ đầu tiên của một câu ngắn mất 4–
 | Qwen4-35B-A3B (`qwen4exp`) | Tất cả |
 | Qwen3.5, Qwen3.6-35B-A3B (`qwen35moe`) | Chat và API. Chưa có gọi tool. Quá 16.384 token thì attention về CPU và chậm đi vài lần |
 | Qwen3-30B-A3B (`qwen3moe`) | Thử nghiệm: chat và API, chưa có gọi tool. Đọc prompt dài nhanh ngang Qwen4 trên RTX 4060 |
-| Qwen3 (`qwen3`), Qwen2.5 (`qwen2`), Llama 3.1 và 3.2, Mistral 7B v0.3 (`llama`) | Thử nghiệm: chat và API, chưa có gọi tool. Card phải chứa được cả model, không thì chạy bằng CPU. Đã thử với Qwen3-0.6B và 4B, Qwen2.5-1.5B và 7B, Llama-3.2-1B và 3B, Llama-3.1-8B, Mistral-7B-v0.3; chat cần đúng mẫu chat của một trong các model này |
+| Qwen3 (`qwen3`), Qwen2.5 (`qwen2`), Llama 3.1 và 3.2, Mistral 7B v0.3 (`llama`) | Thử nghiệm: chat và API, chưa có gọi tool. Card không chứa hết model thì một phần chạy trên CPU lúc viết; prompt vẫn đọc trên card. Đã thử với Qwen3-0.6B và 4B, Qwen2.5-1.5B và 7B, Llama-3.2-1B và 3B, Llama-3.1-8B, Mistral-7B-v0.3; chat cần đúng mẫu chat của một trong các model này |
 
 Kiến trúc khác bị từ chối lúc mở.
 
@@ -52,7 +52,7 @@ Cờ nào bạn đặt thì llmk giữ nguyên, phần còn lại llmk chọn v�
 | --- | --- | --- |
 | Card | Dùng card khi card từ đời Ampere và VRAM trống đủ cho phần nền của model (khoảng 1,6 GiB). Không cần chứa hết expert. Không đạt thì chạy CPU và in lý do | `--gpu`, `--cpu` |
 | RAM | Mức nhỏ nhất nạp hết model. Không đủ thì đọc expert từ SSD khi cần, với ngân sách bằng RAM trống trừ 1 GiB | `--ram 24GiB` |
-| Ngữ cảnh | `run`: vừa đủ prompt và phần sinh. `serve`, `api`: 32.768, hoặc 8.192 khi chạy CPU hay không nạp hết được model. Với `qwen3`, `qwen2` và `llama` thì không quá mức card chứa được cùng model (khoảng 25.000 cho Qwen3-4B trên card 8 GB); đặt `--ctx` dài hơn thì llmk cảnh báo | `--ctx` |
+| Ngữ cảnh | `run`: vừa đủ prompt và phần sinh. `serve`, `api`: 32.768, hoặc 8.192 khi chạy CPU hay không nạp hết được model. Với `qwen3`, `qwen2` và `llama` nằm trọn trên card thì không quá mức card chứa được cùng model (khoảng 25.000 cho Qwen3-4B trên card 8 GB); đặt `--ctx` dài hơn thì llmk cảnh báo | `--ctx` |
 | Số token mới | Chat 4.096, văn bản 1.024, file ID, `bench` và `tune` 128 | `--max-new` |
 
 Đặt `--ram` bằng số thì phải thêm `--gpu` mới dùng card.

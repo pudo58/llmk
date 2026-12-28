@@ -39,7 +39,9 @@ pub(crate) fn use_avx() -> bool {
     if force_scalar() {
         return false;
     }
-    std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma")
+    std::arch::is_x86_feature_detected!("avx2")
+        && std::arch::is_x86_feature_detected!("fma")
+        && std::arch::is_x86_feature_detected!("f16c")
 }
 
 /// `LLMK_ACT_F32=1`: bỏ lượng tử hoá activation. Chậm hơn, nhưng logit chỉ lệch ~1e-5
@@ -143,12 +145,40 @@ pub fn uses_q8k(ty: GemvDType) -> bool {
 }
 
 /// Một hàng activation Q8_K có thể chia sẻ chỉ đọc giữa các ma trận và khúc hàng.
+#[derive(PartialEq, Eq)]
 pub struct Q8kAct(Vec<u8>);
 
 impl Q8kAct {
     pub fn new(x: &[f32]) -> Result<Self, GemvError> {
         let mut bytes = vec![0; x.len() / QK_K * Q8_K_BLOCK];
         quantize_row_q8_k(x, &mut bytes)?;
+        Ok(Self(bytes))
+    }
+
+    /// Như `new`, chia các khối cho pool đang cài. Mỗi khối lượng tử độc lập nên trùng bit.
+    pub fn new_parallel(x: &[f32]) -> Result<Self, GemvError> {
+        const STEP: usize = 4;
+        if !x.len().is_multiple_of(QK_K) {
+            return Err(GemvError::Shape);
+        }
+        let blocks = x.len() / QK_K;
+        let mut bytes = vec![0; blocks * Q8_K_BLOCK];
+        let out = super::pool::BytePtr::new(bytes.as_mut_ptr());
+        let bad = std::sync::atomic::AtomicBool::new(false);
+        pool::parallel_for(blocks.div_ceil(STEP), &|start, end| {
+            let (from, to) = (start * STEP, (end * STEP).min(blocks));
+            // SAFETY: các khoảng khối không chồng nhau, `bytes` sống tới khi pool join.
+            let dst = unsafe {
+                let at = out.get().add(from * Q8_K_BLOCK);
+                std::slice::from_raw_parts_mut(at, (to - from) * Q8_K_BLOCK)
+            };
+            if quantize_row_q8_k(&x[from * QK_K..to * QK_K], dst).is_err() {
+                bad.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+        });
+        if bad.into_inner() {
+            return Err(GemvError::Shape);
+        }
         Ok(Self(bytes))
     }
 
@@ -198,12 +228,12 @@ pub fn gemv_q8k(
     match ty {
         #[cfg(target_arch = "x86_64")]
         GemvDType::Q4K if use_avx() => act.map_rows(weight, Q4_K_BLOCK, y, |w, a| {
-            // SAFETY: `use_avx` đã kiểm AVX2 và FMA, hai hàng có cùng số khối.
+            // SAFETY: `use_avx` đã kiểm AVX2, FMA và F16C, hai hàng có cùng số khối.
             unsafe { super::avx2::dot_q4_k_row(w, a) }
         }),
         #[cfg(target_arch = "x86_64")]
         GemvDType::Q6K if use_avx() => act.map_rows(weight, Q6_K_BLOCK, y, |w, a| {
-            // SAFETY: `use_avx` đã kiểm AVX2, hai hàng có cùng số khối.
+            // SAFETY: `use_avx` đã kiểm AVX2, FMA và F16C, hai hàng có cùng số khối.
             unsafe { super::avx2::dot_q6_k_row(w, a) }
         }),
         GemvDType::Q4K => act.map_rows(weight, Q4_K_BLOCK, y, |w, a| {

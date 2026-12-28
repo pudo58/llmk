@@ -140,6 +140,40 @@ pub(crate) fn attention_full(
     }
 }
 
+/// Xem `rt::layer_enter`. `room`: (số vị trí K/V cần chỗ, số giá trị K của một vị trí).
+pub(crate) fn layer_enter(
+    session: &llmk_core::Session,
+    layer: usize,
+    room: (usize, usize),
+) -> Result<(), GemvError> {
+    #[cfg(any(windows, target_os = "linux"))]
+    {
+        rt::layer_enter(session, layer, room)
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        let _ = (session, layer, room);
+        Ok(())
+    }
+}
+
+/// Xem `rt::layer_leave`.
+pub(crate) fn layer_leave(
+    session: &llmk_core::Session,
+    layer: usize,
+    next: bool,
+) -> Result<(), GemvError> {
+    #[cfg(any(windows, target_os = "linux"))]
+    {
+        rt::layer_leave(session, layer, next)
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        let _ = (session, layer, next);
+        Ok(())
+    }
+}
+
 /// Đợi K, V mới của lớp attention vừa xếp rồi nối vào cuối `k` và `v`.
 pub(crate) fn attention_kv_take(
     k: &mut Vec<f32>,

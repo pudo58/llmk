@@ -291,6 +291,7 @@ impl Api {
             hcb: 0,
             hcb_cap: 0,
             hcb_zero: 0,
+            guest: Default::default(),
             rope: (0, Vec::new()),
             hc_shape: (0, 0, 0, 0),
             kprof: (kernel_profile_on() && self.event_elapsed.is_some())

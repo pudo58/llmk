@@ -82,7 +82,8 @@ impl Runtime {
         let weights = self.resident.values().map(|m| size(m.ptr)).sum::<u64>()
             + self.vecs.values().map(|&p| size(p)).sum::<u64>()
             + size(self.etab)
-            + self.sketch.map_or(0, |sketch| size(sketch.bits));
+            + self.sketch.map_or(0, |sketch| size(sketch.bits))
+            + self.guest_held();
         // R8: Ledger chỉ biết địa chỉ gốc của từng lần cấp: đếm khối arena và slot cấp riêng.
         let own: Vec<u64> = self
             .experts
@@ -195,6 +196,11 @@ impl Runtime {
                         plan.ptr = p;
                         break;
                     }
+                    // Model FFN thường: trả một phần của lớp khác còn hơn thu nhỏ cửa sổ.
+                    Err(e)
+                        if e.code == CUDA_OOM
+                            && self.layers.home != [0; 2]
+                            && self.evict_lot()? => {}
                     Err(e) if e.code == CUDA_OOM && plan.window > 64 => {
                         plan.window = (plan.window / 2).next_multiple_of(64);
                     }

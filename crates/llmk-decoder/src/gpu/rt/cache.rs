@@ -92,7 +92,7 @@ impl ExpertCache for Runtime {
     fn pin(&mut self, session: &Session, mats: &[MatSpec]) -> Result<(), GpuError> {
         let mut max_rows = 0usize;
         let mut max_cols = 0usize;
-        let places = super::super::places(mats);
+        let places = places(mats);
         let mut blocks: HashMap<usize, u64> = HashMap::new();
         for (mat, place) in mats.iter().zip(places) {
             let first = session

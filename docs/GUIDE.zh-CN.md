@@ -40,7 +40,7 @@ target/release/llmk api --model "$m"
 | Qwen4-35B-A3B（`qwen4exp`） | 全部 |
 | Qwen3.5、Qwen3.6-35B-A3B（`qwen35moe`） | 聊天和 API。暂不支持工具调用。超过 16,384 token 后注意力回到 CPU，速度会慢数倍 |
 | Qwen3-30B-A3B（`qwen3moe`） | 实验性：支持聊天和 API，暂不支持工具调用。在 RTX 4060 上读取长提示词的速度与 Qwen4 相当 |
-| Qwen3（`qwen3`）、Qwen2.5（`qwen2`）、Llama 3.1 和 3.2、Mistral 7B v0.3（`llama`） | 实验性：支持聊天和 API，暂不支持工具调用。显卡必须能放下整个模型，否则用 CPU 运行。已在 Qwen3-0.6B 和 4B、Qwen2.5-1.5B 和 7B、Llama-3.2-1B 和 3B、Llama-3.1-8B、Mistral-7B-v0.3 上测试；聊天需要与其中之一相同的聊天模板 |
+| Qwen3（`qwen3`）、Qwen2.5（`qwen2`）、Llama 3.1 和 3.2、Mistral 7B v0.3（`llama`） | 实验性：支持聊天和 API，暂不支持工具调用。显卡放不下整个模型时，输出阶段有一部分在 CPU 上计算；提示词仍在显卡上读取。已在 Qwen3-0.6B 和 4B、Qwen2.5-1.5B 和 7B、Llama-3.2-1B 和 3B、Llama-3.1-8B、Mistral-7B-v0.3 上测试；聊天需要与其中之一相同的聊天模板 |
 
 其他架构在打开模型时会被拒绝。
 
@@ -52,7 +52,7 @@ target/release/llmk api --model "$m"
 | --- | --- | --- |
 | 显卡 | 显卡为 Ampere 或更新，且空闲显存能放下模型的常驻权重（约 1.6 GiB）时使用，不需要放下所有专家。否则用 CPU 运行并打印原因 | `--gpu`、`--cpu` |
 | 内存 | 能加载整个模型的最小预算。内存不足时按需从 SSD 读取专家，预算为空闲内存减 1 GiB | `--ram 24GiB` |
-| 上下文 | `run`：刚好容纳提示词和回答。`serve`、`api`：32,768；用 CPU 或内存放不下模型时为 8,192。对于 `qwen3`、`qwen2` 和 `llama`，不超过显卡在放下模型后还能容纳的长度（8 GB 显卡上的 Qwen3-4B 约为 25,000）；`--ctx` 更长时会打印警告 | `--ctx` |
+| 上下文 | `run`：刚好容纳提示词和回答。`serve`、`api`：32,768；用 CPU 或内存放不下模型时为 8,192。对于能整个放进显卡的 `qwen3`、`qwen2` 和 `llama`，不超过显卡在放下模型后还能容纳的长度（8 GB 显卡上的 Qwen3-4B 约为 25,000）；`--ctx` 更长时会打印警告 | `--ctx` |
 | 新生成的 token 数 | 聊天 4,096，普通文本 1,024，ID 文件、`bench` 和 `tune` 为 128 | `--max-new` |
 
 `--ram` 设为数字时，需要加上 `--gpu` 才会使用显卡。

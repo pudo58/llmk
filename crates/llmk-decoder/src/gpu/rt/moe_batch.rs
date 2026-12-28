@@ -112,7 +112,7 @@ fn route_retry(
             // OOM chỉ còn từ lần cấp vùng tạm, trước mọi launch: lấy VRAM của cache rồi thử lại,
             // như `dev_alloc`. Trước R8 đường này trả lỗi và hỏng cả lô khi card đã đầy expert.
             Err(e) if e.code == CUDA_OOM => {
-                if !rt.evict_vram().map_err(|e| GemvError::Device(e.msg))? {
+                if !rt.evict_lot().map_err(|e| GemvError::Device(e.msg))? {
                     return Err(err(e));
                 }
                 rt.full = true;

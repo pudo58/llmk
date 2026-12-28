@@ -19,6 +19,7 @@ pub(crate) enum DevForm {
     F16,
 }
 
+#[derive(Clone)]
 pub(crate) struct MatSpec {
     pub name: String,
     /// Tensor cùng kiểu và số cột có hàng nối sau `name` trên card (`attn_qkv` + `attn_gate`,

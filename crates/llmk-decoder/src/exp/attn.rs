@@ -273,6 +273,16 @@ fn core(
     let (q, gate) = norm_rope(cfg, w, &qg, &mut k, &table)?;
     state.k_cache[slot].extend_from_slice(&k);
     let p_new = state.k_cache[slot].len() / kv_dim - 1;
+    if cfg.dense() && p_new > 0 && state.k_lanes[slot].is_empty() {
+        // Prompt đã đọc trên card, lớp này về CPU lúc viết: xếp lại K theo làn một lần.
+        for (p, row) in state.k_cache[slot]
+            .chunks_exact(kv_dim)
+            .enumerate()
+            .take(p_new)
+        {
+            push_lanes(&mut state.k_lanes[slot], row, p, head);
+        }
+    }
     push_lanes(&mut state.k_lanes[slot], &k, p_new, head);
     state.v_cache[slot].extend_from_slice(&v);
     state.idx_k[slot].extend_from_slice(idx_raw);
