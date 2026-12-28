@@ -5,6 +5,19 @@ pub const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
 pub const FNV_PRIME: u64 = 0x100_0000_01b3;
 pub const QWEN4: (usize, u64) = (11_670, 0xd24d_67eb_409a_8198);
 pub const QWEN36: (usize, u64) = (7_816, 0x6094_bb44_7228_9b56);
+/// Qwen3-30B-A3B-GGUF chính thức của Qwen.
+pub const QWEN3: (usize, u64) = (4_100, 0x25c5_3352_722a_3ce6);
+
+/// Llama-3.2-3B-Instruct-GGUF của bartowski, đúng template của Meta.
+pub const LLAMA3: (usize, u64) = (3_827, 0x0ac2_9b95_38e2_befa);
+
+pub const HEADER: &str = "<|start_header_id|>";
+pub const HEADER_END: &str = "<|end_header_id|>";
+pub const EOT: &str = "<|eot_id|>";
+pub const LLAMA3_CUTOFF: &str = "Cutting Knowledge Date: December 2023\nToday Date: ";
+pub const MONTHS: [&str; 12] = [
+    "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+];
 
 pub const IM_START: &str = "<|im_start|>";
 pub const IM_END: &str = "<|im_end|>";
@@ -33,7 +46,7 @@ pub const FUNCTION_END: &str = "</function>";
 pub const PARAMETER: &str = "<parameter=";
 pub const PARAMETER_END: &str = "</parameter>";
 
-pub const NO_TOOLS_36: &str = "chưa hỗ trợ tool với Qwen3.6";
+pub const NO_TOOLS: &str = "chỉ hỗ trợ tool với Qwen4";
 
 pub const SYSTEM_XHIGH: &str = "Reasoning effort is set to xhigh.";
 pub const SYSTEM_HIGH: &str = "Reasoning effort is set to high.";

@@ -183,6 +183,39 @@ pub(crate) fn moe_route_batch(
     }
 }
 
+/// FFN thường của cả lô trên card. Xem `rt::ffn_lot`.
+pub(crate) fn ffn_lot(mats: SharedMats, x: u64, y: u64, n: usize) -> Result<bool, GemvError> {
+    #[cfg(any(windows, target_os = "linux"))]
+    {
+        rt::ffn_lot(mats, x, y, n)
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        let _ = (mats, x, y, n);
+        Ok(false)
+    }
+}
+
+/// Router của cả lô trên card, model 128/8 không có shared. Xem `rt::moe_route_plain`.
+pub(crate) fn moe_route_plain(
+    router: &[u8],
+    x: u64,
+    hidden: usize,
+    ys: u64,
+    rbs: &mut [[u32; 25]],
+    inject: (u64, &mut [f32]),
+) -> Result<bool, GemvError> {
+    #[cfg(any(windows, target_os = "linux"))]
+    {
+        rt::moe_route_plain(router, x, hidden, ys, rbs, inject)
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        let _ = (router, x, hidden, ys, rbs, inject);
+        Ok(false)
+    }
+}
+
 /// L16: cập nhật LRU cho expert trúng do card chọn.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn moe_gpu_many(

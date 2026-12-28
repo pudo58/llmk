@@ -176,7 +176,7 @@ impl AttnStoreOps for Device {
         )?;
         // Khoá indexer chỉ về cùng K/V khi CPU chưa nhận nó qua hộp thư.
         let key = if j.pick.is_some() { 0 } else { j.mats[3].rows };
-        let mut host = self.flow_kv(j.slot, 1024 + key)? as u64;
+        let mut host = self.flow_kv(j.slot, 1024 + key, false)? as u64;
         let mut src = at.key;
         let mut words = key as u32;
         self.enqueue(

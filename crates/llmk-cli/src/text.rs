@@ -49,13 +49,17 @@ pub(crate) fn encode(
                 system: chat.system.as_deref(),
             },
         ),
-        None => tok.encode(
-            text,
-            EncodeOptions {
+        None => {
+            let options = EncodeOptions {
                 special,
                 max_ids: None,
-            },
-        ),
+            };
+            let mut ids = tok.encode(text, options)?;
+            if let Some(bos) = llmk_tok::bos_id(tok).filter(|bos| ids.first() != Some(bos)) {
+                ids.insert(0, bos);
+            }
+            Ok(ids)
+        }
     }
 }
 
@@ -69,7 +73,7 @@ fn view(tok: &Tokenizer, chat: Option<&ChatArgs>, json: bool) -> Result<View, St
     Ok(match chat {
         None => View::Raw,
         Some(c) if c.thinking == Thinking::Off || (c.show_thinking && !json) => View::Chat,
-        Some(_) => View::Split(tok.thinking_boundary()?),
+        Some(_) => tok.thinking_boundary()?.map_or(View::Chat, View::Split),
     })
 }
 
@@ -77,7 +81,7 @@ fn view(tok: &Tokenizer, chat: Option<&ChatArgs>, json: bool) -> Result<View, St
 pub(crate) fn chat_answer(tok: &Tokenizer, thinking: Thinking) -> Result<Answer<'_>, TokError> {
     let view = match thinking {
         Thinking::Off => View::Chat,
-        Thinking::On(_) => View::Split(tok.thinking_boundary()?),
+        Thinking::On(_) => tok.thinking_boundary()?.map_or(View::Chat, View::Split),
     };
     Ok(Answer::new(tok, DisplayPolicy::HideSpecial, view))
 }

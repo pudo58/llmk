@@ -46,18 +46,68 @@ pub(crate) fn moe_route_batch(
         std::slice::from_raw_parts(sgate.as_ptr().cast::<u8>(), std::mem::size_of_val(sgate))
     };
     let sg = rt.pinned_vec(sg_bytes).map_err(err)?;
+    route_retry(rt, |dev| {
+        let inject = (inject.0, &mut *inject.1);
+        dev.moe_route_batch(mat, sg, shared, x, hidden, ys, rbs, inject)
+    })?;
+    Ok(true)
+}
+
+/// Router của cả lô cho model 128 expert không có shared (`Device::moe_route_plain`). `false` khi
+/// router không ở card hoặc khác F16/F32/Q8_0, chưa đổi gì.
+pub(crate) fn moe_route_plain(
+    router: &[u8],
+    x: u64,
+    hidden: usize,
+    ys: u64,
+    rbs: &mut [[u32; 25]],
+    inject: (u64, &mut [f32]),
+) -> Result<bool, GemvError> {
+    let mut slot = access();
+    let Some(rt) = slot.as_mut() else {
+        return Ok(false);
+    };
+    let Some(mat) = rt.resident_mat(router, 128, hidden) else {
+        return Ok(false);
+    };
+    if !matches!(mat.kind, DevKind::F16 | DevKind::F32 | DevKind::Q8) {
+        return Ok(false);
+    }
+    route_retry(rt, |dev| {
+        dev.moe_route_plain(mat, x, ys, rbs, (inject.0, &mut *inject.1))
+    })?;
+    Ok(true)
+}
+
+/// FFN thường của cả lô (`Device::ffn_lot`). `false` khi kích thước không hợp với GEMM; chưa xếp gì.
+pub(crate) fn ffn_lot(mats: SharedMats, x: u64, y: u64, n: usize) -> Result<bool, GemvError> {
+    let mut slot = access();
+    let Some(rt) = slot.as_mut() else {
+        return Ok(false);
+    };
+    let mats = [mats.0, mats.1, mats.2];
+    let (inter, hidden) = (mats[0].rows, mats[0].cols);
+    if !hidden.is_multiple_of(256)
+        || !inter.is_multiple_of(256)
+        || mats.iter().any(|m| matches!(m.kind, DevKind::F32))
+    {
+        return Ok(false);
+    }
+    route_retry(rt, |dev| {
+        dev.ffn_lot(super::super::drv::gemm_kind(), mats, x, y, n)
+    })?;
+    Ok(true)
+}
+
+/// Chạy một bước theo lô; thiếu VRAM cho vùng tạm thì đẩy bớt expert rồi thử lại.
+fn route_retry(
+    rt: &mut Runtime,
+    mut run: impl FnMut(&mut Device) -> Result<(), GpuError>,
+) -> Result<(), GemvError> {
+    let err = |e: GpuError| GemvError::Device(e.msg);
     let started = std::time::Instant::now();
     loop {
-        match rt.dev.moe_route_batch(
-            mat,
-            sg,
-            shared,
-            x,
-            hidden,
-            ys,
-            rbs,
-            (inject.0, &mut *inject.1),
-        ) {
+        match run(&mut rt.dev) {
             Ok(()) => break,
             // OOM chỉ còn từ lần cấp vùng tạm, trước mọi launch: lấy VRAM của cache rồi thử lại,
             // như `dev_alloc`. Trước R8 đường này trả lỗi và hỏng cả lô khi card đã đầy expert.
@@ -72,7 +122,7 @@ pub(crate) fn moe_route_batch(
         }
     }
     WAIT_US.fetch_add(started.elapsed().as_micros() as u64, Relaxed);
-    Ok(true)
+    Ok(())
 }
 
 /// L16: cập nhật LRU cho expert trúng mà card đã chọn (như `rebind_hit`, không giữ).

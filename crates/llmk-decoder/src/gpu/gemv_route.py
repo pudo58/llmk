@@ -230,30 +230,30 @@ BEST = """    shfl.sync.bfly.b32 %ov, %bv, <step>, 31, 0xffffffff;
 """
 
 
-def softmax():
-    """Đọc 8 logits của luồng vào `%v`, đổi ra xác suất `%p`."""
-    out = "".join(f"    ld.global.f32 %v{j}, [%ad+{128 * j}];\n" for j in range(8))
+def softmax(per=8):
+    """Đọc `per` logits của luồng vào `%v`, đổi ra xác suất `%p`."""
+    out = "".join(f"    ld.global.f32 %v{j}, [%ad+{128 * j}];\n" for j in range(per))
     out += "    mov.f32 %m, %v0;\n"
-    out += "".join(f"    max.f32 %m, %m, %v{j};\n" for j in range(1, 8))
+    out += "".join(f"    max.f32 %m, %m, %v{j};\n" for j in range(1, per))
     out += warp("max", "bfly", "%m", "%ov")
     out += "    mov.f32 %sm, 0f00000000;\n"
-    for j in range(8):
+    for j in range(per):
         out += f"""    sub.f32 %e, %v{j}, %m;
     mul.f32 %e, %e, 0f3fb8aa3b;
     ex2.approx.ftz.f32 %p{j}, %e;
     add.f32 %sm, %sm, %p{j};
 """
     out += warp("sum", "bfly", "%sm", "%ov")
-    return out + "".join(f"    div.rn.f32 %p{j}, %p{j}, %sm;\n" for j in range(8))
+    return out + "".join(f"    div.rn.f32 %p{j}, %p{j}, %sm;\n" for j in range(per))
 
 
-def best(k):
+def best(k, per=8):
     """Vòng `k`: expert có xác suất lớn nhất vào `%sel`, `%pv`, rồi xoá nó khỏi danh sách."""
     out = f"""    // round {k}
     mov.f32 %bv, %p0;
     mov.u32 %bi, %lane;
 """
-    for j in range(1, 8):
+    for j in range(1, per):
         out += f"""    setp.gt.f32 %q1, %p{j}, %bv;
     selp.f32 %bv, %p{j}, %bv, %q1;
     add.u32 %idx, %lane, {32 * j};
@@ -263,7 +263,7 @@ def best(k):
     out += f"""    mov.u32 %sel{k}, %bi;
     mov.f32 %pv{k}, %bv;
 """
-    for j in range(8):
+    for j in range(per):
         out += f"""    add.u32 %idx, %lane, {32 * j};
     setp.eq.u32 %q1, %idx, %bi;
     selp.f32 %p{j}, 0fbf800000, %p{j}, %q1;

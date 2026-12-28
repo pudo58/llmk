@@ -9,6 +9,7 @@ macro_rules! args {
 }
 
 mod attn;
+mod attn_full;
 mod attn_relay;
 mod close;
 mod dense;
@@ -48,8 +49,9 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 use super::GpuError;
 
-pub(crate) use attn::{AttnLaunch, kv_growth};
+pub(crate) use attn::{AttnLaunch, kv_growth, kv_missing};
 pub(crate) use attn_relay::AttnRelay;
+pub(crate) use dense::gemm_kind;
 pub(crate) use ffi::{arch_of, nvml_driver_version};
 pub(crate) use flow::{FlowDelta, FlowOut};
 pub(crate) use gdn::GdnLaunch;
@@ -67,8 +69,9 @@ pub(crate) use sketch::Sketch;
 /// `mod.rs`, `launch.rs`, `graph.rs`). Nơi gọi cần `use ...::drv::ops::*`.
 pub(crate) mod ops {
     pub(crate) use super::attn::AttnOps;
+    pub(crate) use super::attn_full::AttnFullOps;
     pub(crate) use super::attn_relay::{AttnRelayOps, AttnStoreOps};
-    pub(crate) use super::dense::{DenseAttnOps, DenseDeltaOps, DenseOps};
+    pub(crate) use super::dense::{DenseAttnOps, DenseDeltaOps, DenseOps, IntOps, KvBackOps};
     pub(crate) use super::flow::FlowOps;
     pub(crate) use super::gdn::{GdnKernelOps, GdnOps};
     pub(crate) use super::gemv::{GemvOps, GemvRowsOps};
@@ -76,7 +79,7 @@ pub(crate) mod ops {
     pub(crate) use super::long::LongOps;
     pub(crate) use super::lot::LotOps;
     pub(crate) use super::mem::{BulkOps, CopyOps, MemOps, PinOps, PrefetchOps, PrewarmOps};
-    pub(crate) use super::moe::{MoeBatchOps, MoeFastOps, MoeManyOps, MoeOps};
+    pub(crate) use super::moe::{MoeBatchOps, MoeFastOps, MoeManyOps, MoeOps, MoePlainOps};
     pub(crate) use super::moe_group::MoeGroupOps;
     pub(crate) use super::pick::PickOps;
     pub(crate) use super::plain::PlainOps;
@@ -98,17 +101,19 @@ use llmk_consts::decoder::gpu::drv::{
 use llmk_consts::decoder::gpu::kernel::{
     K_ATTN_DEC, K_ATTN_GATHER, K_ATTN_MERGE, K_ATTN_PART, K_ATTN_PREP, K_CAST_ROWS,
     K_CAST_ROWS_SPLIT, K_COMB_RMS, K_COMBINE, K_CONV_COMMIT, K_CONV_ROWS, K_DELTA_FUSED, K_DEQUANT,
-    K_DEQUANT_FAST, K_DEQUANT_GRP, K_DEQUANT_GRP_FAST, K_DEQUANT_SPLIT, K_DWCONV, K_GDN, K_GDN2,
-    K_GDN2_SILU, K_GEMV, K_GEMV_ROWS, K_GREEDY, K_HCB_COMB, K_HCB_MIX, K_HCB_RMS, K_HCB_SS, K_L2,
-    K_MERGE_ROWS, K_MIX, K_MMA_DN, K_MMA_DN_T32, K_MMA_DN_T64, K_MMA_GATH, K_MMA_GATH_GRP,
+    K_DEQUANT_FAST, K_DEQUANT_GRP, K_DEQUANT_GRP_FAST, K_DEQUANT_SPLIT, K_DWCONV, K_FULL_MERGE,
+    K_FULL_PART, K_FULL_PREP, K_GDN, K_GDN2, K_GDN2_SILU, K_GEMV, K_GEMV_ROWS, K_GREEDY,
+    K_HCB_COMB, K_HCB_MIX, K_HCB_RMS, K_HCB_SS, K_INT_MAT, K_INT_PROJ, K_INT_ROWS, K_INT_SWIGLU,
+    K_L2, K_MERGE_ROWS, K_MIX, K_MMA_DN, K_MMA_DN_T32, K_MMA_DN_T64, K_MMA_GATH, K_MMA_GATH_GRP,
     K_MMA_GU, K_MMA_GU_GRP_T32, K_MMA_GU_GRP_T64, K_MMA_GU_T32, K_MMA_GU_T64, K_MMA_PROJ_ACC_T64,
     K_MMA_PROJ_SPLITK, K_MMA_PROJ_SPLITK_T64, K_MMA_PROJ_T64, K_MMA_PROJ_T128, K_MMA_SPLITK_REDUCE,
-    K_MOE, K_MOE_GAIN_B, K_MOE_MIX_SEG, K_MOE_ROUTE, K_MOE_ROUTE_B, K_MOE_ROUTE_N, K_PART_ROWS,
-    K_PART_ROWS8, K_PART_ROWS8_FAST, K_PREP_ROWS, K_Q4, K_Q4M2, K_Q4R, K_Q4V2, K_Q4V2B, K_Q4V2SS,
-    K_Q6, K_Q6M, K_Q6M2, K_Q6V2, K_Q6V2B, K_Q6V2SS, K_Q8_TILE, K_Q8DEQ, K_Q8GEMV, K_Q8GEMV_ROWS,
-    K_RECUR_FAST, K_RMS, K_RMS_GATE, K_RMS_GATE_SILU, K_SCALE, K_SILU, K_SKETCH_EXACT,
-    K_SKETCH_LEAD, K_SKETCH_RANK, K_SKETCH_SCAN, K_SKETCH_SEED, K_SKETCH_SEEDS, K_SWIGLU,
-    K_TILE_F16, K_TILE_F32, KERNEL_NAMES,
+    K_MOE, K_MOE_GAIN_B, K_MOE_MIX_SEG, K_MOE_ROUTE, K_MOE_ROUTE_128, K_MOE_ROUTE_B, K_MOE_ROUTE_N,
+    K_PART_ROWS, K_PART_ROWS8, K_PART_ROWS8_FAST, K_PREP_ROWS, K_Q4, K_Q4M2, K_Q4R, K_Q4V2,
+    K_Q4V2B, K_Q4V2SS, K_Q6, K_Q6M, K_Q6M2, K_Q6V2, K_Q6V2B, K_Q6V2SS, K_Q8_TILE, K_Q8DEQ,
+    K_Q8GEMV, K_Q8GEMV_ROWS, K_RECUR_FAST, K_RMS, K_RMS_GATE, K_RMS_GATE_SILU, K_SCALE, K_SILU,
+    K_SKETCH_EXACT, K_SKETCH_LEAD, K_SKETCH_RANK, K_SKETCH_SCAN, K_SKETCH_SEED, K_SKETCH_SEEDS,
+    K_SPAN_MERGE, K_SPAN_PART, K_SPAN_PREP, K_SWIGLU, K_TILE_F16, K_TILE_F32, K_WIDE_PART,
+    KERNEL_NAMES,
 };
 /// Kernel cũ chỉ còn làm chuẩn so bit trong test.
 #[cfg(test)]

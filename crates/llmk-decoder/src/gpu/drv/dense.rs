@@ -247,6 +247,9 @@ impl DenseOps for Device {
     }
 
     fn dense_bytes(plan: &DenseBatch) -> usize {
+        if let Some(shape) = plan.span {
+            return super::attn_full::full_lot_bytes(plan.window, shape);
+        }
         QKVZ_W + PROJ_W + plan.window * (12288 * 4 + 4096 * 2 + 4096 * 4 + 8192 * 4)
     }
 }
@@ -256,6 +259,10 @@ mod tests;
 
 mod attn;
 pub(crate) use attn::*;
+mod kv_back;
+pub(crate) use kv_back::*;
+mod proj_int;
+pub(crate) use proj_int::*;
 mod proj_tile;
 pub(crate) use proj_tile::*;
 mod delta;

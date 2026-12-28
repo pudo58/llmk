@@ -1,3 +1,24 @@
+/// Bản xếp làn thiếu vị trí ở giữa thì không được nối tiếp, kể cả khi nối lại trúng khối cuối.
+#[test]
+fn lanes_with_a_gap_stay_short() {
+    let row = [1.0f32; 4];
+    let mut lanes = Vec::new();
+    for p in 0..10 {
+        super::push_lanes(&mut lanes, &row, p, 2);
+    }
+    assert_eq!(lanes.len(), 2 * 4 * 8);
+    // Bỏ khối dở như `KvLate::finish`, rồi ghi tiếp từ các vị trí sau.
+    lanes.truncate(4 * 8);
+    let whole = lanes.clone();
+    for p in [10, 15, 16, 40] {
+        super::push_lanes(&mut lanes, &row, p, 2);
+        assert_eq!(lanes, whole, "vị trí {p}");
+    }
+    // Lùi về đúng mép khối thì nối lại được.
+    super::push_lanes(&mut lanes, &row, 8, 2);
+    assert_eq!(lanes.len(), 2 * 4 * 8);
+}
+
 /// D5: cuộn chuỗi về điểm đánh dấu phải trả mọi phần host (token, K/V, khoá indexer, khoá
 /// khối, `k_lanes`, lịch sử PLE) về đúng như lúc đánh dấu, ở mọi slot attention. Riêng
 /// `k_lanes` còn phải xoá làn của khối cuối dở dang, để ghi lại các vị trí đó cho kết quả

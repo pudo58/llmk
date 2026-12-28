@@ -5,31 +5,50 @@ use super::*;
 use std::ops::Range;
 
 /// K/V mới của một lớp attention đang đọc về host sau `dense_batch`: `n` hàng từ vị trí `base`.
-/// Phải gọi `finish` trước lớp attention kế và trước khi đọc KV của slot trên host.
+/// Tối đa hai lớp cùng treo; phải gọi `finish` theo thứ tự lớp và trước khi đọc KV của slot trên host.
 pub(crate) struct KvLate {
     pub(super) slot: usize,
     pub(super) base: usize,
     pub(super) n: usize,
+    /// Có nối bản K xếp làn không. Bỏ thì CPU tính từ `k_cache`, trùng bit.
+    pub(super) lanes: bool,
+    /// Số giá trị K (hoặc V) mỗi vị trí, và số vị trí nên chừa chỗ trong cache host.
+    pub(super) kv_dim: usize,
+    pub(super) room: usize,
 }
 
 impl KvLate {
-    /// Đợi K/V rồi nối vào cache host. Gọi khi card đang có việc khác để chạy.
-    pub(crate) fn finish(self, state: &mut ExpState) -> Result<(), ExpError> {
-        let Self { slot, base, n } = self;
+    /// Đợi K/V rồi nối vào cache host. Gọi khi card đang có việc khác để chạy. `later`: số
+    /// lớp đã xếp sau lớp này mà chưa nối.
+    pub(crate) fn finish(self, state: &mut ExpState, later: usize) -> Result<(), ExpError> {
+        let Self {
+            slot,
+            base,
+            n,
+            lanes,
+            kv_dim,
+            room,
+        } = self;
         if let Some(long) = &mut state.long {
             let mut kv = [Vec::with_capacity(n * 512), Vec::with_capacity(n * 512)];
             let [k, v] = &mut kv;
-            crate::gpu::attention_kv_take(k, v)?;
+            crate::gpu::attention_kv_take(k, v, later)?;
             long.slots[slot].push(k, v);
             return Ok(());
         }
         let (k, v) = (&mut state.k_cache[slot], &mut state.v_cache[slot]);
-        if base == 0 && n >= 2048 {
-            // Khi decode bắt đầu, không phải cấp lại ngay hai vùng này.
-            k.reserve_exact((n + 256) * 512);
-            v.reserve_exact((n + 256) * 512);
+        let rows = room.max(base + n + 256);
+        if n >= 2048 && k.capacity() < rows * kv_dim {
+            // Các lô sau và lúc bắt đầu decode không phải cấp lại hai vùng này.
+            k.reserve_exact((rows - base) * kv_dim);
+            v.reserve_exact((rows - base) * kv_dim);
         }
-        crate::gpu::attention_kv_take(k, v)?;
+        crate::gpu::attention_kv_take(k, v, later)?;
+        if !lanes {
+            // Chỉ giữ khối đủ `DOT_LANES` vị trí: `push_lanes` không nối tiếp vào bản thiếu.
+            state.k_lanes[slot].truncate(base / DOT_LANES * kv_dim * DOT_LANES);
+            return Ok(());
+        }
         let rows = &k[base * 512..];
         for (i, row) in rows.as_chunks::<512>().0.iter().enumerate() {
             push_lanes(&mut state.k_lanes[slot], row, base + i, 256);
@@ -40,15 +59,9 @@ impl KvLate {
 
 /// Bảng RoPE phẳng của `n` vị trí từ `base`.
 pub(super) fn rope_rows(cfg: &ExpConfig, base: usize, n: usize) -> Vec<f32> {
-    let mut table = Vec::with_capacity(n * cfg.rope_dim.min(256));
+    let mut table = Vec::with_capacity(n * cfg.rope_dim.min(cfg.head_dim));
     for pos in base..base + n {
-        for (s, c) in imrope_table(
-            256,
-            pos as u32,
-            cfg.rope_dim,
-            cfg.rope_base,
-            cfg.rope_sections,
-        ) {
+        for (s, c) in cfg.rope_at(pos as u32) {
             table.extend_from_slice(&[s, c]);
         }
     }
@@ -105,7 +118,7 @@ pub(crate) fn dense_batch(
         let weights = [w.proj[0], w.proj[1], w.proj[2], w.out].map(|m| m.bytes(session));
         let mut job = crate::gpu::DenseAttention {
             weights,
-            norms: [session.resident(w.q_norm), session.resident(w.k_norm)],
+            norms: w.norms(session),
             slot,
             x,
             out,
@@ -148,7 +161,14 @@ pub(crate) fn dense_batch(
         state.idx_blk[slot].truncate(before);
         state.idx_lanes[slot].clear();
     }
-    Ok(result?.then_some(KvLate { slot, base, n }))
+    Ok(result?.then_some(KvLate {
+        slot,
+        base,
+        n,
+        lanes: true,
+        kv_dim: 512,
+        room: 0,
+    }))
 }
 
 /// q indexer thô của các hàng từ `t0` và khoá indexer của cả lô `n` hàng, đọc từ card. Rỗng khi lớp

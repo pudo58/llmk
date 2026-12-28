@@ -156,14 +156,14 @@ pub(crate) fn lot_moe(
     layer: usize,
     w: &FfnWeights,
 ) -> Result<(), ExpError> {
-    let shared = shared_on_card(session, cfg, w, layer)?;
-    let router = w.router.bytes(session);
+    let (shared, shared_gate) = shared_on_card(session, cfg, w, layer)?;
+    let router = w.router_bytes(session);
     Ok(crate::gpu::lot_moe(
         router,
         layer,
         cfg.hidden,
         shared,
-        &w.shared_gate,
+        shared_gate,
         w.types,
     )?)
 }

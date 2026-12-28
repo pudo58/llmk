@@ -16,6 +16,10 @@ mod card;
 pub use card::step_dev_pre;
 mod flow;
 pub(crate) use flow::*;
+mod full;
+pub(crate) use full::*;
+mod host_batch;
+pub(crate) use host_batch::*;
 mod long;
 use long::long_step;
 pub(crate) use long::{lengthen, long_batch};
@@ -71,9 +75,8 @@ pub fn step(
     let slot = state.attn_slot[layer]
         .ok_or_else(|| ExpError::Layout(format!("lớp {layer} không phải attention")))?;
     let head = cfg.head_dim;
-    let q_dim = cfg.n_q * head * 2;
     let kv_dim = cfg.n_kv * head;
-    let mut qg = vec![0f32; q_dim];
+    let mut qg = vec![0f32; cfg.q_rows()];
     let mut k = vec![0f32; kv_dim];
     let mut v = vec![0f32; kv_dim];
     // q, k, v và khoá indexer cùng đọc `x`: gộp một lần đợi card thay vì bốn.
@@ -168,7 +171,7 @@ fn pick_positions(
 /// q, k, v và khoá indexer cùng số hàng; thiếu khoá indexer thì phần tử cuối là `(&[], 0)`.
 fn proj_rows<'a>(session: &'a Session, cfg: &ExpConfig, w: &AttnWeights) -> [(&'a [u8], usize); 4] {
     let head = cfg.head_dim;
-    let rows = [cfg.n_q * head * 2, cfg.n_kv * head, cfg.n_kv * head];
+    let rows = [cfg.q_rows(), cfg.n_kv * head, cfg.n_kv * head];
     let [q, k, v] = w.proj;
     let idx = w
         .idx_k
@@ -179,6 +182,63 @@ fn proj_rows<'a>(session: &'a Session, cfg: &ExpConfig, w: &AttnWeights) -> [(&'
         (v.bytes(session), rows[2]),
         idx,
     ]
+}
+
+/// Xếp cặp chiều liền nhau `(2i, 2i + 1)` thành `(i, i + d/2)`, dạng mà RoPE, cache K và card dùng. q và k
+/// đổi chỗ như nhau nên tích vô hướng giữ nguyên.
+fn split_pairs(head: &mut [f32]) {
+    let half = head.len() / 2;
+    let old = head.to_vec();
+    for (i, pair) in old.as_chunks::<2>().0.iter().enumerate() {
+        head[i] = pair[0];
+        head[i + half] = pair[1];
+    }
+}
+
+/// RMSNorm (nếu model có) rồi RoPE cho từng head của q (hàng thô `qg`, kèm cổng nếu có) và của `k` tại chỗ. Trả
+/// `(q, cổng)`; cổng rỗng khi model không có.
+fn norm_rope(
+    cfg: &ExpConfig,
+    w: &AttnWeights,
+    qg: &[f32],
+    k: &mut [f32],
+    table: &[(f32, f32)],
+) -> Result<(Vec<f32>, Vec<f32>), ExpError> {
+    let head = cfg.head_dim;
+    let q_norm = &w.q_norm_f32;
+    let k_norm = &w.k_norm_f32;
+    let mut q = vec![0f32; cfg.n_q * head];
+    // Rỗng khi model không có cổng.
+    let mut gate = vec![0f32; cfg.q_rows() - cfg.n_q * head];
+    let width = cfg.q_rows() / cfg.n_q;
+    let mut scratch = vec![0f32; head];
+    for h in 0..cfg.n_q {
+        let (qh, gh) = qg[h * width..(h + 1) * width].split_at(head);
+        q[h * head..(h + 1) * head].copy_from_slice(qh);
+        if !gh.is_empty() {
+            gate[h * head..(h + 1) * head].copy_from_slice(gh);
+        }
+        if cfg.qk_norm {
+            rms_norm(&q[h * head..(h + 1) * head], q_norm, cfg.eps, &mut scratch)?;
+            q[h * head..(h + 1) * head].copy_from_slice(&scratch);
+        }
+    }
+    for h in 0..if cfg.qk_norm { cfg.n_kv } else { 0 } {
+        let mut normed = vec![0f32; head];
+        rms_norm(&k[h * head..(h + 1) * head], k_norm, cfg.eps, &mut normed)?;
+        k[h * head..(h + 1) * head].copy_from_slice(&normed);
+    }
+    if cfg.rope_pairs {
+        q.chunks_exact_mut(head).for_each(split_pairs);
+        k.chunks_exact_mut(head).for_each(split_pairs);
+    }
+    for h in 0..cfg.n_q {
+        imrope_apply(&mut q[h * head..(h + 1) * head], table);
+    }
+    for h in 0..cfg.n_kv {
+        imrope_apply(&mut k[h * head..(h + 1) * head], table);
+    }
+    Ok((q, gate))
 }
 
 /// RMS/RoPE q k, ghi KV cache, chọn vị trí, softmax từng head. Trả `attn` trước GEMV output.
@@ -200,32 +260,10 @@ fn core(
     }
     let head = cfg.head_dim;
     let kv_dim = cfg.n_kv * head;
-    let q_norm = &w.q_norm_f32;
-    let k_norm = &w.k_norm_f32;
-    let mut q = vec![0f32; cfg.n_q * head];
-    let mut gate = vec![0f32; cfg.n_q * head];
-    let mut scratch = vec![0f32; head];
-    for h in 0..cfg.n_q {
-        let src = h * head * 2;
-        q[h * head..(h + 1) * head].copy_from_slice(&qg[src..src + head]);
-        gate[h * head..(h + 1) * head].copy_from_slice(&qg[src + head..src + head * 2]);
-        rms_norm(&q[h * head..(h + 1) * head], q_norm, cfg.eps, &mut scratch)?;
-        q[h * head..(h + 1) * head].copy_from_slice(&scratch);
-    }
-    for h in 0..cfg.n_kv {
-        let mut normed = vec![0f32; head];
-        rms_norm(&k[h * head..(h + 1) * head], k_norm, cfg.eps, &mut normed)?;
-        k[h * head..(h + 1) * head].copy_from_slice(&normed);
-    }
     let pos = state.tokens.len() as u32;
     // L10: bảng sin/cos tính một lần cho mọi head q và k (trước đây mỗi head tính lại).
-    let table = imrope_table(head, pos, cfg.rope_dim, cfg.rope_base, cfg.rope_sections);
-    for h in 0..cfg.n_q {
-        imrope_apply(&mut q[h * head..(h + 1) * head], &table);
-    }
-    for h in 0..cfg.n_kv {
-        imrope_apply(&mut k[h * head..(h + 1) * head], &table);
-    }
+    let table = cfg.rope_at(pos);
+    let (q, gate) = norm_rope(cfg, w, qg, &mut k, &table)?;
     state.k_cache[slot].extend_from_slice(&k);
     let p_new = state.k_cache[slot].len() / kv_dim - 1;
     push_lanes(&mut state.k_lanes[slot], &k, p_new, head);
@@ -259,7 +297,111 @@ pub fn take_core_ms() -> (f64, f64) {
     (take(&IDX_US), take(&CORE_US))
 }
 
-/// Softmax từng head trên các vị trí `selected`, nhân cổng sigmoid. Trả `attn`.
+/// Các head `heads` của một token trên luồng đang gọi: softmax trên các vị trí `selected`, nhân cổng
+/// sigmoid (`gate` rỗng: không cổng). `out` là phần của các head đó, vào bằng 0. `n_pos` là số vị trí
+/// token này nhìn; cache của `slot` có thể dài hơn.
+#[allow(clippy::too_many_arguments)]
+fn attend_heads(
+    cfg: &ExpConfig,
+    state: &ExpState,
+    slot: usize,
+    (q, gate): (&[f32], &[f32]),
+    selected: &[usize],
+    n_pos: usize,
+    heads: std::ops::Range<usize>,
+    out: &mut [f32],
+) {
+    let head = cfg.head_dim;
+    let kv_dim = cfg.n_kv * head;
+    let scale = 1.0 / (head as f32).sqrt();
+    let group = cfg.n_q / cfg.n_kv;
+    let k_cache = &state.k_cache[slot];
+    let v_cache = &state.v_cache[slot];
+    let k_lanes = &state.k_lanes[slot];
+    // Mọi vị trí theo thứ tự (ngữ cảnh ngắn): dùng bản xếp làn, 8 vị trí một vector.
+    let dense =
+        selected.len() == n_pos && k_lanes.len() >= n_pos.div_ceil(DOT_LANES) * kv_dim * DOT_LANES;
+    let ns = selected.len();
+    let mut scores: Vec<f32> = Vec::new();
+    let mut h0 = heads.start;
+    while h0 < heads.end {
+        let kv = h0 / group;
+        let h1 = heads.end.min((kv + 1) * group);
+        let nh = h1 - h0;
+        scores.clear();
+        scores.resize(nh * ns, 0.0);
+        let qs: Vec<&[f32]> = (h0..h1).map(|h| &q[h * head..(h + 1) * head]).collect();
+        if dense {
+            let blk_len = kv_dim * DOT_LANES;
+            let full = n_pos / DOT_LANES;
+            for b in 0..full {
+                let at = b * blk_len + kv * head * DOT_LANES;
+                let blk = &k_lanes[at..at + head * DOT_LANES];
+                for (r, qh) in qs.iter().enumerate() {
+                    let d = dot_block(qh, blk);
+                    let row = &mut scores[r * ns + b * DOT_LANES..r * ns + (b + 1) * DOT_LANES];
+                    for (s, d) in row.iter_mut().zip(d) {
+                        *s = d * scale;
+                    }
+                }
+            }
+            for p in full * DOT_LANES..n_pos {
+                let at = p * kv_dim + kv * head;
+                for (r, qh) in qs.iter().enumerate() {
+                    scores[r * ns + p] = dot(qh, &k_cache[at..at + head]) * scale;
+                }
+            }
+        } else {
+            for (r, qh) in qs.iter().enumerate() {
+                let row = &mut scores[r * ns..(r + 1) * ns];
+                let (groups, rest) = selected.as_chunks::<DOT_LANES>();
+                let mut idx = 0;
+                for c in groups {
+                    let rows: [&[f32]; DOT_LANES] = std::array::from_fn(|j| {
+                        let at = c[j] * kv_dim + kv * head;
+                        &k_cache[at..at + head]
+                    });
+                    for d in dot_lanes(qh, &rows) {
+                        row[idx] = d * scale;
+                        idx += 1;
+                    }
+                }
+                for &p in rest {
+                    let at = p * kv_dim + kv * head;
+                    row[idx] = dot(qh, &k_cache[at..at + head]) * scale;
+                    idx += 1;
+                }
+            }
+        }
+        for r in 0..nh {
+            softmax(&mut scores[r * ns..(r + 1) * ns]);
+        }
+        let outs = &mut out[(h0 - heads.start) * head..(h1 - heads.start) * head];
+        for (idx, &p) in selected.iter().enumerate() {
+            let at = p * kv_dim + kv * head;
+            let vrow = &v_cache[at..at + head];
+            for (r, out) in outs.chunks_exact_mut(head).enumerate() {
+                let w = scores[r * ns + idx];
+                for (o, v) in out.iter_mut().zip(vrow) {
+                    *o += w * v;
+                }
+            }
+        }
+        let gated = if gate.is_empty() { 0 } else { nh };
+        for (r, out) in outs.chunks_exact_mut(head).take(gated).enumerate() {
+            let h = h0 + r;
+            let mut g = gate[h * head..(h + 1) * head].to_vec();
+            llmk_cpu::sigmoid_inplace(&mut g);
+            for (a, g) in out.iter_mut().zip(&g) {
+                *a *= g;
+            }
+        }
+        h0 = h1;
+    }
+}
+
+/// Softmax từng head trên các vị trí `selected`, nhân cổng sigmoid (`gate` rỗng: không cổng).
+/// Trả `attn`.
 fn core_attend(
     cfg: &ExpConfig,
     state: &ExpState,
@@ -270,98 +412,25 @@ fn core_attend(
     n_pos: usize,
 ) -> Vec<f32> {
     let head = cfg.head_dim;
-    let kv_dim = cfg.n_kv * head;
-    let scale = 1.0 / (head as f32).sqrt();
-    let group = cfg.n_q / cfg.n_kv;
     let mut attn = vec![0f32; cfg.n_q * head];
-    let k_cache = &state.k_cache[slot];
-    let v_cache = &state.v_cache[slot];
-    let k_lanes = &state.k_lanes[slot];
-    // Mọi vị trí theo thứ tự (ngữ cảnh ngắn): dùng bản xếp làn, 8 vị trí một vector.
-    let dense =
-        selected.len() == n_pos && k_lanes.len() >= n_pos.div_ceil(DOT_LANES) * kv_dim * DOT_LANES;
     let attn_ptr = super::ffn::OutPtr(attn.as_mut_ptr());
     // Chia head cho pool; trong một phần, các head cùng kv chạy chung (L9) để mỗi khối K/V
     // chỉ đọc một lần. Thứ tự cộng của từng head giữ nguyên như bản một-head-một-lượt.
     llmk_cpu::parallel_for(cfg.n_q, &|start, end| {
-        let ns = selected.len();
-        let mut scores: Vec<f32> = Vec::new();
-        let mut h0 = start;
-        while h0 < end {
-            let kv = h0 / group;
-            let h1 = end.min((kv + 1) * group);
-            let nh = h1 - h0;
-            scores.clear();
-            scores.resize(nh * ns, 0.0);
-            let qs: Vec<&[f32]> = (h0..h1).map(|h| &q[h * head..(h + 1) * head]).collect();
-            if dense {
-                let blk_len = kv_dim * DOT_LANES;
-                let full = n_pos / DOT_LANES;
-                for b in 0..full {
-                    let at = b * blk_len + kv * head * DOT_LANES;
-                    let blk = &k_lanes[at..at + head * DOT_LANES];
-                    for (r, qh) in qs.iter().enumerate() {
-                        let d = dot_block(qh, blk);
-                        let row = &mut scores[r * ns + b * DOT_LANES..r * ns + (b + 1) * DOT_LANES];
-                        for (s, d) in row.iter_mut().zip(d) {
-                            *s = d * scale;
-                        }
-                    }
-                }
-                for p in full * DOT_LANES..n_pos {
-                    let at = p * kv_dim + kv * head;
-                    for (r, qh) in qs.iter().enumerate() {
-                        scores[r * ns + p] = dot(qh, &k_cache[at..at + head]) * scale;
-                    }
-                }
-            } else {
-                for (r, qh) in qs.iter().enumerate() {
-                    let row = &mut scores[r * ns..(r + 1) * ns];
-                    let (groups, rest) = selected.as_chunks::<DOT_LANES>();
-                    let mut idx = 0;
-                    for c in groups {
-                        let rows: [&[f32]; DOT_LANES] = std::array::from_fn(|j| {
-                            let at = c[j] * kv_dim + kv * head;
-                            &k_cache[at..at + head]
-                        });
-                        for d in dot_lanes(qh, &rows) {
-                            row[idx] = d * scale;
-                            idx += 1;
-                        }
-                    }
-                    for &p in rest {
-                        let at = p * kv_dim + kv * head;
-                        row[idx] = dot(qh, &k_cache[at..at + head]) * scale;
-                        idx += 1;
-                    }
-                }
-            }
-            for r in 0..nh {
-                softmax(&mut scores[r * ns..(r + 1) * ns]);
-            }
-            // SAFETY: phần này chỉ ghi `attn[h0*head..h1*head]`; các phần không chồng nhau.
-            let outs =
-                unsafe { std::slice::from_raw_parts_mut(attn_ptr.get().add(h0 * head), nh * head) };
-            for (idx, &p) in selected.iter().enumerate() {
-                let at = p * kv_dim + kv * head;
-                let vrow = &v_cache[at..at + head];
-                for (r, out) in outs.chunks_exact_mut(head).enumerate() {
-                    let w = scores[r * ns + idx];
-                    for (o, v) in out.iter_mut().zip(vrow) {
-                        *o += w * v;
-                    }
-                }
-            }
-            for (r, out) in outs.chunks_exact_mut(head).enumerate() {
-                let h = h0 + r;
-                let mut g = gate[h * head..(h + 1) * head].to_vec();
-                llmk_cpu::sigmoid_inplace(&mut g);
-                for (a, g) in out.iter_mut().zip(&g) {
-                    *a *= g;
-                }
-            }
-            h0 = h1;
-        }
+        // SAFETY: phần này chỉ ghi `attn[start*head..end*head]`; các phần không chồng nhau.
+        let out = unsafe {
+            std::slice::from_raw_parts_mut(attn_ptr.get().add(start * head), (end - start) * head)
+        };
+        attend_heads(
+            cfg,
+            state,
+            slot,
+            (q, gate),
+            selected,
+            n_pos,
+            start..end,
+            out,
+        );
     });
     attn
 }

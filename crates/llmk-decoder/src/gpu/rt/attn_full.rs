@@ -1,0 +1,83 @@
+//! Attention nhìn cả prefix của một lô prefill (`Device::full_lot`): trọng số, norm và chỗ cho K/V.
+
+use super::state::norm_vec;
+use super::*;
+use llmk_consts::decoder::gpu::drv::attn_full::{FIXED, HEAD};
+
+pub(crate) fn attention_full(
+    plan: &mut super::super::DenseBatch,
+    j: &super::super::FullAttention<'_>,
+) -> Result<bool, GemvError> {
+    let mut slot = access();
+    let Some(rt) = slot.as_mut() else {
+        return Ok(false);
+    };
+    full_lot(rt, plan, j).map_err(|e| GemvError::Device(e.msg))
+}
+
+fn full_lot(
+    rt: &mut Runtime,
+    plan: &mut super::super::DenseBatch,
+    j: &super::super::FullAttention<'_>,
+) -> Result<bool, GpuError> {
+    let hidden = j.shape.hidden;
+    let (width, kv_dim) = (j.shape.n_q * HEAD, j.shape.n_kv * HEAD);
+    let rows = [
+        (width, hidden),
+        (kv_dim, hidden),
+        (kv_dim, hidden),
+        (hidden, width),
+    ];
+    let mut mats = Vec::with_capacity(4);
+    for (w, (r, c)) in j.weights.iter().zip(rows) {
+        match rt.resident_mat(w, r, c) {
+            Some(mat) if !matches!(mat.kind, DevKind::F32) => mats.push(mat),
+            _ => return Ok(false),
+        }
+    }
+    let Ok(mats) = <[DevMat; 4]>::try_from(mats) else {
+        return Ok(false);
+    };
+    if (j.shape.n_q, j.shape.n_kv, hidden) != (FIXED.0, FIXED.1, 2048) {
+        plan.span = Some(j.shape);
+    }
+    if !rt.reserve_dense(plan)? {
+        return Ok(false);
+    }
+    let norms = [norm_vec(rt, j.norms[0])?, norm_vec(rt, j.norms[1])?];
+    let need = j.room.max(j.keys.len() / kv_dim + j.n);
+    // FP16: một hàng chiếm chỗ của nửa số f32.
+    if !kv_room(rt, j.slots, need, kv_dim / 2)? {
+        return Ok(false);
+    }
+    rt.dev.half_kv_sync(j.slot, j.keys, j.values, kv_dim)?;
+    rt.dev.full_lot(plan, j, &mats, norms)?;
+    Ok(true)
+}
+
+/// Cấp K/V của mọi lớp cho `need` vị trí ngay từ lớp đầu của lô, thiếu VRAM thì đẩy expert LRU. Cấp dần
+/// theo lớp thì expert đã chiếm hết card, mà trên Windows `cuMemAlloc` không báo thiếu: vùng tràn nằm ở
+/// RAM và các lớp cuối chậm đi hàng chục lần (xem `prefill_reserve`).
+fn kv_room(rt: &mut Runtime, slots: usize, need: usize, kv_dim: usize) -> Result<bool, GpuError> {
+    let missing = super::super::drv::kv_missing(&rt.dev, slots, need, kv_dim);
+    if missing == 0 {
+        return Ok(true);
+    }
+    while rt.dev.mem_info()?.0 < missing.saturating_add(RESERVE) && rt.evict_vram()? {
+        rt.full = true;
+        rt.shrunk = true;
+    }
+    for slot in 0..slots {
+        while let Err(err) = rt.dev.attn_kv_reserve(slot, need, kv_dim, true) {
+            if err.code != CUDA_OOM {
+                return Err(err);
+            }
+            if !rt.evict_vram()? {
+                return Ok(false);
+            }
+            rt.full = true;
+            rt.shrunk = true;
+        }
+    }
+    Ok(true)
+}

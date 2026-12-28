@@ -170,7 +170,7 @@ pub(crate) fn long_batch(
         .get_or_insert_with(|| (base, rope_rows(cfg, base, n)))
         .1;
     let weights = [w.proj[0], w.proj[1], w.proj[2], w.out].map(|m| m.bytes(session));
-    let norms = [session.resident(w.q_norm), session.resident(w.k_norm)];
+    let norms = w.norms(session);
     let mut selected = vec![Vec::new(); n];
     // Xếp attention tới hết hàng `upto` khi các hàng đó đã chọn xong.
     let mut from = None;
@@ -217,7 +217,14 @@ pub(crate) fn long_batch(
         since.elapsed().as_micros() as u64,
         std::sync::atomic::Ordering::Relaxed,
     );
-    Ok(KvLate { slot, base, n })
+    Ok(KvLate {
+        slot,
+        base,
+        n,
+        lanes: true,
+        kv_dim: 512,
+        room: 0,
+    })
 }
 
 /// Một lớp trong lúc token đang chạy.
@@ -314,8 +321,9 @@ pub(super) fn long_step(
         out: w.out.bytes(session),
         hidden: cfg.hidden,
         x_dev,
-        q_norm: session.resident(w.q_norm),
-        k_norm: session.resident(w.k_norm),
+        q_norm: w.norms(session)[0],
+        k_norm: w.norms(session)[1],
+        full: None,
         table: &table,
         slot,
         n_q: cfg.n_q,

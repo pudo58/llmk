@@ -86,9 +86,15 @@ Chi tiết dễ sai khi cài lại:
 
 **Qwen3.5/3.6** (`qwen35moe`) chạy cùng code với HC một luồng không trộn, không PLE, không indexer, cổng DeltaNet là SiLU. Trọng số dense Q8_0 giữ nguyên trên card. Attention nhìn mọi vị trí, trên card tới 16.384.
 
+**Qwen3 MoE** (`qwen3moe`) cũng một luồng. Mọi lớp là attention đầy đủ không cổng đầu ra (32 head q, 4 head k/v, `d` = 128), MoE không có shared expert (`FfnWeights::shared` trống). `attn_full.ptx` tính attention trên card, cho cả prompt (`attn/full.rs`) lẫn từng token (`attn/step.rs`): một khối nhận 4 token × 8 head, mỗi warp giữ softmax cộng dồn trên các đoạn 16 vị trí của mình, rồi `full_merge` gộp lại. Điểm và V nhân bằng FP16, cộng bằng FP32. Với prompt 1.347 token, logits lệch FP32 0,07 rms, còn cách làm tròn Q8_K của CPU lệch 0,23. Tách Q và K thành phần cao, phần thấp làm kernel chính xác hơn nhưng KL không giảm. Card không đủ chỗ thì `attn/host_batch.rs` tính softmax trên CPU.
+
+Khi đọc prompt, `moe_route_128` (`route_plain.ptx`) chọn 8 trong 128 expert ngay trên card, cùng softmax và cùng luật khi bằng điểm với `moe_route_b`; sau đó expert được chép trước như Qwen4. Đây là lịch `CardRows`: lớp nào card không nhận thì chọn trên CPU, không được nữa thì đi từng token. Lớp đầu của lô cấp luôn K/V cho cả 48 lớp. Cấp dần theo lớp thì expert chiếm hết card trước, rồi Windows đẩy VRAM sang RAM mà không báo lỗi: ba lớp cuối mất 1,1 giây mỗi lớp thay vì 21 ms.
+
+**Model FFN thường** (`qwen3`, `llama`) không có router: `FfnWeights::router` trống, gate, up, down nằm ở `shared` với hệ số 1. Khi đọc prompt (`Prefill::Dense`), `ffn_lot` nhân cả ba theo khối 512 token. Các phép nhân này và các phép chiếu của attention dùng số nguyên 8 bit (`proj_int.ptx`, `Gemm::Int8`): mỗi hàng chia thành đoạn 64 giá trị, mỗi đoạn một hệ số, nên giá trị ngoại lai chỉ làm thô đoạn của nó. Cách này đạt 54–63 TFLOPS so với 27–29 của FP16, và làm logits lệch 0,04–0,06 rms, nhỏ hơn cách làm tròn của CPU. `LLMK_GPU_INT8=0` trở về FP16. Khi viết, card không phải đợi CPU giữa các lớp. Từ 32 token trở lên, attention dùng `attn_wide.ptx`: một khối giữ 128 hàng q của một head k/v, 4 warp dùng chung từng đoạn 32 vị trí qua bộ nhớ chia sẻ, nên K/V chỉ đọc từ card một lần cho 128 hàng và không cần bước gộp. Bộ nhớ chia sẻ xếp theo ô 16 × 16; xếp theo hàng dài 256 byte thì `ldmatrix` dồn vào một ngăn nhớ và mất một phần ba tốc độ. Ít token hơn thì dùng các kernel `span_*` của `attn_full.ptx`. Cả hai nhận số head qua tham số (head rộng 128, tối đa 8 head q mỗi head k/v). Llama xoay từng cặp giá trị liền nhau và có thể kèm `rope_freqs.weight`; cache K vẫn xếp cặp thành `(i, i + 64)`. File không có `output.weight` thì bảng embedding cũng là LM head. Khi nhân bằng FP16, logits trên card lệch FP32 không quá 0,002 rms, còn cách làm tròn của CPU lệch 0,07–0,16. K/V về host trên một stream riêng, vào hai buffer ghim (`drv/dense/kv_back.rs`); host chỉ nhận K/V của một lớp khi lớp kế đã chạy, nên card không phải đợi việc đổi FP16 ra f32. Qwen3 MoE vẫn chép trên stream tính: stream thứ hai giành bus với việc nạp expert, đọc prompt chậm đi 25%. K/V trên card là FP16, đúng dạng kernel dùng để nhân, nên trùng bit với khi lưu FP32 mà chỉ tốn nửa chỗ (144 KiB mỗi token với Qwen3-4B); Qwen3 MoE cũng dùng cách này. Bản trong RAM vẫn là FP32. Head rộng khác 128, như 64 ở Llama-3.2-1B, thì tính attention trên CPU.
+
 ## Đọc prompt
 
-Cả lô (mặc định 4.096 token) đi qua từng lớp rồi mới sang lớp kế. Code ở `exp/forward/`:
+Cả lô (mặc định 4.096 token) đi qua từng lớp rồi mới sang lớp kế. Với `qwen3moe`, `qwen3` và `llama`, phần lẻ tới 1.024 token được gộp vào lô cuối, vì lô ngắn tốn gần bằng lô đủ; model khác giữ cách chia cũ, vì quay lại lượt trước cần một ranh giới lô. Code ở `exp/forward/`:
 
 | File | Nội dung |
 | --- | --- |
@@ -109,7 +115,7 @@ Cả lô (mặc định 4.096 token) đi qua từng lớp rồi mới sang lớp
 4. **Router và shared expert** cho cả lô. Router chạy trên card và coi mọi expert là trượt.
 5. **Expert.** Expert có dưới 16 token chạy trước và ghi đè vào hàng của token. Expert từ 16 token chạy GEMM FP16 theo nhóm tối đa 3 expert và cộng vào sau, theo thứ tự cố định. Card tính expert trước trong lúc expert sau đang chép.
 
-**Chép trước.** Cuối lớp L, luồng phụ chép expert của lớp L+1 và L+2 vào cache card, đè expert cũ nhất nhưng giữ expert hay dùng ở cuối prompt. Đường này cần lô cuối của prompt, từ 1.024 token, router 256/8, mọi expert trong RAM và cache card từ 1.024 ô. Không đủ điều kiện thì chép tối đa 128 expert của lớp kế vào một vùng riêng.
+**Chép trước.** Cuối lớp L, luồng phụ chép expert của lớp L+1 và L+2 vào cache card, đè expert cũ nhất nhưng giữ expert hay dùng ở cuối prompt. Đường này cần lô cuối của prompt, từ 1.024 token, router chạy trên card (256/8, hoặc 128/8 không có shared expert), mọi expert trong RAM và cache card đủ bốn lớp expert (Qwen4: 1.024 ô). Không đủ điều kiện thì chép tối đa 128 expert của lớp kế vào một vùng riêng.
 
 **Cuối lô.** Cache card hạ về sức chứa dùng khi viết, rồi nạp các expert hay dùng trong 128 token cuối.
 
@@ -198,7 +204,7 @@ Chọn nhóm bằng tên, ví dụ `ref/check.py code unit`; chọn đoạn văn
 
 **Máy khác.** Mã băm gắn với card và CPU. Máy chưa có mã thì so với bản dựng từ `main`: `ref/check.py prompts configs --old llmk-main.exe`.
 
-**Chưa được kiểm tự động:** Qwen3.6, chạy CPU, router khác 256/8, và GPU trên Linux. Đổi phần dùng chung thì so tay các đường này. `ref/sub/make_sub.py` cắt được model nhỏ để thử.
+**Chưa được kiểm tự động:** Qwen3.6, model FFN thường, chạy CPU, router khác 256/8, và GPU trên Linux. Đổi phần dùng chung thì so tay các đường này. `ref/sub/make_sub.py` cắt được model nhỏ để thử, `ref/sub/make_qwen3.py` tạo model `qwen3moe` trọng số ngẫu nhiên.
 
 Test cần model thật đều `#[ignore]`; dòng `ignore` ghi biến cần đặt. Test chuỗi ép so với llama.cpp cần `ref/fixtures/greedy_128_ids.txt`, tự tạo theo [ref/LLAMACPP_BASELINE.md](../ref/LLAMACPP_BASELINE.md).
 
@@ -222,15 +228,15 @@ Test cần model thật đều `#[ignore]`; dòng `ignore` ghi biến cần đ�
 
 **Ràng buộc.** Mọi lớp là MoE có shared expert và cổng, chọn 1–8 expert, tối đa 256 expert và 64 lớp trên card, có `output.weight` riêng.
 
-**Đường nhanh cần:** router 256 chọn 8; gate, up, down của expert là Q4_K hoặc Q6_K; DeltaNet và attention đúng kích thước ở trên. Router khác vẫn chạy trên card nhưng CPU chọn expert, và không có đoán trước nhiều token.
+**Đường nhanh cần:** router 256 chọn 8; gate, up, down của expert là Q4_K hoặc Q6_K; DeltaNet và attention đúng kích thước ở trên. Router 128/8 không có shared expert chỉ chọn trên card khi đọc prompt. Router khác vẫn chạy trên card nhưng CPU chọn expert, và không có đoán trước nhiều token.
 
 **Kiểm.** `LLMK_PLAN=1` in đường của từng lớp và số token đi từng đường: rơi khỏi đường lô dự kiến là chưa đạt, dù logits đúng. So CPU với llama.cpp bằng chuỗi ép trước, rồi so card với CPU. Thử lô lẻ, hai phía mốc 2.048 vị trí, cache nóng và lạnh, và chạy lại sau reset.
 
 ## Tokenizer và chat
 
-- BPE mức byte cho GGUF `gpt2` với `pre` là `qwen4` hoặc `qwen35`. Tách đoạn viết tay, bảng Unicode sinh bằng `ref/gen_tok_unicode.py`.
-- `qwen4` tra nguyên đoạn trong từ vựng trước, không có mới ghép; `qwen35` luôn ghép.
-- Hai mẫu chat viết cứng, nhận ra bằng mã của template trong file. Không chạy Jinja: hỗ trợ nửa vời sẽ cho prompt sai mà không báo. Mẫu lạ thì báo lỗi.
+- BPE mức byte cho GGUF `gpt2` với `pre` là `qwen4`, `qwen35` hoặc `qwen2`. Tách đoạn viết tay, bảng Unicode sinh bằng `ref/gen_tok_unicode.py`.
+- `qwen4` tra nguyên đoạn trong từ vựng trước, không có mới ghép; `qwen35` luôn ghép; `qwen2` (Qwen3) luôn ghép và không coi dấu tổ hợp là chữ.
+- Ba mẫu chat viết cứng, nhận ra bằng mã của template trong file. Không chạy Jinja: hỗ trợ nửa vời sẽ cho prompt sai mà không báo. Mẫu lạ thì báo lỗi.
 - Qwen3.6 bỏ phần suy nghĩ trước câu hỏi cuối và chỉ nhận `system` ở đầu.
 - Chưa có chuẩn hoá NFC và ảnh.
 - 115 mẫu tách đoạn chạy trong CI. 498 mẫu lấy từ `llama-tokenize` cần file model.
@@ -350,7 +356,7 @@ So với llama.cpp b13171 cùng máy, cùng file, đo ngày 12/12: viết sau pr
 - `LLMK_PROFILE` ở đường tiếp sức chỉ in `relay_ms`, nên `ref/decode_cache_check.py --profile` có thể không đọc được. Suy từ code, chưa chạy.
 - Các hằng chỉnh theo RTX 4060 (số luồng đọc PLE, cỡ cửa sổ, số expert chép trước) chưa đo trên card lớn.
 - Chưa đo: đọc prompt bản mới trên Linux, đọc không đệm khi mở model trên ổ quay, Qwen3.6 sau 17/12.
-- Card trước Ampere, nhiều card, tool cho Qwen3.6, ảnh, NFC, model có lớp FFN thường.
+- Card trước Ampere, nhiều card, tool cho Qwen3.6, ảnh, NFC.
 - Khoá của `llmk tune` không gồm `--ctx`.
 
 ## Nguồn gốc và tài liệu cũ

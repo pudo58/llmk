@@ -134,7 +134,11 @@ impl ExpModel {
     }
 
     pub fn load(session: &Session, gpu: bool) -> Result<Self, ExpError> {
-        let cfg = ExpConfig::load(session.index()).map_err(ExpError::Layout)?;
+        let mut cfg = ExpConfig::load(session.index()).map_err(ExpError::Layout)?;
+        const FREQS: &str = "rope_freqs.weight";
+        if session.index().tensors.iter().any(|t| t.name == FREQS) {
+            cfg.rope_freqs = super::tensor::f32_named(session, FREQS)?;
+        }
         let plan = super::plan::ExecutionPlan::load(&cfg, gpu);
         let weights = Weights::load(session, &cfg, &plan)?;
         let plan_on = llmk_env::PLAN.on();

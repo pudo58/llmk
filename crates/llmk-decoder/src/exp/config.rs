@@ -3,6 +3,8 @@ use llmk_core::{GgmlType, GgufIndex};
 
 use crate::moe::ggml_gemv_dtype;
 
+mod dense;
+mod qwen3;
 mod qwen35;
 
 #[derive(Clone, Debug)]
@@ -17,6 +19,24 @@ pub struct PleMeta {
     pub offsets: Vec<u64>,
     pub vocabs: Vec<u64>,
     pub table: String,
+}
+
+impl PleMeta {
+    /// Model không có PLE.
+    fn none() -> Self {
+        Self {
+            ngram: 0,
+            per_gram: 0,
+            heads: 0,
+            conv_k: 0,
+            eos: 0,
+            head_dim: 0,
+            multipliers: Vec::new(),
+            offsets: Vec::new(),
+            vocabs: Vec::new(),
+            table: String::new(),
+        }
+    }
 }
 
 /// Cách nối các khối: HC nhiều luồng có trộn, hoặc một luồng residual (chạy trên đường HC
@@ -39,6 +59,16 @@ pub struct ExpConfig {
     pub residual: Residual,
     pub delta_gate: Gate,
     pub router: super::ffn::RouterSpec,
+    /// Đầu ra attention nhân cổng sigmoid; hàng cổng đi kèm trong `attn_q`.
+    pub attn_gate: bool,
+    /// Mỗi lớp MoE có shared expert và cổng của nó.
+    pub shared: bool,
+    /// q, k qua RMSNorm từng head trước RoPE.
+    pub qk_norm: bool,
+    /// RoPE xoay cặp chiều liền nhau `(2i, 2i + 1)` (`llama`) thay vì `(i, i + d/2)`.
+    pub rope_pairs: bool,
+    /// Số chia tần số RoPE của từng cặp (`rope_freqs.weight`), trống khi không kéo giãn.
+    pub rope_freqs: Vec<f32>,
     pub hidden: usize,
     pub vocab: usize,
     pub n_layers: usize,
@@ -71,6 +101,29 @@ impl ExpConfig {
     /// Cổng DeltaNet là SiLU.
     pub fn silu_gate(&self) -> bool {
         self.delta_gate == Gate::Silu
+    }
+
+    /// FFN thường ở mọi lớp, không có router và expert.
+    pub fn dense(&self) -> bool {
+        self.experts == 0
+    }
+
+    /// `(sin, cos)` của từng cặp chiều một head ở vị trí `pos`.
+    pub fn rope_at(&self, pos: u32) -> Vec<(f32, f32)> {
+        if self.rope_freqs.is_empty() {
+            let (dim, base) = (self.rope_dim, self.rope_base);
+            return super::rope::imrope_table(self.head_dim, pos, dim, base, self.rope_sections);
+        }
+        let step = -2.0 / self.rope_dim as f32;
+        let angle = |(i, div): (usize, &f32)| {
+            (pos as f32 * self.rope_base.powf(step * i as f32) / div).sin_cos()
+        };
+        self.rope_freqs.iter().enumerate().map(angle).collect()
+    }
+
+    /// Số hàng của `attn_q`, gồm cả hàng cổng.
+    pub fn q_rows(&self) -> usize {
+        self.n_q * self.head_dim * if self.attn_gate { 2 } else { 1 }
     }
 
     pub fn qkv_dim(&self) -> usize {
@@ -126,10 +179,17 @@ impl ExpConfig {
             .as_deref()
             .ok_or_else(|| "thiếu general.architecture".to_string())?;
         match llmk_core::Arch::from_name(name) {
-            Some(llmk_core::Arch::Qwen35Moe) => return qwen35::load(index),
-            Some(llmk_core::Arch::Qwen4Exp) => {}
-            _ => return Err(format!("architecture {name}, cần qwen4exp hoặc qwen35moe")),
+            Some(llmk_core::Arch::Qwen35Moe) => qwen35::load(index),
+            Some(llmk_core::Arch::Qwen3Moe) => qwen3::load(index),
+            Some(arch) if arch.dense() => dense::load(index, arch.name()),
+            Some(llmk_core::Arch::Qwen4Exp) => Self::load_qwen4(index),
+            _ => Err(format!(
+                "architecture {name}, cần qwen4exp, qwen35moe, qwen3moe, qwen3 hoặc llama"
+            )),
         }
+    }
+
+    fn load_qwen4(index: &GgufIndex) -> Result<Self, String> {
         let blocks = need_usize(index, "qwen4exp.block_count")?;
         let nextn = need_usize(index, "qwen4exp.nextn_predict_layers")?;
         if nextn >= blocks {
@@ -219,6 +279,11 @@ impl ExpConfig {
             residual: Residual::Hc,
             delta_gate: Gate::Sigmoid,
             router: super::ffn::RouterSpec::softmax_norm(),
+            attn_gate: true,
+            shared: true,
+            qk_norm: true,
+            rope_pairs: false,
+            rope_freqs: Vec::new(),
             hidden,
             vocab,
             n_layers,
@@ -379,7 +444,7 @@ fn check_ssm(index: &GgufIndex, cfg: &ExpConfig, layer: usize) -> Result<(), Str
     Ok(())
 }
 
-/// Router, shared expert và expert trượt của một lớp: chung cho mọi kiến trúc.
+/// Router, shared expert (nếu model có) và expert trượt của một lớp: chung cho mọi kiến trúc.
 fn check_ffn(index: &GgufIndex, cfg: &ExpConfig, layer: usize) -> Result<(), String> {
     let h = cfg.hidden as u64;
     let p = |rest: &str| format!("blk.{layer}.{rest}");
@@ -389,25 +454,13 @@ fn check_ffn(index: &GgufIndex, cfg: &ExpConfig, layer: usize) -> Result<(), Str
         &[h, cfg.experts as u64],
         Kind::Mat,
     )?;
-    expect(index, &p("ffn_gate_inp_shexp.weight"), &[h], Kind::F32)?;
-    expect(
-        index,
-        &p("ffn_gate_shexp.weight"),
-        &[h, cfg.ffn as u64],
-        Kind::Mat,
-    )?;
-    expect(
-        index,
-        &p("ffn_up_shexp.weight"),
-        &[h, cfg.ffn as u64],
-        Kind::Mat,
-    )?;
-    expect(
-        index,
-        &p("ffn_down_shexp.weight"),
-        &[cfg.ffn as u64, h],
-        Kind::Mat,
-    )?;
+    if cfg.shared {
+        let ffn = cfg.ffn as u64;
+        expect(index, &p("ffn_gate_inp_shexp.weight"), &[h], Kind::F32)?;
+        expect(index, &p("ffn_gate_shexp.weight"), &[h, ffn], Kind::Mat)?;
+        expect(index, &p("ffn_up_shexp.weight"), &[h, ffn], Kind::Mat)?;
+        expect(index, &p("ffn_down_shexp.weight"), &[ffn, h], Kind::Mat)?;
+    }
     expect(
         index,
         &p("ffn_gate_exps.weight"),
@@ -429,14 +482,14 @@ fn check_ffn(index: &GgufIndex, cfg: &ExpConfig, layer: usize) -> Result<(), Str
     Ok(())
 }
 
-/// q (kèm cổng), k, v, norm q/k và output của một lớp attention đầy đủ.
+/// q (kèm cổng nếu có), k, v, norm q/k và output của một lớp attention đầy đủ.
 fn check_attn(index: &GgufIndex, cfg: &ExpConfig, layer: usize) -> Result<(), String> {
     let h = cfg.hidden as u64;
     let p = |rest: &str| format!("blk.{layer}.{rest}");
     expect(
         index,
         &p("attn_q.weight"),
-        &[h, cfg.n_q as u64 * cfg.head_dim as u64 * 2],
+        &[h, cfg.q_rows() as u64],
         Kind::Mat,
     )?;
     expect(
@@ -451,18 +504,11 @@ fn check_attn(index: &GgufIndex, cfg: &ExpConfig, layer: usize) -> Result<(), St
         &[h, cfg.n_kv as u64 * cfg.head_dim as u64],
         Kind::Mat,
     )?;
-    expect(
-        index,
-        &p("attn_q_norm.weight"),
-        &[cfg.head_dim as u64],
-        Kind::F32,
-    )?;
-    expect(
-        index,
-        &p("attn_k_norm.weight"),
-        &[cfg.head_dim as u64],
-        Kind::F32,
-    )?;
+    if cfg.qk_norm {
+        for name in ["attn_q_norm.weight", "attn_k_norm.weight"] {
+            expect(index, &p(name), &[cfg.head_dim as u64], Kind::F32)?;
+        }
+    }
     expect(
         index,
         &p("attn_output.weight"),
@@ -472,9 +518,25 @@ fn check_attn(index: &GgufIndex, cfg: &ExpConfig, layer: usize) -> Result<(), St
     Ok(())
 }
 
+/// Byte K/V (FP16) trên card của một vị trí ở mọi lớp model FFN thường; 0 với model khác, kể cả khi
+/// attention tính trên CPU.
+pub(crate) fn dense_kv_row(index: &GgufIndex) -> u64 {
+    match ExpConfig::load(index) {
+        Ok(cfg) if cfg.dense() => {
+            let heads = (cfg.n_q, cfg.n_kv, cfg.head_dim);
+            let shape = crate::gpu::FullShape::of(heads, cfg.hidden, cfg.rope_pairs);
+            shape.map_or(0, |_| cfg.n_layers * cfg.n_kv * cfg.head_dim * 4) as u64
+        }
+        _ => 0,
+    }
+}
+
+/// Byte trạng thái để dành khi mở model, ít nhất cho 4.096 token. Phép tự chọn RAM và
+/// `GreedyDecoder::open_mode` phải cùng hỏi ở đây: lệch nhau thì mức RAM đã chọn không đủ nạp hết.
 pub fn runtime_state_bytes(index: &GgufIndex, ctx: u64, gpu: bool) -> u64 {
+    const LEAST: u64 = 4096;
     ExpConfig::load(index)
-        .map(|cfg| cfg.state_bytes(ctx, gpu))
+        .map(|cfg| cfg.state_bytes(ctx.max(LEAST), gpu))
         .unwrap_or(0)
 }
 

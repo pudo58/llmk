@@ -23,6 +23,9 @@ pub(crate) struct Shelf {
     /// Câu trả lời đang viết dở, theo mã của `Talk`.
     live: Vec<(u64, Parked)>,
     clock: u64,
+    /// Test đặt mức RAM trống, để kết quả không tuỳ máy đang trống bao nhiêu.
+    #[cfg(test)]
+    pub(crate) free_ram: Option<u64>,
 }
 
 /// Nối `prompt` vào một chuỗi thì giữ được bao nhiêu.
@@ -139,6 +142,15 @@ impl Shelf {
         Some(self.live.swap_remove(at).1)
     }
 
+    /// RAM trống của máy.
+    fn spare(&self) -> u64 {
+        #[cfg(test)]
+        if let Some(free) = self.free_ram {
+            return free;
+        }
+        llmk_core::memory_status().map_or(u64::MAX, |ram| ram.available_bytes)
+    }
+
     /// Cất một cuộc chat đã xong. Chật thì bỏ dần cuộc rẻ nhất: ngắn, hoặc lâu không dùng.
     pub(crate) fn keep(&mut self, mut parked: Parked) {
         if !parked.seq.answered() {
@@ -151,8 +163,7 @@ impl Shelf {
         self.clock += 1;
         parked.used = self.clock;
         self.idle.push(parked);
-        let spare = llmk_core::memory_status().map_or(u64::MAX, |ram| ram.available_bytes);
-        let mut over = SHELF_SPARE.saturating_sub(spare) as usize;
+        let mut over = SHELF_SPARE.saturating_sub(self.spare()) as usize;
         loop {
             let held: usize = self.idle.iter().map(Parked::bytes).sum();
             let full = self.idle.len() > SHELF_COUNT || held > SHELF_BYTES;

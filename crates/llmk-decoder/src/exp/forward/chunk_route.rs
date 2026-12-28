@@ -44,7 +44,18 @@ impl LayerRun<'_> {
         seq: &mut ExpSequence,
         session: &mut Session,
     ) -> Result<Option<Routes>, ExpError> {
-        if self.model.plan.prefill == Prefill::HostRows {
+        if self.model.plan.layer_fallback() {
+            if !self.layer_fits(cx, session) {
+                return Ok(None);
+            }
+            if self.model.plan.prefill == Prefill::CardRows
+                && let Some((toks, fence)) = self.route_lot(cx, seq, session)?
+            {
+                return Ok(Some(Routes {
+                    fence: Some(fence),
+                    ..Routes::new(RouteBy::Lot, toks)
+                }));
+            }
             let rows = self.route_host(cx, session)?;
             return Ok(rows.map(|toks| Routes::new(RouteBy::Host, toks)));
         }
@@ -68,7 +79,15 @@ impl LayerRun<'_> {
         Ok(Some(Routes::new(RouteBy::Token, toks)))
     }
 
-    /// Lịch `HostRows`: HC cả lô rồi `chunk_route_host`. `None` khi RAM không đủ ô, HC theo lô hay
+    /// Đường trượt theo lô giữ mọi expert riêng biệt của lớp cùng lúc trong cache RAM; không chắc
+    /// đủ ô thì đi từng token (mỗi lần chỉ giữ k ô).
+    fn layer_fits(&self, cx: &ChunkRun<'_>, session: &Session) -> bool {
+        let cfg = &self.model.cfg;
+        let unique = cfg.experts.min(cx.n.saturating_mul(cfg.top_k));
+        unique <= session.expert_cache().available()
+    }
+
+    /// Chọn expert trên CPU: HC cả lô rồi `chunk_route_host`. `None` khi HC theo lô hay phép chiếu
     /// router trên card từ chối; residual chưa đổi.
     fn route_host(
         &self,
@@ -76,12 +95,6 @@ impl LayerRun<'_> {
         session: &mut Session,
     ) -> Result<Option<Vec<ChunkTok>>, ExpError> {
         let cfg = &self.model.cfg;
-        // Đường trượt theo lô giữ mọi expert riêng biệt của lớp cùng lúc trong cache RAM; không
-        // chắc đủ ô thì đi từng token (mỗi lần chỉ giữ k ô).
-        let unique = cfg.experts.min(cx.n.saturating_mul(cfg.top_k));
-        if unique > session.expert_cache().available() {
-            return Ok(None);
-        }
         let out = cx.split_out()?;
         if !cx.hc_lot(session, cfg, &self.lw.hc_ffn, out, cx.hc_mma)? {
             return Ok(None);
@@ -115,7 +128,7 @@ impl LayerRun<'_> {
         let out = cx.split_out()?;
         let ok = cx.hc_lot(session, cfg, &self.lw.hc_ffn, out, cx.hc_mma)?;
         // Card đang chạy HC: lúc này nối K/V của lớp attention vào cache host.
-        cx.kv_done(&mut seq.state)?;
+        cx.kv_done(&mut seq.state, 0)?;
         if !ok {
             return Ok(None);
         }

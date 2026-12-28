@@ -7,6 +7,7 @@ pub const MODEL: &str = "tokenizer.ggml.model";
 pub const PRE: &str = "tokenizer.ggml.pre";
 pub const NFC: &str = "tokenizer.ggml.normalizer.nfc";
 pub const EOS: &str = "tokenizer.ggml.eos_token_id";
+pub const BOS: &str = "tokenizer.ggml.bos_token_id";
 pub const ADD_BOS: &str = "tokenizer.ggml.add_bos_token";
 pub const ADD_EOS: &str = "tokenizer.ggml.add_eos_token";
 pub const TOKENS: &str = "tokenizer.ggml.tokens";
@@ -15,7 +16,13 @@ pub const MERGES: &str = "tokenizer.ggml.merges";
 
 /// Token control làm phần sinh dừng, cùng với EOS của GGUF. Qwen đóng một lượt bằng thẻ đầu
 /// và đặt thẻ sau giữa hai tài liệu.
-pub const END_NAMES: [&[u8]; 2] = [b"<|im_end|>", b"<|endoftext|>"];
+pub const END_NAMES: [&[u8]; 5] = [
+    b"<|im_end|>",
+    b"<|endoftext|>",
+    b"<|eot_id|>",
+    b"<|eom_id|>",
+    b"<|end_of_text|>",
+];
 
 pub const NORMAL: u8 = 1;
 pub const CONTROL: u8 = 3;

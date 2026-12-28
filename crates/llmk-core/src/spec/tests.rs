@@ -140,3 +140,50 @@ fn mtp_needs_nextn_on_the_first_mtp_prefix() {
     assert_eq!((spec.moe_layers(), spec.first_mtp()), (Some(2), None));
     assert!(index.tensors.iter().all(|t| t.class == TensorClass::Expert));
 }
+
+/// Model dense không ghi `output.weight` thì LM head là một tên khác của bảng embedding.
+#[test]
+fn dense_models_reuse_the_embedding_as_output() {
+    let open = |arch: &str, names: &[&str]| {
+        let meta = [("general.architecture".into(), OutValue::Str(arch.into()))];
+        let tensors: Vec<_> = names
+            .iter()
+            .map(|name| TensorOut {
+                name: (*name).into(),
+                dims: vec![2, 3],
+                ty: GgmlType::F32,
+                data: vec![0; 24],
+            })
+            .collect();
+        let count = names.len();
+        let file = std::env::temp_dir().join(format!(
+            "llmk-tied-{arch}-{count}-{}.gguf",
+            std::process::id()
+        ));
+        std::fs::write(&file, write_gguf(&meta, &tensors).unwrap()).unwrap();
+        let index = crate::open(&file).unwrap();
+        let _ = std::fs::remove_file(&file);
+        index
+    };
+    for arch in ["llama", "qwen3"] {
+        let index = open(arch, &["token_embd.weight"]);
+        let [embed, output] = &index.tensors[..] else {
+            panic!("cần hai tên");
+        };
+        assert_eq!(
+            (embed.class, output.class),
+            (TensorClass::Gather, TensorClass::Resident)
+        );
+        assert_eq!(
+            (output.name.as_str(), output.offset),
+            ("output.weight", embed.offset)
+        );
+    }
+    assert_eq!(
+        open("qwen3", &["token_embd.weight", "output.weight"])
+            .tensors
+            .len(),
+        2
+    );
+    assert_eq!(open("qwen3moe", &["token_embd.weight"]).tensors.len(), 1);
+}

@@ -18,8 +18,8 @@ pub(crate) struct Flow {
     host: usize,
     cap: usize,
     used: usize,
-    /// `(slot KV, offset byte trong host, số f32)`.
-    kv: Vec<(usize, usize, usize)>,
+    /// `(slot KV, offset byte trong host, số giá trị, giá trị là FP16)`.
+    kv: Vec<(usize, usize, usize, bool)>,
     /// Bảng hàng router trên card.
     pub(super) rows: u64,
     layers: usize,
@@ -82,8 +82,8 @@ pub(crate) trait FlowOps {
     /// `submit` cả khi băng ghi đang chạy.
     fn stream_kick(&self) -> Result<(), GpuError>;
 
-    /// Chỗ ghim cho `floats` f32 K/V mới của `slot`.
-    fn flow_kv(&mut self, slot: usize, floats: usize) -> Result<usize, GpuError>;
+    /// Chỗ ghim cho `floats` giá trị K/V mới của `slot`; `half`: chúng về dạng FP16.
+    fn flow_kv(&mut self, slot: usize, floats: usize, half: bool) -> Result<usize, GpuError>;
 
     /// Xếp lệnh đọc bảng router. Gọi trước lần đợi cuối token.
     /// Giao băng ghi và đẩy hàng đợi của driver xuống card, không đợi.
@@ -264,14 +264,14 @@ impl FlowOps for Device {
         }
     }
 
-    fn flow_kv(&mut self, slot: usize, floats: usize) -> Result<usize, GpuError> {
+    fn flow_kv(&mut self, slot: usize, floats: usize, half: bool) -> Result<usize, GpuError> {
         let at = self.flow.used;
         let end = at + floats * 4;
         if self.flow.host == 0 || end > self.flow.cap {
             return Err(GpuError::msg("K/V chạy liền vượt buffer ghim"));
         }
         self.flow.used = end;
-        self.flow.kv.push((slot, at, floats));
+        self.flow.kv.push((slot, at, floats, half));
         Ok(self.flow.host + at)
     }
 
@@ -306,9 +306,16 @@ impl FlowOps for Device {
             .collect();
         let kv = std::mem::take(&mut self.flow.kv)
             .into_iter()
-            .map(|(slot, at, n)| {
-                let row = read(at, n).iter().map(|&w| f32::from_bits(w)).collect();
-                (slot, row)
+            .map(|(slot, at, n, half)| {
+                let words = read(at, n);
+                if half {
+                    // SAFETY: `n` giá trị u16 nằm trong `n` từ u32 của vùng này.
+                    let rows = unsafe { std::slice::from_raw_parts(words.as_ptr().cast(), n) };
+                    let mut row = Vec::with_capacity(n);
+                    llmk_cpu::widen_half(rows, &mut row);
+                    return (slot, row);
+                }
+                (slot, words.iter().map(|&w| f32::from_bits(w)).collect())
             })
             .collect();
         (routes, kv)

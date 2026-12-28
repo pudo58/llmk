@@ -221,7 +221,7 @@ pub(crate) fn print_help() {
     println!(
         "\
 llmk {}
-Runtime suy luận Qwen4 và Qwen3.6 MoE (GGUF): planner, cache expert, greedy decode, CPU và CUDA.
+Runtime suy luận Qwen4, Qwen3.6, Qwen3 và Llama 3 (GGUF): planner, cache expert, greedy decode, CPU và CUDA.
 
 Chạy nhanh, llmk tự chọn card, RAM và ngữ cảnh cho máy này:
   llmk run --chat --model MODEL --prompt \"Xin chào\"
@@ -248,7 +248,7 @@ PROMPT là đúng một trong --ids-file IDS, --prompt TEXT hoặc --prompt-file
 Văn bản bắt đầu bằng -- phải dùng --prompt-file. Tệp UTF-8 giữ nguyên BOM và xuống dòng.
 Văn bản raw dùng --special literal|user|all, mặc định literal. user nhận tên loại 4, all nhận cả loại 3.
 run, bench, tune và tokenize với văn bản nhận --chat [--system TEXT] [--thinking on|off] [--effort xhigh|high|low].
-Chat một lượt Qwen4 và Qwen3.6 luôn mã hoá nội dung literal, không nhận --special.
+Chat một lượt luôn mã hoá nội dung literal, không nhận --special.
 Mặc định bật thinking. Chỉ Qwen4 đổi được mức high và chỉ khi bật thinking.
 run --chat ẩn đến hết </think>. Dùng --show-thinking để xem hoặc --thinking off để tắt.
 run --chat --json tách thinking khỏi text và giữ toàn bộ token_ids.

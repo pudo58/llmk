@@ -2,9 +2,15 @@
 
 use super::*;
 
-/// Hình dạng router duy nhất kernel router trên card (L16, A2, many) nhận: 256 expert chọn 8.
+/// Hình dạng router duy nhất kernel router trên card (L16, A2, many) nhận: 256 expert chọn 8,
+/// có shared expert.
 pub(crate) fn router_shape8(cfg: &ExpConfig) -> bool {
-    cfg.experts == 256 && cfg.top_k == 8 && cfg.router == RouterSpec::softmax_norm()
+    cfg.experts == 256 && cfg.top_k == 8 && cfg.shared && cfg.router == RouterSpec::softmax_norm()
+}
+
+/// Hình dạng của `moe_route_128`: 128 expert chọn 8, không có shared expert.
+pub(crate) fn router_plain8(cfg: &ExpConfig) -> bool {
+    cfg.experts == 128 && cfg.top_k == 8 && !cfg.shared && cfg.router == RouterSpec::softmax_norm()
 }
 
 /// Một token của lô sau pha router: đầu ra trên card (chưa có expert trượt), khối kết quả router
@@ -124,8 +130,8 @@ pub(crate) fn chunk_route(
 ) -> Result<ChunkTok, ExpError> {
     let hidden = cfg.hidden;
     let mut since = std::time::Instant::now();
-    let shared = shared_on_card(session, cfg, w, layer)?;
-    let router = w.router.bytes(session);
+    let (shared, shared_gate) = shared_on_card(session, cfg, w, layer)?;
+    let router = w.router_bytes(session);
     let mut x = vec![0f32; hidden];
     // M3: `defer != 0`: kết quả router + HC chép sang ô device của token, không đợi card;
     // `chunk_collect` đọc cả lớp một lần.
@@ -136,7 +142,7 @@ pub(crate) fn chunk_route(
         x_dev,
         hidden,
         shared,
-        &w.shared_gate,
+        shared_gate,
         w.types,
         inject,
         &mut x,
@@ -177,8 +183,8 @@ pub(crate) fn chunk_route_many(
 ) -> Result<Option<Vec<ChunkTok>>, ExpError> {
     let hidden = cfg.hidden;
     let mut since = std::time::Instant::now();
-    let shared = shared_on_card(session, cfg, w, layer)?;
-    let router = w.router.bytes(session);
+    let (shared, shared_gate) = shared_on_card(session, cfg, w, layer)?;
+    let router = w.router_bytes(session);
     if inject.len() != n * cfg.hc {
         return Err(ExpError::Layout("inject của lô lệch kích thước".into()));
     }
@@ -188,7 +194,7 @@ pub(crate) fn chunk_route_many(
         layer,
         hidden,
         shared,
-        &w.shared_gate,
+        shared_gate,
         w.types,
         (x, rb, ys),
         n,
@@ -221,7 +227,7 @@ pub(crate) fn chunk_route_many(
 
 /// Bước A2: pha 1 của MoE cho cả lô một lần. `bufs = (x, inj, ys)` trên card: `x` là
 /// `[n, hidden]` (mixed của HC), `inj` là `[n, hc]`, `ys` (`[n, hidden]`) nhận đầu ra
-/// shared đã nhân gain. Mọi expert routed báo trượt nên `chunk_cpu` tính hết (prefill ở
+/// shared đã nhân gain, hoặc 0 khi model không có shared. Mọi expert routed báo trượt nên `chunk_cpu` tính hết (prefill ở
 /// 24 GiB vốn không có expert trúng). `inject` (`[n, hc]`) cho combine. `None` khi card
 /// không chạy được; caller về `chunk_route` từng token.
 pub(crate) fn chunk_route_batch(
@@ -235,21 +241,18 @@ pub(crate) fn chunk_route_batch(
 ) -> Result<Option<Vec<ChunkTok>>, ExpError> {
     let hidden = cfg.hidden;
     let mut since = std::time::Instant::now();
-    let shared = shared_on_card(session, cfg, w, layer)?;
-    let router = w.router.bytes(session);
     let mut rbs = vec![[0u32; ROUTE_WORDS]; n];
     // Inject về cùng lần đọc router: không xả stream trước router hay sau shared.
-    let sgate = &w.shared_gate;
-    if !crate::gpu::moe_route_batch(
-        router,
-        x,
-        hidden,
-        shared,
-        sgate,
-        ys,
-        &mut rbs,
-        (inj, inject),
-    )? {
+    let inject = (inj, inject);
+    let ran = if w.shared.is_none() {
+        let router = w.router_bytes(session);
+        crate::gpu::moe_route_plain(router, x, hidden, ys, &mut rbs, inject)?
+    } else {
+        let (shared, sgate) = shared_on_card(session, cfg, w, layer)?;
+        let router = w.router_bytes(session);
+        crate::gpu::moe_route_batch(router, x, hidden, shared, sgate, ys, &mut rbs, inject)?
+    };
+    if !ran {
         return Ok(None);
     }
     // F: bỏ DtoH của toàn bộ activation nếu cả hai đường expert dùng x_dev.

@@ -184,6 +184,8 @@ fn tables_survive_index() {
 fn merge_only_and_nfc() {
     let tok = with(PRE, OutValue::Str("qwen35".into())).unwrap();
     assert_eq!(tok.profile().pre, Pre::MergeOnly);
+    let tok = with(PRE, OutValue::Str("qwen2".into())).unwrap();
+    assert_eq!(tok.profile().pre, Pre::MergeNoMarks);
     assert_eq!(tok.whole(b"xyz"), Some(258));
     assert!(with(NFC, OutValue::Bool(true)).unwrap().profile().nfc);
 }

@@ -1,5 +1,6 @@
 use super::*;
 
+mod attn_full_cases;
 mod bench_cases;
 mod delta_cases;
 mod flow_cases;
@@ -7,12 +8,14 @@ mod gemv_cases;
 mod group_cases;
 mod hc_cases;
 mod host_cases;
+mod kv_back_cases;
 mod long_cases;
 mod moe_cases;
 mod moe_fast_cases;
 mod pick_cases;
 mod proj_tile_cases;
 mod q8_cases;
+mod route_plain_cases;
 mod state_cases;
 mod tape_cases;
 

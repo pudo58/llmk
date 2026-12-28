@@ -225,7 +225,31 @@ pub const K_KV_FILL: usize = 104;
 /// Chọn khối cho chuỗi dài (`long.ptx`).
 pub const K_PICK_SCAN: usize = 105;
 
-pub const KERNEL_NAMES: [&CStr; 106] = [
+/// Attention nhìn cả prefix, head 128 (`attn_full.ptx`).
+pub const K_FULL_PREP: usize = 106;
+pub const K_FULL_PART: usize = 107;
+pub const K_FULL_MERGE: usize = 108;
+
+/// Router 128 chọn 8 cho cả lô, không có shared expert (`route_plain.ptx`).
+pub const K_MOE_ROUTE_128: usize = 109;
+
+/// Như `full_*`, số head qua tham số.
+pub const K_SPAN_PREP: usize = 110;
+pub const K_SPAN_PART: usize = 111;
+pub const K_SPAN_MERGE: usize = 112;
+
+/// Nhân ma trận int8 (`proj_int.ptx`).
+pub const K_INT_ROWS: usize = 113;
+pub const K_INT_MAT: usize = 114;
+pub const K_INT_PROJ: usize = 115;
+
+/// Attention nhìn cả prefix cho lô nhiều token (`attn_wide.ptx`).
+pub const K_WIDE_PART: usize = 116;
+
+/// SwiGLU ra thẳng int8 (`proj_int.ptx`).
+pub const K_INT_SWIGLU: usize = 117;
+
+pub const KERNEL_NAMES: [&CStr; 118] = [
     c"gemv",
     c"dequant",
     c"q4gemv",
@@ -332,4 +356,16 @@ pub const KERNEL_NAMES: [&CStr; 106] = [
     c"sketch_lead",
     c"kv_fill",
     c"pick_scan",
+    c"full_prep",
+    c"full_part",
+    c"full_merge",
+    c"moe_route_128",
+    c"span_prep",
+    c"span_part",
+    c"span_merge",
+    c"int_rows",
+    c"int_mat",
+    c"int_proj_t64",
+    c"wide_part",
+    c"int_swiglu",
 ];

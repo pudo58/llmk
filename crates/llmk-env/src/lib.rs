@@ -145,6 +145,7 @@ vars! {
     // GPU
     GPU_PLE_READ = Int, "48";
     GPU_HC_MMA = Int, "5";
+    GPU_INT8 = On, "bật";
     GPU_DENSE_WINDOW = Int, "512";
     GPU_MOE_MMA_MIN = Int, "16";
     GPU_EXPERT_CAP = Int, "auto";

@@ -9,8 +9,13 @@ pub fn step(
     w: &FfnWeights,
     x: &[f32],
 ) -> Result<Vec<f32>, ExpError> {
+    let mut out = vec![0f32; cfg.hidden];
+    let Some(router) = w.router else {
+        shared_host(session, cfg, w, x, &mut out)?;
+        return Ok(out);
+    };
     let mut logits = vec![0f32; cfg.experts];
-    w.router.gemv(session, x, &mut logits)?;
+    router.gemv(session, x, &mut logits)?;
     let ids = route(cfg, &mut logits)?;
     let token = Picked {
         shape: Shape::new(cfg, layer, w),
@@ -18,35 +23,38 @@ pub fn step(
         logits: &logits,
         x,
     };
-    let mut out = vec![0f32; cfg.hidden];
-    let gain = gate_dot(&w.shared_gate, x);
-    let shared = shared_mats(session, cfg, w).map(|mats| (mats, gain));
+    let shared = shared_job(session, cfg, w, x);
     let with_shared = shared.is_some();
     if crate::gpu::gpu_on()
         && !ids.is_empty()
-        && session.with_experts(&token.keys(), |blobs| token.run(blobs, shared, &mut out))?
+        && session.with_experts(&token.keys(), |blobs| {
+            token.run(blobs, shared.flatten(), &mut out)
+        })?
     {
         if !with_shared {
-            shared_host(session, cfg, w, x, gain, &mut out)?;
+            shared_host(session, cfg, w, x, &mut out)?;
         }
         return Ok(out);
     }
     token.host(session, &mut out)?;
-    shared_host(session, cfg, w, x, gain, &mut out)?;
+    shared_host(session, cfg, w, x, &mut out)?;
     Ok(out)
 }
 
-/// Shared expert trên CPU, nhân cổng `gain` rồi cộng vào `out`.
+/// Shared expert trên CPU, nhân cổng tại `x` rồi cộng vào `out`. Không làm gì khi model không có shared.
 fn shared_host(
     session: &Session,
     cfg: &ExpConfig,
     w: &FfnWeights,
     x: &[f32],
-    gain: f32,
     out: &mut [f32],
 ) -> Result<(), ExpError> {
-    let [gate, up, down] = w.shared.map(|m| m.bytes(session));
-    let [gate_ty, up_ty, down_ty] = w.shared.map(|m| m.ty);
+    let Some(shared) = &w.shared else {
+        return Ok(());
+    };
+    let gain = gate_dot(&shared.gate, x);
+    let [gate, up, down] = shared.mats.map(|m| m.bytes(session));
+    let [gate_ty, up_ty, down_ty] = shared.mats.map(|m| m.ty);
     let mut shexp = vec![0f32; cfg.hidden];
     swiglu_parts(
         gate_ty, up_ty, down_ty, gate, up, down, cfg.hidden, cfg.ffn, x, &mut shexp,

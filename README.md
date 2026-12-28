@@ -41,6 +41,8 @@ A hybrid CPU + CUDA inference runtime for Qwen4 MoE and Qwen3.5/3.6 MoE, written
 | --- | --- | --- |
 | `qwen4exp` | Qwen4-35B-A3B | Main target, everything works |
 | `qwen35moe` | Qwen3.5/3.6-35B-A3B | Chat and API on CPU and GPU, no tool calls. Past 16,384 tokens attention moves to the CPU and becomes several times slower |
+| `qwen3moe` | Qwen3-30B-A3B | Experimental: chat and API, no tool calls. Long prompts read about as fast as Qwen4 on an RTX 4060 |
+| `qwen3`, `llama` | Qwen3 0.6B–14B, Llama 3.2 | Experimental: chat and API, no tool calls. The whole model must fit on the card, otherwise it runs on the CPU. Checked on Qwen3-0.6B, Qwen3-4B and Llama-3.2-3B |
 
 Any other architecture is rejected when the model is opened.
 

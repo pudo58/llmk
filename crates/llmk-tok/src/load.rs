@@ -22,6 +22,18 @@ fn flag(index: &GgufIndex, key: &'static str) -> Result<bool, TokError> {
     index.meta_bool(key).ok_or(data(key, 0, "cần bool"))
 }
 
+/// Token mở đầu prompt của Llama 3, trừ khi file tắt hẳn.
+fn bos(index: &GgufIndex, pre: Pre, types: &[u8]) -> Result<Option<u32>, TokError> {
+    if pre != Pre::Llama3 || (present(index, ADD_BOS)? && !flag(index, ADD_BOS)?) {
+        return Ok(None);
+    }
+    let id = index.meta_u64(BOS).and_then(|id| u32::try_from(id).ok());
+    match id.filter(|&id| types.get(id as usize) == Some(&CONTROL)) {
+        Some(id) => Ok(Some(id)),
+        None => Err(data(BOS, 0, "cần ID của token control")),
+    }
+}
+
 fn profile(index: &GgufIndex) -> Result<Profile, TokError> {
     for key in [MODEL, PRE, EOS, TOKENS, TOKEN_TYPE, MERGES] {
         if !present(index, key)? {
@@ -34,10 +46,12 @@ fn profile(index: &GgufIndex) -> Result<Profile, TokError> {
     let pre = match index.meta_str(PRE).ok_or(data(PRE, 0, "cần chuỗi"))? {
         "qwen4" => Pre::WholeFirst,
         "qwen35" => Pre::MergeOnly,
+        "qwen2" => Pre::MergeNoMarks,
+        "llama-bpe" | "llama3" | "llama-v3" => Pre::Llama3,
         _ => return Err(TokError::Unsupported(PRE)),
     };
     for key in [ADD_BOS, ADD_EOS] {
-        if flag(index, key)? {
+        if flag(index, key)? && (key, pre) != (ADD_BOS, Pre::Llama3) {
             return Err(TokError::Unsupported(key));
         }
     }
@@ -111,6 +125,7 @@ fn vocab(index: &GgufIndex) -> Result<Tokenizer, TokError> {
     }
     pieces.shrink_to_fit();
     Ok(Tokenizer {
+        bos: bos(index, profile.pre, &types)?,
         profile,
         chat_kind: chat::identify(index),
         eos,

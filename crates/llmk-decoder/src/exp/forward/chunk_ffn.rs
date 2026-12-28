@@ -18,12 +18,18 @@ impl LayerRun<'_> {
         ffns: &[&FfnWeights],
     ) -> Result<(), ExpError> {
         let (cfg, layer) = (&self.model.cfg, self.layer);
+        if cfg.dense() {
+            if !dense_lot(self, cx, seq, session)? {
+                self.ffn_tokens(cx, seq, session)?;
+            }
+            return Ok(());
+        }
         let Some(Routes { by, toks, fence }) = self.route(cx, seq, session)? else {
             // Lớp này không ghi heat: bỏ danh sách làm nóng cuối lô thay vì để thiếu lớp.
             cx.heat_partial = true;
             return self.ffn_tokens(cx, seq, session);
         };
-        cx.kv_done(&mut seq.state)?;
+        cx.kv_done(&mut seq.state, 0)?;
         // PF48: luồng chép trước chỉ được đợi sau đường trượt. Mỗi lần lấy expert chép trước đã
         // đợi riêng DMA của nó, slot RAM nguồn vẫn giữ tới lúc đó.
         let tick = cx.tick();
@@ -182,4 +188,29 @@ fn combine_moe(
         crate::gpu::dev_settle();
     }
     Ok(run?)
+}
+
+/// FFN thường của cả lô và combine. `false`: card không nhận, residual chưa đổi.
+fn dense_lot(
+    at: &LayerRun<'_>,
+    cx: &mut ChunkRun<'_>,
+    seq: &mut ExpSequence,
+    session: &mut Session,
+) -> Result<bool, ExpError> {
+    let cfg = &at.model.cfg;
+    let out = cx.split_out()?;
+    let ok = cx.hc_lot(session, cfg, &at.lw.hc_ffn, out, cx.hc_mma)?;
+    let tick = cx.tick();
+    let ran = ok && ffn::dense_lot(session, cfg, &at.lw.ffn, (cx.xbuf, cx.ys), cx.n)?;
+    if ran {
+        // Một luồng residual: inject luôn bằng 0, không cần đợi card để đọc.
+        cx.tok_inj.fill(0.0);
+        cx.gains_from_inject();
+        cx.swap_last()?;
+        cx.combine_block()?;
+    }
+    // Chỉ nối K/V của lớp trước: card đã có FFN lớp này, và lớp kế được xếp mà không đợi attention lớp này.
+    cx.kv_done(&mut seq.state, usize::from(ran))?;
+    cx.moe_t += since(tick);
+    Ok(ran)
 }

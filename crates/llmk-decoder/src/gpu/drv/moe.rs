@@ -5,12 +5,14 @@ use super::*;
 mod batch;
 mod fast;
 mod many;
+mod plain;
 pub(crate) use batch::*;
 pub(crate) use fast::*;
 pub(crate) use many::MoeManyOps;
+pub(crate) use plain::MoePlainOps;
 
 pub(super) use llmk_consts::decoder::gpu::drv::moe::COLD_CHUNK;
-use llmk_consts::decoder::gpu::drv::moe::ROUTE_BATCH_TILE;
+use llmk_consts::decoder::gpu::drv::moe::{FFN_TILE, ROUTE_BATCH_TILE};
 
 pub(crate) struct MoeLaunch<'a> {
     pub gates: &'a [DevMat],

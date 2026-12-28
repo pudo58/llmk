@@ -26,6 +26,8 @@ pub(super) struct ChunkRun<'a> {
     pub(super) linear_t: Duration,
     pub(super) attn_t: Duration,
     pub(super) moe_t: Duration,
+    /// Nối K/V vào cache host (`kv_done`).
+    pub(super) kv_t: Duration,
     pub(super) inject: Vec<f32>,
     pub(super) gains: Vec<f32>,
     pub(super) tok_gains: Vec<f32>,
@@ -59,7 +61,7 @@ pub(super) struct ChunkRun<'a> {
     pub(super) warm_from: usize,
     pub(super) heat: copy_plan::Heat,
     pub(super) verify: bool,
-    /// `HostRows`: có lớp đã lùi về từng token nên heat thiếu lớp đó.
+    /// Lịch có đường lùi: có lớp đã lùi về từng token nên heat thiếu lớp đó.
     pub(super) heat_partial: bool,
     pub(super) hc_mma: bool,
     pub(super) cap: usize,
@@ -70,8 +72,8 @@ pub(super) struct ChunkRun<'a> {
     pub(super) tokens: &'a [u32],
     /// PF47: expert lớp này đang được chép trước từ cuối lớp trước.
     pub(super) prefetch: Option<super::super::ffn::Prefetch>,
-    /// K/V lớp attention vừa xếp, chưa nối vào cache host.
-    pub(super) kv_late: Option<super::super::attn::KvLate>,
+    /// K/V các lớp attention vừa xếp, chưa nối vào cache host, lớp cũ trước.
+    pub(super) kv_late: Vec<super::super::attn::KvLate>,
     /// Expert các lớp kế nạp thẳng vào cache card (`ffn::load_ahead`) thay cho PF48.
     pub(super) ahead: bool,
 }
@@ -134,6 +136,7 @@ impl<'a> ChunkRun<'a> {
             linear_t: Duration::ZERO,
             attn_t: Duration::ZERO,
             moe_t: Duration::ZERO,
+            kv_t: Duration::ZERO,
             inject: vec![0f32; hc],
             gains: vec![0f32; hc],
             tok_gains: vec![0f32; n * hc],
@@ -168,7 +171,7 @@ impl<'a> ChunkRun<'a> {
                 warm,
                 cap,
                 cfg.experts,
-                model.plan.card_router(),
+                model.plan.lot_router(),
                 super::super::ffn::chunk_gpu_on,
                 session.plan().file.decision.mode == llmk_core::ExpertMode::Preload,
             ),
@@ -177,7 +180,7 @@ impl<'a> ChunkRun<'a> {
             bytes: lot.bytes,
             tokens: lot.tokens,
             prefetch: None,
-            kv_late: None,
+            kv_late: Vec::new(),
             ahead: false,
         }
     }
@@ -186,9 +189,17 @@ impl<'a> ChunkRun<'a> {
         self.profile.then(Instant::now)
     }
 
-    /// Nối K/V của lớp attention vừa xếp vào cache host. Gọi sau khi card đã có việc kế tiếp.
-    pub(super) fn kv_done(&mut self, state: &mut ExpState) -> Result<(), ExpError> {
-        self.kv_late.take().map_or(Ok(()), |kv| kv.finish(state))
+    /// Nối K/V của các lớp attention đã xếp vào cache host, trừ `keep` lớp cuối (0 hoặc 1). Gọi sau khi
+    /// card đã có việc kế tiếp.
+    pub(super) fn kv_done(&mut self, state: &mut ExpState, keep: usize) -> Result<(), ExpError> {
+        let tick = self.tick();
+        let ready = self.kv_late.len().saturating_sub(keep);
+        let mut done = Ok(());
+        for (i, kv) in self.kv_late.drain(..ready).enumerate() {
+            done = done.and(kv.finish(state, ready - 1 - i + keep));
+        }
+        self.kv_t += since(tick);
+        done
     }
 
     /// Đầu ra HC theo lô tách rời: mixed vào `xbuf`, inject vào `injbuf`.
@@ -318,7 +329,7 @@ impl<'a> ChunkRun<'a> {
         let ov = super::super::ffn::take_overlap_ms();
         let short = super::super::ffn::take_overlap_short();
         eprintln!(
-            "LLMK_PROFILE prefill_batch={} ov_short_n={} ov_short_layers={} ple_ms={:.1} ple_gather_ms={:.1} ple_rows={} hc_ms={:.1} linear_ms={:.1} attn_ms={:.1} moe_ms={:.1} {} {} {} dense_ms={:.1} seq_ms={:.1} pcie_upload_ms={:.1} ov_cold_hold_ms={:.1} ov_cold_batch_ms={:.1} ov_hot_hold_ms={:.1} ov_mma_ms={:.1} attn_idx_ms={:.1} attn_cpu_ms={:.1} dense_window={} dense_delta={} dense_attn={} {}",
+            "LLMK_PROFILE prefill_batch={} ov_short_n={} ov_short_layers={} ple_ms={:.1} ple_gather_ms={:.1} ple_rows={} hc_ms={:.1} linear_ms={:.1} attn_ms={:.1} moe_ms={:.1} kv_ms={:.1} {} {} {} dense_ms={:.1} seq_ms={:.1} pcie_upload_ms={:.1} ov_cold_hold_ms={:.1} ov_cold_batch_ms={:.1} ov_hot_hold_ms={:.1} ov_mma_ms={:.1} attn_idx_ms={:.1} attn_cpu_ms={:.1} dense_window={} dense_delta={} dense_attn={} {}",
             self.n,
             short[0],
             short[1],
@@ -329,6 +340,7 @@ impl<'a> ChunkRun<'a> {
             ms(self.linear_t),
             ms(self.attn_t),
             ms(self.moe_t),
+            ms(self.kv_t),
             crate::gpu::profile_note(),
             super::super::ffn::moe_note(),
             session.expert_cache_mut().take_stats().note(),

@@ -33,7 +33,7 @@ fn chat_reference_ids() {
             )
             .unwrap();
         assert_eq!(ids, expected);
-        assert_eq!(tok.thinking_boundary().unwrap().end_id, 248069);
+        assert_eq!(tok.thinking_boundary().unwrap().unwrap().end_id, 248069);
     };
     check(
         &four,
@@ -66,8 +66,11 @@ fn chat_reference_ids() {
             248069, 271,
         ],
     );
-    assert_eq!(four.thinking_boundary().unwrap().separator, "");
-    assert_eq!(three.thinking_boundary().unwrap().separator, "\n\n");
+    assert_eq!(four.thinking_boundary().unwrap().unwrap().separator, "");
+    assert_eq!(
+        three.thinking_boundary().unwrap().unwrap().separator,
+        "\n\n"
+    );
 }
 
 #[test]
