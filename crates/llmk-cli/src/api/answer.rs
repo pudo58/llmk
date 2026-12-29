@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
 
 use llmk_decoder::{DecodeSession, DecodeTiming, Finish, Marks, Sampling, Talk, Talks, Watch};
-use llmk_tok::{CallShape, Role, Thinking, TokError, Tokenizer};
+use llmk_tok::{CallShape, EncodeOptions, Role, Thinking, TokError, Tokenizer};
 
 use super::history::History;
 use super::http::Refusal;
@@ -221,8 +221,11 @@ impl<'a> Live<'a> {
                 writer.open(&text, false);
             }
         } else if head.is_some() {
-            // Để model nghĩ xong rồi mới mở lời gọi.
+            // Để model nghĩ xong rồi mới mở lời gọi, sau phần ngăn mà template đặt giữa hai bên.
             writer.pause = boundary.map(|b| b.end_id);
+            let gap = boundary.map_or("", |b| b.separator);
+            let gap = tok.encode(gap, EncodeOptions::default()).map_err(bad)?;
+            head = head.map(|(more, text)| ([gap, more].concat(), text));
         }
         // Câu trả lời cũ không tính: chữ lẫn vào một lần rồi thì không được mở khoá cho lần sau.
         let asked = chat.messages.iter().filter(|m| m.role != Role::Assistant);

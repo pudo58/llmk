@@ -238,10 +238,10 @@ python -X utf8 ref/check.py
 
 - 用于 `gpt2` GGUF 的字节级 BPE，`pre` 为 `qwen4`、`qwen35`、`qwen2` 或 `llama-bpe`；`llama` 文件（Mistral）使用 SentencePiece。切分为手写实现，Unicode 表由 `ref/gen_tok_unicode.py` 生成。
 - `qwen4` 先在词表中查找整段，找不到才合并；`qwen35` 总是合并；`qwen2`（Qwen3、Qwen2.5）总是合并，并且不把组合符号当作字母。
-- 七个聊天模板（Qwen4、3.6、3 和 2.5，Llama 3.1 和 3.2，Mistral v0.3）写死在代码中，通过文件内模板的哈希识别。llmk 不运行 Jinja：不完整的支持会悄悄产生错误的提示词。遇到未知模板会报错。
+- 八个聊天模板（Qwen4、3.6、3.5、3 和 2.5，Llama 3.1 和 3.2，Mistral v0.3）写死在代码中，通过文件内模板的哈希识别。llmk 不运行 Jinja：不完整的支持会悄悄产生错误的提示词。遇到未知模板会报错。
 - Qwen3.6 会丢弃最后一个问题之前的思考内容，并且只接受开头的 `system`。
 - 对 Mistral，`system` 放在第一个问题之前，与 llama.cpp 相同；文件内的模板会拒绝它。
-- 工具调用有两种形式。Qwen4 使用 XML 标签（`api/tools.rs` 中的 `TagCall`）；Qwen3、Qwen2.5、Llama 和 Mistral 使用 JSON（`api/tools/json_call.rs`）。`Tokenizer::call_shape` 说明模型如何开始和结束一次调用。参数边写边发送；类型与声明一致的合法 JSON 会逐字节原样输出。Llama 可能不写开始标签：以 `{` 开头的回答会先保留，确认它调用的是已声明的工具后才作为调用发送，否则作为普通文字发送。Mistral 文件中的模板没有工具部分，因此按 `mistral-common` 实现。参考提示词位于 `ref/fixtures/chat/tools_dense.json`；`dense_tool_prompts_match_the_reference` 用 `LLMK_GGUF` 指定的模型逐 token 比较。
+- 工具调用有两种形式。Qwen4、3.6 和 3.5 使用 XML 标签（`api/tools.rs` 中的 `TagCall`）；Qwen3、Qwen2.5、Llama 和 Mistral 使用 JSON（`api/tools/json_call.rs`）。`Tokenizer::call_shape` 说明模型如何开始和结束一次调用。参数边写边发送；类型与声明一致的合法 JSON 会逐字节原样输出。Llama 可能不写开始标签：以 `{` 开头的回答会先保留，确认它调用的是已声明的工具后才作为调用发送，否则作为普通文字发送。Mistral 文件中的模板没有工具部分，因此按 `mistral-common` 实现。参考提示词位于 `ref/fixtures/chat/tools_dense.json`；`dense_tool_prompts_match_the_reference` 用 `LLMK_GGUF` 指定的模型逐 token 比较。
 - 尚不支持 NFC 规范化和图片。
 - 115 个切分样例在 CI 中运行。取自 `llama-tokenize` 的 498 个样例需要模型文件。
 
@@ -362,7 +362,7 @@ python -X utf8 ref/check.py
 - 接力路径上 `LLMK_PROFILE` 只打印 `relay_ms`，因此 `ref/decode_cache_check.py --profile` 可能无法解析。这是从代码推断的，尚未运行验证。
 - 针对 RTX 4060 调整的常量（PLE 读取线程数、窗口大小、提前复制的专家数）尚未在更大的显卡上测量。
 - 尚未测量：当前版本在 Linux 上读取提示词、在机械硬盘上无缓冲打开模型、12 月 17 日之后的 Qwen3.6。
-- Ampere 之前的显卡、多显卡、Qwen3.6 的工具调用、图片、NFC。
+- Ampere 之前的显卡、多显卡、图片、NFC。
 - `llmk tune` 的键不包含 `--ctx`。
 
 ## 来源与旧文档

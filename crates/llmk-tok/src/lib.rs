@@ -13,8 +13,8 @@ mod script;
 mod special;
 mod split;
 pub use chat::{
-    CallShape, ChatMessage, ChatOptions, Effort, Role, Thinking, ThinkingBoundary, ToolCall,
-    escape_json,
+    CallArg, CallShape, ChatMessage, ChatOptions, Effort, Role, Thinking, ThinkingBoundary,
+    ToolCall, escape_json,
 };
 pub use decode::{DecodeOptions, StreamDecoder, Utf8Policy};
 pub use encode::EncodeOptions;

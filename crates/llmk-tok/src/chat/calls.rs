@@ -2,14 +2,43 @@
 
 use super::*;
 
-/// Một lần assistant gọi tool. `args` cho template viết từng tham số: chuỗi để nguyên, kiểu khác là JSON.
+/// Một tham số cho template viết riêng từng cái: chuỗi để nguyên, kiểu khác là JSON.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CallArg {
+    pub name: String,
+    pub value: String,
+    /// `value` là `true`, `false` hay `null` của JSON, không phải một chuỗi.
+    pub word: bool,
+}
+
+/// Một lần assistant gọi tool.
 /// `json` là cả object tham số. `id` là mã bên gọi đặt.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ToolCall {
     pub name: String,
-    pub args: Vec<(String, String)>,
+    pub args: Vec<CallArg>,
     pub json: String,
     pub id: String,
+}
+
+impl ToolCall {
+    /// Phần giữa hai thẻ `<tool_call>` của Qwen4, 3.6 và 3.5. `python`: viết `True`, `False`, `None`.
+    pub(super) fn tagged(&self, python: bool) -> String {
+        let mut text = format!("{FUNCTION}={}>\n", self.name);
+        for arg in &self.args {
+            let value = match arg.value.as_str() {
+                "true" if python && arg.word => "True",
+                "false" if python && arg.word => "False",
+                "null" if python && arg.word => "None",
+                value => value,
+            };
+            text.push_str(&format!(
+                "{PARAMETER}{}>\n{value}\n{PARAMETER_END}\n",
+                arg.name
+            ));
+        }
+        text + FUNCTION_END + "\n"
+    }
 }
 
 /// Dấu hiệu của một lần gọi tool trong câu trả lời.
@@ -27,7 +56,7 @@ pub struct CallShape {
 }
 
 impl Tokenizer {
-    /// Báo lỗi khi chưa hỗ trợ tool cho model.
+    /// Báo lỗi khi model không có template chat hoặc thiếu token của lời gọi.
     pub fn call_shape(&self) -> Result<CallShape, TokError> {
         let kind = self.chat_kind()?;
         let tagged = |json| -> Result<CallShape, TokError> {
@@ -50,11 +79,10 @@ impl Tokenizer {
             })
         };
         match kind {
-            ChatKind::Qwen4 => tagged(false),
+            ChatKind::Qwen4 | ChatKind::Qwen36 | ChatKind::Qwen35 => tagged(false),
             ChatKind::Qwen25 | ChatKind::Qwen3 => tagged(true),
             ChatKind::Llama3 | ChatKind::Llama31 => open_ended(PYTHON_TAG, true),
             ChatKind::Mistral => open_ended(TOOL_CALLS, false),
-            ChatKind::Qwen36 => Err(TokError::Chat(NO_TOOLS)),
         }
     }
 
@@ -68,8 +96,8 @@ impl Tokenizer {
         };
         // Dấu `=` hay dính với tên thành một token, nên để model tự viết. Dấu cách sau `:` cũng vậy.
         let text = match (self.chat_kind()?, name) {
-            (ChatKind::Qwen4, Some(name)) => format!("{FUNCTION}={name}>\n"),
-            (ChatKind::Qwen4, None) => FUNCTION.into(),
+            (_, Some(name)) if !shape.json => format!("{FUNCTION}={name}>\n"),
+            (_, None) if !shape.json => FUNCTION.into(),
             (ChatKind::Mistral, _) => format!("[{}", head("arguments")),
             (_, _) if shape.bare => head("parameters"),
             _ => format!("\n{}", head("arguments")),

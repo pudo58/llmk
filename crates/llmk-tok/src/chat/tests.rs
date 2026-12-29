@@ -5,7 +5,7 @@ use ChatKind::*;
 fn fixture(kind: ChatKind) -> Tokenizer {
     let (pre, tag) = match kind {
         Qwen4 => ("qwen4", 3),
-        Qwen36 => ("qwen35", 4),
+        Qwen36 | Qwen35 => ("qwen35", 4),
         Qwen3 => ("qwen2", 4),
         Qwen25 => return qwen25(),
         Llama3 | Llama31 => return llama(),
@@ -221,13 +221,15 @@ fn tools_calls_and_results_follow_the_template() {
         &tags.map(|tag| (tag, 3)),
     );
     tok.chat_kind = Some(Qwen4);
+    let arg = |name: &str, value: &str| CallArg {
+        name: name.into(),
+        value: value.into(),
+        word: false,
+    };
     let calls = [
         ToolCall {
             name: "f".into(),
-            args: vec![
-                ("a".into(), "<tool_call>\n".into()),
-                ("b".into(), "5".into()),
-            ],
+            args: vec![arg("a", "<tool_call>\n"), arg("b", "5")],
             ..ToolCall::default()
         },
         ToolCall {
@@ -261,16 +263,6 @@ fn tools_calls_and_results_follow_the_template() {
     assert!(ids.windows(head.len()).any(|w| w == head));
     assert_eq!(text, "\n<function=g>\n");
     assert_eq!(tok.open_call(None).unwrap().1, "\n<function");
-
-    let mut old = fixture(Qwen36);
-    old.chat_kind = Some(Qwen36);
-    assert!(old.call_shape().is_err());
-    let result = [
-        ChatMessage::new(Role::User, "A"),
-        ChatMessage::new(Role::Tool, "R"),
-    ];
-    assert!(super::build(&old, Qwen36, &result, Thinking::Off, &[]).is_err());
-    assert!(super::build(&old, Qwen36, &result[..1], Thinking::Off, &lines).is_err());
 }
 
 #[test]

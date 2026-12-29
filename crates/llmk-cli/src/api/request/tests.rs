@@ -25,7 +25,11 @@ fn tool_results_follow_the_order_of_the_calls() {
     };
     let swapped = [result("b"), result("a")].join(",");
     let chat = talk(&swapped, r#""{\"n\": 5}""#).unwrap();
-    let pair = |k: &str, v: &str| (k.to_string(), v.to_string());
+    let pair = |name: &str, value: &str| CallArg {
+        name: name.into(),
+        value: value.into(),
+        word: false,
+    };
     let calls = &chat.messages[1].calls;
     assert_eq!(calls[0].args, [pair("n", "5")]);
     assert_eq!(calls[1].args, [pair("k", "[1, 2.50]"), pair("s", "v")]);
@@ -40,6 +44,12 @@ fn tool_results_follow_the_order_of_the_calls() {
     let chat = talk(&odd, "\"\"").unwrap();
     assert!(chat.messages[1].calls[0].args.is_empty());
     assert_eq!(texts(&chat), ["của b", "của z"]);
+
+    // `true` và chuỗi "true" khác nhau: Qwen3.5 viết `True` cho cái đầu.
+    let chat = talk(&odd, r#"{"a":true,"b":"true","c":null}"#).unwrap();
+    let args = chat.messages[1].calls[0].args.iter();
+    let words: Vec<_> = args.map(|arg| (arg.value.as_str(), arg.word)).collect();
+    assert_eq!(words, [("true", true), ("true", false), ("null", true)]);
 
     for bad in [r#""{""#, r#""[1]""#, "5"] {
         assert!(talk(&result("a"), bad).is_err(), "{bad}");
@@ -56,15 +66,18 @@ fn tool_prompts_match_the_reference_template() {
     same_prompts(&tok, cases, |_| true);
 }
 
-/// `tools_dense.json`: Qwen2.5, Qwen3 và Llama 3.1 dựng bằng `/apply-template` của llama.cpp b13171, thêm phần
-/// mở thinking của Qwen3 và ngày cố định của Llama. Mistral viết theo `mistral-common`.
+/// `tools_dense.json`: Qwen2.5, Qwen3, 3.5, 3.6 và Llama 3.1 dựng bằng `/apply-template` của llama.cpp b13171,
+/// thêm phần mở thinking của Qwen3 và ngày cố định của Llama. Qwen3.6 dựng với `preserve_thinking=false`, là
+/// mặc định của template. Mistral viết theo `mistral-common`.
 #[test]
-#[ignore = "cần LLMK_GGUF là Qwen2.5, Qwen3, Llama 3.1 hoặc Mistral v0.3"]
+#[ignore = "cần LLMK_GGUF là Qwen2.5, Qwen3, 3.5, 3.6, Llama 3.1 hoặc Mistral v0.3"]
 fn dense_tool_prompts_match_the_reference() {
     let path = llmk_env::GGUF.os().unwrap().into_string().unwrap();
     let file = path.rsplit(['/', '\\']).next().unwrap().to_lowercase();
     let marks = [
         ("qwen2.5", "qwen25"),
+        ("qwen3.6", "qwen36"),
+        ("qwen3.5", "qwen35"),
         ("qwen3-", "qwen3"),
         ("llama-3.1", "llama31"),
         ("mistral-7b", "mistral"),

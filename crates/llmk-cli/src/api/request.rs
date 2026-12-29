@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use llmk_consts::tok::script;
 use llmk_decoder::Sampling;
-use llmk_tok::{ChatMessage, Effort, Role, Thinking, ToolCall};
+use llmk_tok::{CallArg, ChatMessage, Effort, Role, Thinking, ToolCall};
 
 use super::http::Refusal;
 use super::json::{Json, quote};
@@ -301,10 +301,14 @@ fn call(json: &Json) -> Result<ToolCall, Refusal> {
         })?,
         None => &[],
     };
-    let value = |value: &Json| value.str().map_or_else(|| value.dump(), String::from);
+    let arg = |(name, value): &(String, Json)| CallArg {
+        name: name.clone(),
+        value: value.str().map_or_else(|| value.dump(), String::from),
+        word: matches!(value, Json::Bool(_) | Json::Null),
+    };
     Ok(ToolCall {
         name: name.into(),
-        args: args.iter().map(|(k, v)| (k.clone(), value(v))).collect(),
+        args: args.iter().map(arg).collect(),
         json: Json::Obj(args.to_vec()).dump(),
         id: text_of(json, "id"),
     })

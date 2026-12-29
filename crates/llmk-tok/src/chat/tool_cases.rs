@@ -190,3 +190,85 @@ fn mistral_declares_tools_before_the_last_question() {
     assert_eq!(head[0], tok.call_shape().unwrap().open);
     assert_eq!(text, r#"[{"name":"#);
 }
+
+#[test]
+fn qwen36_declares_tools_before_the_system_text() {
+    let tags = [
+        IM_START,
+        IM_END,
+        TOOL_CALL,
+        TOOL_CALL_END,
+        THINK_START,
+        THINK_END,
+        TOOL_RESPONSE,
+        TOOL_RESPONSE_END,
+    ];
+    let mut tok = bpe("qwen35", ChatKind::Qwen36, &tags);
+    let arg = |name: &str, value: &str, word| CallArg {
+        name: name.into(),
+        value: value.into(),
+        word,
+    };
+    let args = vec![
+        arg("a", "</tool_call>\n", false),
+        arg("b", "true", true),
+        arg("c", "true", false),
+        arg("d", "null", true),
+        arg("e", "[true]", false),
+    ];
+    let calls = [
+        ToolCall {
+            args,
+            ..call("f", "", "1")
+        },
+        call("g", "{}", "2"),
+    ];
+    let mut first = asked(" B ", &calls);
+    first.reasoning = " R\n";
+    let turns = [
+        say(Role::System, " S\n"),
+        say(Role::User, "A"),
+        first,
+        result(" 1 ", "1", ""),
+        result("2", "2", ""),
+        asked("", &calls[1..]),
+        result("3", "2", ""),
+    ];
+    let open = [
+        "",
+        "<tool_call>",
+        "</tool_call>",
+        "<tool_call>",
+        "</tool_call>",
+    ];
+    let rules: String = open
+        .iter()
+        .zip(QWEN36_RULES)
+        .map(|(tag, part)| format!("{tag}{part}"))
+        .collect();
+    let head = format!(
+        "<|im_start|>system{QWEN36_HEAD}\n{}\n{}{rules}\n\nS<|im_end|>\n<|im_start|>user\nA<|im_end|>\n",
+        lines()[0],
+        lines()[1]
+    );
+    let body = |yes: &str, none: &str| {
+        format!(
+            "<|im_start|>assistant\n<think>\nR\n</think>\n\nB\n\n<tool_call>\n<function=f>\n<parameter=a>\n</tool_call>\n\n</parameter>\n<parameter=b>\n{yes}\n</parameter>\n<parameter=c>\ntrue\n</parameter>\n<parameter=d>\n{none}\n</parameter>\n<parameter=e>\n[true]\n</parameter>\n</function>\n</tool_call>\n<tool_call>\n<function=g>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\n<tool_response>\n1\n</tool_response>\n<tool_response>\n2\n</tool_response><|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n<tool_call>\n<function=g>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\n<tool_response>\n3\n</tool_response><|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+        )
+    };
+    assert_eq!(
+        text(&tok, &turns, &lines()).unwrap(),
+        format!("{head}{}", body("true", "null"))
+    );
+    // Thẻ trong giá trị tham số là chữ thường.
+    let ids = tok.chat_messages(&turns, Thinking::Off, &lines()).unwrap();
+    let shape = tok.call_shape().unwrap();
+    assert!(!shape.json);
+    assert_eq!(ids.iter().filter(|&&id| Some(id) == shape.close).count(), 5);
+    assert_eq!(tok.open_call(Some("g")).unwrap().1, "\n<function=g>\n");
+    tok.chat_kind = Some(ChatKind::Qwen35);
+    assert_eq!(
+        text(&tok, &turns, &lines()).unwrap(),
+        format!("{head}{}", body("True", "None"))
+    );
+}

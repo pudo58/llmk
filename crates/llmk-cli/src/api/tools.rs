@@ -1,6 +1,6 @@
 //! Gọi tool: khai báo của bên gọi, và lời gọi model đang viết.
 //!
-//! Qwen4 viết lời gọi giữa hai thẻ `<tool_call>`:
+//! Qwen4, 3.6 và 3.5 viết lời gọi giữa hai thẻ `<tool_call>`:
 //!
 //! ```text
 //! <function=tên>
@@ -259,7 +259,7 @@ impl CallReader {
     }
 }
 
-/// Lời gọi của Qwen4, giữa hai thẻ `<tool_call>`.
+/// Lời gọi của Qwen4, 3.6 và 3.5, giữa hai thẻ `<tool_call>`.
 #[derive(Debug)]
 pub(super) struct TagCall {
     tools: Arc<Tools>,

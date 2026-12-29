@@ -38,7 +38,7 @@ Từ lúc gõ lệnh tới chữ đầu tiên của một câu ngắn mất 4–
 | Model | Dùng được gì |
 | --- | --- |
 | Qwen4-35B-A3B (`qwen4exp`) | Tất cả |
-| Qwen3.5, Qwen3.6-35B-A3B (`qwen35moe`) | Chat và API. Chưa có gọi tool. Quá 16.384 token thì attention về CPU và chậm đi vài lần |
+| Qwen3.5, Qwen3.6-35B-A3B (`qwen35moe`) | Chat, API và gọi tool. Quá 16.384 token thì attention về CPU và chậm đi vài lần |
 | Qwen3-30B-A3B (`qwen3moe`) | Thử nghiệm: chat, API và gọi tool. Đọc prompt dài nhanh ngang Qwen4 trên RTX 4060 |
 | Qwen3 (`qwen3`), Qwen2.5 (`qwen2`), Llama 3.1 và 3.2, Mistral 7B v0.3 (`llama`) | Thử nghiệm: chat, API và gọi tool. Card không chứa hết model thì một phần chạy trên CPU lúc viết; prompt vẫn đọc trên card. Đã thử với Qwen3-0.6B, 4B và 14B, Qwen2.5-1.5B và 7B, Llama-3.2-1B và 3B, Llama-3.1-8B, Mistral-7B-v0.3; chat cần đúng mẫu chat của một trong các model này |
 
@@ -129,10 +129,10 @@ Tham số chọn token khác, như `presence_penalty`, bị bỏ qua. Ảnh, `n`
 
 ## Gọi tool và OpenCode
 
-Dùng như API của OpenAI: gửi `tools`, model trả `tool_calls`, bên gọi tự chạy rồi gửi kết quả bằng lượt `tool`. llmk không tự chạy tool nào. Dùng được với mọi model hỗ trợ, trừ Qwen3.5 và Qwen3.6.
+Dùng như API của OpenAI: gửi `tools`, model trả `tool_calls`, bên gọi tự chạy rồi gửi kết quả bằng lượt `tool`. llmk không tự chạy tool nào. Dùng được với mọi model hỗ trợ.
 
 - `tool_choice` nhận `auto`, `none`, `required` hoặc tên một tool. `parallel_tool_calls: false` dừng sau lời gọi đầu.
-- llmk không ép model theo đúng schema, nên bên gọi phải tự kiểm tham số. Với các model viết lời gọi bằng JSON (mọi model trừ Qwen4), llmk sửa giúp vài lỗi hay gặp: số hay danh sách viết thành chuỗi, dấu `"` thiếu `\`, thiếu ngoặc đóng.
+- llmk không ép model theo đúng schema, nên bên gọi phải tự kiểm tham số. Với các model viết lời gọi bằng JSON (mọi model trừ Qwen4, 3.5 và 3.6), llmk sửa giúp vài lỗi hay gặp: số hay danh sách viết thành chuỗi, dấu `"` thiếu `\`, thiếu ngoặc đóng.
 - Dùng tool với Qwen4 thì nên để model suy nghĩ. Tắt đi thì có lúc nó chọn nhầm tool; chạy bằng llama.cpp cũng vậy.
 - Llama gọi một tool mỗi câu trả lời, và hay gọi cả khi không cần. Mistral 7B có lúc trả lời bằng chữ thay vì gọi; muốn chắc chắn thì đặt `tool_choice`. Khi có tool, Mistral đọc lại cả hội thoại ở mỗi câu hỏi mới, vì định dạng của nó đặt danh sách tool ngay trước câu hỏi cuối.
 - Chữ trong khai báo và kết quả tool không giả được thẻ điều khiển của model, nhưng vẫn có thể viết lời dụ. Tool nào có hậu quả thì hỏi người dùng trước khi chạy.

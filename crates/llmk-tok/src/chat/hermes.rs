@@ -5,19 +5,23 @@ use super::*;
 
 /// Ghép chữ và thẻ. Thẻ có trong từ vựng là một token, không có thì là chữ (`<tool_response>` ở Qwen2.5).
 /// Chữ liền nhau được mã hoá chung một chuỗi, như khi mã hoá cả prompt.
-struct Run<'f, 'a> {
+pub(super) struct Run<'f, 'a> {
     frame: &'f mut Frame<'a>,
     text: String,
 }
 
 impl<'f, 'a> Run<'f, 'a> {
-    fn open(frame: &'f mut Frame<'a>, role: &'static str) -> Result<Self, TokError> {
+    pub(super) fn open(frame: &'f mut Frame<'a>, role: &'static str) -> Result<Self, TokError> {
         let role = normal_id(frame.tok, role)?;
         frame.put(&[frame.start, role])?;
         Ok(Self {
             frame,
             text: String::new(),
         })
+    }
+
+    pub(super) fn push(&mut self, text: &str) {
+        self.text.push_str(text);
     }
 
     fn flush(&mut self) -> Result<(), TokError> {
@@ -29,7 +33,7 @@ impl<'f, 'a> Run<'f, 'a> {
         self.frame.put(&[id])
     }
 
-    fn tag(&mut self, name: &'static str) -> Result<(), TokError> {
+    pub(super) fn tag(&mut self, name: &'static str) -> Result<(), TokError> {
         match special_id(self.frame.tok, name) {
             Ok(id) => self.put(id),
             Err(_) => {
@@ -54,7 +58,7 @@ impl<'f, 'a> Run<'f, 'a> {
         Ok(())
     }
 
-    fn close(mut self) -> Result<(), TokError> {
+    pub(super) fn close(mut self) -> Result<(), TokError> {
         self.put(self.frame.end)?;
         self.frame.put(&[self.frame.lf])
     }
@@ -79,19 +83,22 @@ fn declare(frame: &mut Frame<'_>, system: &str, tools: &[String]) -> Result<(), 
 }
 
 /// Một cụm kết quả tool liền nhau.
-fn results(frame: &mut Frame<'_>, messages: &[ChatMessage<'_>]) -> Result<(), TokError> {
+pub(super) fn results<'t>(
+    frame: &mut Frame<'_>,
+    texts: impl Iterator<Item = &'t str>,
+) -> Result<(), TokError> {
     let mut run = Run::open(frame, USER)?;
-    for message in messages {
+    for text in texts {
         run.text.push('\n');
         run.tag(TOOL_RESPONSE)?;
-        run.text.push_str(&format!("\n{}\n", message.content));
+        run.text.push_str(&format!("\n{text}\n"));
         run.tag(TOOL_RESPONSE_END)?;
     }
     run.close()
 }
 
 /// Số kết quả tool từ `at`. 0 khi `at` nằm giữa một cụm, tức là đã viết rồi.
-fn run_of_results(messages: &[ChatMessage<'_>], at: usize) -> usize {
+pub(super) fn run_of_results(messages: &[ChatMessage<'_>], at: usize) -> usize {
     if at > 0 && messages[at - 1].role == Role::Tool {
         return 0;
     }
@@ -131,7 +138,7 @@ pub(super) fn qwen25_turns(
             Role::Assistant => frame.message(ASSISTANT, message.content)?,
             Role::Tool => match run_of_results(rest, at) {
                 0 => {}
-                n => results(frame, &rest[at..at + n])?,
+                n => results(frame, rest[at..at + n].iter().map(|m| m.content))?,
             },
         }
     }
@@ -198,7 +205,7 @@ pub(super) fn qwen3_turns(
             }
             Role::Tool => match run_of_results(messages, at) {
                 0 => {}
-                n => results(frame, &messages[at..at + n])?,
+                n => results(frame, messages[at..at + n].iter().map(|m| m.content))?,
             },
         }
     }

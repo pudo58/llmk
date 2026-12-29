@@ -1,5 +1,5 @@
 //! Ghép hội thoại theo template của model: ChatML (Qwen), `<|start_header_id|>` (Llama 3) hoặc `[INST]` (Mistral). Chỉ nhận
-//! đúng các template đã kiểm trên GGUF. Qwen3.6 chưa có tool, ảnh chưa có.
+//! đúng các template đã kiểm trên GGUF. Ảnh chưa có.
 
 use super::*;
 use llmk_consts::tok::chat::*;
@@ -8,7 +8,8 @@ mod calls;
 mod hermes;
 mod llama;
 mod mistral;
-pub use calls::{CallShape, ToolCall, escape_json};
+mod qwen36;
+pub use calls::{CallArg, CallShape, ToolCall, escape_json};
 use calls::{quote, tool_tags};
 
 #[cfg(test)]
@@ -89,6 +90,8 @@ pub struct ThinkingBoundary {
 pub(super) enum ChatKind {
     Qwen4,
     Qwen36,
+    /// Như `Qwen36`, `true` và `null` trong tham số tool viết kiểu Python.
+    Qwen35,
     Qwen3,
     // Từ đây trở đi không có thinking: mức thinking được yêu cầu không có tác dụng.
     Qwen25,
@@ -100,7 +103,10 @@ pub(super) enum ChatKind {
 
 impl ChatKind {
     fn thinks(self) -> bool {
-        matches!(self, Self::Qwen4 | Self::Qwen36 | Self::Qwen3)
+        matches!(
+            self,
+            Self::Qwen4 | Self::Qwen36 | Self::Qwen35 | Self::Qwen3
+        )
     }
 }
 
@@ -119,6 +125,7 @@ pub(super) fn identify(index: &GgufIndex) -> Option<ChatKind> {
     match fingerprint(text) {
         QWEN4 => Some(ChatKind::Qwen4),
         QWEN36 => Some(ChatKind::Qwen36),
+        QWEN35 => Some(ChatKind::Qwen35),
         QWEN3 => Some(ChatKind::Qwen3),
         QWEN25 => Some(ChatKind::Qwen25),
         LLAMA3 => Some(ChatKind::Llama3),
@@ -306,14 +313,8 @@ impl<'a> Frame<'a> {
 
     fn call(&mut self, call: &ToolCall) -> Result<(), TokError> {
         let [open, close] = tool_tags(self.tok)?;
-        let mut text = format!("{FUNCTION}={}>\n", call.name);
-        for (name, value) in &call.args {
-            text.push_str(&format!("{PARAMETER}{name}>\n{value}\n{PARAMETER_END}\n"));
-        }
-        text.push_str(FUNCTION_END);
-        text.push('\n');
         self.put(&[open])?;
-        self.text(&text)?;
+        self.text(&call.tagged(false))?;
         self.put(&[close])
     }
 
@@ -335,53 +336,6 @@ impl<'a> Frame<'a> {
         self.text(TOOLS_FORMAT)?;
         self.put(&[close, self.end, self.lf])
     }
-}
-
-/// Luật của template Qwen3.6: mọi nội dung bị cắt khoảng trắng hai đầu, system chỉ đứng đầu, và chỉ các
-/// lượt assistant sau câu hỏi cuối giữ thinking.
-fn qwen36_turns(frame: &mut Frame<'_>, messages: &[ChatMessage<'_>]) -> Result<(), TokError> {
-    let asks = |message: &ChatMessage<'_>| {
-        let text = trim(message.content);
-        message.role == Role::User
-            && !(text.starts_with(TOOL_RESPONSE) && text.ends_with(TOOL_RESPONSE_END))
-    };
-    let last_query = messages.iter().rposition(asks).ok_or(TokError::Chat(
-        "Qwen3.6 không có câu hỏi user ngoài tool_response",
-    ))?;
-    for (at, message) in messages.iter().enumerate() {
-        let mut content = trim(message.content);
-        match message.role {
-            Role::System if at > 0 => {
-                return Err(TokError::Chat("Qwen3.6 chỉ nhận system ở đầu hội thoại"));
-            }
-            Role::System => frame.message(SYSTEM, content)?,
-            Role::User => frame.message(USER, content)?,
-            Role::Assistant => {
-                let mut reasoning = message.reasoning;
-                if reasoning.is_empty()
-                    && let Some((head, _)) = content.split_once(THINK_END)
-                {
-                    let head = head.trim_end_matches('\n');
-                    reasoning = head.rsplit(THINK_START).next().unwrap_or(head);
-                    let tail = content.rsplit(THINK_END).next().unwrap_or(content);
-                    content = tail.trim_start_matches('\n');
-                }
-                let role = normal_id(frame.tok, ASSISTANT)?;
-                frame.put(&[frame.start, role, frame.lf])?;
-                if at > last_query {
-                    frame.put(&[frame.think])?;
-                    frame.text(&format!("\n{}\n", trim(reasoning)))?;
-                    frame.put(&[frame.close])?;
-                    frame.text(&format!("\n\n{content}"))?;
-                } else {
-                    frame.text(content)?;
-                }
-                frame.put(&[frame.end, frame.lf])?;
-            }
-            Role::Tool => return Err(TokError::Chat(NO_TOOLS)),
-        }
-    }
-    Ok(())
 }
 
 fn normal_id(tok: &Tokenizer, name: &'static str) -> Result<u32, TokError> {
@@ -434,10 +388,7 @@ fn build(
                     return Ok(frame.ids);
                 }
                 ChatKind::Qwen3 => hermes::qwen3_turns(&mut frame, messages, tools)?,
-                _ if !tools.is_empty() || messages.iter().any(|m| !m.calls.is_empty()) => {
-                    return Err(TokError::Chat(NO_TOOLS));
-                }
-                _ => qwen36_turns(&mut frame, messages)?,
+                _ => qwen36::turns(&mut frame, messages, tools, kind == ChatKind::Qwen35)?,
             }
         }
     }
