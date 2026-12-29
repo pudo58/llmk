@@ -42,6 +42,17 @@ fn guest_cells_keep_every_layer_apart() {
         assert!(got[4 << 20..][..b.len()] == b[..], "lớp {i}, phần sau");
     }
     assert!(dev.guest_load(0, &[(&layers[0].0, 4 << 20)]).is_err());
+    // Trả VRAM rồi mở lại: vùng ghim cũ dùng tiếp, nội dung vẫn đúng.
+    dev.batch_free().unwrap();
+    assert_eq!((dev.guest_bytes(), dev.batch_bytes()), (0, 0));
+    dev.guest_open(BYTES).unwrap();
+    load(&mut dev, 1);
+    dev.guest_enter(1).unwrap();
+    dev.dtod(out, dev.guest_at(1), BYTES).unwrap();
+    dev.stream_sync().unwrap();
+    let mut got = vec![0u8; layers[1].0.len()];
+    dev.dtoh_bytes(&mut got, out).unwrap();
+    assert!(got == layers[1].0);
     dev.free_ptr(out);
     dev.guest_free();
     assert_eq!(dev.guest_bytes(), 0);

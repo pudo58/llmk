@@ -32,7 +32,7 @@ mod guest;
 pub(crate) use attn_full::attention_full;
 pub(crate) use gemv::*;
 use guest::LayerRuntime;
-pub(crate) use guest::{layer_enter, layer_leave};
+pub(crate) use guest::{layer_enter, layer_leave, layers_grow};
 mod moe;
 pub(crate) use moe::*;
 mod moe_batch;

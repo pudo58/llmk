@@ -4,9 +4,12 @@
 //! - Viết từng token: phần ở RAM tính trên CPU, vì `resident_mat` không thấy trọng số của nó.
 //! - Đọc prompt theo lô: phần ở RAM vào một trong hai ô khách (`GuestOps`) rồi chạy như ở nhà. K/V của nó cũng
 //!   vào một vùng khách; bản chính luôn ở host.
+//! - Bắt đầu viết: vùng tạm của lượt đọc được trả, mỗi token đưa thêm một FFN lên card tới khi gần đầy
+//!   (`grow`). Trước lô đọc kế thì đúng các lớp đó lại về RAM (`shrink`).
 //! - K/V dài ra mà hết VRAM: FFN ở nhà cuối cùng về RAM, hết FFN thì tới attention (`drop_part`).
 
 use super::*;
+use llmk_consts::decoder::gpu::split::GROW_SPARE;
 
 /// Một ma trận của lớp: khoá host, chỗ trong ô khách và hình dạng.
 #[derive(Clone)]
@@ -35,6 +38,18 @@ pub(super) struct Layers {
     last: usize,
     /// Lớp mà lô đang chạy.
     busy: Option<usize>,
+    grown: Grown,
+}
+
+/// FFN lên card thêm trong lúc viết.
+#[derive(Default)]
+struct Grown {
+    /// Số FFN ở nhà trước khi thêm. `None`: chưa thêm từ lô đọc gần nhất.
+    base: Option<usize>,
+    /// Byte vùng tạm của lượt đọc đã trả để lấy chỗ.
+    owed: u64,
+    /// Card đã đầy: thôi tới lô đọc kế.
+    full: bool,
 }
 
 impl Layers {
@@ -146,6 +161,12 @@ pub(super) trait LayerRuntime {
 
     /// Xem `layer_leave`.
     fn leave(&mut self, session: &Session, layer: usize, next: bool) -> Result<(), GpuError>;
+
+    /// Đưa thêm FFN của một lớp lên card, giữa hai token. `false`: không còn lớp nào hay không còn chỗ.
+    fn grow(&mut self, session: &Session) -> Result<bool, GpuError>;
+
+    /// Trước một lô đọc: trả các FFN mà `grow` đã đưa lên. Trả số byte vùng tạm mà lô sẽ cấp lại.
+    fn shrink(&mut self) -> Result<u64, GpuError>;
 
     /// VRAM của ô khách và K/V khách.
     fn guest_held(&self) -> u64;
@@ -290,10 +311,87 @@ impl LayerRuntime for Runtime {
         Ok(())
     }
 
+    fn grow(&mut self, session: &Session) -> Result<bool, GpuError> {
+        let [attn, layer] = self.layers.home;
+        let away = attn == self.layers.mats.len() && layer < attn;
+        // K/V chưa ở hết trên card thì chỗ trống dành cho nó. Đang nhường VRAM thì không lấy thêm.
+        if !away || self.layers.grown.full || self.layers.busy.is_some() || self.dev.mem.share != 0
+        {
+            return Ok(false);
+        }
+        self.layers.grown.full = true;
+        let mats: Vec<LayerMat> = self.layers.mats[layer]
+            .iter()
+            .filter(|mat| mat.part == 1)
+            .cloned()
+            .collect();
+        let size = |mat: &LayerMat| session.resident(mat.id).len();
+        let start = mats.iter().map(|mat| mat.at).min().unwrap_or(0);
+        let end = mats.iter().map(|mat| mat.at + size(mat)).max().unwrap_or(0);
+        let need = (end - start) as u64 + RESERVE + GROW_SPARE;
+        let temps = self.dev.batch_bytes() as u64;
+        if self.dev.mem_info()?.0 + temps < need {
+            return Ok(false);
+        }
+        if temps > 0 {
+            self.layers.held = [None; 2];
+            self.dev.batch_free()?;
+            self.layers.grown.owed += temps;
+            // Driver có thể trả lại ít hơn số byte đã cấp.
+            if self.dev.mem_info()?.0 < need {
+                return Ok(false);
+            }
+        }
+        let base = match self.dev.alloc(end - start) {
+            Ok(ptr) => ptr,
+            Err(err) if err.code == CUDA_OOM => return Ok(false),
+            Err(err) => return Err(err),
+        };
+        for mat in &mats {
+            let ptr = base + (mat.at - start) as u64;
+            if let Err(err) = self.dev.upload(ptr, session.resident(mat.id)) {
+                self.dev.free_ptr(base);
+                return Err(err);
+            }
+        }
+        for mat in mats {
+            let on_card = Mat {
+                ptr: base + (mat.at - start) as u64,
+                rows: mat.rows,
+                cols: mat.cols,
+                kind: mat.kind,
+            };
+            self.resident.insert(mat.key, on_card);
+        }
+        self.layers.grown.base.get_or_insert(layer);
+        self.layers.grown.full = false;
+        self.layers.home[1] += 1;
+        Ok(true)
+    }
+
+    fn shrink(&mut self) -> Result<u64, GpuError> {
+        let old = std::mem::take(&mut self.layers.grown);
+        while old.base.is_some_and(|base| self.layers.home[1] > base) && self.drop_part()? {}
+        Ok(old.owed)
+    }
+
     fn guest_held(&self) -> u64 {
         let kv = self.layers.kv.map(|(ptr, _)| self.dev.mem.size_of(ptr));
         (self.dev.guest_bytes() + kv.iter().sum::<usize>()) as u64
     }
+}
+
+/// Trước một token: xem `LayerRuntime::grow`.
+pub(crate) fn layers_grow(session: &Session) -> Result<(), GemvError> {
+    let mut slot = access();
+    let Some(rt) = slot.as_mut().filter(|rt| !rt.layers.mats.is_empty()) else {
+        return Ok(());
+    };
+    // Chế độ tất định đòi kết quả không phụ thuộc các lượt trước.
+    if !llmk_env::DETERMINISTIC.on() {
+        rt.grow(session).map_err(|err| GemvError::Device(err.msg))?;
+    }
+    Ok(())
 }
 
 /// Lô sắp chạy `layer`: phần ở RAM thì đưa trọng số vào ô khách, và lấy K/V khách đủ `need` vị trí. Lỗi thiếu

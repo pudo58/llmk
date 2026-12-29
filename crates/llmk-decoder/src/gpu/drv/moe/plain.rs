@@ -75,7 +75,7 @@ impl MoePlainOps for Device {
         let (inter, hidden) = (mats[0].rows, mats[0].cols);
         let tile = n.min(FFN_TILE).next_multiple_of(64);
         let weight = kind.bytes(inter, hidden);
-        let load = kind.load_tmp(inter.max(hidden), inter.max(hidden));
+        let load = kind.load_most(&mats.map(|mat| (mat.rows, mat.cols)));
         let mid = tile * inter * 4;
         self.bind()?;
         // Trọng số gate, up, down; hai chiếu và h; rồi vùng tạm cho đầu vào của khối hay lúc giải trọng số.

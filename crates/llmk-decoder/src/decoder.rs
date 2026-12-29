@@ -543,6 +543,11 @@ pub(crate) fn joins_tail(dec: &GreedyDecoder) -> bool {
     dec.model.exp.as_ref().is_some_and(ExpModel::joins_tail)
 }
 
+/// Model FFN thường, không có expert, đang chạy trên card.
+pub(crate) fn plain_on_card(dec: &GreedyDecoder) -> bool {
+    dec.runtime.gpu.is_some() && dec.model.exp.as_ref().is_some_and(ExpModel::plain_ffn)
+}
+
 /// (tiếp sức đang nghỉ, số lượt tiếp sức đã chạy).
 #[cfg(test)]
 pub(crate) fn relay_state(dec: &GreedyDecoder) -> Option<(bool, u64)> {

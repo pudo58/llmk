@@ -40,7 +40,7 @@ Từ lúc gõ lệnh tới chữ đầu tiên của một câu ngắn mất 4–
 | Qwen4-35B-A3B (`qwen4exp`) | Tất cả |
 | Qwen3.5, Qwen3.6-35B-A3B (`qwen35moe`) | Chat và API. Chưa có gọi tool. Quá 16.384 token thì attention về CPU và chậm đi vài lần |
 | Qwen3-30B-A3B (`qwen3moe`) | Thử nghiệm: chat, API và gọi tool. Đọc prompt dài nhanh ngang Qwen4 trên RTX 4060 |
-| Qwen3 (`qwen3`), Qwen2.5 (`qwen2`), Llama 3.1 và 3.2, Mistral 7B v0.3 (`llama`) | Thử nghiệm: chat, API và gọi tool. Card không chứa hết model thì một phần chạy trên CPU lúc viết; prompt vẫn đọc trên card. Đã thử với Qwen3-0.6B và 4B, Qwen2.5-1.5B và 7B, Llama-3.2-1B và 3B, Llama-3.1-8B, Mistral-7B-v0.3; chat cần đúng mẫu chat của một trong các model này |
+| Qwen3 (`qwen3`), Qwen2.5 (`qwen2`), Llama 3.1 và 3.2, Mistral 7B v0.3 (`llama`) | Thử nghiệm: chat, API và gọi tool. Card không chứa hết model thì một phần chạy trên CPU lúc viết; prompt vẫn đọc trên card. Đã thử với Qwen3-0.6B, 4B và 14B, Qwen2.5-1.5B và 7B, Llama-3.2-1B và 3B, Llama-3.1-8B, Mistral-7B-v0.3; chat cần đúng mẫu chat của một trong các model này |
 
 Kiến trúc khác bị từ chối lúc mở.
 

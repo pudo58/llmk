@@ -311,6 +311,9 @@ pub mod split {
 
     /// Lô ít token hơn thì lớp ở RAM tính trên CPU: chép cả lớp lên card không đáng.
     pub const LOT_MIN: usize = 16;
+
+    /// Lúc viết, FFN chỉ lên card thêm khi sau đó còn trống chừng này ngoài `RESERVE`, để K/V dài ra.
+    pub const GROW_SPARE: u64 = 256 << 20;
 }
 
 pub mod sketch {

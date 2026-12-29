@@ -140,6 +140,19 @@ pub(crate) fn attention_full(
     }
 }
 
+/// Xem `rt::layers_grow`.
+pub(crate) fn layers_grow(session: &llmk_core::Session) -> Result<(), GemvError> {
+    #[cfg(any(windows, target_os = "linux"))]
+    {
+        rt::layers_grow(session)
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        let _ = session;
+        Ok(())
+    }
+}
+
 /// Xem `rt::layer_enter`. `room`: (số vị trí K/V cần chỗ, số giá trị K của một vị trí).
 pub(crate) fn layer_enter(
     session: &llmk_core::Session,

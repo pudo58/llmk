@@ -40,7 +40,7 @@ A short question gets its first word 4–5 seconds after you launch the command.
 | Qwen4-35B-A3B (`qwen4exp`) | Everything |
 | Qwen3.5, Qwen3.6-35B-A3B (`qwen35moe`) | Chat and API. No tool calls yet. Past 16,384 tokens attention moves to the CPU and becomes several times slower |
 | Qwen3-30B-A3B (`qwen3moe`) | Experimental: chat, API and tool calls. Long prompts read about as fast as Qwen4 on an RTX 4060 |
-| Qwen3 (`qwen3`), Qwen2.5 (`qwen2`), Llama 3.1 and 3.2, Mistral 7B v0.3 (`llama`) | Experimental: chat, API and tool calls. When the card cannot hold the whole model, part of it runs on the CPU while writing; prompts are still read on the card. Checked on Qwen3-0.6B and 4B, Qwen2.5-1.5B and 7B, Llama-3.2-1B and 3B, Llama-3.1-8B and Mistral-7B-v0.3; chat needs the template of one of these |
+| Qwen3 (`qwen3`), Qwen2.5 (`qwen2`), Llama 3.1 and 3.2, Mistral 7B v0.3 (`llama`) | Experimental: chat, API and tool calls. When the card cannot hold the whole model, part of it runs on the CPU while writing; prompts are still read on the card. Checked on Qwen3-0.6B, 4B and 14B, Qwen2.5-1.5B and 7B, Llama-3.2-1B and 3B, Llama-3.1-8B and Mistral-7B-v0.3; chat needs the template of one of these |
 
 Any other architecture is rejected when the model is opened.
 

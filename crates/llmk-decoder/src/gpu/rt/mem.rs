@@ -43,6 +43,7 @@ pub(crate) fn prefill_reserve(bytes: u64, positions: usize, batch: usize) -> Res
     };
     let err = |e: GpuError| GemvError::Device(e.msg);
     let need = bytes
+        .saturating_add(rt.shrink().map_err(err)?)
         .saturating_add(super::super::drv::kv_growth(&rt.dev, positions))
         .saturating_add(RESERVE);
     if batch >= LONG {

@@ -32,6 +32,9 @@ pub(super) fn run(
     ple: Option<&PleToken>,
 ) -> Result<Option<Vec<f32>>, ExpError> {
     let start = Instant::now();
+    if model.cfg.dense() {
+        crate::gpu::layers_grow(session)?;
+    }
     if !crate::gpu::res_write(&seq.state.residual)? {
         return Ok(None);
     }

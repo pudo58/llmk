@@ -18,7 +18,10 @@ struct GuestCell {
 #[derive(Default)]
 pub(crate) struct GuestPort {
     cells: [GuestCell; 2],
+    /// Byte một ô trên card, 0 khi chỗ đó đã trả.
     bytes: usize,
+    /// Byte một vùng ghim. Vùng ghim, event và stream sống lâu hơn ô trên card: cấp lại mất vài trăm ms.
+    staged: usize,
     stream: usize,
 }
 
@@ -43,6 +46,12 @@ pub(crate) trait GuestOps {
 
     /// Trả mọi thứ, sau khi card đã xong.
     fn guest_free(&mut self);
+
+    /// VRAM của các vùng chỉ lượt đọc prompt dùng: hai ô khách và vùng tạm của phép nhân.
+    fn batch_bytes(&self) -> usize;
+
+    /// Trả VRAM của các vùng đó, sau khi card đã xong. Lô đọc kế tự cấp lại.
+    fn batch_free(&mut self) -> Result<(), GpuError>;
 }
 
 fn event(dev: &Device) -> Result<usize, GpuError> {
@@ -78,6 +87,21 @@ impl GuestOps for Device {
         if self.guest.bytes >= bytes {
             return Ok(());
         }
+        if self.guest.staged >= bytes {
+            let bytes = self.guest.staged;
+            for cell in 0..2 {
+                self.guest.cells[cell].dev = match self.alloc(bytes) {
+                    Ok(ptr) => ptr,
+                    Err(err) => {
+                        let first = std::mem::take(&mut self.guest.cells[0].dev);
+                        self.free_ptr(first);
+                        return Err(err);
+                    }
+                };
+            }
+            self.guest.bytes = bytes;
+            return Ok(());
+        }
         self.guest_free();
         self.bind()?;
         let open = |dev: &mut Self| -> Result<(), GpuError> {
@@ -101,6 +125,7 @@ impl GuestOps for Device {
             return Err(err);
         }
         self.guest.bytes = bytes;
+        self.guest.staged = bytes;
         Ok(())
     }
 
@@ -156,6 +181,27 @@ impl GuestOps for Device {
             .iter()
             .map(|cell| self.mem.size_of(cell.dev))
             .sum()
+    }
+
+    fn batch_bytes(&self) -> usize {
+        self.guest_bytes() + self.mem.size_of(self.mma)
+    }
+
+    fn batch_free(&mut self) -> Result<(), GpuError> {
+        self.drain()?;
+        if self.guest.stream != 0 {
+            // SAFETY: stream của context này, do `guest_open` tạo.
+            self.check(unsafe { (self.api.stream_sync)(self.guest.stream as *mut c_void) })?;
+        }
+        self.guest.bytes = 0;
+        for cell in 0..2 {
+            let dev = std::mem::take(&mut self.guest.cells[cell].dev);
+            self.free_ptr(dev);
+        }
+        let mma = std::mem::take(&mut self.mma);
+        self.mma_cap = 0;
+        self.free_ptr(mma);
+        Ok(())
     }
 
     fn guest_free(&mut self) {
