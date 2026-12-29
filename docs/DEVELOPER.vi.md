@@ -241,6 +241,7 @@ Test cần model thật đều `#[ignore]`; dòng `ignore` ghi biến cần đ�
 - Bảy mẫu chat (Qwen4, 3.6, 3 và 2.5, Llama 3.1 và 3.2, Mistral v0.3) viết cứng, nhận ra bằng mã của template trong file. Không chạy Jinja: hỗ trợ nửa vời sẽ cho prompt sai mà không báo. Mẫu lạ thì báo lỗi.
 - Qwen3.6 bỏ phần suy nghĩ trước câu hỏi cuối và chỉ nhận `system` ở đầu.
 - Với Mistral, `system` đứng trước câu hỏi đầu như llama.cpp; template trong file thì từ chối nó.
+- Lời gọi tool có hai dạng. Qwen4 viết thẻ XML (`TagCall` trong `api/tools.rs`); Qwen3, Qwen2.5, Llama và Mistral viết JSON (`api/tools/json_call.rs`). `Tokenizer::call_shape` cho biết model mở và đóng lời gọi thế nào. Tham số được gửi dần ngay khi model viết; JSON đúng và đúng kiểu đã khai báo thì ra nguyên từng byte. Llama có thể gọi mà không viết thẻ mở: câu trả lời bắt đầu bằng `{` được giữ lại tới khi biết chắc nó gọi một tool đã khai báo, không phải thì gửi đi như chữ thường. Template trong file Mistral không có tool, nên phần này theo `mistral-common`. Prompt mẫu nằm ở `ref/fixtures/chat/tools_dense.json`; `dense_tool_prompts_match_the_reference` so từng token trên model trong `LLMK_GGUF`.
 - Chưa có chuẩn hoá NFC và ảnh.
 - 115 mẫu tách đoạn chạy trong CI. 498 mẫu lấy từ `llama-tokenize` cần file model.
 

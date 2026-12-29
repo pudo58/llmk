@@ -29,6 +29,10 @@ fn tool_results_follow_the_order_of_the_calls() {
     let calls = &chat.messages[1].calls;
     assert_eq!(calls[0].args, [pair("n", "5")]);
     assert_eq!(calls[1].args, [pair("k", "[1, 2.50]"), pair("s", "v")]);
+    assert_eq!(calls[1].json, r#"{"k": [1, 2.50], "s": "v"}"#);
+    assert_eq!((calls[0].id.as_str(), calls[1].id.as_str()), ("a", "b"));
+    let answer = chat.messages[2].view();
+    assert_eq!((answer.id, answer.json), ("a", "\"của a\""));
     assert_eq!(texts(&chat), ["của a", "của b"]);
 
     // Có kết quả lạ thì giữ thứ tự gửi lên.
@@ -48,19 +52,56 @@ fn tool_results_follow_the_order_of_the_calls() {
 #[ignore = "cần LLMK_QWEN4_GGUF"]
 fn tool_prompts_match_the_reference_template() {
     let tok = llmk_tok::open(std::path::PathBuf::from(llmk_env::QWEN4_GGUF.os().unwrap())).unwrap();
+    let cases = include_str!("../../../../../ref/fixtures/chat/tools_qwen4.json");
+    same_prompts(&tok, cases, |_| true);
+}
+
+/// `tools_dense.json`: Qwen2.5, Qwen3 và Llama 3.1 dựng bằng `/apply-template` của llama.cpp b13171, thêm phần
+/// mở thinking của Qwen3 và ngày cố định của Llama. Mistral viết theo `mistral-common`.
+#[test]
+#[ignore = "cần LLMK_GGUF là Qwen2.5, Qwen3, Llama 3.1 hoặc Mistral v0.3"]
+fn dense_tool_prompts_match_the_reference() {
+    let path = llmk_env::GGUF.os().unwrap().into_string().unwrap();
+    let file = path.rsplit(['/', '\\']).next().unwrap().to_lowercase();
+    let marks = [
+        ("qwen2.5", "qwen25"),
+        ("qwen3-", "qwen3"),
+        ("llama-3.1", "llama31"),
+        ("mistral-7b", "mistral"),
+    ];
+    let (_, of) = marks.iter().find(|(mark, _)| file.contains(mark)).unwrap();
+    let tok = llmk_tok::open(&path).unwrap();
+    let cases = include_str!("../../../../../ref/fixtures/chat/tools_dense.json");
+    same_prompts(&tok, cases, |case| {
+        case.get("of").and_then(Json::str) == Some(of)
+    });
+}
+
+/// Dựng lại từng mẫu được chọn, so từng token.
+fn same_prompts(tok: &llmk_tok::Tokenizer, cases: &str, wanted: impl Fn(&Json) -> bool) {
     let all = llmk_tok::EncodeOptions {
         special: llmk_tok::SpecialPolicy::All,
         max_ids: None,
     };
-    let cases = include_str!("../../../../../ref/fixtures/chat/tools_qwen4.json");
     let cases = Json::parse(cases).unwrap();
-    for case in cases.items().unwrap() {
+    let cases: Vec<_> = cases
+        .items()
+        .unwrap()
+        .iter()
+        .filter(|c| wanted(c))
+        .collect();
+    assert!(!cases.is_empty());
+    for case in cases {
         let chat = ChatRequest::parse(case.get("body").unwrap().dump().as_bytes()).unwrap();
         let messages: Vec<_> = chat.messages.iter().map(Message::view).collect();
         let text = case.get("text").and_then(Json::str).unwrap();
         assert_eq!(
-            tok.chat_messages(&messages, chat.thinking.unwrap(), &chat.tools.lines)
-                .unwrap(),
+            tok.chat_messages(
+                &messages,
+                chat.thinking.unwrap_or_default(),
+                &chat.tools.lines
+            )
+            .unwrap(),
             tok.encode(text, all).unwrap(),
             "{text}"
         );

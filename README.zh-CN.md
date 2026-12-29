@@ -39,8 +39,8 @@
 | --- | --- | --- |
 | `qwen4exp` | Qwen4-35B-A3B | 主要目标，支持全部功能 |
 | `qwen35moe` | Qwen3.5/3.6-35B-A3B | CPU 和显卡上的聊天与 API，暂不支持工具调用。超过 16,384 token 后注意力回到 CPU，速度慢数倍 |
-| `qwen3moe` | Qwen3-30B-A3B | 实验性：支持聊天和 API，暂不支持工具调用。在 RTX 4060 上读取长提示词的速度与 Qwen4 相当 |
-| `qwen3`, `qwen2`, `llama` | Qwen3 0.6B–14B、Qwen2.5、Llama 3.1 和 3.2、Mistral 7B | 实验性：支持聊天和 API，暂不支持工具调用。显卡放不下整个模型时，输出阶段有一部分在 CPU 上计算；提示词仍在显卡上读取。已在 Qwen3-0.6B 和 4B、Qwen2.5-1.5B 和 7B、Llama-3.2-1B 和 3B、Llama-3.1-8B、Mistral-7B-v0.3 上测试；聊天需要与其中之一相同的聊天模板 |
+| `qwen3moe` | Qwen3-30B-A3B | 实验性：支持聊天、API 和工具调用。在 RTX 4060 上读取长提示词的速度与 Qwen4 相当 |
+| `qwen3`, `qwen2`, `llama` | Qwen3 0.6B–14B、Qwen2.5、Llama 3.1 和 3.2、Mistral 7B | 实验性：支持聊天、API 和工具调用。显卡放不下整个模型时，输出阶段有一部分在 CPU 上计算；提示词仍在显卡上读取。已在 Qwen3-0.6B 和 4B、Qwen2.5-1.5B 和 7B、Llama-3.2-1B 和 3B、Llama-3.1-8B、Mistral-7B-v0.3 上测试；聊天需要与其中之一相同的聊天模板 |
 
 其他架构在打开模型时会被拒绝。
 

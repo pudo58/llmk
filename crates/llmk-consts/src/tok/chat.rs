@@ -60,7 +60,29 @@ pub const FUNCTION_END: &str = "</function>";
 pub const PARAMETER: &str = "<parameter=";
 pub const PARAMETER_END: &str = "</parameter>";
 
-pub const NO_TOOLS: &str = "chỉ hỗ trợ tool với Qwen4";
+pub const NO_TOOLS: &str = "chưa hỗ trợ tool với Qwen3.5 và Qwen3.6";
+
+/// Khai báo tool của Qwen2.5 và Qwen3, chia ở các thẻ `<tool_call>` (câu hướng dẫn cũng nhắc hai thẻ này). Mỗi tool đứng sau một xuống dòng.
+pub const HERMES_HEAD: &str = "# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>";
+pub const HERMES_TAIL: &str = "\n</tools>\n\nFor each function call, return a json object with function name and arguments within ";
+pub const HERMES_TAGS: &str = " XML tags:\n";
+pub const HERMES_FORMAT: &str =
+    "\n{\"name\": <function-name>, \"arguments\": <args-json-object>}\n";
+
+/// Khai báo tool của Llama 3.1 và 3.2, đứng trước câu hỏi đầu.
+pub const LLAMA_TOOLS: &str = "Given the following functions, please respond with a JSON for a function call with its proper arguments that best answers the given prompt.\n\nRespond in the format {\"name\": function name, \"parameters\": dictionary of argument name and its value}.Do not use variables.\n\n";
+pub const LLAMA_ENV: &str = "Environment: ipython\n";
+/// Vai của kết quả tool.
+pub const IPYTHON: &str = "ipython";
+pub const PYTHON_TAG: &str = "<|python_tag|>";
+
+pub const TOOLS_LIST: &str = "[AVAILABLE_TOOLS]";
+pub const TOOLS_LIST_END: &str = "[/AVAILABLE_TOOLS]";
+pub const TOOL_CALLS: &str = "[TOOL_CALLS]";
+pub const TOOL_RESULTS: &str = "[TOOL_RESULTS]";
+pub const TOOL_RESULTS_END: &str = "[/TOOL_RESULTS]";
+/// Mã lời gọi của Mistral dài đúng chừng này chữ và số.
+pub const CALL_ID: usize = 9;
 
 pub const SYSTEM_XHIGH: &str = "Reasoning effort is set to xhigh.";
 pub const SYSTEM_HIGH: &str = "Reasoning effort is set to high.";

@@ -241,6 +241,7 @@ Tests that need the real model are `#[ignore]`, and the reason string names the 
 - Seven chat templates (Qwen4, 3.6, 3 and 2.5, Llama 3.1 and 3.2, Mistral v0.3) are hard-coded and recognized by a hash of the template in the file. llmk does not run Jinja: partial support would produce wrong prompts silently. An unknown template is an error.
 - Qwen3.6 drops reasoning from before the last question and accepts `system` only at the start.
 - For Mistral the `system` text goes before the first question, as in llama.cpp; the template in the file refuses it.
+- Tool calls come in two forms. Qwen4 writes XML tags (`TagCall` in `api/tools.rs`); Qwen3, Qwen2.5, Llama and Mistral write JSON (`api/tools/json_call.rs`). `Tokenizer::call_shape` says how a model opens and closes a call. Arguments are streamed as they are written, and valid JSON of the declared types passes through byte for byte. Llama may write a call with no opening tag: an answer that starts with `{` is held until it proves to be a call to a declared tool, otherwise it is sent as text. The template in the Mistral file has no tools, so that part follows `mistral-common`. `ref/fixtures/chat/tools_dense.json` holds the reference prompts; `dense_tool_prompts_match_the_reference` compares them token by token on the model in `LLMK_GGUF`.
 - NFC normalization and images are not supported.
 - 115 splitting cases run in CI. 498 cases taken from `llama-tokenize` need the model files.
 

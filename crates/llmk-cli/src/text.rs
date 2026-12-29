@@ -1,4 +1,3 @@
-use std::fmt::Write;
 use std::io::{self, IsTerminal};
 use std::path::Path;
 
@@ -14,6 +13,7 @@ use crate::ids::{format_ids, read_ids};
 
 mod answer;
 pub(crate) use answer::{Answer, Live};
+pub(crate) use llmk_tok::escape_json;
 #[cfg(test)]
 mod tests;
 
@@ -161,28 +161,4 @@ fn render(
         ),
         unfinished,
     ))
-}
-
-pub(crate) fn escape_json(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    for c in text.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            '\0'..='\x1f' => write!(out, "\\u{:04x}", c as u32).unwrap(),
-            _ => out.push(c),
-        }
-    }
-    out
-}
-
-#[test]
-fn escapes_json_controls_and_keeps_unicode() {
-    assert_eq!(
-        escape_json("ệ🙂\"\\\r\n\t\0\x08\x0c\x1f"),
-        r#"ệ🙂\"\\\r\n\t\u0000\u0008\u000c\u001f"#
-    );
 }

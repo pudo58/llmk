@@ -241,6 +241,7 @@ python -X utf8 ref/check.py
 - 七个聊天模板（Qwen4、3.6、3 和 2.5，Llama 3.1 和 3.2，Mistral v0.3）写死在代码中，通过文件内模板的哈希识别。llmk 不运行 Jinja：不完整的支持会悄悄产生错误的提示词。遇到未知模板会报错。
 - Qwen3.6 会丢弃最后一个问题之前的思考内容，并且只接受开头的 `system`。
 - 对 Mistral，`system` 放在第一个问题之前，与 llama.cpp 相同；文件内的模板会拒绝它。
+- 工具调用有两种形式。Qwen4 使用 XML 标签（`api/tools.rs` 中的 `TagCall`）；Qwen3、Qwen2.5、Llama 和 Mistral 使用 JSON（`api/tools/json_call.rs`）。`Tokenizer::call_shape` 说明模型如何开始和结束一次调用。参数边写边发送；类型与声明一致的合法 JSON 会逐字节原样输出。Llama 可能不写开始标签：以 `{` 开头的回答会先保留，确认它调用的是已声明的工具后才作为调用发送，否则作为普通文字发送。Mistral 文件中的模板没有工具部分，因此按 `mistral-common` 实现。参考提示词位于 `ref/fixtures/chat/tools_dense.json`；`dense_tool_prompts_match_the_reference` 用 `LLMK_GGUF` 指定的模型逐 token 比较。
 - 尚不支持 NFC 规范化和图片。
 - 115 个切分样例在 CI 中运行。取自 `llama-tokenize` 的 498 个样例需要模型文件。
 

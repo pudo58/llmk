@@ -122,6 +122,23 @@ fn reading_ahead_matches_a_full_read() {
     }
 }
 
+/// Model không có thinking: cả prompt là câu hỏi, mốc nằm trước token cuối. Hỏi lại đúng câu đó thì không phải
+/// đọc gì.
+#[test]
+#[ignore = "LLMK_GGUF, thêm LLMK_TEST_GPU để chạy card"]
+fn a_repeated_question_is_read_once() {
+    // Mọi model đang hỗ trợ có hơn 32.000 token.
+    let ids: Vec<u32> = prompt(60).iter().map(|id| id % 32_000).collect();
+    let mut case = Case::open();
+    let (first, kept) = case.ask(&ids, ids.len(), 8);
+    assert_eq!(kept, 0);
+    let (again, kept) = case.ask(&ids, ids.len(), 8);
+    assert_eq!(kept as usize, ids.len() - 1);
+    if case.exact() {
+        assert_eq!(again, first);
+    }
+}
+
 /// Hai cuộc chat xen kẽ, một cuộc mới chung phần đầu, rồi quay lại từng cuộc: lần nào cũng giữ được phần đã
 /// đọc, và logits trùng với đọc một mạch. Máy thiếu RAM thì các cuộc ngắn bị bỏ.
 #[test]

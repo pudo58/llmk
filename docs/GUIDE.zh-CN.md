@@ -39,8 +39,8 @@ target/release/llmk api --model "$m"
 | --- | --- |
 | Qwen4-35B-A3B（`qwen4exp`） | 全部 |
 | Qwen3.5、Qwen3.6-35B-A3B（`qwen35moe`） | 聊天和 API。暂不支持工具调用。超过 16,384 token 后注意力回到 CPU，速度会慢数倍 |
-| Qwen3-30B-A3B（`qwen3moe`） | 实验性：支持聊天和 API，暂不支持工具调用。在 RTX 4060 上读取长提示词的速度与 Qwen4 相当 |
-| Qwen3（`qwen3`）、Qwen2.5（`qwen2`）、Llama 3.1 和 3.2、Mistral 7B v0.3（`llama`） | 实验性：支持聊天和 API，暂不支持工具调用。显卡放不下整个模型时，输出阶段有一部分在 CPU 上计算；提示词仍在显卡上读取。已在 Qwen3-0.6B 和 4B、Qwen2.5-1.5B 和 7B、Llama-3.2-1B 和 3B、Llama-3.1-8B、Mistral-7B-v0.3 上测试；聊天需要与其中之一相同的聊天模板 |
+| Qwen3-30B-A3B（`qwen3moe`） | 实验性：支持聊天、API 和工具调用。在 RTX 4060 上读取长提示词的速度与 Qwen4 相当 |
+| Qwen3（`qwen3`）、Qwen2.5（`qwen2`）、Llama 3.1 和 3.2、Mistral 7B v0.3（`llama`） | 实验性：支持聊天、API 和工具调用。显卡放不下整个模型时，输出阶段有一部分在 CPU 上计算；提示词仍在显卡上读取。已在 Qwen3-0.6B 和 4B、Qwen2.5-1.5B 和 7B、Llama-3.2-1B 和 3B、Llama-3.1-8B、Mistral-7B-v0.3 上测试；聊天需要与其中之一相同的聊天模板 |
 
 其他架构在打开模型时会被拒绝。
 
@@ -129,10 +129,12 @@ for part in llm.chat.completions.create(
 
 ## 工具调用与 OpenCode
 
-用法与 OpenAI 的 API 相同：发送 `tools`，模型返回 `tool_calls`，由调用方执行后以 `tool` 消息发回结果。llmk 自身不会执行任何工具。仅支持 Qwen4。
+用法与 OpenAI 的 API 相同：发送 `tools`，模型返回 `tool_calls`，由调用方执行后以 `tool` 消息发回结果。llmk 自身不会执行任何工具。除 Qwen3.5 和 Qwen3.6 外，所有支持的模型都可使用。
 
 - `tool_choice` 可为 `auto`、`none`、`required` 或某个工具名。`parallel_tool_calls: false` 会在第一次调用后停止。
-- llmk 不强制模型遵守 schema，请自行检查参数。
+- llmk 不强制模型遵守 schema，请自行检查参数。对于用 JSON 书写调用的模型（除 Qwen4 外的所有模型），llmk 会修正常见错误：写成字符串的数字和列表、未转义的引号、缺少的右括号。
+- 在 Qwen4 上使用工具时请保持思考开启。关闭后模型有时会选错工具，llama.cpp 上也是如此。
+- Llama 每次回答只调用一个工具，而且常在不需要时也调用。Mistral 7B 有时会用文字回答而不调用；可用 `tool_choice` 强制调用。使用工具时，Mistral 在每个新问题都会重新读取整个对话，因为它的格式把工具列表放在最后一个问题之前。
 - 工具声明和结果中的文字无法伪造模型的控制 token，但仍可能试图诱导模型。执行有后果的工具前请先询问用户。
 
 **OpenCode。** 运行 `llmk api --model Qwen4-35B-A3B-Q4_K_M.gguf --ctx 131072`，然后创建 `~/.config/opencode/opencode.json`：

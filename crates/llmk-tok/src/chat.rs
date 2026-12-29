@@ -1,16 +1,22 @@
 //! Ghép hội thoại theo template của model: ChatML (Qwen), `<|start_header_id|>` (Llama 3) hoặc `[INST]` (Mistral). Chỉ nhận
-//! đúng các template đã kiểm trên GGUF. Tool mới có cho Qwen4, ảnh chưa có.
+//! đúng các template đã kiểm trên GGUF. Qwen3.6 chưa có tool, ảnh chưa có.
 
 use super::*;
 use llmk_consts::tok::chat::*;
 
+mod calls;
+mod hermes;
 mod llama;
 mod mistral;
+pub use calls::{CallShape, ToolCall, escape_json};
+use calls::{quote, tool_tags};
 
 #[cfg(test)]
 mod real_tests;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tool_cases;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Effort {
@@ -46,13 +52,6 @@ pub enum Role {
     Tool,
 }
 
-/// Một lần assistant gọi tool. Giá trị tham số viết sẵn như template cần: chuỗi để nguyên, kiểu khác là JSON.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct ToolCall {
-    pub name: String,
-    pub args: Vec<(String, String)>,
-}
-
 /// Một lượt của hội thoại. `reasoning` là phần thinking đã sinh của assistant, rỗng khi không có. `calls` là
 /// các tool nó gọi sau `content`.
 #[derive(Clone, Copy, Debug)]
@@ -61,6 +60,9 @@ pub struct ChatMessage<'a> {
     pub content: &'a str,
     pub reasoning: &'a str,
     pub calls: &'a [ToolCall],
+    /// Với kết quả tool: mã của lời gọi, và `content` viết thành một giá trị JSON.
+    pub id: &'a str,
+    pub json: &'a str,
 }
 
 impl<'a> ChatMessage<'a> {
@@ -70,6 +72,8 @@ impl<'a> ChatMessage<'a> {
             content,
             reasoning: "",
             calls: &[],
+            id: "",
+            json: "",
         }
     }
 }
@@ -148,27 +152,6 @@ impl Tokenizer {
         tools: &[String],
     ) -> Result<Vec<u32>, TokError> {
         build(self, self.chat_kind()?, messages, thinking, tools)
-    }
-
-    /// Token mở và đóng một lần gọi tool.
-    pub fn tool_tags(&self) -> Result<[u32; 2], TokError> {
-        Ok([
-            special_id(self, TOOL_CALL)?,
-            special_id(self, TOOL_CALL_END)?,
-        ])
-    }
-
-    /// Phần nối vào prompt để câu trả lời chắc chắn là một lần gọi tool, và chữ của phần đó sau thẻ mở.
-    /// Không có `name` thì model tự chọn tool.
-    pub fn open_call(&self, name: Option<&str>) -> Result<(Vec<u32>, String), TokError> {
-        // Dấu `=` hay dính với tên thành một token, nên để model tự viết.
-        let text = match name {
-            Some(name) => format!("{FUNCTION}={name}>\n"),
-            None => FUNCTION.into(),
-        };
-        let mut ids = vec![special_id(self, TOOL_CALL)?];
-        ids.extend(self.encode(&text, EncodeOptions::default())?);
-        Ok((ids, text))
     }
 
     /// Số token của `ids` (từ `chat_messages`) tới hết phần không phụ thuộc câu trả lời kế: ngay trước
@@ -322,7 +305,7 @@ impl<'a> Frame<'a> {
     }
 
     fn call(&mut self, call: &ToolCall) -> Result<(), TokError> {
-        let [open, close] = self.tok.tool_tags()?;
+        let [open, close] = tool_tags(self.tok)?;
         let mut text = format!("{FUNCTION}={}>\n", call.name);
         for (name, value) in &call.args {
             text.push_str(&format!("{PARAMETER}{name}>\n{value}\n{PARAMETER_END}\n"));
@@ -339,7 +322,7 @@ impl<'a> Frame<'a> {
         if tools.is_empty() {
             return self.message(SYSTEM, effort);
         }
-        let [open, close] = self.tok.tool_tags()?;
+        let [open, close] = tool_tags(self.tok)?;
         self.put(&[self.start, normal_id(self.tok, SYSTEM)?, self.lf])?;
         let mut text = format!("{effort}{TOOLS_HEAD}");
         for tool in tools {
@@ -401,68 +384,6 @@ fn qwen36_turns(frame: &mut Frame<'_>, messages: &[ChatMessage<'_>]) -> Result<(
     Ok(())
 }
 
-/// Luật của template Qwen3: nội dung giữ nguyên khoảng trắng, và chỉ các lượt assistant sau câu hỏi
-/// cuối giữ thinking.
-fn qwen3_turns(frame: &mut Frame<'_>, messages: &[ChatMessage<'_>]) -> Result<(), TokError> {
-    let asks = |message: &ChatMessage<'_>| {
-        let text = message.content;
-        message.role == Role::User
-            && !(text.contains(TOOL_RESPONSE) && text.contains(TOOL_RESPONSE_END))
-    };
-    let last = messages.len() - 1;
-    let last_query = messages.iter().rposition(asks).unwrap_or(last);
-    for (at, message) in messages.iter().enumerate() {
-        let mut content = message.content;
-        match message.role {
-            Role::System => frame.message(SYSTEM, content)?,
-            Role::User => frame.message(USER, content)?,
-            Role::Assistant => {
-                let mut reasoning = message.reasoning;
-                if reasoning.is_empty()
-                    && let Some((head, _)) = content.split_once(THINK_END)
-                {
-                    let head = head.trim_end_matches('\n');
-                    reasoning = head.rsplit(THINK_START).next().unwrap_or(head);
-                    let tail = content.rsplit(THINK_END).next().unwrap_or(content);
-                    content = tail.trim_start_matches('\n');
-                }
-                let reasoning = reasoning.trim_matches('\n');
-                if at <= last_query || (at < last && reasoning.is_empty()) {
-                    frame.message(ASSISTANT, content)?;
-                    continue;
-                }
-                let role = normal_id(frame.tok, ASSISTANT)?;
-                frame.put(&[frame.start, role, frame.lf, frame.think])?;
-                frame.text(&format!("\n{reasoning}\n"))?;
-                frame.put(&[frame.close])?;
-                frame.text(&format!("\n\n{}", content.trim_start_matches('\n')))?;
-                frame.put(&[frame.end, frame.lf])?;
-            }
-            Role::Tool => return Err(TokError::Chat(NO_TOOLS)),
-        }
-    }
-    Ok(())
-}
-
-/// Luật của template Qwen2.5: nội dung giữ nguyên, thiếu system thì dùng câu mặc định, và mở lượt assistant
-/// không kèm thẻ nào.
-fn qwen25_turns(frame: &mut Frame<'_>, messages: &[ChatMessage<'_>]) -> Result<(), TokError> {
-    if messages[0].role != Role::System {
-        frame.message(SYSTEM, QWEN25_SYSTEM)?;
-    }
-    for message in messages {
-        let role = match message.role {
-            Role::System => SYSTEM,
-            Role::User => USER,
-            Role::Assistant => ASSISTANT,
-            Role::Tool => return Err(TokError::Chat(NO_TOOLS)),
-        };
-        frame.message(role, message.content)?;
-    }
-    let role = normal_id(frame.tok, ASSISTANT)?;
-    frame.put(&[frame.start, role, frame.lf])
-}
-
 fn normal_id(tok: &Tokenizer, name: &'static str) -> Result<u32, TokError> {
     tok.whole(name.as_bytes())
         .ok_or(TokError::MissingChatToken(name))
@@ -507,17 +428,16 @@ fn build(
             if kind.thinks() && matches!(thinking, Thinking::On(Effort::XHigh | Effort::Low)) {
                 return Err(TokError::Chat("chỉ Qwen4 hỗ trợ --effort khác high"));
             }
-            if !tools.is_empty() || messages.iter().any(|m| !m.calls.is_empty()) {
-                return Err(TokError::Chat(NO_TOOLS));
-            }
-            if kind == ChatKind::Qwen25 {
-                qwen25_turns(&mut frame, messages)?;
-                return Ok(frame.ids);
-            }
-            if kind == ChatKind::Qwen3 {
-                qwen3_turns(&mut frame, messages)?;
-            } else {
-                qwen36_turns(&mut frame, messages)?;
+            match kind {
+                ChatKind::Qwen25 => {
+                    hermes::qwen25_turns(&mut frame, messages, tools)?;
+                    return Ok(frame.ids);
+                }
+                ChatKind::Qwen3 => hermes::qwen3_turns(&mut frame, messages, tools)?,
+                _ if !tools.is_empty() || messages.iter().any(|m| !m.calls.is_empty()) => {
+                    return Err(TokError::Chat(NO_TOOLS));
+                }
+                _ => qwen36_turns(&mut frame, messages)?,
             }
         }
     }
