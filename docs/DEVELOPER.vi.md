@@ -96,7 +96,7 @@ Khi đọc prompt, `moe_route_128` (`route_plain.ptx`) chọn 8 trong 128 expert
 
 ## Đọc prompt
 
-Cả lô (mặc định 4.096 token) đi qua từng lớp rồi mới sang lớp kế. Với `qwen3moe`, `qwen3`, `qwen2` và `llama`, phần lẻ tới 1.024 token được gộp vào lô cuối, vì lô ngắn tốn gần bằng lô đủ; model khác giữ cách chia cũ, vì quay lại lượt trước cần một ranh giới lô. Code ở `exp/forward/`:
+Cả lô (4.096 token; Qwen4 đọc quá 8.192 token mà đủ VRAM thì 8.192 hoặc 12.288) đi qua từng lớp rồi mới sang lớp kế. Với `qwen3moe`, `qwen3`, `qwen2` và `llama`, phần lẻ tới 1.024 token được gộp vào lô cuối, vì lô ngắn tốn gần bằng lô đủ; model khác giữ cách chia cũ, vì quay lại lượt trước cần một ranh giới lô. Code ở `exp/forward/`:
 
 | File | Nội dung |
 | --- | --- |
@@ -111,13 +111,13 @@ Cả lô (mặc định 4.096 token) đi qua từng lớp rồi mới sang lớp
 
 **Trong một lớp**
 
-1. **HC** cho mỗi 256 token, bằng FP16 trên Tensor Core. Activation và trọng số tách thành phần cao và phần thấp, ba phép nhân `hi·hi + lo·hi + hi·lo`, nên sai số gần FP32.
+1. **HC** cho mỗi 256 token, trên Tensor Core. Trọng số Q4_K giữ nguyên số nguyên 4 bit, activation thành số nguyên tới 2^22 tách làm ba chữ số 8 bit, nên tổng của mỗi đoạn 32 cột đúng tuyệt đối (`hc_int.ptx`). Cách này nhanh gấp 2,3 lần dạng FP16 và sát FP32 hơn. Trọng số Q6_K vẫn chạy FP16, tách thành phần cao và phần thấp, ba phép nhân `hi·hi + lo·hi + hi·lo`.
 2. **DeltaNet** theo cửa sổ 512 token: chiếu, conv, L2, phần hồi quy, chiếu ra.
 3. **Attention.** Hàng trong 2.048 vị trí đầu không cần indexer nên lên card trước, trong lúc CPU chọn khối cho các hàng còn lại.
 4. **Router và shared expert** cho cả lô. Router chạy trên card và coi mọi expert là trượt.
 5. **Expert.** Expert có dưới 16 token chạy trước và ghi đè vào hàng của token. Expert từ 16 token chạy GEMM FP16 theo nhóm tối đa 3 expert và cộng vào sau, theo thứ tự cố định. Card tính expert trước trong lúc expert sau đang chép.
 
-**Chép trước.** Cuối lớp L, luồng phụ chép expert của lớp L+1 và L+2 vào cache card, đè expert cũ nhất nhưng giữ expert hay dùng ở cuối prompt. Đường này cần lô cuối của prompt, từ 1.024 token, router chạy trên card (256/8, hoặc 128/8 không có shared expert), mọi expert trong RAM và cache card đủ bốn lớp expert (Qwen4: 1.024 ô). Không đủ điều kiện thì chép tối đa 128 expert của lớp kế vào một vùng riêng.
+**Chép trước.** Cuối lớp L, luồng phụ chép expert của lớp L+1 và L+2 vào cache card, đè expert cũ nhất nhưng giữ expert hay dùng ở cuối lô. Cache đã đủ bốn lớp thì thôi lớn thêm, vì VRAM trống là của vùng tạm của lô: thiếu luật này, Windows đẩy bớt sang RAM và một lô chậm thêm 2 giây. Lô nào từ 1.024 token cũng làm vậy, khi có router chạy trên card (256/8, hoặc 128/8 không có shared expert), mọi expert trong RAM và cache card đủ bốn lớp expert (Qwen4: 1.024 ô). Không đủ điều kiện thì chép tối đa 128 expert của lớp kế vào một vùng riêng.
 
 **Cuối lô.** Cache card hạ về sức chứa dùng khi viết, rồi nạp các expert hay dùng trong 128 token cuối.
 
@@ -271,6 +271,7 @@ Trên card: RTX 4060 có 272 GB/s VRAM trên giấy, GEMV lớn đạt 160–195
 | Việc | Tốc độ | Điều kiện |
 | --- | ---: | --- |
 | Đọc `docs_4000` | 1.320 token/s (1.305–1.327) | 8 lượt, 24/12/2026, `--ram 22GiB`, có ghim RAM |
+| Đọc 16.000 token | 1.470 token/s (1.451–1.487) | 4 lượt, 29/12/2026, trước đó 1.073; cùng phiên đo, `docs_4000` từ 1.227 lên 1.312 |
 | Viết sau `docs_4000` | 61,7 token/s (59,2–62,1) | 4 lượt, 160 token |
 | Viết sau prompt 500 token | 63,7 token/s (62,4–65,2) | 4 lượt, 200 token |
 | Viết văn bản lặp | 122–123 token/s | 2 lượt, 256 token, nhờ đoán trước |
@@ -338,6 +339,8 @@ So với llama.cpp b13171 cùng máy, cùng file, đo ngày 12/12: viết sau pr
 | `cuStreamQuery` để đẩy lệnh sớm | bằng nền | |
 | Trải vòng lặp GEMV | dưới 0,1 ms mỗi token | GEMV không còn nằm trên đường găng |
 | HC FP16 không tách phần thấp | trượt cổng KL | |
+| Chiếu DeltaNet bằng số nguyên 8 bit (`Gemm::Int8`) | đọc +5%, trượt cổng KL | 136 bước vượt trần, cho phép 60 |
+| Các hàng liền kề đọc chung K/V trong attention thưa | chưa viết | 16 hàng liền kề nhìn số khối gấp 2,2–2,9 lần một hàng |
 | Chiếu DeltaNet và attention bằng FP16 cộng dồn | bớt 41 ms, chạm trần lỗi | |
 | Kernel attention riêng cho một token, mỗi warp 16 hàng thay vì 32 | dưới 0,7% | Đo rời nhanh gấp đôi; trong model thì băng thông VRAM quyết định |
 | Chia attention của một token thành 24–96 khối, hoặc mỗi khối giữ mọi head K/V | trong khoảng nhiễu | Như trên |
@@ -358,7 +361,6 @@ So với llama.cpp b13171 cùng máy, cùng file, đo ngày 12/12: viết sau pr
 ## Việc còn mở
 
 - Đoán trước nhiều token chưa chạy cho hội thoại quá 16.384 token.
-- Prompt nhiều lô: chỉ lô cuối được chép trước hai lớp.
 - `LLMK_PROFILE` ở đường tiếp sức chỉ in `relay_ms`, nên `ref/decode_cache_check.py --profile` có thể không đọc được. Suy từ code, chưa chạy.
 - Các hằng chỉnh theo RTX 4060 (số luồng đọc PLE, cỡ cửa sổ, số expert chép trước) chưa đo trên card lớn.
 - Chưa đo: đọc prompt bản mới trên Linux, đọc không đệm khi mở model trên ổ quay, Qwen3.6 sau 17/12.

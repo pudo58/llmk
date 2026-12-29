@@ -2,6 +2,7 @@
 
 use super::super::weights::Indexer;
 use super::*;
+use llmk_consts::decoder::exp::attn::PICK_ROWS;
 use std::ops::Range;
 
 /// K/V mới của một lớp attention đang đọc về host sau `dense_batch`: `n` hàng từ vị trí `base`.
@@ -134,7 +135,7 @@ pub(crate) fn dense_batch(
         };
         crate::gpu::attention_dense(plan, &mut job)
     };
-    let run = || -> Result<bool, ExpError> {
+    let mut run = || -> Result<bool, ExpError> {
         let mut selected = vec![Vec::new(); n];
         // Hàng dưới `t0` không cần indexer chọn block: xếp các tile của chúng lên card trước,
         // để card chạy trong lúc CPU chấm điểm các hàng còn lại. Thứ tự kernel không đổi.
@@ -146,7 +147,20 @@ pub(crate) fn dense_batch(
             }
         }
         if !q.is_empty() {
-            select_rows(cfg, w, state, slot, base + t0, q, &mut selected[t0..])?;
+            let packed = pack_blocks(cfg, w, state, slot, base + n)?;
+            // Chọn xong đoạn nào thì xếp tile của đoạn đó, để card không phải đợi cả lô.
+            for first in (t0..n).step_by(PICK_ROWS) {
+                let upto = (first + PICK_ROWS).min(n);
+                let q = &q[(first - t0) * 512..(upto - t0) * 512];
+                select_rows(cfg, w, &packed, base + first, q, &mut selected[first..upto])?;
+                if upto < n {
+                    from = tiles(state, &selected, from.unwrap_or(0)..upto, from.is_none())?;
+                    if from.is_none() {
+                        return Ok(false);
+                    }
+                }
+            }
+            state.idx_lanes[slot] = packed;
         }
         IDX_US.fetch_add(
             since.elapsed().as_micros() as u64,
@@ -198,47 +212,44 @@ fn indexer_rows(
     Ok(Some((q, keys)))
 }
 
-/// Chọn vị trí cho các hàng từ vị trí `first`, mỗi hàng một danh sách trong `selected`. `q` là q
-/// indexer thô, 512 số mỗi hàng; khoá của mọi hàng đã nằm trong `idx_k`.
-fn select_rows(
+/// Khoá của mọi khối đủ trong `len` vị trí đầu, xếp làn. Khoá thô đã nằm trong `idx_k`.
+fn pack_blocks(
     cfg: &ExpConfig,
     w: &AttnWeights,
     state: &mut ExpState,
     slot: usize,
+    len: usize,
+) -> Result<Vec<f32>, ExpError> {
+    let compress = w.plan.compress;
+    let blocks = len / compress;
+    let (keys, sums) = (&state.idx_k[slot], &mut state.idx_blk[slot]);
+    indexer_blocks(cfg, keys, sums, blocks, compress, &w.indexer()?.k_norm)?;
+    let mut packed = Vec::new();
+    pack_indexer(&mut packed, sums, blocks);
+    Ok(packed)
+}
+
+/// Chọn vị trí cho các hàng từ vị trí `first`, mỗi hàng một danh sách trong `selected`. `q` là q
+/// indexer thô, 512 số mỗi hàng; `packed` là khoá khối (`pack_blocks`), hàng chỉ chấm các khối trước nó.
+fn select_rows(
+    cfg: &ExpConfig,
+    w: &AttnWeights,
+    packed: &[f32],
     first: usize,
-    mut q: Vec<f32>,
+    q: &[f32],
     selected: &mut [Vec<u32>],
 ) -> Result<(), ExpError> {
     let (compress, m) = (w.plan.compress, selected.len());
-    let Indexer { q_norm, k_norm, .. } = w.indexer()?;
-    let blocks = (first + m) / compress;
-    let (keys, sums) = (&state.idx_k[slot], &mut state.idx_blk[slot]);
-    indexer_blocks(cfg, keys, sums, blocks, compress, k_norm)?;
-    let mut packed = Vec::new();
-    pack_indexer(&mut packed, sums, blocks);
-    let workers = m >= 512;
-    if !workers {
-        for (i, row) in q.as_chunks_mut::<512>().0.iter_mut().enumerate() {
-            indexer_query(cfg, row, q_norm, (first + i) as u32)?;
-        }
-    }
+    let Indexer { q_norm, .. } = w.indexer()?;
     let results: Vec<_> = (0..m).map(|_| std::sync::OnceLock::new()).collect();
     llmk_cpu::parallel_for(m, &|start, end| {
         for i in start..end {
             let n_pos = first + i + 1;
             results[i].get_or_init(|| -> Result<Vec<u32>, ExpError> {
-                let row = &q[i * 512..(i + 1) * 512];
-                // Mỗi hàng độc lập. Dùng bản sao trên stack để luồng khác chỉ cần mượn q chung,
-                // không phải khoá từng hàng.
-                let mut local = [0.; 512];
-                let query = if workers {
-                    local.copy_from_slice(row);
-                    indexer_query(cfg, &mut local, q_norm, (n_pos - 1) as u32)?;
-                    &local[..]
-                } else {
-                    row
-                };
-                let scores = indexer_scores(query, &packed, n_pos / compress);
+                let mut query = [0.; 512];
+                query.copy_from_slice(&q[i * 512..(i + 1) * 512]);
+                indexer_query(cfg, &mut query, q_norm, (n_pos - 1) as u32)?;
+                let scores = indexer_scores(&query, packed, n_pos / compress);
                 Ok(select_blocks(&scores, n_pos, compress, 2048)
                     .into_iter()
                     .map(|p| p as u32)
@@ -246,7 +257,6 @@ fn select_rows(
             });
         }
     });
-    state.idx_lanes[slot] = packed;
     for (dst, src) in selected.iter_mut().zip(results) {
         *dst = src
             .into_inner()

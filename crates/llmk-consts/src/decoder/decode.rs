@@ -3,8 +3,8 @@
 /// prompt (tới 4096 token) một lô, nên mỗi expert lên card nhiều nhất một lần mỗi lớp.
 pub const PREFILL_BATCH_DEFAULT: usize = 4096;
 
-/// Lô khi đọc prompt dài hơn `long::LONG_MIN`, lớn trước: cỡ lô, và số byte VRAM phải còn cho llmk ngoài vùng
-/// tạm K/V. Mỗi lô phải chép gần hết expert lên card một lượt, nên lô lớn chia được chi phí đó cho nhiều token,
+/// Lô khi đọc prompt dài hơn `2 * LONG_GAP`, lớn trước: cỡ lô, và số byte VRAM phải còn cho llmk ngoài K/V
+/// trên card. Mỗi lô phải chép gần hết expert lên card một lượt, nên lô lớn chia được chi phí đó cho nhiều token,
 /// nhưng vùng tạm của lô lấy chỗ của expert.
 pub const LONG_BATCHES: [(usize, u64); 2] = [(12_288, 5900 << 20), (8192, 4400 << 20)];
 

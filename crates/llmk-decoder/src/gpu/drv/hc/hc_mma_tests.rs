@@ -1,5 +1,16 @@
 use super::*;
 
+/// Dạng số nguyên của trọng số và đầu vào nằm gọn trong chỗ của hai nửa FP16.
+#[test]
+fn integer_form_fits_the_fp16_layout() {
+    for m in 1..=HC_BATCH_TILE {
+        let lay = hc_mma_layout(4096, m, (4, 8192, 256), (DevKind::Q4, DevKind::Q4)).unwrap();
+        let room = lay.off_part - lay.off_x16;
+        assert!(hc_int_tmp(m, 8192, lay.down_splits) <= room && hc_int_tmp(m, 256, 1) <= room);
+        assert!(8192 * 256 / 4 <= lay.off_w_down - lay.off_w_up_lo);
+    }
+}
+
 #[test]
 fn hc_mma_layout_sizes_and_rejects_bad_shapes() {
     let base = 17_307_648usize;

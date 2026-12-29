@@ -96,7 +96,7 @@ For prompts, `moe_route_128` (`route_plain.ptx`) picks 8 of 128 experts on the c
 
 ## Reading a prompt
 
-A whole batch (4,096 tokens by default) passes through one layer before moving to the next. For `qwen3moe`, `qwen3`, `qwen2` and `llama`, a remainder of up to 1,024 tokens joins the last batch, because a short batch costs almost as much as a full one; other models keep the split, since returning to an earlier turn needs a batch boundary. The code is in `exp/forward/`:
+A whole batch (4,096 tokens; 8,192 or 12,288 when Qwen4 reads more than 8,192 tokens and VRAM allows) passes through one layer before moving to the next. For `qwen3moe`, `qwen3`, `qwen2` and `llama`, a remainder of up to 1,024 tokens joins the last batch, because a short batch costs almost as much as a full one; other models keep the split, since returning to an earlier turn needs a batch boundary. The code is in `exp/forward/`:
 
 | File | Contents |
 | --- | --- |
@@ -111,13 +111,13 @@ A whole batch (4,096 tokens by default) passes through one layer before moving t
 
 **Within a layer**
 
-1. **HC** for 256 tokens at a time, in FP16 on Tensor Cores. Activations and weights are split into a high and a low part and multiplied as `hi·hi + lo·hi + hi·lo`, which keeps the error close to FP32.
+1. **HC** for 256 tokens at a time, on Tensor Cores. Q4_K weights keep their 4-bit integers and activations become integers of up to 2^22, split into three 8-bit digits, so each stretch of 32 columns is summed exactly (`hc_int.ptx`). This is 2.3 times faster than the FP16 form and closer to FP32. Q6_K weights still use FP16, split into a high and a low part and multiplied as `hi·hi + lo·hi + hi·lo`.
 2. **DeltaNet** in windows of 512 tokens: projection, conv, L2, the recurrent part, output projection.
 3. **Attention.** Rows within the first 2,048 positions do not need the indexer, so they go to the card first while the CPU picks blocks for the rest.
 4. **Router and shared expert** for the whole batch. The router runs on the card and treats every expert as missing.
 5. **Experts.** Experts with fewer than 16 tokens run first and overwrite the token's row. Experts with 16 or more run as FP16 GEMM in groups of up to 3 and are added afterwards in a fixed order. The card computes one expert while the next is being copied.
 
-**Copying ahead.** At the end of layer L a helper thread copies the experts of layers L+1 and L+2 into the card's cache, over the oldest experts but keeping those used at the end of the prompt. This needs the last batch of the prompt, at least 1,024 tokens, a router that runs on the card (256/8, or 128/8 without a shared expert), all experts in RAM and room on the card for four layers of experts (1,024 slots for Qwen4). Otherwise up to 128 experts of the next layer are copied into a separate area.
+**Copying ahead.** At the end of layer L a helper thread copies the experts of layers L+1 and L+2 into the card's cache, over the oldest experts but keeping those used at the end of the batch. The cache stops growing once it holds four layers, because free VRAM belongs to the temporary buffers of the batch: without this, Windows moved memory to RAM and one batch lost 2 seconds. Every batch does this if it has at least 1,024 tokens, a router that runs on the card (256/8, or 128/8 without a shared expert), all experts in RAM and room on the card for four layers of experts (1,024 slots for Qwen4). Otherwise up to 128 experts of the next layer are copied into a separate area.
 
 **End of the batch.** The card's cache shrinks to the size used for writing, then receives the experts used most in the last 128 tokens.
 
@@ -271,6 +271,7 @@ On the card: the RTX 4060 has 272 GB/s of VRAM bandwidth on paper and large GEMV
 | Task | Speed | Conditions |
 | --- | ---: | --- |
 | Reading `docs_4000` | 1,320 tokens/s (1,305–1,327) | 8 runs, 2026-12-24, `--ram 22GiB`, RAM pinned |
+| Reading 16,000 tokens | 1,470 tokens/s (1,451–1,487) | 4 runs, 2026-12-29, 1,073 before this change; `docs_4000` went from 1,227 to 1,312 in the same session |
 | Writing after `docs_4000` | 61.7 tokens/s (59.2–62.1) | 4 runs, 160 tokens |
 | Writing after a 500-token prompt | 63.7 tokens/s (62.4–65.2) | 4 runs, 200 tokens |
 | Writing repetitive text | 122–123 tokens/s | 2 runs, 256 tokens, thanks to guessing |
@@ -338,6 +339,8 @@ Read this before trying a new idea. Numbers are tokens/s unless noted.
 | `cuStreamQuery` to push commands early | same as baseline | |
 | Unrolling the GEMV loop | under 0.1 ms per token | GEMV is no longer on the critical path |
 | FP16 HC without the low part | failed the KL gate | |
+| 8-bit DeltaNet projections (`Gemm::Int8`) | reading +5%, failed the KL gate | 136 steps over the ceiling, 60 allowed |
+| Sharing K/V between neighbouring rows in sparse attention | not built | 16 neighbouring rows look at 2.2–2.9 times as many blocks as one row |
 | FP16 accumulation in DeltaNet and attention projections | saved 41 ms, hit the error ceiling | |
 | A one-token attention kernel with 16 instead of 32 rows per warp | under 0.7% | Twice as fast in isolation; in the model VRAM bandwidth sets the time |
 | Splitting one token's attention into 24–96 blocks, or giving each block all K/V heads | within noise | Same |
@@ -358,7 +361,6 @@ Read this before trying a new idea. Numbers are tokens/s unless noted.
 ## Open work
 
 - Several tokens are not guessed at once in conversations over 16,384 tokens.
-- In prompts of several batches, only the last batch copies two layers ahead.
 - On the relay path `LLMK_PROFILE` prints only `relay_ms`, so `ref/decode_cache_check.py --profile` may fail to parse it. Inferred from the code, not run.
 - Constants tuned on the RTX 4060 (PLE reader threads, window size, experts copied ahead) have not been measured on larger cards.
 - Not measured: the current prompt reader on Linux, unbuffered opening on a spinning disk, Qwen3.6 after 17 December.

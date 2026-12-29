@@ -119,7 +119,7 @@ pub struct Workspace {
     pub hc_mix: usize,
 }
 
-/// `LLMK_GPU_HC_MMA`: HC theo lô chạy FP16 MMA hi+lo, trừ khi đặt `0` (FP32).
+/// `LLMK_GPU_HC_MMA`: HC theo lô chạy bằng Tensor Core, trừ khi đặt `0` (FP32).
 fn hc_mma_from(parsed: Option<u8>) -> bool {
     parsed != Some(0)
 }

@@ -284,7 +284,7 @@ quit                         -> 退出
 | `LLMK_PREFILL_TAIL` | auto | 末尾逐个读取的 token 数：内存能放下一半专家时为 0，否则为 128 |
 | `LLMK_PREFILL_WARM` | 128 | 读取后把最后 N 个 token 中最常用的专家复制到显卡。`0`：关闭 |
 | `LLMK_PREFILL_GPU` | 开 | `0`：不在显卡上的专家用 CPU 计算 |
-| `LLMK_GPU_HC_MMA` | 5 | `0`：用 FP32 代替 FP16 计算 HC |
+| `LLMK_GPU_HC_MMA` | 6 | `0`：用 FP32 计算 HC；`5`：用 FP16 代替整数 |
 | `LLMK_GPU_INT8` | 开 | `0`：`qwen3`、`qwen2` 和 `llama` 读取提示词时用 FP16 乘法代替 8 位乘法。更接近 FP32，约慢 35% |
 | `LLMK_GPU_MOE_MMA_MIN` | 16 | 至少有这么多 token 的专家在 Tensor Core 上计算。`0`：关闭 |
 | `LLMK_GPU_DENSE_WINDOW` | 512 | DeltaNet 每段的行数，64–4096 |

@@ -11,7 +11,7 @@ from .run import DATA, ROOT, STEPS, Failed, clean_env, prompts, sha
 GPU = ROOT / "crates/llmk-decoder/src/gpu"
 
 # Như lúc lấy mã chuẩn: số ô expert cố định, không để VRAM trống quyết định expert nào nằm trên card.
-PROMPT_ENV = dict(GPU_EXPERT_CAP=2048, PROFILE=1, GPU_PIN_RAM=20, GPU_HC_MMA=5)
+PROMPT_ENV = dict(GPU_EXPERT_CAP=2048, PROFILE=1, GPU_PIN_RAM=20, GPU_HC_MMA=6)
 CONFIG_ENV = dict(GPU_HC_MMA=0, GPU_FLOW=1, GPU_G4=1)
 CONFIG_STEPS = 8
 # tên: (prompt, RAM, số ô expert, biến thêm). Mỗi cấu hình còn chạy lại với RAM ghim.

@@ -265,19 +265,25 @@ impl HcBatchOps for Device {
         let drows = rank + hc;
         let scale = 1.0 / hc as f32;
         let [xn, y, pack, gate] = offs.map(|o| buf + o as u64);
+        // Q4_K giữ nguyên số nguyên (`HcIntOps`), Q6_K tách FP16; cùng vùng tạm vì dạng số nguyên nhỏ hơn.
+        let whole = |mat: &DevMat| matches!(mat.kind, DevKind::Q4) && hc_int_on();
+        let expand = |mat: DevMat, hi: usize, lo: usize| {
+            let (hi, lo) = (buf + hi as u64, buf + lo as u64);
+            if whole(&mat) {
+                self.hc_int_mat(mat, IntMat { q: hi, w: lo })
+            } else {
+                self.expand_hc_split(mat, hi, lo)
+            }
+        };
         let down_inj = if let Some(lay) = lay {
-            self.expand_hc_split(up, buf + lay.off_w_up as u64, buf + lay.off_w_up_lo as u64)?;
+            expand(up, lay.off_w_up, lay.off_w_up_lo)?;
             let down_rank = DevMat {
                 ptr: down.ptr,
                 rows: rank,
                 cols: width,
                 kind: down.kind,
             };
-            self.expand_hc_split(
-                down_rank,
-                buf + lay.off_w_down as u64,
-                buf + lay.off_w_down_lo as u64,
-            )?;
+            expand(down_rank, lay.off_w_down, lay.off_w_down_lo)?;
             let block_bytes = match down.kind {
                 DevKind::Q4 => 144usize,
                 DevKind::Q6 => 210usize,
@@ -318,15 +324,23 @@ impl HcBatchOps for Device {
                     let x16_lo = buf + lay.off_x16_lo as u64;
                     let split_k = (lay.down_splits > 1)
                         .then_some((buf + lay.off_part as u64, lay.down_splits));
-                    self.dense_split_shaped(
-                        xn,
-                        width,
-                        (w_down, w_down_lo),
-                        y,
-                        (x16, x16_lo),
-                        (m, rank, width),
-                        split_k,
-                    )?;
+                    if whole(&down) {
+                        let w = IntMat {
+                            q: w_down,
+                            w: w_down_lo,
+                        };
+                        self.hc_int_dense(xn, w, y, x16, (m, rank, width), split_k)?;
+                    } else {
+                        self.dense_split_shaped(
+                            xn,
+                            width,
+                            (w_down, w_down_lo),
+                            y,
+                            (x16, x16_lo),
+                            (m, rank, width),
+                            split_k,
+                        )?;
+                    }
                     let y_inj = y + (m * rank * 4) as u64;
                     self.launch_q2_multi(inj_mat, xn, y_inj, m)?;
                     self.launch_hcb_ss(y, pack, inj_ptr, rank, rank, inj_stride, m * rank, scale)?;
@@ -353,15 +367,23 @@ impl HcBatchOps for Device {
                     let w_up_lo = buf + lay.off_w_up_lo as u64;
                     let x16 = buf + lay.off_x16 as u64;
                     let x16_lo = buf + lay.off_x16_lo as u64;
-                    self.dense_split_shaped(
-                        pack,
-                        rank,
-                        (w_up, w_up_lo),
-                        gate,
-                        (x16, x16_lo),
-                        (m, width, rank),
-                        None,
-                    )?;
+                    if whole(&up) {
+                        let w = IntMat {
+                            q: w_up,
+                            w: w_up_lo,
+                        };
+                        self.hc_int_dense(pack, w, gate, x16, (m, width, rank), None)?;
+                    } else {
+                        self.dense_split_shaped(
+                            pack,
+                            rank,
+                            (w_up, w_up_lo),
+                            gate,
+                            (x16, x16_lo),
+                            (m, width, rank),
+                            None,
+                        )?;
+                    }
                 }
                 None => {
                     self.launch_q2_multi(up, pack, gate, m)?;

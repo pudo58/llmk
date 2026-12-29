@@ -284,7 +284,7 @@ The defaults are the fastest settings measured. The variables below are for expe
 | `LLMK_PREFILL_TAIL` | auto | Last tokens read one by one: 0 when RAM holds half the experts, otherwise 128 |
 | `LLMK_PREFILL_WARM` | 128 | After reading, copy the experts used most in the last N tokens to the card. `0`: off |
 | `LLMK_PREFILL_GPU` | on | `0`: compute experts that are not on the card with the CPU |
-| `LLMK_GPU_HC_MMA` | 5 | `0`: compute HC in FP32 instead of FP16 |
+| `LLMK_GPU_HC_MMA` | 6 | `0`: compute HC in FP32; `5`: in FP16 instead of integers |
 | `LLMK_GPU_INT8` | on | `0`: `qwen3`, `qwen2` and `llama` read prompts with FP16 products instead of 8-bit ones. Closer to FP32, about 35% slower |
 | `LLMK_GPU_MOE_MMA_MIN` | 16 | Experts with at least this many tokens run on Tensor Cores. `0`: off |
 | `LLMK_GPU_DENSE_WINDOW` | 512 | Rows per chunk for DeltaNet, 64–4096 |

@@ -265,7 +265,12 @@ pub const K_SKETCH_ANY_LEAD: usize = 126;
 /// Cộng residual rồi RMSNorm của model một luồng (`plain_step.ptx`).
 pub const K_PLAIN_STEP: usize = 127;
 
-pub const KERNEL_NAMES: [&CStr; 128] = [
+/// Phép nhân của HC theo lô với Q4_K giữ nguyên số nguyên (`hc_int.ptx`).
+pub const K_HQ_MAT: usize = 128;
+pub const K_HQ_ROWS: usize = 129;
+pub const K_HQ_PROJ: usize = 130;
+
+pub const KERNEL_NAMES: [&CStr; 131] = [
     c"gemv",
     c"dequant",
     c"q4gemv",
@@ -394,4 +399,7 @@ pub const KERNEL_NAMES: [&CStr; 128] = [
     c"sketch_any_seeds",
     c"sketch_any_lead",
     c"plain_step",
+    c"hq_mat",
+    c"hq_rows",
+    c"hq_proj",
 ];

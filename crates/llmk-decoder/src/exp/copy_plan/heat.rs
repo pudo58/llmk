@@ -74,7 +74,7 @@ fn warm_order(&(k, (count, last)): &(ExpertKey, (u32, usize))) -> (u32, usize, u
     (count, last, k.layer, k.expert)
 }
 
-/// Làm nóng cuối lô chỉ khi lô chạm cuối prompt, có cửa sổ, card chứa hơn một lớp, router chạy
+/// Làm nóng cuối lô và chép trước chỉ khi đúng loại lô (`before_warm`), có cửa sổ, card chứa hơn một lớp, router chạy
 /// theo lô, expert trượt tính trên card và RAM ở chế độ preload. `gpu_miss` chỉ đọc khi các
 /// điều kiện trước đã đúng.
 pub(in crate::exp) fn keep_warm(

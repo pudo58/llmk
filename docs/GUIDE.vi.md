@@ -284,7 +284,7 @@ Mặc định là cấu hình nhanh nhất đã đo. Các biến dưới đây �
 | `LLMK_PREFILL_TAIL` | auto | Số token cuối đọc từng token: 0 khi RAM giữ được nửa số expert, không thì 128 |
 | `LLMK_PREFILL_WARM` | 128 | Sau khi đọc, chép lên card expert hay dùng trong N token cuối. `0`: tắt |
 | `LLMK_PREFILL_GPU` | bật | `0`: tính expert không có trên card bằng CPU |
-| `LLMK_GPU_HC_MMA` | 5 | `0`: tính HC bằng FP32 thay cho FP16 |
+| `LLMK_GPU_HC_MMA` | 6 | `0`: tính HC bằng FP32; `5`: bằng FP16 thay cho số nguyên |
 | `LLMK_GPU_INT8` | bật | `0`: `qwen3`, `qwen2` và `llama` đọc prompt bằng phép nhân FP16 thay cho 8 bit. Sát FP32 hơn, chậm hơn khoảng 35% |
 | `LLMK_GPU_MOE_MMA_MIN` | 16 | Expert có từ ngần này token thì chạy trên Tensor Core. `0`: tắt |
 | `LLMK_GPU_DENSE_WINDOW` | 512 | Số hàng mỗi đoạn khi tính DeltaNet, 64–4096 |

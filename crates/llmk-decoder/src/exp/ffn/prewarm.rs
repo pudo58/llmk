@@ -24,8 +24,13 @@ pub(crate) fn ahead_on(cfg: &ExpConfig, n: usize, w: &FfnWeights) -> bool {
         && crate::gpu::expert_room((AHEAD_LAYERS + 2) * cfg.experts, w.part_lens.iter().sum())
 }
 
+/// Đầu một lô có `load_ahead`: cache đủ chỗ thì các lớp chỉ đè lên expert cũ.
+pub(crate) fn ahead_open(cfg: &ExpConfig) {
+    crate::gpu::cap_experts((AHEAD_LAYERS + 2) * cfg.experts);
+}
+
 /// Nạp expert còn thiếu của các lớp từ `next` tới `next + AHEAD_LAYERS - 1` vào cache card, đè
-/// lên expert dùng lâu nhất. Expert của các lớp sắp chạy và expert nóng cuối prompt (`heat`,
+/// lên expert dùng lâu nhất. Expert của các lớp kế và expert nóng cuối prompt (`heat`,
 /// cho decode) được đóng dấu mới trước, nên bị đẩy sau cùng. `layers` là FFN của mọi lớp.
 pub(crate) fn load_ahead(
     session: &mut Session,
@@ -40,8 +45,11 @@ pub(crate) fn load_ahead(
         return Ok(());
     }
     let keep = crate::gpu::experts_held().saturating_sub(AHEAD_LAYERS * cfg.experts);
+    // Bị đẩy trước tiên: expert của lớp đã xong, rồi expert còn sót của các lớp xa. Chép lại lớp xa thì chồng lên
+    // lúc card tính, còn chép lại expert nóng ở cuối prompt là chờ thật.
+    crate::gpu::restamp_experts(&ahead_stamps(end, layers.len(), cfg.experts));
     crate::gpu::restamp_experts(&heat.hottest(keep));
-    crate::gpu::restamp_experts(&ahead_stamps(next, layers.len(), cfg.experts));
+    crate::gpu::restamp_experts(&ahead_stamps(next, end, cfg.experts));
     if session.giving_ram() {
         let missing = |key: &ExpertKey| !crate::gpu::expert_cached(*key);
         let keys: Vec<_> = layer_keys(next, end - next, cfg.experts)
