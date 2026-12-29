@@ -5,6 +5,8 @@ use llmk_consts::decoder::gpu::drv::hc::{HC_BATCH_TILE, HC_DOWN_SPLITK};
 
 mod layout;
 pub(crate) use layout::*;
+mod int;
+pub(crate) use int::*;
 mod batch;
 pub(crate) use batch::HcBatchOps;
 

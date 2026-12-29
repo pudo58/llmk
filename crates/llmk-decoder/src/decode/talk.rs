@@ -93,7 +93,8 @@ impl Talks for DecodeSession {
             } else {
                 marks.prefix
             },
-            ..marks
+            // Token cuối của `ids` được đọc cùng câu trả lời, nên mốc sớm nhất một token trước đó.
+            question: marks.question.min(prompt.len()),
         };
         let turn = Turn {
             forced: None,

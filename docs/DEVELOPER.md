@@ -90,11 +90,13 @@ Details that are easy to get wrong:
 
 For prompts, `moe_route_128` (`route_plain.ptx`) picks 8 of 128 experts on the card, with the same softmax and tie rule as `moe_route_b`; experts are then copied ahead as for Qwen4. This is the `CardRows` schedule: a layer the card refuses falls back to picking on the CPU, then to one token at a time. The first layer of a batch allocates K/V for all 48 layers. Allocating them layer by layer let experts fill the card first, and Windows then moved VRAM to RAM without an error: the last three layers took 1.1 s each instead of 21 ms.
 
-**Dense models** (`qwen3`, `llama`) have no router: `FfnWeights::router` is empty, and gate, up and down sit in `shared` with gain 1. For prompts (`Prefill::Dense`), `ffn_lot` runs all three in blocks of 512 tokens. These products and the attention projections use 8-bit integers (`proj_int.ptx`, `Gemm::Int8`): each row is cut into runs of 64 values with one scale per run, so an outlier only coarsens its own run. That runs at 54–63 TFLOPS against 27–29 for FP16 and moves logits by 0.04–0.06 rms, less than the CPU's own rounding. `LLMK_GPU_INT8=0` goes back to FP16. One token never waits for the CPU between layers. From 32 tokens up, attention uses `attn_wide.ptx`: one block holds 128 q rows of one k/v head, and its 4 warps share each run of 32 positions through shared memory, so K/V is read from the card once per 128 rows and nothing has to be merged. Shared memory is laid out in 16 × 16 cells; storing whole 256-byte rows made `ldmatrix` hit the same bank and cost a third of the speed. Fewer tokens use the `span_*` kernels of `attn_full.ptx`. Both take the head counts as parameters (head width 128, up to 8 q heads per k/v head). Llama rotates neighbouring pairs of values and may have `rope_freqs.weight`; the K cache still stores pairs as `(i, i + 64)`. Without `output.weight`, the embedding table is also the LM head. With FP16 products, logits on the card are within 0.002 rms of FP32, against 0.07–0.16 for the CPU's rounding. K/V goes back to the host on a stream of its own into two pinned buffers (`drv/dense/kv_back.rs`), and the host collects a layer only after the next one has started, so the card never waits for the FP16 to f32 conversion. Qwen3 MoE copies on the compute stream instead: a second stream competes with expert uploads and made prompts 25% slower. K/V on the card is FP16, the form the kernel multiplies, so it gives the same bits as FP32 storage with half the memory (144 KiB per token for Qwen3-4B); Qwen3 MoE uses it too. The host copy stays FP32. Other head widths, such as 64 in Llama-3.2-1B, compute attention on the CPU.
+**Dense models** (`qwen3`, `qwen2`, `llama`) have no router: `FfnWeights::router` is empty, and gate, up and down sit in `shared` with gain 1. For prompts (`Prefill::Dense`), `ffn_lot` runs all three in blocks of 512 tokens. These products and the attention projections use 8-bit integers (`proj_int.ptx`, `Gemm::Int8`): each row is cut into runs of 64 values with one scale per run, so an outlier only coarsens its own run. That runs at 54–63 TFLOPS against 27–29 for FP16 and moves logits by 0.04–0.06 rms, less than the CPU's own rounding. `LLMK_GPU_INT8=0` goes back to FP16. One token never waits for the CPU between layers. While writing, `plain_step.ptx` adds a block's output to the residual and normalizes it in one pass (same bits as `comb_rms`), q/k/v and gate/up lie side by side in VRAM so that `launch_joined` multiplies them in one launch, `span_prep` writes the new K/V straight to pinned RAM, and the RoPE table is uploaded once per token. Two `cuMemcpyDtoHAsync` calls per layer on the compute stream had cost about 15 µs a layer, because the card switched between its copy and compute engines. From 32 tokens up, attention uses `attn_wide.ptx`: one block holds 128 q rows of one k/v head, and its 4 warps share each run of 32 positions through shared memory, so K/V is read from the card once per 128 rows and nothing has to be merged. Shared memory is laid out in 16 × 16 cells; storing whole 256-byte rows made `ldmatrix` hit the same bank and cost a third of the speed. Fewer tokens use the `span_*` kernels of `attn_full.ptx`. Both take the head counts as parameters (up to 8 q heads per k/v head); `span64_*` and `wide64_part` are the same kernels for head width 64 (Llama-3.2-1B). Llama rotates neighbouring pairs of values and may have `rope_freqs.weight`; the K cache still stores pairs as `(i, i + head / 2)`. Qwen2.5 has no q/k norm but adds a bias to q, k and v; `span_prep` adds it before the rotation, from one row laid out like the projected q, k, v. Mistral is a `llama` file with a SentencePiece tokenizer (`Pre::Spm`, `encode/spm.rs`): no splitting, and the pair whose piece has the best score merges first. Without `output.weight`, the embedding table is also the LM head. With FP16 products, logits on the card are within 0.002 rms of FP32, against 0.07–0.16 for the CPU's rounding. K/V goes back to the host on a stream of its own into two pinned buffers (`drv/dense/kv_back.rs`), and the host collects a layer only after the next one has started, so the card never waits for the FP16 to f32 conversion. Qwen3 MoE copies on the compute stream instead: a second stream competes with expert uploads and made prompts 25% slower. K/V on the card is FP16, the form the kernel multiplies, so it gives the same bits as FP32 storage with half the memory (144 KiB per token for Qwen3-4B); Qwen3 MoE uses it too. The host copy stays FP32. Other head widths compute attention on the CPU.
+
+**A dense model larger than the card** is split by part (`gpu/rt/guest.rs`, `LayerPlan` in `gpu/layout.rs`): attention of every layer goes on the card first, then FFNs until VRAM runs out. Attention comes first because its K/V grows with the context and the CPU would have to read all of it for every token. While writing, a part that is not on the card runs on the CPU through the usual fallback, since `resident_mat` does not find its weights. While reading a prompt, a missing part is copied into one of two guest cells (`drv/guest.rs`) and runs like any other: the card computes one layer while the next is copied on its own stream, so Llama-3.1-8B reads 4,442 tokens at 2,500–2,640 tokens/s with a VRAM limit of 2.6 to 5.6 GB, against 2,660 when it fits. Batches under 16 tokens stay on the CPU. When K/V or a temporary buffer needs room, `drop_part` sends the last FFN back to RAM, then the last attention; a batch never gives up the layer it is running. The host copy of K/V is always complete, so a part can move at any token boundary. The room kept free for reading would sit idle while writing, so `grow` frees the guest cells and the multiply workspace and moves one more FFN to the card at each token until 320 MiB are left; `shrink` sends exactly those back before the next batch. On an RTX 4060 this takes Qwen3-14B (9 GB) from 6.9 to 10.9 tokens/s after a short prompt and from 4.7 to 6.1 after 10,000 tokens; llama.cpp writes at most 10.5 and 4.9 there. `LLMK_DETERMINISTIC` turns it off, because an FFN rounds differently on the card and on the CPU.
 
 ## Reading a prompt
 
-A whole batch (4,096 tokens by default) passes through one layer before moving to the next. For `qwen3moe`, `qwen3` and `llama`, a remainder of up to 1,024 tokens joins the last batch, because a short batch costs almost as much as a full one; other models keep the split, since returning to an earlier turn needs a batch boundary. The code is in `exp/forward/`:
+A whole batch (4,096 tokens; 8,192 or 12,288 when Qwen4 reads more than 8,192 tokens and VRAM allows) passes through one layer before moving to the next. For `qwen3moe`, `qwen3`, `qwen2` and `llama`, a remainder of up to 1,024 tokens joins the last batch, because a short batch costs almost as much as a full one; other models keep the split, since returning to an earlier turn needs a batch boundary. The code is in `exp/forward/`:
 
 | File | Contents |
 | --- | --- |
@@ -109,13 +111,13 @@ A whole batch (4,096 tokens by default) passes through one layer before moving t
 
 **Within a layer**
 
-1. **HC** for 256 tokens at a time, in FP16 on Tensor Cores. Activations and weights are split into a high and a low part and multiplied as `hi·hi + lo·hi + hi·lo`, which keeps the error close to FP32.
+1. **HC** for 256 tokens at a time, on Tensor Cores. Q4_K weights keep their 4-bit integers and activations become integers of up to 2^22, split into three 8-bit digits, so each stretch of 32 columns is summed exactly (`hc_int.ptx`). This is 2.3 times faster than the FP16 form and closer to FP32. Q6_K weights still use FP16, split into a high and a low part and multiplied as `hi·hi + lo·hi + hi·lo`.
 2. **DeltaNet** in windows of 512 tokens: projection, conv, L2, the recurrent part, output projection.
 3. **Attention.** Rows within the first 2,048 positions do not need the indexer, so they go to the card first while the CPU picks blocks for the rest.
 4. **Router and shared expert** for the whole batch. The router runs on the card and treats every expert as missing.
 5. **Experts.** Experts with fewer than 16 tokens run first and overwrite the token's row. Experts with 16 or more run as FP16 GEMM in groups of up to 3 and are added afterwards in a fixed order. The card computes one expert while the next is being copied.
 
-**Copying ahead.** At the end of layer L a helper thread copies the experts of layers L+1 and L+2 into the card's cache, over the oldest experts but keeping those used at the end of the prompt. This needs the last batch of the prompt, at least 1,024 tokens, a router that runs on the card (256/8, or 128/8 without a shared expert), all experts in RAM and room on the card for four layers of experts (1,024 slots for Qwen4). Otherwise up to 128 experts of the next layer are copied into a separate area.
+**Copying ahead.** At the end of layer L a helper thread copies the experts of layers L+1 and L+2 into the card's cache, over the oldest experts but keeping those used at the end of the batch. The cache stops growing once it holds four layers, because free VRAM belongs to the temporary buffers of the batch: without this, Windows moved memory to RAM and one batch lost 2 seconds. Every batch does this if it has at least 1,024 tokens, a router that runs on the card (256/8, or 128/8 without a shared expert), all experts in RAM and room on the card for four layers of experts (1,024 slots for Qwen4). Otherwise up to 128 experts of the next layer are copied into a separate area.
 
 **End of the batch.** The card's cache shrinks to the size used for writing, then receives the experts used most in the last 128 tokens.
 
@@ -129,7 +131,7 @@ A token runs through all layers in one go; the card does not stop between layers
 2. The host queues the commands of all 40 layers. The router runs on the card and writes its result to a mailbox in pinned RAM.
 3. **Relay.** The card computes the shared expert and the experts it holds. Meanwhile a CPU thread computes the missing ones and answers through the mailbox, and the card adds them in.
 4. **Tape** (`gpu/drv/tape.rs`). A sequence of commands runs one by one the first time, is recorded as a CUDA Graph the second time, and is replayed from then on if every argument matches byte for byte.
-5. **Choosing the token on the card.** Every LM head row is scored roughly with a 2-bit sketch (129 MB instead of 417), then the rows that could still win are scored exactly. The bound is statistical, at 10 standard deviations; the largest deviation measured was 7.9 over 18 million scores.
+5. **Choosing the token on the card.** Every LM head row is scored roughly with a 2-bit sketch (129 MB instead of 417), then the rows that could still win are scored exactly. The bound is statistical, at 10 standard deviations; the largest deviation measured was 7.9 over 18 million scores of Qwen4 and 8.4 over 48 million scores of six dense models. `sketch.ptx` has 2,048 columns built in; `sketch_any.ptx` takes any multiple of 256 and works through 2,048 columns at a time, because static shared memory is limited to 48 KB per block.
 6. At the end, KV rows are appended in RAM and llmk decides which missing experts to copy to the card.
 
 The relay needs all experts in RAM and a 256/8 router. Without them the card waits for the CPU at every layer.
@@ -234,10 +236,12 @@ Tests that need the real model are `#[ignore]`, and the reason string names the 
 
 ## Tokenizer and chat
 
-- Byte-level BPE for `gpt2` GGUF files with `pre` set to `qwen4`, `qwen35` or `qwen2`. Splitting is hand-written; the Unicode tables come from `ref/gen_tok_unicode.py`.
-- `qwen4` looks up the whole piece in the vocabulary first and merges only if it is missing; `qwen35` always merges; `qwen2` (Qwen3) always merges and does not treat combining marks as letters.
-- Three chat templates are hard-coded and recognized by a hash of the template in the file. llmk does not run Jinja: partial support would produce wrong prompts silently. An unknown template is an error.
+- Byte-level BPE for `gpt2` GGUF files with `pre` set to `qwen4`, `qwen35`, `qwen2` or `llama-bpe`, and SentencePiece for `llama` files (Mistral). Splitting is hand-written; the Unicode tables come from `ref/gen_tok_unicode.py`.
+- `qwen4` looks up the whole piece in the vocabulary first and merges only if it is missing; `qwen35` always merges; `qwen2` (Qwen3, Qwen2.5) always merges and does not treat combining marks as letters.
+- Eight chat templates (Qwen4, 3.6, 3.5, 3 and 2.5, Llama 3.1 and 3.2, Mistral v0.3) are hard-coded and recognized by a hash of the template in the file. llmk does not run Jinja: partial support would produce wrong prompts silently. An unknown template is an error.
 - Qwen3.6 drops reasoning from before the last question and accepts `system` only at the start.
+- For Mistral the `system` text goes before the first question, as in llama.cpp; the template in the file refuses it.
+- Tool calls come in two forms. Qwen4, 3.6 and 3.5 write XML tags (`TagCall` in `api/tools.rs`); Qwen3, Qwen2.5, Llama and Mistral write JSON (`api/tools/json_call.rs`). `Tokenizer::call_shape` says how a model opens and closes a call. Arguments are streamed as they are written, and valid JSON of the declared types passes through byte for byte. Llama may write a call with no opening tag: an answer that starts with `{` is held until it proves to be a call to a declared tool, otherwise it is sent as text. The template in the Mistral file has no tools, so that part follows `mistral-common`. `ref/fixtures/chat/tools_dense.json` holds the reference prompts; `dense_tool_prompts_match_the_reference` compares them token by token on the model in `LLMK_GGUF`.
 - NFC normalization and images are not supported.
 - 115 splitting cases run in CI. 498 cases taken from `llama-tokenize` need the model files.
 
@@ -267,6 +271,7 @@ On the card: the RTX 4060 has 272 GB/s of VRAM bandwidth on paper and large GEMV
 | Task | Speed | Conditions |
 | --- | ---: | --- |
 | Reading `docs_4000` | 1,320 tokens/s (1,305–1,327) | 8 runs, 2026-12-24, `--ram 22GiB`, RAM pinned |
+| Reading 16,000 tokens | 1,470 tokens/s (1,451–1,487) | 4 runs, 2026-12-29, 1,073 before this change; `docs_4000` went from 1,227 to 1,312 in the same session |
 | Writing after `docs_4000` | 61.7 tokens/s (59.2–62.1) | 4 runs, 160 tokens |
 | Writing after a 500-token prompt | 63.7 tokens/s (62.4–65.2) | 4 runs, 200 tokens |
 | Writing repetitive text | 122–123 tokens/s | 2 runs, 256 tokens, thanks to guessing |
@@ -334,7 +339,11 @@ Read this before trying a new idea. Numbers are tokens/s unless noted.
 | `cuStreamQuery` to push commands early | same as baseline | |
 | Unrolling the GEMV loop | under 0.1 ms per token | GEMV is no longer on the critical path |
 | FP16 HC without the low part | failed the KL gate | |
+| 8-bit DeltaNet projections (`Gemm::Int8`) | reading +5%, failed the KL gate | 136 steps over the ceiling, 60 allowed |
+| Sharing K/V between neighbouring rows in sparse attention | not built | 16 neighbouring rows look at 2.2–2.9 times as many blocks as one row |
 | FP16 accumulation in DeltaNet and attention projections | saved 41 ms, hit the error ceiling | |
+| A one-token attention kernel with 16 instead of 32 rows per warp | under 0.7% | Twice as fast in isolation; in the model VRAM bandwidth sets the time |
+| Splitting one token's attention into 24–96 blocks, or giving each block all K/V heads | within noise | Same |
 | 1-bit LM head sketch | 54,000–101,000 rows to rescore | 1.7 times the error |
 
 **CPU and disk**
@@ -352,11 +361,10 @@ Read this before trying a new idea. Numbers are tokens/s unless noted.
 ## Open work
 
 - Several tokens are not guessed at once in conversations over 16,384 tokens.
-- In prompts of several batches, only the last batch copies two layers ahead.
 - On the relay path `LLMK_PROFILE` prints only `relay_ms`, so `ref/decode_cache_check.py --profile` may fail to parse it. Inferred from the code, not run.
 - Constants tuned on the RTX 4060 (PLE reader threads, window size, experts copied ahead) have not been measured on larger cards.
 - Not measured: the current prompt reader on Linux, unbuffered opening on a spinning disk, Qwen3.6 after 17 December.
-- Cards before Ampere, several cards, tools for Qwen3.6, images, NFC.
+- Cards before Ampere, several cards, images, NFC.
 - The `llmk tune` key does not include `--ctx`.
 
 ## Origins and old documents

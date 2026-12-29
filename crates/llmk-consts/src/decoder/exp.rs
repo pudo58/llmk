@@ -1,4 +1,7 @@
 pub mod attn {
+    /// Số hàng CPU chọn khối mỗi lần khi đọc theo lô, trước khi giao các hàng đó cho card.
+    pub const PICK_ROWS: usize = 512;
+
     pub const DOT_LANES: usize = 8;
 }
 

@@ -13,6 +13,11 @@ pub const ADD_EOS: &str = "tokenizer.ggml.add_eos_token";
 pub const TOKENS: &str = "tokenizer.ggml.tokens";
 pub const TOKEN_TYPE: &str = "tokenizer.ggml.token_type";
 pub const MERGES: &str = "tokenizer.ggml.merges";
+pub const SCORES: &str = "tokenizer.ggml.scores";
+pub const SPACE_FIRST: &str = "tokenizer.ggml.add_space_prefix";
+
+/// SentencePiece viết dấu cách bằng ký tự này.
+pub const SPM_SPACE: char = '\u{2581}';
 
 /// Token control làm phần sinh dừng, cùng với EOS của GGUF. Qwen đóng một lượt bằng thẻ đầu
 /// và đặt thẻ sau giữa hai tài liệu.
@@ -25,9 +30,12 @@ pub const END_NAMES: [&[u8]; 5] = [
 ];
 
 pub const NORMAL: u8 = 1;
+pub const UNKNOWN: u8 = 2;
 pub const CONTROL: u8 = 3;
 pub const USER_DEFINED: u8 = 4;
 pub const UNUSED: u8 = 5;
+/// Một byte thô viết `<0xNN>` (SentencePiece).
+pub const BYTE: u8 = 6;
 
 pub const BYTE_COUNT: usize = 256;
 

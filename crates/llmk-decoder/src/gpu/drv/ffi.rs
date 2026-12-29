@@ -290,6 +290,9 @@ impl Api {
             res_cap: 0,
             hcb: 0,
             hcb_cap: 0,
+            hcb_zero: 0,
+            guest: Default::default(),
+            rope: (0, Vec::new()),
             hc_shape: (0, 0, 0, 0),
             kprof: (kernel_profile_on() && self.event_elapsed.is_some())
                 .then(|| std::cell::RefCell::new(KernelProfile::default())),
@@ -371,6 +374,8 @@ fn ptx_text() -> &'static str {
         "\n",
         include_str!("../sketch.ptx"),
         "\n",
+        include_str!("../sketch_any.ptx"),
+        "\n",
         include_str!("../long.ptx"),
         "\n",
         include_str!("../attn_full.ptx"),
@@ -379,7 +384,11 @@ fn ptx_text() -> &'static str {
         "\n",
         include_str!("../proj_int.ptx"),
         "\n",
-        include_str!("../attn_wide.ptx")
+        include_str!("../attn_wide.ptx"),
+        "\n",
+        include_str!("../plain_step.ptx"),
+        "\n",
+        include_str!("../hc_int.ptx")
     )
 }
 

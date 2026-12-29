@@ -40,6 +40,7 @@ impl Drop for Device {
         self.lot_free();
         self.tape_free();
         self.kv_back_free();
+        self.guest_free();
         for event in [self.copy_done, self.compute_done, self.rb_event]
             .into_iter()
             .chain(self.slot_done)
@@ -61,6 +62,7 @@ impl Drop for Device {
         self.free_ptr(self.y);
         self.free_ptr(self.res);
         self.free_ptr(self.hcb);
+        self.free_ptr(self.rope.0);
         self.free_ptr(self.comb);
         self.flow_release();
         self.free_ptr(self.batch_tmp);

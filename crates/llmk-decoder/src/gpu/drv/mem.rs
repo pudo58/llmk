@@ -272,6 +272,8 @@ impl MemOps for Device {
             self.rows_tmp.0,
             self.mma,
             self.flow.rows,
+            self.flow_one(),
+            self.rope.0,
             self.relay.cell,
         ]
         .into_iter()

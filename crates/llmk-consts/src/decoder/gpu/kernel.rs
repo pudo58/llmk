@@ -249,7 +249,28 @@ pub const K_WIDE_PART: usize = 116;
 /// SwiGLU ra thẳng int8 (`proj_int.ptx`).
 pub const K_INT_SWIGLU: usize = 117;
 
-pub const KERNEL_NAMES: [&CStr; 118] = [
+/// Như `span_*` và `wide_part` cho head 64.
+pub const K_SPAN64_PREP: usize = 118;
+pub const K_SPAN64_PART: usize = 119;
+pub const K_SPAN64_MERGE: usize = 120;
+pub const K_WIDE64_PART: usize = 121;
+
+/// Như các kernel `sketch_*` cho LM head có số cột khác 2.048 (`sketch_any.ptx`).
+pub const K_SKETCH_ANY_SCAN: usize = 122;
+pub const K_SKETCH_ANY_SEED: usize = 123;
+pub const K_SKETCH_ANY_EXACT: usize = 124;
+pub const K_SKETCH_ANY_SEEDS: usize = 125;
+pub const K_SKETCH_ANY_LEAD: usize = 126;
+
+/// Cộng residual rồi RMSNorm của model một luồng (`plain_step.ptx`).
+pub const K_PLAIN_STEP: usize = 127;
+
+/// Phép nhân của HC theo lô với Q4_K giữ nguyên số nguyên (`hc_int.ptx`).
+pub const K_HQ_MAT: usize = 128;
+pub const K_HQ_ROWS: usize = 129;
+pub const K_HQ_PROJ: usize = 130;
+
+pub const KERNEL_NAMES: [&CStr; 131] = [
     c"gemv",
     c"dequant",
     c"q4gemv",
@@ -368,4 +389,17 @@ pub const KERNEL_NAMES: [&CStr; 118] = [
     c"int_proj_t64",
     c"wide_part",
     c"int_swiglu",
+    c"span64_prep",
+    c"span64_part",
+    c"span64_merge",
+    c"wide64_part",
+    c"sketch_any_scan",
+    c"sketch_any_seed",
+    c"sketch_any_exact",
+    c"sketch_any_seeds",
+    c"sketch_any_lead",
+    c"plain_step",
+    c"hq_mat",
+    c"hq_rows",
+    c"hq_proj",
 ];

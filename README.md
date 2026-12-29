@@ -40,9 +40,9 @@ A hybrid CPU + CUDA inference runtime for Qwen4 MoE and Qwen3.5/3.6 MoE, written
 | Architecture | Model | Status |
 | --- | --- | --- |
 | `qwen4exp` | Qwen4-35B-A3B | Main target, everything works |
-| `qwen35moe` | Qwen3.5/3.6-35B-A3B | Chat and API on CPU and GPU, no tool calls. Past 16,384 tokens attention moves to the CPU and becomes several times slower |
-| `qwen3moe` | Qwen3-30B-A3B | Experimental: chat and API, no tool calls. Long prompts read about as fast as Qwen4 on an RTX 4060 |
-| `qwen3`, `llama` | Qwen3 0.6B–14B, Llama 3.2 | Experimental: chat and API, no tool calls. The whole model must fit on the card, otherwise it runs on the CPU. Checked on Qwen3-0.6B, Qwen3-4B and Llama-3.2-3B |
+| `qwen35moe` | Qwen3.5/3.6-35B-A3B | Chat, API and tool calls on CPU and GPU. Past 16,384 tokens attention moves to the CPU and becomes several times slower |
+| `qwen3moe` | Qwen3-30B-A3B | Experimental: chat, API and tool calls. Long prompts read about as fast as Qwen4 on an RTX 4060 |
+| `qwen3`, `qwen2`, `llama` | Qwen3 0.6B–14B, Qwen2.5, Llama 3.1 and 3.2, Mistral 7B | Experimental: chat, API and tool calls. When the card cannot hold the whole model, part of it runs on the CPU while writing; prompts are still read on the card. Checked on Qwen3-0.6B, 4B and 14B, Qwen2.5-1.5B and 7B, Llama-3.2-1B and 3B, Llama-3.1-8B and Mistral-7B-v0.3; chat needs the template of one of these |
 
 Any other architecture is rejected when the model is opened.
 

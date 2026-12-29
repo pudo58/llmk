@@ -94,6 +94,12 @@ fn pick_card(job: &mut Job, index: &GgufIndex) -> Option<VramReport> {
 fn card_line(report: &VramReport) -> String {
     let total = report.total_bytes as f64 / GIB;
     let experts = match report.mode {
+        _ if let Some(split) = report.split => format!(
+            "giữ attention của {}/{all} lớp và FFN của {}/{all} lớp, phần còn lại chạy trên CPU",
+            split.home[0],
+            split.home[1],
+            all = split.layers
+        ),
         _ if report.expert_slot_bytes == 0 => "chứa cả model".to_string(),
         ExpertMode::Preload => "giữ được mọi expert".to_string(),
         ExpertMode::Lru => format!(
@@ -117,7 +123,7 @@ fn pick_budget(
     let budget = |ctx: u32| {
         let state = llmk_decoder::runtime_state_bytes(index, u64::from(ctx), job.gpu);
         let plan = llmk_core::plan_file(index, u64::MAX, state.max(job.state)).map_err(fail)?;
-        let need = RamNeed::of(&plan, card.map_or(0, |card| card.pinned_bytes));
+        let need = RamNeed::of(&plan, card.map_or(0, VramReport::on_card_bytes));
         pick_ram(&need, &Machine::from_status(&status)).map_err(fail)
     };
     let most = card.and_then(VramReport::context_limit).unwrap_or(u32::MAX);

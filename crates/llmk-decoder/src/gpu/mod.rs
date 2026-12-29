@@ -109,19 +109,41 @@ pub struct VramReport {
     pub arch: Option<u32>,
     /// Byte K/V trên card của mỗi vị trí, 0 khi model có expert nhường chỗ được.
     pub kv_row: u64,
+    /// Byte bản phác LM head của model FFN thường (`rt::sketch`), 0 khi không dựng được.
+    pub sketch_bytes: u64,
+    /// Card không chứa hết model FFN thường.
+    pub split: Option<Split>,
+}
+
+/// Phần của model FFN thường nằm trên card.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Split {
+    /// Số lớp có attention trên card, và số lớp có FFN trên card.
+    pub home: [usize; 2],
+    pub layers: usize,
+    pub bytes: u64,
 }
 
 impl VramReport {
     /// Số token ngữ cảnh card chứa được cùng model FFN thường. Vượt quá thì Windows đẩy VRAM sang RAM
     /// và chậm đi hàng chục lần.
+    /// `None` khi model chia lớp với CPU: K/V dài ra thì card giữ ít lớp đi.
     pub fn context_limit(&self) -> Option<u32> {
+        if self.split.is_some() {
+            return None;
+        }
         // Vùng tạm của lô prefill và của trọng số FP16 đang giải.
         const WORK: u64 = 1 << 30;
         let room = self
             .free_bytes
-            .saturating_sub(self.pinned_bytes + RESERVE + WORK);
+            .saturating_sub(self.pinned_bytes + self.sketch_bytes + RESERVE + WORK);
         let rows = room.checked_div(self.kv_row)? / 256 * 256;
         Some(u32::try_from(rows).unwrap_or(u32::MAX))
+    }
+
+    /// Byte trọng số nằm trên card.
+    pub fn on_card_bytes(&self) -> u64 {
+        self.split.map_or(self.pinned_bytes, |split| split.bytes)
     }
 
     pub fn pinned_fits(&self) -> bool {
@@ -137,7 +159,7 @@ impl VramReport {
                 self.name
             ));
         }
-        (!self.pinned_fits()).then(|| {
+        (!self.pinned_fits() && self.split.is_none()).then(|| {
             format!(
                 "{} còn trống {:.2} GiB VRAM, model cần hơn {:.2} GiB",
                 self.name,
@@ -154,6 +176,19 @@ pub fn vram_report(index: &GgufIndex) -> Result<VramReport, String> {
     let mut report = report_from(name, free, total, &layout);
     report.arch = arch;
     report.kv_row = crate::exp::dense_kv_row(index);
+    if report.kv_row > 0 {
+        report.sketch_bytes = layout::sketch_bytes(index);
+    }
+    if let Some(plan) = layer_plan(index)?
+        && !(report.pinned_fits() && plan.whole(free))
+        && let Some(home) = plan.home(free)
+    {
+        report.split = Some(Split {
+            home,
+            layers: plan.layers.len(),
+            bytes: plan.bytes(home),
+        });
+    }
     Ok(report)
 }
 

@@ -108,16 +108,16 @@ pub mod drv {
         /// Head q, head k/v mà các kernel `full_*` đóng sẵn. Số head khác dùng `span_*`.
         pub const FIXED: (usize, usize) = (32, 4);
 
-        /// Độ rộng head của `attn_full.ptx`, và số head q tối đa mỗi nhóm.
-        pub const HEAD: usize = 128;
+        /// Các độ rộng head của `attn_full.ptx` và `attn_wide.ptx`, và số head q tối đa mỗi nhóm.
+        pub const HEADS: [usize; 2] = [128, 64];
         pub const GROUP_MAX: usize = 8;
 
-        /// Số token mỗi khối, số phần (warp) mỗi khối, và số f32 mỗi phần của một head:
-        /// `[max, tổng, đệm 2, 128 giá trị]`.
+        /// Số token mỗi khối, số phần (warp) mỗi khối, và số f32 đứng trước các giá trị của một phần:
+        /// `[max, tổng, đệm 2]`.
         /// Nhóm ít head thì một khối `span_*` nhận nhiều token hơn (`FullShape::tile`).
         pub const TILE: usize = 4;
         pub const WARPS: usize = 8;
-        pub const PART: usize = 128 + 4;
+        pub const PART_HEAD: usize = 4;
 
         /// Lúc viết: cứ chừng này vị trí thêm một khối, tối đa `SPLIT_MAX`.
         pub const SPLIT_POS: usize = 256;
@@ -211,6 +211,9 @@ pub mod drv {
         /// Chỗ `mixed` trong `hcb` (số f32) của HC một luồng: `inject` ở `hcb[0]`, `mixed`
         /// căn 16 byte.
         pub const MIXED_AT: usize = 4;
+
+        /// Số cột tối đa của `plain_step`.
+        pub const STEP_MAX: usize = 8192;
     }
 
     pub mod moe_group {
@@ -291,9 +294,35 @@ pub mod rt {
 pub const MIN_ARCH: u32 = 80;
 
 /// Bản phác 2 bit của LM head, xem `gpu/gen_sketch.py`.
+/// Các ma trận cùng đọc một vector `x`, xếp theo thứ tự nối. Cạnh nhau, cùng dạng và cùng số cột thì nằm liền
+/// trong VRAM, để `GemvOps::launch_joined` nhân chúng như một ma trận.
+pub const TOGETHER: [&[&str]; 2] = [
+    &["attn_q.weight", "attn_k.weight", "attn_v.weight"],
+    &["ffn_gate.weight", "ffn_up.weight"],
+];
+
+/// Chia lớp của model FFN thường giữa card và CPU.
+pub mod split {
+    /// VRAM chừa cho vùng tạm của lô prefill và trọng số đang giải.
+    pub const WORK: u64 = 768 << 20;
+
+    /// Số vị trí K/V tính sẵn cho mỗi lớp trên card. Dài hơn thì các lớp cuối nhường chỗ.
+    pub const KV_ROWS: u64 = 4096;
+
+    /// Lô ít token hơn thì lớp ở RAM tính trên CPU: chép cả lớp lên card không đáng.
+    pub const LOT_MIN: usize = 16;
+
+    /// Lúc viết, FFN chỉ lên card thêm khi sau đó còn trống chừng này ngoài `RESERVE`, để K/V dài ra.
+    pub const GROW_SPARE: u64 = 256 << 20;
+}
+
 pub mod sketch {
-    /// Kernel viết cho đúng số cột này.
+    /// Số cột đóng sẵn trong `sketch.ptx`. Số cột khác (bội số của 256, tới `COLS_MAX`) dùng `sketch_any.ptx`.
     pub const COLS: usize = 2048;
+    pub const COLS_MAX: usize = 8192;
+
+    /// Model không có expert: dựng bản phác xong phải còn trống chừng này VRAM cho K/V.
+    pub const DENSE_SPARE: u64 = 1 << 30;
 
     /// Số hàng một khối `sketch_scan` chấm.
     pub const BLOCK: usize = 256;

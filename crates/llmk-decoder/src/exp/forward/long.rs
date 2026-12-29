@@ -1,6 +1,6 @@
 //! Chuỗi dài hơn `LONG_MIN`: đổi cách giữ K/V trước khi chạy tiếp (`exp/long.rs`).
 
-use llmk_consts::decoder::decode::LONG_BATCHES;
+use llmk_consts::decoder::decode::{LONG_BATCHES, LONG_GAP};
 use llmk_consts::decoder::exp::long::LONG_MIN;
 use llmk_consts::decoder::gpu::drv::long::KV_BYTES;
 
@@ -9,7 +9,7 @@ use super::super::plan::AttentionKernel;
 use super::*;
 
 pub(crate) trait LongSteps {
-    /// Sắp đọc tới token thứ `total` của chuỗi. Trả cỡ lô nên dùng khi đó là chuỗi dài.
+    /// Sắp đọc tới token thứ `total` của chuỗi. Trả cỡ lô nên dùng khi lô thường (4.096) quá nhỏ.
     fn plan_read(&self, seq: &mut ExpSequence, total: usize) -> Option<usize>;
 
     /// Gọi trước khi chạy thêm `n` token. Trả `true` khi chuỗi đang ở dạng dài.
@@ -26,12 +26,20 @@ fn least() -> usize {
 impl LongSteps for ExpModel {
     fn plan_read(&self, seq: &mut ExpSequence, total: usize) -> Option<usize> {
         seq.expect = total;
-        if total <= least() || seq.state.long.is_none() && !self.can_lengthen(seq) {
+        // K/V trên card: chuỗi dài chỉ để một lớp mỗi lúc, chuỗi thường giữ mọi lớp.
+        let held = if total <= least() && seq.state.long.is_none() {
+            if total <= 2 * LONG_GAP || !self.cfg.long_shape() {
+                return None;
+            }
+            seq.state.k_cache.len()
+        } else if seq.state.long.is_none() && !self.can_lengthen(seq) {
             return None;
-        }
+        } else {
+            1
+        };
         let card = crate::gpu::mem_stats()?;
         // Hạn mức VRAM chỉ thể hiện ở phần còn trống.
-        let room = (card.free + card.live).saturating_sub((total * KV_BYTES) as u64);
+        let room = (card.free + card.live).saturating_sub((total * held * KV_BYTES) as u64);
         let fits = |&&(_, least): &&(usize, u64)| room >= least;
         LONG_BATCHES.iter().find(fits).map(|&(batch, _)| batch)
     }

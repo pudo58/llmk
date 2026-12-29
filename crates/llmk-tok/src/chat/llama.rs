@@ -1,6 +1,8 @@
 //! Hội thoại Llama 3: mỗi lượt là `<|start_header_id|>vai<|end_header_id|>`, hai LF, nội dung đã cắt khoảng
-//! trắng, `<|eot_id|>`. Lượt system luôn có, mang ngày hôm nay như template gốc.
+//! trắng, `<|eot_id|>`. Lượt system luôn có, mang ngày hôm nay như template gốc. Khai báo tool đứng đầu câu hỏi
+//! đầu tiên, kết quả tool là lượt `ipython`.
 
+use super::calls::indent;
 use super::*;
 
 /// `date` dạng `26 Jul 2024`.
@@ -10,16 +12,14 @@ pub(super) fn build(
     tools: &[String],
     date: &str,
 ) -> Result<Vec<u32>, TokError> {
-    let odd = |m: &ChatMessage<'_>| m.role == Role::Tool || !m.calls.is_empty();
-    if !tools.is_empty() || messages.iter().any(odd) {
-        return Err(TokError::Chat(NO_TOOLS));
-    }
     let bos = tok.bos.ok_or(TokError::Missing(BOS))?;
     let [open, close, end] = [HEADER, HEADER_END, EOT].map(|name| special_id(tok, name));
     let (open, close, end) = (open?, close?, end?);
     let mut ids = vec![bos];
     let mut turn = |role: &'static str, text: Option<&str>| -> Result<(), TokError> {
-        ids.extend([open, normal_id(tok, role)?, close]);
+        ids.push(open);
+        ids.extend(tok.encode(role, EncodeOptions::default())?);
+        ids.push(close);
         // LF của template dính với đầu nội dung khi tách đoạn, nên mã hoá chung một chuỗi.
         let body = format!("{DOUBLE_LF}{}", text.unwrap_or_default());
         ids.extend(tok.encode(&body, EncodeOptions::default())?);
@@ -30,14 +30,43 @@ pub(super) fn build(
         Some((first, rest)) if first.role == Role::System => (trim(first.content), rest),
         _ => ("", messages),
     };
-    turn(SYSTEM, Some(&format!("{LLAMA3_CUTOFF}{date}\n\n{system}")))?;
-    for message in rest {
-        let role = match message.role {
-            Role::System => SYSTEM,
-            Role::User => USER,
-            _ => ASSISTANT,
-        };
-        turn(role, Some(trim(message.content)))?;
+    let env = if tools.is_empty() { "" } else { LLAMA_ENV };
+    turn(
+        SYSTEM,
+        Some(&format!("{env}{LLAMA3_CUTOFF}{date}\n\n{system}")),
+    )?;
+    if !tools.is_empty() && rest.first().is_none_or(|m| m.role != Role::User) {
+        return Err(TokError::Chat(
+            "Llama cần câu hỏi user đứng đầu khi có tool",
+        ));
+    }
+    for (at, message) in rest.iter().enumerate() {
+        let content = trim(message.content);
+        match (message.role, message.calls) {
+            (Role::System, _) => turn(SYSTEM, Some(content))?,
+            (Role::User, _) if at == 0 && !tools.is_empty() => {
+                let mut text = String::from(LLAMA_TOOLS);
+                for tool in tools {
+                    text.push_str(&indent(tool));
+                    text.push_str(DOUBLE_LF);
+                }
+                turn(USER, Some(&(text + content)))?;
+            }
+            (Role::User, _) => turn(USER, Some(content))?,
+            (Role::Assistant, []) => turn(ASSISTANT, Some(content))?,
+            // Template bỏ phần chữ đi kèm lời gọi.
+            (Role::Assistant, [call]) => {
+                let text = format!(
+                    r#"{{"name": "{}", "parameters": {}}}"#,
+                    call.name, call.json
+                );
+                turn(ASSISTANT, Some(&text))?;
+            }
+            (Role::Assistant, _) => {
+                return Err(TokError::Chat("Llama chỉ nhận một lời gọi tool mỗi lượt"));
+            }
+            (Role::Tool, _) => turn(IPYTHON, Some(&quote(message.content)))?,
+        }
     }
     turn(ASSISTANT, None)?;
     Ok(ids)

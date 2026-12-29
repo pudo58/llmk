@@ -5,11 +5,27 @@ pub const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
 pub const FNV_PRIME: u64 = 0x100_0000_01b3;
 pub const QWEN4: (usize, u64) = (11_670, 0xd24d_67eb_409a_8198);
 pub const QWEN36: (usize, u64) = (7_816, 0x6094_bb44_7228_9b56);
+/// Qwen3.5-35B-A3B chính thức của Qwen.
+pub const QWEN35: (usize, u64) = (7_756, 0xf07c_510f_47fb_aca0);
 /// Qwen3-30B-A3B-GGUF chính thức của Qwen.
 pub const QWEN3: (usize, u64) = (4_100, 0x25c5_3352_722a_3ce6);
 
 /// Llama-3.2-3B-Instruct-GGUF của bartowski, đúng template của Meta.
 pub const LLAMA3: (usize, u64) = (3_827, 0x0ac2_9b95_38e2_befa);
+
+/// Meta-Llama-3.1-8B-Instruct-GGUF của bartowski: như trên, ngày cố định.
+pub const LLAMA31: (usize, u64) = (4_614, 0x6084_8a05_837c_e656);
+pub const LLAMA31_DATE: &str = "26 Jul 2024";
+
+/// Qwen2.5-Instruct-GGUF của bartowski, chung cho mọi cỡ.
+pub const QWEN25: (usize, u64) = (2_507, 0xc2b2_7ee6_0f1b_8775);
+pub const QWEN25_SYSTEM: &str =
+    "You are Qwen, created by Alibaba Cloud. You are a helpful assistant.";
+
+/// Mistral-7B-Instruct-v0.3-GGUF của bartowski.
+pub const MISTRAL: (usize, u64) = (470, 0x8c73_4b90_b4f8_d84d);
+pub const INST: &str = "[INST]";
+pub const INST_END: &str = "[/INST]";
 
 pub const HEADER: &str = "<|start_header_id|>";
 pub const HEADER_END: &str = "<|end_header_id|>";
@@ -46,7 +62,38 @@ pub const FUNCTION_END: &str = "</function>";
 pub const PARAMETER: &str = "<parameter=";
 pub const PARAMETER_END: &str = "</parameter>";
 
-pub const NO_TOOLS: &str = "chỉ hỗ trợ tool với Qwen4";
+/// Khai báo tool của Qwen3.5 và Qwen3.6. Mỗi tool đứng sau một xuống dòng; phần luật chia ở hai thẻ
+/// `<tool_call>`, `</tool_call>` thay phiên nhau.
+pub const QWEN36_HEAD: &str = "\n# Tools\n\nYou have access to the following functions:\n\n<tools>";
+pub const QWEN36_RULES: [&str; 5] = [
+    "\n</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n",
+    "\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n",
+    "\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within ",
+    "",
+    " XML tags\n- Required parameters MUST be specified\n- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT>",
+];
+
+/// Khai báo tool của Qwen2.5 và Qwen3, chia ở các thẻ `<tool_call>` (câu hướng dẫn cũng nhắc hai thẻ này). Mỗi tool đứng sau một xuống dòng.
+pub const HERMES_HEAD: &str = "# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>";
+pub const HERMES_TAIL: &str = "\n</tools>\n\nFor each function call, return a json object with function name and arguments within ";
+pub const HERMES_TAGS: &str = " XML tags:\n";
+pub const HERMES_FORMAT: &str =
+    "\n{\"name\": <function-name>, \"arguments\": <args-json-object>}\n";
+
+/// Khai báo tool của Llama 3.1 và 3.2, đứng trước câu hỏi đầu.
+pub const LLAMA_TOOLS: &str = "Given the following functions, please respond with a JSON for a function call with its proper arguments that best answers the given prompt.\n\nRespond in the format {\"name\": function name, \"parameters\": dictionary of argument name and its value}.Do not use variables.\n\n";
+pub const LLAMA_ENV: &str = "Environment: ipython\n";
+/// Vai của kết quả tool.
+pub const IPYTHON: &str = "ipython";
+pub const PYTHON_TAG: &str = "<|python_tag|>";
+
+pub const TOOLS_LIST: &str = "[AVAILABLE_TOOLS]";
+pub const TOOLS_LIST_END: &str = "[/AVAILABLE_TOOLS]";
+pub const TOOL_CALLS: &str = "[TOOL_CALLS]";
+pub const TOOL_RESULTS: &str = "[TOOL_RESULTS]";
+pub const TOOL_RESULTS_END: &str = "[/TOOL_RESULTS]";
+/// Mã lời gọi của Mistral dài đúng chừng này chữ và số.
+pub const CALL_ID: usize = 9;
 
 pub const SYSTEM_XHIGH: &str = "Reasoning effort is set to xhigh.";
 pub const SYSTEM_HIGH: &str = "Reasoning effort is set to high.";

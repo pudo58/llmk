@@ -1,10 +1,10 @@
-"""Sinh attn_full.ptx: attention nhìn cả prefix cho head 128.
+"""Sinh attn_full.ptx: attention nhìn cả prefix cho head 128 và 64.
 
-Mỗi kernel có hai bản cùng khuôn: `full_*` đóng sẵn 32 head Q và 4 head K/V (`qwen3moe`), `span_*` nhận
-số head qua tham số (`qwen3`, `llama`), tối đa 8 head Q mỗi nhóm. Nhóm `G` head thì mỗi 8 hàng q là `8 // G`
+Mỗi kernel có ba bản cùng khuôn: `full_*` đóng sẵn 32 head Q và 4 head K/V (`qwen3moe`), `span_*` nhận
+số head qua tham số (`qwen3`, `qwen2`, `llama`), tối đa 8 head Q mỗi nhóm, `span64_*` như vậy cho head 64. Nhóm `G` head thì mỗi 8 hàng q là `8 // G`
 token: hàng `g` là token con `g // G`, head `g % G`; hàng thừa để 0 và không ghi ra.
 
-- `full_prep`: RMSNorm và RoPE cho q, k; ghi K/V mới vào cache dạng FP16, đúng dạng mà phép nhân đọc.
+- `full_prep`: RMSNorm (hoặc cộng bias) và RoPE cho q, k; ghi K/V mới vào cache dạng FP16, đúng dạng mà phép nhân đọc.
 - `full_part`: một khối 8 warp giữ 4 token x 8 head cùng nhóm K/V, tức 32 hàng q. Mỗi warp đi qua các đoạn 16
   vị trí của riêng nó: điểm = Q K^T, softmax cộng dồn, rồi cộng P V. Hai phép nhân chạy Tensor Core, đầu
   vào FP16, cộng FP32. Hàng của mảnh điểm trùng hàng của mảnh P, nên không phải chuyển dữ liệu giữa hai phép.
@@ -16,36 +16,38 @@ Softmax cộng dồn: giữ `m` là điểm lớn nhất đã thấy; gặp đi�
 
 from ptx_text import fill, write
 
-HEAD = 128
+HEAD = 128  # của `full_*` và `span_*`
 NQ, NKV = 32, 4
 TILE = 4
 GROUP = NQ // NKV
 RAW = (NQ + 2 * NKV) * HEAD * 4
 KV_ROW = NKV * HEAD * 2  # K/V trên card là FP16
 Q_ROW = NQ * HEAD * 4
-PART = (HEAD + 4) * 4
 # Hằng của `full_*`, hoặc tên thanh ghi giữ giá trị đó ở `span_*`.
-FIXED = dict(nq=str(NQ), kvrow=str(KV_ROW), qrow=str(Q_ROW), group=str(GROUP), grow=str(GROUP * HEAD * 4))
-SPAN = dict(nq="%nq", kvrow="%kvrow", qrow="%qrow", group="%group", grow="%gbytes")
+FIXED = dict(head=HEAD, nq=str(NQ), kvrow=str(KV_ROW), qrow=str(Q_ROW), group=str(GROUP), grow=str(GROUP * HEAD * 4))
+SPAN = dict(head=HEAD, nq="%nq", kvrow="%kvrow", qrow="%qrow", group="%group", grow="%gbytes")
+SPAN64 = SPAN | dict(head=64)
 LOG2E = "0f3fb8aa3b"
-SCALE = "0f3db504f3"  # 1 / sqrt(128)
+SCALE = {128: "0f3db504f3", 64: "0f3e000000"}  # 1 / sqrt(head)
 FAR = "0fc97423f0"  # -1e6: điểm của vị trí không được nhìn
 
 PREP = """
 .visible .entry <name>_prep(
     .param .u64 pqg, .param .u64 pk, .param .u64 pv, .param .u64 pqw, .param .u64 pkw, .param .u64 ptab,
     .param .u32 phalf, .param .u64 pqo, .param .u64 pko, .param .u64 pvo, .param .f32 peps
-?span|    , .param .u32 pnq, .param .u32 pnkv, .param .u32 pnorm, .param .u32 ppairs
+?span|    , .param .u32 pnq, .param .u32 pnkv, .param .u32 pnorm, .param .u32 ppairs, .param .u64 phost
 )
 {
-?span|    // pnorm = 0: no q/k RMSNorm. ppairs = 1: rotate (2i, 2i+1), stored as (i, i + half) like the rest.
+?span|    // pnorm = 1: q/k RMSNorm. pnorm = 2: pqw holds one raw row (q, k, v) of bias to add. ppairs = 1: rotate (2i, 2i+1), stored as (i, i + half) like the rest.
+?span|    // phost: pinned host memory that also gets the new K row, then the V row (one token only). 0: none.
 ?span|    .reg .pred %flag;
+?span|    .reg .u64 %host, %first;
 ?span|    .reg .u32 %nq, %nkv, %raw, %kvrow, %qrow, %pairs;
 ?span|    ld.param.u32 %nq, [pnq];
 ?span|    ld.param.u32 %nkv, [pnkv];
-?span|    shl.b32 %qrow, %nq, 9;
-?span|    shl.b32 %kvrow, %nkv, 8;
-?span|    shl.b32 %raw, %nkv, 10;
+?span|    shl.b32 %qrow, %nq, <qshift>;
+?span|    shl.b32 %kvrow, %nkv, <kvshift>;
+?span|    shl.b32 %raw, %nkv, <rawshift>;
 ?span|    add.u32 %raw, %raw, %qrow;
     .shared .align 4 .f32 fp_s[4];
     .shared .align 4 .f32 fp_x[<head>];
@@ -91,8 +93,27 @@ FP_K:
     add.u64 %va, %va, %off;
     add.u64 %va, %va, %t4;
     ld.global.f32 %x, [%va];
+?span|    ld.param.u32 %u, [pnorm];
+?span|    setp.ne.u32 %flag, %u, 2;
+?span|    @%flag bra FP_VALUE;
+?span|    add.u32 %u, %blk, %nkv;
+?span|    mad.lo.u32 %u, %u, <head>, %tx;
+?span|    ld.param.u64 %addr, [pqw];
+?span|    mul.wide.u32 %sx, %u, 4;
+?span|    add.u64 %addr, %addr, %sx;
+?span|    ld.global.f32 %w, [%addr];
+?span|    add.f32 %x, %x, %w;
+?span|FP_VALUE:
     cvt.rn.f16.f32 %h, %x;
     st.global.b16 [%vb], %h;
+?span|    ld.param.u64 %host, [phost];
+?span|    setp.eq.u64 %flag, %host, 0;
+?span|    ld.param.u64 %first, [pvo];
+?span|    sub.u64 %first, %vb, %first;
+?span|    add.u64 %host, %host, %first;
+?span|    mul.wide.u32 %first, %kvrow, 1;
+?span|    add.u64 %host, %host, %first;
+?span|    @!%flag st.global.b16 [%host], %h;
 FP_LOAD:
     add.u64 %src, %src, %off;
     mul.wide.u32 %off, %tok, <raw>;
@@ -104,6 +125,16 @@ FP_LOAD:
 ?span|    ld.param.u32 %u, [pnorm];
 ?span|    setp.eq.u32 %flag, %u, 0;
 ?span|    @%flag bra FP_READY;
+?span|    setp.ne.u32 %flag, %u, 2;
+?span|    @%flag bra FP_NORM;
+?span|    mad.lo.u32 %u, %blk, <head>, %tx;
+?span|    ld.param.u64 %addr, [pqw];
+?span|    mul.wide.u32 %off, %u, 4;
+?span|    add.u64 %addr, %addr, %off;
+?span|    ld.global.f32 %w, [%addr];
+?span|    add.f32 %x, %x, %w;
+?span|    bra FP_READY;
+?span|FP_NORM:
     ld.global.f32 %w, [%wt];
     mul.f32 %s, %x, %x;
 @sum bfly %s %t
@@ -119,10 +150,10 @@ FP_LOAD:
     ld.shared.f32 %s, [%ss];
     ld.shared.f32 %t, [%ss+4];
     add.f32 %s, %s, %t;
-    ld.shared.f32 %t, [%ss+8];
-    add.f32 %s, %s, %t;
-    ld.shared.f32 %t, [%ss+12];
-    add.f32 %s, %s, %t;
+?wide|    ld.shared.f32 %t, [%ss+8];
+?wide|    add.f32 %s, %s, %t;
+?wide|    ld.shared.f32 %t, [%ss+12];
+?wide|    add.f32 %s, %s, %t;
     mul.f32 %s, %s, <inv>;
     ld.param.f32 %eps, [peps];
     add.f32 %s, %s, %eps;
@@ -168,6 +199,12 @@ FP_OUT:
     @%isq ret;
     cvt.rn.f16.f32 %h, %x;
     st.global.b16 [%dst], %h;
+?span|    ld.param.u64 %host, [phost];
+?span|    setp.eq.u64 %flag, %host, 0;
+?span|    ld.param.u64 %first, [pko];
+?span|    sub.u64 %first, %dst, %first;
+?span|    add.u64 %host, %host, %first;
+?span|    @!%flag st.global.b16 [%host], %h;
     ret;
 }
 """
@@ -186,7 +223,7 @@ MERGE = """
     mov.u32 %tok, %ctaid.y;
     ld.param.u32 %n, [pn];
 ?span|    ld.param.u32 %nq, [pnq];
-?span|    shl.b32 %qrow, %nq, 9;
+?span|    shl.b32 %qrow, %nq, <qshift>;
     ld.param.u64 %first, [ppart];
     mul.lo.u32 %u, %tok, %n;
     mad.lo.u32 %u, %u, <nq>, %h;
@@ -260,9 +297,9 @@ HEADER = """
 ?span|    ld.param.u32 %nq, [pnq];
 ?span|    ld.param.u32 %nkv, [pnkv];
 ?span|    div.u32 %group, %nq, %nkv;
-?span|    shl.b32 %qrow, %nq, 9;
-?span|    shl.b32 %kvrow, %nkv, 8;
-?span|    shl.b32 %gbytes, %group, 9;
+?span|    shl.b32 %qrow, %nq, <qshift>;
+?span|    shl.b32 %kvrow, %nkv, <kvshift>;
+?span|    shl.b32 %gbytes, %group, <qshift>;
 ?span|    mov.u32 %per, 8;
 ?span|    div.u32 %per, %per, %group;
 ?span|    shl.b32 %block, %per, 2;
@@ -287,6 +324,7 @@ HEADER = """
 
 def loop_body(emit, shape):
     """Một đoạn 16 vị trí từ `%at`."""
+    head = shape["head"]
     # K: cột của mảnh B là vị trí, mỗi luồng đọc cặp chiều liền nhau.
     for b in range(2):
         emit(f"add.u32 %u, %at, {8 * b};")
@@ -296,12 +334,12 @@ def loop_body(emit, shape):
         emit(f"add.u64 %row{b}, %kb, %off;")
     for i in range(16):
         emit(f"mov.f32 %c{i}, 0f00000000;")
-    for k in range(HEAD // 16):
+    for k in range(head // 16):
         for b in range(2):
             for j in range(2):
                 emit(f"ld.global.b32 %b{2 * b + j}, [%row{b}+{k * 32 + j * 16}];")
         for s in range(2):
-            emit(f"ldmatrix.sync.aligned.m8n8.x4.shared.b16 {{%a0,%a1,%a2,%a3}}, [%sa+{s * 16 * 256 + k * 32}];")
+            emit(f"ldmatrix.sync.aligned.m8n8.x4.shared.b16 {{%a0,%a1,%a2,%a3}}, [%sa+{s * 32 * head + k * 32}];")
             for b in range(2):
                 v = ",".join(f"%c{8 * s + 4 * b + i}" for i in range(4))
                 emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
@@ -338,7 +376,7 @@ def loop_body(emit, shape):
         emit(f"ex2.approx.ftz.f32 %r{tok}, %x;")
         emit(f"mul.f32 %sum{tok}, %sum{tok}, %r{tok};")
         emit(f"mov.f32 %m{tok}, %nm{tok};")
-        for j in range(16):
+        for j in range(head // 8):
             for i in range(2):
                 v = 64 * (tok // 2) + 4 * j + 2 * (tok % 2) + i
                 emit(f"mul.f32 %acc{v}, %acc{v}, %r{tok};")
@@ -361,7 +399,7 @@ def loop_body(emit, shape):
         s, frag = i // 4, i % 4
         lo = 8 * s + 4 * (frag // 2) + 2 * (frag % 2)
         emit(f"cvt.rn.f16x2.f32 %w{i}, %c{lo + 1}, %c{lo};")
-    for j in range(16):
+    for j in range(head // 8):
         for b in range(2):
             emit(f"ld.global.b16 %lo, [%row{2 * b}+{j * 16}];")
             emit(f"ld.global.b16 %hi, [%row{2 * b + 1}+{j * 16}];")
@@ -383,10 +421,10 @@ def slot_token(emit, slot, span):
         emit(f"add.u32 %u, %tile, {slot};")
 
 
-def load_row(emit, slot, j):
-    """Đọc cặp giá trị q của hàng `8 slot + 4 j + tx // 64` khi hàng đó có token và head thật."""
-    emit("shr.u32 %row, %tx, 6;")
-    emit(f"add.u32 %row, %row, {4 * j};")
+def load_row(emit, slot, j, head):
+    """Đọc cặp giá trị q của hàng `8 slot + (512 / head) j + tx // (head / 2)` khi hàng đó có token và head thật."""
+    emit(f"shr.u32 %row, %tx, {(head // 2).bit_length() - 1};")
+    emit(f"add.u32 %row, %row, {512 // head * j};")
     emit("div.u32 %i, %row, %group;")
     emit("setp.ge.u32 %real, %i, %per;")
     emit(f"@%real bra FA_Q{slot}{j};")
@@ -398,13 +436,14 @@ def load_row(emit, slot, j):
     # `%q` đã trỏ vào token đầu khối, nhóm này, cột của luồng.
     emit("mul.wide.u32 %off, %i, %qrow;")
     emit("add.u64 %sa, %q, %off;")
-    emit(f"mul.wide.u32 %off, %row, {HEAD * 4};")
+    emit(f"mul.wide.u32 %off, %row, {head * 4};")
     emit("add.u64 %sa, %sa, %off;")
     emit("ld.global.v2.f32 {%x, %y}, [%sa];")
 
 
 def part(at):
-    span = at is SPAN
+    span, head = at is not FIXED, at["head"]
+    turns = 512 // head  # số hàng q mà 256 luồng đọc xong trong một lượt
     lines = []
 
     def emit(text):
@@ -412,10 +451,10 @@ def part(at):
 
     emit(".reg .b32 %w<8>;")
     emit(".reg .b16 %lo, %hi;")
-    # Q nhân sẵn 1/sqrt(128), đổi FP16, vào bộ nhớ chia sẻ [32][128]. Hàng = token * 8 + head.
+    # Q nhân sẵn 1/sqrt(head), đổi FP16, vào bộ nhớ chia sẻ [32][head]. Hàng = token * 8 + head.
     emit("ld.param.u64 %q, [pq];")
-    emit("shr.u32 %i, %tx, 6;")
-    emit("and.b32 %u, %tx, 63;")
+    emit(f"shr.u32 %i, %tx, {(head // 2).bit_length() - 1};")
+    emit(f"and.b32 %u, %tx, {head // 2 - 1};")
     emit(f"mul.wide.u32 %off, %grp, {at['grow']};")
     emit("add.u64 %q, %q, %off;")
     emit(f"mul.wide.u32 %off, %tile, {at['qrow']};")
@@ -435,18 +474,18 @@ def part(at):
         emit("add.u32 %i, %base, %u;")
         emit("add.u32 %i, %i, 1;")
         emit(f"selp.u32 %len{tok}, %i, 0, %ok{tok};")
-        for j in range(2):
+        for j in range(8 // turns):
             emit("mov.b32 %h, 0;")
             if span:
-                load_row(emit, tok, j)
+                load_row(emit, tok, j, head)
             else:
                 emit(f"@!%ok{tok} bra FA_Q{tok}{j};")
                 emit(f"ld.global.v2.f32 {{%x, %y}}, [%q+{tok * Q_ROW + j * 4 * HEAD * 4}];")
-            emit(f"mul.f32 %x, %x, {SCALE};")
-            emit(f"mul.f32 %y, %y, {SCALE};")
+            emit(f"mul.f32 %x, %x, {SCALE[head]};")
+            emit(f"mul.f32 %y, %y, {SCALE[head]};")
             emit("cvt.rn.f16x2.f32 %h, %y, %x;")
             emit(f"FA_Q{tok}{j}:")
-            emit(f"st.shared.b32 [%dst+{(2 * tok + j) * 1024}], %h;")
+            emit(f"st.shared.b32 [%dst+{(8 * tok + turns * j) * 2 * head}], %h;")
     emit("bar.sync 0;")
     if span:
         # Cả khối: token đầu và token cuối, giống nhau ở mọi luồng.
@@ -467,14 +506,14 @@ def part(at):
     emit("sub.u32 %last, %npos, 1;")
     # Mỗi luồng chỉ hàng nào của khối 8x8 thứ lane/8 cho `ldmatrix.x4`.
     emit("and.b32 %u, %lane, 15;")
-    emit("mul.wide.u32 %off, %u, 256;")
+    emit(f"mul.wide.u32 %off, %u, {head * 2};")
     emit("add.u64 %sa, %sm, %off;")
     emit("shr.u32 %u, %lane, 4;")
     emit("mul.wide.u32 %off, %u, 16;")
     emit("add.u64 %sa, %sa, %off;")
     emit("ld.param.u64 %kb, [pk];")
     emit("ld.param.u64 %vb, [pv];")
-    emit(f"mul.wide.u32 %off, %grp, {HEAD * 2};")
+    emit(f"mul.wide.u32 %off, %grp, {head * 2};")
     emit("add.u64 %kb, %kb, %off;")
     emit("add.u64 %vb, %vb, %off;")
     emit("mul.wide.u32 %off, %col, 2;")
@@ -511,13 +550,13 @@ def part(at):
         emit(f"mul.lo.u32 %u, %u, {at['nq']};")
         emit(f"mad.lo.u32 %u, %grp, {at['group']}, %u;")
         emit(f"add.u32 %u, %u, {'%head' if span else '%g'};")
-        emit(f"mul.wide.u32 %off, %u, {PART};")
+        emit(f"mul.wide.u32 %off, %u, {(head + 4) * 4};")
         emit("add.u64 %dst, %out, %off;")
         emit("setp.eq.u32 %p, %col, 0;")
         emit(f"@%p st.global.v2.f32 [%dst], {{%m{tok}, %sum{tok}}};")
         emit("mul.wide.u32 %off, %col, 4;")
         emit("add.u64 %dst, %dst, %off;")
-        for j in range(16):
+        for j in range(head // 8):
             v = 64 * (tok // 2) + 4 * j + 2 * (tok % 2)
             emit(f"st.global.v2.f32 [%dst+{16 + j * 32}], {{%acc{v}, %acc{v + 1}}};")
         emit(f"FA_ST{tok}:")
@@ -526,17 +565,20 @@ def part(at):
 
 
 def kernels(name, at):
+    head = at["head"]
+    part_bytes, log = (head + 4) * 4, head.bit_length() - 1
     put = dict(
-        name=name, span=at is SPAN, head=str(HEAD), hbytes=str(HEAD * 4), hhalf=str(HEAD * 2), inv="0f3c000000", part=str(PART),
-        step=str(PART * NQ), log2e=LOG2E, smem=str(NQ * HEAD * 2), gmask=str(NKV - 1), gshift="2",
-        nq=at["nq"], qrow=at["qrow"], kvrow=at["kvrow"], raw="%raw" if at is SPAN else str(RAW),
+        name=name, span=at is not FIXED, wide=head == 128, head=str(head), hbytes=str(head * 4), hhalf=str(head * 2),
+        inv={128: "0f3c000000", 64: "0f3c800000"}[head], qshift=str(log + 2), kvshift=str(log + 1), rawshift=str(log + 3),
+        part=str(part_bytes), step=str(part_bytes * NQ), log2e=LOG2E, smem=str(NQ * head * 2), gmask=str(NKV - 1), gshift="2",
+        nq=at["nq"], qrow=at["qrow"], kvrow=at["kvrow"], raw=str(RAW) if at is FIXED else "%raw",
     )
     return fill(PREP, **put) + fill(HEADER, **put) + part(at) + fill(MERGE, **put)
 
 
 def main():
     head = "// Generated by gen_attn_full.py. Do not edit by hand.\n"
-    write("attn_full.ptx", head + kernels("full", FIXED) + kernels("span", SPAN))
+    write("attn_full.ptx", head + kernels("full", FIXED) + kernels("span", SPAN) + kernels("span64", SPAN64))
 
 
 if __name__ == "__main__":

@@ -179,7 +179,7 @@ pub(crate) fn hc_batch(
         ) {
             Ok(()) => return Ok(true),
             Err(err) if err.code == CUDA_OOM => {
-                if !rt.evict_vram().map_err(|e| GemvError::Device(e.msg))? {
+                if !rt.evict_lot().map_err(|e| GemvError::Device(e.msg))? {
                     if err.kind == super::super::GpuErrorKind::HcMmaOom {
                         rt.dev.hc_fp32_only = true;
                         continue;
@@ -258,7 +258,7 @@ pub(crate) fn combine_batch(
         {
             Ok(()) => return Ok(()),
             Err(err) if err.code == CUDA_OOM => {
-                if !rt.evict_vram().map_err(|e| GemvError::Device(e.msg))? {
+                if !rt.evict_lot().map_err(|e| GemvError::Device(e.msg))? {
                     return Err(GemvError::Device(err.msg));
                 }
                 rt.full = true;

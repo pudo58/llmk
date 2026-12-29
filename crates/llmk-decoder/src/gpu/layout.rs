@@ -1,6 +1,7 @@
 //! Bố cục VRAM: tổng byte ma trận resident (theo `weight_plan`), slot expert, báo cáo dung lượng.
 
 use super::*;
+use llmk_consts::decoder::gpu::split::{KV_ROWS, WORK};
 
 pub(super) fn weight_on_device(
     weight: &[u8],
@@ -54,6 +55,82 @@ pub(crate) fn vram_layout(index: &GgufIndex) -> Result<VramLayout, String> {
         slot,
         count,
     })
+}
+
+/// Byte trọng số của model FFN thường theo lớp, để chia giữa card và CPU.
+pub(crate) struct LayerPlan {
+    /// Ma trận ngoài mọi lớp (LM head).
+    pub fixed: u64,
+    /// Attention rồi FFN của từng lớp.
+    pub layers: Vec<[u64; 2]>,
+    /// Byte K/V FP16 của một vị trí ở một lớp.
+    pub kv_row: u64,
+    /// Byte bản phác LM head.
+    pub sketch: u64,
+}
+
+impl LayerPlan {
+    /// Card còn `free` byte trống chứa được cả model cùng vùng tạm của lô và K/V ngắn.
+    pub fn whole(&self, free: u64) -> bool {
+        let kv = self.kv_row * KV_ROWS * self.layers.len() as u64;
+        let all = self.bytes([self.layers.len(); 2]);
+        // Attention không chạy trên card thì không chia được: để như cũ.
+        self.kv_row == 0 || free >= RESERVE + WORK + self.sketch + all + kv
+    }
+
+    /// Byte trọng số trên card khi nó giữ attention, FFN của `home` lớp đầu.
+    pub fn bytes(&self, home: [usize; 2]) -> u64 {
+        let part = |i: usize| self.layers[..home[i]].iter().map(|l| l[i]).sum::<u64>();
+        self.fixed + part(0) + part(1)
+    }
+
+    /// Số lớp đầu có attention, rồi FFN, nên ở sẵn trên card còn `free` byte trống khi nó không chứa hết model.
+    /// Đã chừa hai ô khách, vùng tạm của lô và K/V ngắn; K/V dài hơn thì FFN của các lớp cuối nhường dần.
+    /// `None`: không đủ cho phần nào, hoặc attention của model không chạy trên card.
+    pub fn home(&self, free: u64) -> Option<[usize; 2]> {
+        let most = self.layers.iter().map(|[a, f]| a + f).max()?;
+        let kv = self.kv_row * KV_ROWS;
+        let taken = RESERVE + WORK + self.fixed + self.sketch + 2 * (most + kv);
+        let mut room = free.checked_sub(taken).filter(|_| self.kv_row > 0)?;
+        let mut home = [0; 2];
+        for (part, extra) in [(0, kv), (1, 0)] {
+            for bytes in &self.layers {
+                let Some(left) = room.checked_sub(bytes[part] + extra) else {
+                    break;
+                };
+                room = left;
+                home[part] += 1;
+            }
+        }
+        (home != [0; 2]).then_some(home)
+    }
+}
+
+/// Phần của lớp mà ma trận `name` thuộc về: 0 là attention, 1 là FFN.
+pub(crate) fn layer_part(name: &str) -> usize {
+    usize::from(name.contains(".ffn_"))
+}
+
+/// `None` khi model có expert.
+pub(crate) fn layer_plan(index: &GgufIndex) -> Result<Option<LayerPlan>, String> {
+    let spec = index.spec();
+    let Some(blocks) = spec.blocks.filter(|_| spec.arch.is_some_and(|a| a.dense())) else {
+        return Ok(None);
+    };
+    let blocks = usize::try_from(blocks).map_err(|_| "quá nhiều lớp".to_string())?;
+    let mut plan = LayerPlan {
+        fixed: 0,
+        layers: vec![[0; 2]; blocks],
+        kv_row: crate::exp::dense_kv_row(index) / blocks.max(1) as u64,
+        sketch: sketch_bytes(index),
+    };
+    for mat in resident_mats(index)? {
+        match block_layer(&mat.name).and_then(|at| plan.layers.get_mut(at as usize)) {
+            Some(layer) => layer[layer_part(&mat.name)] += mat.bytes,
+            None => plan.fixed += mat.bytes,
+        }
+    }
+    Ok(Some(plan))
 }
 
 pub(super) fn expert_slot(index: &GgufIndex) -> Result<(u64, u64), String> {
@@ -126,6 +203,15 @@ pub(super) fn gemv_ty(ty: GgmlType) -> bool {
     )
 }
 
+/// Byte bản phác 2 bit của LM head Q6_K: các bit, `[scale, sai số]` và vùng làm việc của mỗi hàng.
+pub(super) fn sketch_bytes(index: &GgufIndex) -> u64 {
+    let head = index.tensors.iter().find(|t| t.name == "output.weight");
+    match head.map(|t| (t.ty, t.dims.as_slice())) {
+        Some((GgmlType::Q6K, &[cols, rows])) => rows * (cols / 4 + 16),
+        _ => 0,
+    }
+}
+
 pub(super) fn report_from(name: String, free: u64, total: u64, layout: &VramLayout) -> VramReport {
     let budget = free.saturating_sub(RESERVE);
     let decision = decide(
@@ -152,6 +238,8 @@ pub(super) fn report_from(name: String, free: u64, total: u64, layout: &VramLayo
             ngram_cache_bytes: 0,
             arch: None,
             kv_row: 0,
+            sketch_bytes: 0,
+            split: None,
         },
         Err(_) => VramReport {
             name,
@@ -166,6 +254,8 @@ pub(super) fn report_from(name: String, free: u64, total: u64, layout: &VramLayo
             ngram_cache_bytes: 0,
             arch: None,
             kv_row: 0,
+            sketch_bytes: 0,
+            split: None,
         },
     }
 }

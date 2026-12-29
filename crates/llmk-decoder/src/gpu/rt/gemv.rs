@@ -149,7 +149,7 @@ pub(crate) fn try_gemv_rows_dev(
         match rt.dev.gemv_rows_dev(&mats, x, ys) {
             Ok(()) => break,
             Err(err) if err.code == CUDA_OOM => {
-                if !rt.evict_vram().map_err(|e| GemvError::Device(e.msg))? {
+                if !rt.evict_lot().map_err(|e| GemvError::Device(e.msg))? {
                     return Ok(false);
                 }
                 rt.full = true;
@@ -217,7 +217,7 @@ pub(crate) fn try_gemm_host(
         match rt.dev.gemm_host(&mats, xs, ys) {
             Ok(()) => break,
             Err(err) if err.code == CUDA_OOM => {
-                if !rt.evict_vram().map_err(|e| GemvError::Device(e.msg))? {
+                if !rt.evict_lot().map_err(|e| GemvError::Device(e.msg))? {
                     return Ok(false);
                 }
                 rt.full = true;

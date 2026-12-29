@@ -1,4 +1,4 @@
-//! Bảng tokenizer GPT-2 trên CPU. Mỗi mảnh là byte gốc, có thể cắt giữa ký tự UTF-8.
+//! Bảng tokenizer GPT-2 và SentencePiece trên CPU. Mỗi mảnh là byte gốc, có thể cắt giữa ký tự UTF-8.
 
 use llmk_consts::tok::*;
 use llmk_core::GgufIndex;
@@ -12,7 +12,10 @@ mod load;
 mod script;
 mod special;
 mod split;
-pub use chat::{ChatMessage, ChatOptions, Effort, Role, Thinking, ThinkingBoundary, ToolCall};
+pub use chat::{
+    CallArg, CallShape, ChatMessage, ChatOptions, Effort, Role, Thinking, ThinkingBoundary,
+    ToolCall, escape_json,
+};
 pub use decode::{DecodeOptions, StreamDecoder, Utf8Policy};
 pub use encode::EncodeOptions;
 pub use error::TokError;
@@ -36,6 +39,8 @@ pub enum Pre {
     /// `llama-bpe` (Llama 3): tra nguyên đoạn trước, dấu tổ hợp không thuộc đoạn chữ, và tối đa ba chữ số
     /// một đoạn.
     Llama3,
+    /// SentencePiece (Llama 2, Mistral): không tách đoạn, ghép theo điểm của mảnh.
+    Spm,
 }
 
 impl Pre {
@@ -85,6 +90,9 @@ pub struct Tokenizer {
     // Chỉ chứa ID thường, sắp theo byte của mảnh.
     whole: Vec<u32>,
     max_piece_len: usize,
+    // Chỉ có ở SentencePiece: hạng điểm của từng ID (0 là cao nhất), và thêm dấu cách ở đầu đoạn hay không.
+    ranks: Vec<u32>,
+    space_first: bool,
     // Nhóm theo byte đầu, tên dài đứng trước.
     specials: [Vec<u32>; BYTE_COUNT],
     merges: Vec<Merge>,
@@ -96,7 +104,12 @@ pub fn open(path: impl AsRef<Path>) -> Result<Tokenizer, TokError> {
     Tokenizer::from_index(&index)
 }
 
-/// Token mở đầu mọi prompt thô (Llama). Mẫu chat tự đặt token này.
+/// Chữ mà token đầu của câu trả lời mang thừa: dấu cách đầu đoạn của SentencePiece.
+pub fn answer_lead(tok: &Tokenizer) -> &'static str {
+    if tok.space_first { " " } else { "" }
+}
+
+/// Token mở đầu mọi prompt thô (Llama, Mistral). Mẫu chat tự đặt token này.
 pub fn bos_id(tok: &Tokenizer) -> Option<u32> {
     tok.bos
 }
@@ -169,7 +182,7 @@ impl Tokenizer {
         let mut out = Vec::new();
         for &id in ids {
             let kind = self.token_type(id)?;
-            if kind == NORMAL || display == DisplayPolicy::Keep {
+            if matches!(kind, NORMAL | BYTE) || display == DisplayPolicy::Keep {
                 let bytes = self.bytes(id);
                 out.try_reserve(bytes.len())?;
                 out.extend_from_slice(bytes);

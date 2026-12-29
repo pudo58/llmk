@@ -48,55 +48,74 @@ fn f16_at(bytes: &[u8]) -> f32 {
     f16_to_f32(u16::from_le_bytes(buf))
 }
 
+/// Xếp byte thứ `i` và `i + 8` của mỗi nửa 128 bit cạnh nhau, để `maddubs` cộng đúng hai phần tử cùng làn
+/// `i % 8`.
+#[target_feature(enable = "avx2")]
+fn by_lane(v: __m256i) -> __m256i {
+    let pairs = _mm256_setr_epi8(
+        0, 8, 1, 9, 2, 10, 3, 11, 4, 12, 5, 13, 6, 14, 7, 15, 0, 8, 1, 9, 2, 10, 3, 11, 4, 12, 5,
+        13, 6, 14, 7, 15,
+    );
+    _mm256_shuffle_epi8(v, pairs)
+}
+
+/// `a[l] * sa + b[l] * sb` cho tám làn i16.
+#[target_feature(enable = "avx2")]
+fn scale_pair(a: __m128i, b: __m128i, sa: i16, sb: i16) -> __m256i {
+    let pairs = _mm256_set_m128i(_mm_unpackhi_epi16(a, b), _mm_unpacklo_epi16(a, b));
+    let both = i32::from(sa) & 0xffff | i32::from(sb) << 16;
+    _mm256_madd_epi16(pairs, _mm256_set1_epi32(both))
+}
+
+/// Tám làn `Σ scale * q4 * q8` của một khối (phần tử `i` vào làn `i % 8`, như bản scalar) và tổng phần `min`.
+///
 /// SAFETY: caller đã kiểm AVX2. Khối đúng kích thước.
 #[target_feature(enable = "avx2")]
-pub unsafe fn q4k_block_ints(q4_block: &[u8], q8_block: &[u8]) -> ([i32; 8], i32) {
+unsafe fn q4k_lanes(q4_block: &[u8], q8_block: &[u8]) -> (__m256i, i32) {
+    debug_assert!(q4_block.len() >= Q4_K_BLOCK && q8_block.len() >= Q8_K_BLOCK);
     let mut scales12 = [0u8; 12];
     scales12.copy_from_slice(&q4_block[4..16]);
-    let q4 = &q4_block[16..144];
-    let q8 = &q8_block[4..4 + QK_K];
-    let bsums = &q8_block[4 + QK_K..];
     let (scales, mins) = unpack_scales(&scales12);
-    let mut aux8 = [0i8; QK_K];
-    let mut a_off = 0;
-    let mut q_off = 0;
-    for _ in 0..(QK_K / 64) {
-        for l in 0..32 {
-            aux8[a_off + l] = (q4[q_off + l] & 0xF) as i8;
+    let m15 = _mm256_set1_epi8(15);
+    let mut acc = _mm256_setzero_si256();
+    // SAFETY: q4 đủ 128 byte từ byte 16, q8 đủ 256 byte từ byte 4, rồi 16 tổng i16.
+    unsafe {
+        let (q4, q8) = (q4_block.as_ptr().add(16), q8_block.as_ptr().add(4));
+        for j in 0..QK_K / 64 {
+            let bits = _mm256_loadu_si256(q4.add(j * 32).cast());
+            let low = _mm256_and_si256(bits, m15);
+            let high = _mm256_and_si256(_mm256_srli_epi16(bits, 4), m15);
+            let act = |at: usize| by_lane(_mm256_loadu_si256(q8.add(at).cast()));
+            // Mỗi i16 là tổng hai tích, mỗi làn của một thang là bốn tích: tối đa 4 * 15 * 128, vừa i16.
+            let a = _mm256_maddubs_epi16(by_lane(low), act(j * 64));
+            let b = _mm256_maddubs_epi16(by_lane(high), act(j * 64 + 32));
+            let fold = |v| _mm_add_epi16(_mm256_castsi256_si128(v), _mm256_extracti128_si256(v, 1));
+            let (sa, sb) = (i16::from(scales[2 * j]), i16::from(scales[2 * j + 1]));
+            acc = _mm256_add_epi32(acc, scale_pair(fold(a), fold(b), sa, sb));
         }
-        a_off += 32;
-        for l in 0..32 {
-            aux8[a_off + l] = (q4[q_off + l] >> 4) as i8;
-        }
-        a_off += 32;
-        q_off += 32;
+        // Tổng của 32 phần tử nhân `min` của nhóm đó.
+        let sums = _mm256_loadu_si256(q8.add(QK_K).cast());
+        let mins = _mm_cvtepu8_epi16(_mm_loadl_epi64(mins.as_ptr().cast()));
+        // `min` thứ j ứng với hai tổng liền nhau.
+        let twice = _mm256_set_m128i(
+            _mm_unpackhi_epi16(mins, mins),
+            _mm_unpacklo_epi16(mins, mins),
+        );
+        (acc, hsum_i32(_mm256_madd_epi16(sums, twice)))
     }
-    let mut sum_min = 0i32;
-    for j in 0..(QK_K / 16) {
-        let mut buf = [0u8; 2];
-        buf.copy_from_slice(&bsums[j * 2..j * 2 + 2]);
-        sum_min += i32::from(i16::from_le_bytes(buf)) * i32::from(mins[j / 2]);
+}
+
+/// SAFETY: caller đã kiểm AVX2. Khối đúng kích thước.
+#[cfg(test)]
+#[target_feature(enable = "avx2")]
+unsafe fn q4k_block_ints(q4_block: &[u8], q8_block: &[u8]) -> ([i32; 8], i32) {
+    let mut lanes = [0i32; 8];
+    // SAFETY: như trên; `lanes` đủ 32 byte.
+    unsafe {
+        let (acc, mins) = q4k_lanes(q4_block, q8_block);
+        _mm256_storeu_si256(lanes.as_mut_ptr().cast(), acc);
+        (lanes, mins)
     }
-    // SAFETY: mỗi nhóm 8 byte nằm trong `q8` và `aux8`.
-    let acc = unsafe {
-        let mut acc = _mm256_setzero_si256();
-        let mut elem = 0usize;
-        for scale in scales {
-            let scale_v = _mm256_set1_epi32(i32::from(scale));
-            for _ in 0..4 {
-                let qv = _mm256_cvtepi8_epi32(_mm_loadl_epi64(q8.as_ptr().add(elem).cast()));
-                let av = _mm256_cvtepi8_epi32(_mm_loadl_epi64(aux8.as_ptr().add(elem).cast()));
-                let prod = _mm256_mullo_epi32(qv, av);
-                acc = _mm256_add_epi32(acc, _mm256_mullo_epi32(prod, scale_v));
-                elem += 8;
-            }
-        }
-        acc
-    };
-    let mut aux32 = [0i32; 8];
-    // SAFETY: `aux32` đủ 8 i32.
-    unsafe { _mm256_storeu_si256(aux32.as_mut_ptr().cast(), acc) };
-    (aux32, sum_min)
 }
 
 fn unpack_scales(scales: &[u8; 12]) -> ([u8; 8], [u8; 8]) {
@@ -176,7 +195,15 @@ unsafe fn dot_q8_0_row(weight: &[u8], act: &[u8]) -> f32 {
     sumf
 }
 
-#[target_feature(enable = "avx2,fma")]
+/// Hai số f16 liền nhau ở đầu `bytes`.
+#[target_feature(enable = "avx2,f16c")]
+fn f16_pair(bytes: &[u8]) -> [f32; 2] {
+    let raw = i32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+    let wide = _mm_cvtph_ps(_mm_cvtsi32_si128(raw));
+    [_mm_cvtss_f32(wide), _mm_cvtss_f32(_mm_movehdup_ps(wide))]
+}
+
+#[target_feature(enable = "avx2,fma,f16c")]
 pub(super) unsafe fn dot_q4_k_row(weight: &[u8], act: &[u8]) -> f32 {
     let mut sums = _mm256_setzero_ps();
     let mut sumf = 0f32;
@@ -187,17 +214,10 @@ pub(super) unsafe fn dot_q4_k_row(weight: &[u8], act: &[u8]) -> f32 {
         .zip(act.as_chunks::<Q8_K_BLOCK>().0)
     {
         // SAFETY: khối đúng 144 và 292 byte.
-        let (aux32, sum_min) = unsafe { q4k_block_ints(wb, ab) };
-        let mut d_bytes = [0u8; 4];
-        d_bytes.copy_from_slice(&ab[0..4]);
-        let yd = f32::from_le_bytes(d_bytes);
-        let d = f16_at(wb) * yd;
-        let dmin = f16_at(&wb[2..]) * yd;
-        // SAFETY: `aux32` đúng 8 i32 = 32 byte; loadu không đòi căn; AVX2+FMA bật ở hàm này.
-        unsafe {
-            let aux_f = _mm256_cvtepi32_ps(_mm256_loadu_si256(aux32.as_ptr().cast()));
-            sums = _mm256_fmadd_ps(_mm256_set1_ps(d), aux_f, sums);
-        }
+        let (lanes, sum_min) = unsafe { q4k_lanes(wb, ab) };
+        let yd = f32::from_le_bytes([ab[0], ab[1], ab[2], ab[3]]);
+        let [d, dmin] = f16_pair(wb).map(|v| v * yd);
+        sums = _mm256_fmadd_ps(_mm256_set1_ps(d), _mm256_cvtepi32_ps(lanes), sums);
         sumf -= dmin * (sum_min as f32);
     }
     // SAFETY: AVX2+FMA bật ở hàm này.
@@ -316,69 +336,65 @@ pub unsafe fn gemv_q4_k_f32(
     Ok(())
 }
 
-/// SAFETY: caller đã kiểm AVX2. Khối Q6_K (210 byte) và Q8_K (292 byte).
 /// Tám làn khớp `q6k::q6k_block_ints`: phần tử `i` cộng vào làn `i % 8`.
+///
+/// SAFETY: caller đã kiểm AVX2. Khối Q6_K (210 byte) và Q8_K (292 byte).
 #[target_feature(enable = "avx2")]
-pub unsafe fn q6k_block_ints(block: &[u8], q8_block: &[u8]) -> [i32; 8] {
+unsafe fn q6k_lanes(block: &[u8], q8_block: &[u8]) -> __m256i {
     debug_assert!(block.len() >= Q6_K_BLOCK);
     debug_assert!(q8_block.len() >= 4 + QK_K);
-    let m3 = _mm256_set1_epi8(3);
     let m15 = _mm256_set1_epi8(15);
-    let m32 = _mm256_set1_epi8(32);
-    let mut aux = [0i8; QK_K];
-    // SAFETY: caller giữ khối đủ ql[128] + qh[64]; `aux` đúng 256 byte.
+    let ones = _mm256_set1_epi8(1);
+    let mut acc = _mm256_setzero_si256();
+    // SAFETY: caller giữ khối đủ ql[128] + qh[64] + 16 scale, và q8 đủ 256 byte từ byte 4.
     unsafe {
+        let act = q8_block.as_ptr().add(4);
         for half in 0..2 {
             let ql = block.as_ptr().add(half * 64);
-            let qh = block.as_ptr().add(128 + half * 32);
-            let q4bits1 = _mm256_loadu_si256(ql.cast());
-            let q4bits2 = _mm256_loadu_si256(ql.add(32).cast());
-            let qhbits = _mm256_loadu_si256(qh.cast());
+            let low = _mm256_loadu_si256(ql.cast());
+            let next = _mm256_loadu_si256(ql.add(32).cast());
+            let high = _mm256_loadu_si256(block.as_ptr().add(128 + half * 32).cast());
             // Giá trị 0..3 và 0..12 dịch trong một byte, không tràn sang byte kế.
-            let qh0 = _mm256_slli_epi16(_mm256_and_si256(qhbits, m3), 4);
-            let qh1 = _mm256_slli_epi16(_mm256_and_si256(qhbits, _mm256_set1_epi8(12)), 2);
-            let qh2 = _mm256_and_si256(qhbits, _mm256_set1_epi8(48));
-            let qh3 = _mm256_srli_epi16(_mm256_and_si256(qhbits, _mm256_set1_epi8(-64)), 2);
-            let q0 = _mm256_sub_epi8(_mm256_or_si256(_mm256_and_si256(q4bits1, m15), qh0), m32);
-            let q1 = _mm256_sub_epi8(_mm256_or_si256(_mm256_and_si256(q4bits2, m15), qh1), m32);
-            let q2 = _mm256_sub_epi8(
-                _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16(q4bits1, 4), m15), qh2),
-                m32,
-            );
-            let q3 = _mm256_sub_epi8(
-                _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16(q4bits2, 4), m15), qh3),
-                m32,
-            );
-            let dst = aux.as_mut_ptr().add(half * 128);
-            _mm256_storeu_si256(dst.cast(), q0);
-            _mm256_storeu_si256(dst.add(32).cast(), q1);
-            _mm256_storeu_si256(dst.add(64).cast(), q2);
-            _mm256_storeu_si256(dst.add(96).cast(), q3);
-        }
-    }
-    let qs = q8_block.as_ptr().wrapping_add(4);
-    let mut acc = _mm256_setzero_si256();
-    // SAFETY: `aux` và `qs` mỗi bên đủ 256 byte; scale nằm ở byte 192..208.
-    unsafe {
-        for group in 0..16 {
-            let scale = _mm256_set1_epi32(i32::from(block[192 + group].cast_signed()));
-            for half in 0..2 {
-                let base = group * 16 + half * 8;
-                let q6 = _mm256_cvtepi8_epi32(_mm_loadl_epi64(aux.as_ptr().add(base).cast()));
-                let q8 = _mm256_cvtepi8_epi32(_mm_loadl_epi64(qs.add(base).cast()));
-                let prod = _mm256_mullo_epi32(q6, q8);
-                acc = _mm256_add_epi32(acc, _mm256_mullo_epi32(prod, scale));
+            let bits = |mask: i8| _mm256_and_si256(high, _mm256_set1_epi8(mask));
+            let top = |v| _mm256_and_si256(_mm256_srli_epi16(v, 4), m15);
+            let quads = [
+                (_mm256_and_si256(low, m15), _mm256_slli_epi16(bits(3), 4)),
+                (_mm256_and_si256(next, m15), _mm256_slli_epi16(bits(12), 2)),
+                (top(low), bits(48)),
+                (top(next), _mm256_srli_epi16(bits(-64), 2)),
+            ];
+            for (g, (q4, q2)) in quads.into_iter().enumerate() {
+                let q8 = by_lane(_mm256_loadu_si256(act.add(half * 128 + g * 32).cast()));
+                let q6 = by_lane(_mm256_or_si256(q4, q2));
+                // Giá trị thật là q6 - 32. Mỗi i16 là tổng hai tích: tối đa 2 * 63 * 128, vừa i16.
+                let shift = _mm256_slli_epi16(_mm256_maddubs_epi16(ones, q8), 5);
+                let sum = _mm256_sub_epi16(_mm256_maddubs_epi16(q6, q8), shift);
+                let at = 192 + half * 8 + g * 2;
+                let [sa, sb] = [block[at], block[at + 1]].map(|s| i16::from(s.cast_signed()));
+                let (a, b) = (
+                    _mm256_castsi256_si128(sum),
+                    _mm256_extracti128_si256(sum, 1),
+                );
+                acc = _mm256_add_epi32(acc, scale_pair(a, b, sa, sb));
             }
         }
-        let mut out = [0i32; 8];
-        _mm256_storeu_si256(out.as_mut_ptr().cast(), acc);
-        out
     }
+    acc
 }
 
+/// SAFETY: như `q6k_lanes`.
+#[cfg(test)]
 #[target_feature(enable = "avx2")]
+unsafe fn q6k_block_ints(block: &[u8], q8_block: &[u8]) -> [i32; 8] {
+    let mut lanes = [0i32; 8];
+    // SAFETY: như trên; `lanes` đủ 32 byte.
+    unsafe { _mm256_storeu_si256(lanes.as_mut_ptr().cast(), q6k_lanes(block, q8_block)) };
+    lanes
+}
+
+#[target_feature(enable = "avx2,fma,f16c")]
 pub(super) unsafe fn dot_q6_k_row(weight: &[u8], act: &[u8]) -> f32 {
-    let mut sums = [0f32; 8];
+    let mut sums = _mm256_setzero_ps();
     for (wb, ab) in weight
         .as_chunks::<Q6_K_BLOCK>()
         .0
@@ -386,20 +402,15 @@ pub(super) unsafe fn dot_q6_k_row(weight: &[u8], act: &[u8]) -> f32 {
         .zip(act.as_chunks::<Q8_K_BLOCK>().0)
     {
         // SAFETY: mỗi khối đúng 210 và 292 byte.
-        let aux = unsafe { q6k_block_ints(wb, ab) };
+        let lanes = unsafe { q6k_lanes(wb, ab) };
         let yd = f32::from_le_bytes([ab[0], ab[1], ab[2], ab[3]]);
-        let mut d_bytes = [0u8; 2];
-        d_bytes.copy_from_slice(&wb[208..210]);
-        let d = f16_to_f32(u16::from_le_bytes(d_bytes)) * yd;
-        for (sum, lane) in sums.iter_mut().zip(aux) {
-            *sum += d * (lane as f32);
-        }
+        let d = f16_pair(&wb[206..210])[1] * yd;
+        // Nhân rồi cộng, làm tròn riêng như bản scalar.
+        let part = _mm256_mul_ps(_mm256_set1_ps(d), _mm256_cvtepi32_ps(lanes));
+        sums = _mm256_add_ps(sums, part);
     }
-    let mut sumf = 0f32;
-    for lane in sums {
-        sumf += lane;
-    }
-    sumf
+    // SAFETY: AVX2+FMA bật ở hàm này. Cộng các làn theo thứ tự 0..8.
+    unsafe { hsum_ps(sums) }
 }
 
 #[target_feature(enable = "avx2,fma")]
@@ -425,7 +436,7 @@ mod tests {
     use crate::{GemvDType, Q8kAct, gemv_q8k};
 
     fn avx() -> bool {
-        std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma")
+        crate::dispatch::use_avx()
     }
 
     #[test]
@@ -505,6 +516,46 @@ mod tests {
             let simd = unsafe { super::q6k_block_ints(&block, &act) };
             assert_eq!(scalar, simd);
         }
+    }
+
+    /// Mọi phần tử ở giá trị lớn nhất: tổng trong i16 không được tràn, và mỗi làn vẫn khớp bản scalar.
+    #[test]
+    fn extreme_values_do_not_overflow() {
+        if !avx() {
+            return;
+        }
+        let mut state = 3u64;
+        for q8 in [127u8, 129, 0] {
+            let mut act = vec![0u8; Q8_K_BLOCK];
+            act[..4].copy_from_slice(&1f32.to_le_bytes());
+            act[4..4 + QK_K].fill(q8);
+            let sum = (16 * i16::from(q8.cast_signed())).to_le_bytes();
+            act[4 + QK_K..].as_chunks_mut::<2>().0.fill(sum);
+            for fill in [0u8, 0xff] {
+                let q4 = vec![fill; Q4_K_BLOCK];
+                let mut q6 = vec![fill; Q6_K_BLOCK];
+                for scale in &mut q6[192..208] {
+                    *scale = [127u8, 128][(lcg(&mut state) % 2) as usize];
+                }
+                // SAFETY: test chỉ chạy khi CPU có AVX2; các khối đủ cỡ.
+                let simd = unsafe { super::q4k_block_ints(&q4, &act) };
+                assert_eq!(q4k_block_ints(&q4, &act).unwrap(), simd, "{q8} {fill}");
+                // SAFETY: như trên.
+                let simd = unsafe { super::q6k_block_ints(&q6, &act) };
+                assert_eq!(crate::q6k::q6k_block_ints(&q6, &act), simd, "{q8} {fill}");
+            }
+        }
+    }
+
+    #[test]
+    fn parallel_quantization_matches_one_thread() {
+        let x: Vec<f32> = (0..QK_K * 13)
+            .map(|i| (i as f32 * 0.7).sin() * 5.0)
+            .collect();
+        let pool = crate::pool::WorkerPool::new(4);
+        let many = pool.install(|| Q8kAct::new_parallel(&x).unwrap());
+        assert!(many == Q8kAct::new(&x).unwrap());
+        assert!(Q8kAct::new_parallel(&x[1..]).is_err());
     }
 
     #[test]

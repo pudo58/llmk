@@ -234,7 +234,7 @@ fn host_core(
     crate::gpu::mix_read(inject, None)?;
     attn_tick(1, &mut since);
     // Đã loại trường hợp indexer cần q, nên lõi không đọc `x`.
-    let attn = core(session, cfg, state, w, slot, &[], &qg, k, v, &idx_raw)?;
+    let attn = core(session, cfg, state, w, slot, &[], qg, k, v, &idx_raw)?;
     attn_tick(2, &mut since);
     let y = crate::gpu::gemv_enqueue(w.out.bytes(session), cfg.hidden, &attn)?
         .ok_or_else(|| ExpError::Layout(format!("attn_output lớp {layer} rời card")))?;

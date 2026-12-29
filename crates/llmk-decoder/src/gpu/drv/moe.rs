@@ -311,6 +311,19 @@ impl MoeOps for Device {
             first.push((gate, x_ptr, self.at(off_gate + i * inter)));
             first.push((up, x_ptr, self.at(off_up + i * inter)));
         }
+        // Chỉ một FFN với hệ số 1: đầu ra của `down` đã là kết quả, không cần bảng con trỏ và bước trộn.
+        if routed == 0 && weights == [1.0] {
+            let down = downs[0];
+            if down.rows != hid || down.cols != inter {
+                return Err(GpuError::msg("down lệch hidden"));
+            }
+            self.wait_copies()?;
+            let (gate, up, h) = (self.at(off_gate), self.at(off_up), self.at(off_h));
+            self.launch_joined(&[(gates[0], gate), (ups[0], up)], x_ptr)?;
+            self.launch_swiglu(gate, up, h, inter)?;
+            self.launch_kind(down, h, self.at(off_down))?;
+            return Ok(self.at(off_down));
+        }
         let mut second = Vec::with_capacity(n);
         for (i, down) in downs.iter().copied().enumerate() {
             if down.rows != hid || down.cols != inter {

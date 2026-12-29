@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::gpu::drv::Sketch;
-use llmk_consts::decoder::gpu::sketch::{COLS, CUT, LOW, MIN_SLOTS};
+use llmk_consts::decoder::gpu::sketch::{CUT, DENSE_SPARE, LOW, MIN_SLOTS};
 
 /// Số hàng xếp xen kẽ trong một nhóm: một warp đọc trọn một dòng cache mỗi từ.
 fn lanes() -> usize {
@@ -12,11 +12,11 @@ fn lanes() -> usize {
 /// Bản phác của các hàng Q6_K trong `weight`: `(bit, [scale, sai số] mỗi hàng)`.
 ///
 /// Hàng `w` xấp xỉ bằng `scale * v`, `v` cột = `±1 ± LOW`. `scale` lấy từ `|w|² / (w · v)` nên phần
-/// của `x` cùng hướng với `w` không bị co lại. Sai số là `|w - scale * v| / sqrt(COLS)`: nhân với
+/// của `x` cùng hướng với `w` không bị co lại. Sai số là `|w - scale * v| / sqrt(cols)`: nhân với
 /// `|x|` ra độ lệch chuẩn của điểm thô.
-pub(super) fn sketch_rows(weight: &[u8], rows: usize) -> Option<(Vec<u32>, Vec<f32>)> {
-    let words = COLS / 16;
-    let row_bytes = COLS / 256 * 210;
+pub(super) fn sketch_rows(weight: &[u8], rows: usize, cols: usize) -> Option<(Vec<u32>, Vec<f32>)> {
+    let words = cols / 16;
+    let row_bytes = cols / 256 * 210;
     if rows == 0 || weight.len() != rows * row_bytes {
         return None;
     }
@@ -33,7 +33,7 @@ pub(super) fn sketch_rows(weight: &[u8], rows: usize) -> Option<(Vec<u32>, Vec<f
         for ((bits, meta), weight) in jobs {
             let ok = &ok;
             scope.spawn(move || {
-                let mut w = vec![0f32; COLS];
+                let mut w = vec![0f32; cols];
                 for (row, raw) in weight.chunks_exact(row_bytes).enumerate() {
                     for (block, out) in raw
                         .as_chunks::<210>()
@@ -123,14 +123,17 @@ impl SketchRuntime for Runtime {
         let Some(mat) = self.resident.get(&HostKey::of(weight)) else {
             return Ok(());
         };
-        if !matches!(mat.kind, DevKind::Q6) || mat.cols != COLS {
+        if !matches!(mat.kind, DevKind::Q6) || !Sketch::takes(mat.cols) {
             return Ok(());
         }
-        let (of, rows) = (mat.ptr, mat.rows);
-        let bits_bytes = rows.next_multiple_of(lanes()) * COLS / 4;
+        let (of, rows, cols) = (mat.ptr, mat.rows, mat.cols);
+        let bits_bytes = rows.next_multiple_of(lanes()) * cols / 4;
         let meta_end = (bits_bytes + rows * 8).next_multiple_of(256);
-        let bytes = meta_end + Sketch::work_bytes(rows);
+        let bytes = meta_end + Sketch::work_bytes(rows, cols);
         let (free, _) = self.dev.mem_info()?;
+        if experts == 0 && free < bytes as u64 + DENSE_SPARE {
+            return Ok(());
+        }
         let room = |used: u64| {
             free.saturating_sub(RESERVE + SSM_BUDGET + DECODE_WORK + used)
                 .checked_div(slot)
@@ -140,7 +143,7 @@ impl SketchRuntime for Runtime {
         if after < experts && (after < MIN_SLOTS as u64 || before >= experts) {
             return Ok(());
         }
-        let Some((bits, meta)) = sketch_rows(weight, rows) else {
+        let Some((bits, meta)) = sketch_rows(weight, rows, cols) else {
             return Ok(());
         };
         let ptr = self.dev.alloc(bytes)?;

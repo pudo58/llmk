@@ -58,6 +58,24 @@ impl F32Ptr {
     }
 }
 
+/// Con trỏ ghi byte dùng chung giữa các luồng; mỗi luồng chỉ ghi phần của mình.
+pub(crate) struct BytePtr(*mut u8);
+
+// SAFETY: người dùng bảo đảm các phần ghi không chồng nhau.
+unsafe impl Send for BytePtr {}
+// SAFETY: như trên.
+unsafe impl Sync for BytePtr {}
+
+impl BytePtr {
+    pub(crate) fn new(ptr: *mut u8) -> Self {
+        Self(ptr)
+    }
+
+    pub(crate) fn get(&self) -> *mut u8 {
+        self.0
+    }
+}
+
 pub struct SrcPtr(*const u8);
 
 unsafe impl Send for SrcPtr {}

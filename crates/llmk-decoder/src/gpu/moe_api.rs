@@ -343,6 +343,14 @@ pub(crate) fn prewarm_kick(layer: usize, direct: &[(u64, &[u8])]) -> Result<(), 
     }
 }
 
+/// Cache card đã giữ `least` expert thì thôi lớn thêm: phần VRAM trống là của vùng tạm sắp cấp cho lô.
+pub(crate) fn cap_experts(least: usize) {
+    #[cfg(any(windows, target_os = "linux"))]
+    rt::cap_experts(least);
+    #[cfg(not(any(windows, target_os = "linux")))]
+    let _ = least;
+}
+
 /// Số expert đang nằm trong cache card.
 pub(crate) fn experts_held() -> usize {
     #[cfg(any(windows, target_os = "linux"))]

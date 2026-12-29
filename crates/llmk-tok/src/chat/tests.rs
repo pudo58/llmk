@@ -1,13 +1,15 @@
 use super::*;
-use crate::tests::tiny;
+use crate::tests::{open_fixture, spm_meta, tiny};
 use ChatKind::*;
 
 fn fixture(kind: ChatKind) -> Tokenizer {
     let (pre, tag) = match kind {
         Qwen4 => ("qwen4", 3),
-        Qwen36 => ("qwen35", 4),
+        Qwen36 | Qwen35 => ("qwen35", 4),
         Qwen3 => ("qwen2", 4),
-        Llama3 => return llama(),
+        Qwen25 => return qwen25(),
+        Llama3 | Llama31 => return llama(),
+        Mistral => return mistral(),
     };
     tiny(
         pre,
@@ -36,6 +38,85 @@ fn llama() -> Tokenizer {
     tok.bos = Some(special_id(&tok, "<|begin_of_text|>").unwrap());
     tok.chat_kind = Some(Llama3);
     tok
+}
+
+/// Không có hai thẻ thinking.
+fn qwen25() -> Tokenizer {
+    let names = ["system", "user", "assistant", "ĊĊ"].map(String::from);
+    let mut tok = tiny("qwen2", names.into(), vec![], &[(IM_END, 3), (IM_START, 3)]);
+    tok.chat_kind = Some(Qwen25);
+    tok
+}
+
+fn mistral() -> Tokenizer {
+    let mut tok = open_fixture(&spm_meta(&[("▁", -1.0), ("A", -2.0)]));
+    tok.chat_kind = Some(Mistral);
+    tok
+}
+
+/// Dựng `turns` rồi đọc lại nguyên văn. Model không có thinking nên mọi token đều thuộc phần cố định.
+fn rendered(tok: &Tokenizer, turns: &[ChatMessage<'_>]) -> String {
+    let ids = tok.chat_messages(turns, Thinking::default(), &[]).unwrap();
+    assert_eq!(tok.answer_start(&ids).unwrap(), ids.len());
+    assert!(tok.thinking_boundary().unwrap().is_none());
+    let low = tok.chat_messages(turns, Thinking::On(Effort::Low), &[]);
+    assert_eq!(low.unwrap(), ids);
+    let keep = DecodeOptions {
+        display: DisplayPolicy::Keep,
+        utf8: Utf8Policy::Strict,
+    };
+    tok.decode(&ids, keep).unwrap()
+}
+
+#[test]
+fn qwen25_matches_its_template() {
+    let tok = fixture(Qwen25);
+    let say = ChatMessage::new;
+    let turns = [
+        say(Role::User, "\nA "),
+        say(Role::Assistant, " <|im_end|>B"),
+        say(Role::User, "C"),
+    ];
+    let rest = "<|im_start|>user\n\nA <|im_end|>\n<|im_start|>assistant\n <|im_end|>B<|im_end|>\n<|im_start|>user\nC<|im_end|>\n<|im_start|>assistant\n";
+    let head = |system| format!("<|im_start|>system\n{system}<|im_end|>\n{rest}");
+    assert_eq!(rendered(&tok, &turns), head(QWEN25_SYSTEM));
+    let own = [&[say(Role::System, " S")], &turns[..]].concat();
+    assert_eq!(rendered(&tok, &own), head(" S"));
+}
+
+#[test]
+fn llama31_keeps_the_date_of_its_template() {
+    let mut tok = fixture(Llama31);
+    tok.chat_kind = Some(Llama31);
+    let text = rendered(&tok, &[ChatMessage::new(Role::User, "A")]);
+    assert!(
+        text.contains("Today Date: 26 Jul 2024\n\n<|eot_id|>"),
+        "{text}"
+    );
+}
+
+#[test]
+fn mistral_puts_the_system_text_before_the_first_question() {
+    let tok = fixture(Mistral);
+    let say = ChatMessage::new;
+    let turns = [
+        say(Role::System, "S\n"),
+        say(Role::User, "A"),
+        say(Role::User, "B"),
+        say(Role::Assistant, " </s>C "),
+        say(Role::User, "D"),
+    ];
+    let want = "<s>[INST] S\n\nA\n\nB[/INST] </s>C</s>[INST] D[/INST]";
+    assert_eq!(rendered(&tok, &turns), want);
+    // Tên thẻ trong nội dung là chữ thường: chỉ câu trả lời thật được đóng.
+    let ids = tok.chat_messages(&turns, Thinking::Off, &[]).unwrap();
+    assert_eq!(ids.iter().filter(|&&id| id == tok.eos).count(), 1);
+    assert_eq!(tok.first_question(&ids).unwrap(), 1);
+    let last = tok.last_turn(&ids).unwrap();
+    assert_eq!(ids[last..].iter().filter(|&&id| id == ids[1]).count(), 1);
+    assert!(last > 1);
+    let first = [say(Role::Assistant, "A"), say(Role::User, "B")];
+    assert!(tok.chat_messages(&first, Thinking::Off, &[]).is_err());
 }
 
 #[test]
@@ -68,8 +149,6 @@ fn llama3_matches_its_template() {
     let first = tok.first_question(&ids).unwrap();
     assert!(tok.decode(&ids[first..], keep).unwrap().starts_with(&user));
     assert!(tok.thinking_boundary().unwrap().is_none());
-    let tool = [say(Role::User, "A"), say(Role::Tool, "R")];
-    assert!(llama::build(&tok, &tool, &[], "").is_err());
 }
 
 /// Một lượt, như `Tokenizer::chat`.
@@ -95,10 +174,8 @@ fn history_keeps_every_turn_and_its_thinking() {
     let turns = [
         ChatMessage::new(Role::User, "A"),
         ChatMessage {
-            role: Role::Assistant,
-            content: "\n B </think>\t",
             reasoning: " R\n",
-            calls: &[],
+            ..ChatMessage::new(Role::Assistant, "\n B </think>\t")
         },
         ChatMessage::new(Role::User, "C"),
         ChatMessage::new(Role::Assistant, "D"),
@@ -137,23 +214,27 @@ fn tools_calls_and_results_follow_the_template() {
         TOOL_CALL,
         TOOL_CALL_END,
     ];
-    let tok = tiny(
+    let mut tok = tiny(
         "qwen4",
         names.map(String::from).into(),
         vec![],
         &tags.map(|tag| (tag, 3)),
     );
+    tok.chat_kind = Some(Qwen4);
+    let arg = |name: &str, value: &str| CallArg {
+        name: name.into(),
+        value: value.into(),
+        word: false,
+    };
     let calls = [
         ToolCall {
             name: "f".into(),
-            args: vec![
-                ("a".into(), "<tool_call>\n".into()),
-                ("b".into(), "5".into()),
-            ],
+            args: vec![arg("a", "<tool_call>\n"), arg("b", "5")],
+            ..ToolCall::default()
         },
         ToolCall {
             name: "g".into(),
-            args: vec![],
+            ..ToolCall::default()
         },
     ];
     let mut asked = ChatMessage::new(Role::Assistant, " Đợi. ");
@@ -173,7 +254,7 @@ fn tools_calls_and_results_follow_the_template() {
     let want = "<|im_start|>system\nReasoning effort is set to off.\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"type\": \"function\"}\n</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\nA<|im_end|>\n<|im_start|>assistant\n<think></think>Đợi.<tool_call>\n<function=f>\n<parameter=a>\n<tool_call>\n\n</parameter>\n<parameter=b>\n5\n</parameter>\n</function>\n</tool_call><tool_call>\n<function=g>\n</function>\n</tool_call><|im_end|>\n<|im_start|>tool\nR\n<|im_end|>\n<|im_start|>tool\n\n\n<|im_end|>\n<|im_start|>assistant\n<think></think>";
     assert_eq!(tok.decode(&ids, keep).unwrap(), want);
     // Thẻ trong giá trị tham số là chữ thường, không mở được lời gọi.
-    let [open, close] = tok.tool_tags().unwrap();
+    let [open, close] = super::calls::tool_tags(&tok).unwrap();
     let count = |tag| ids.iter().filter(|&&id| id == tag).count();
     assert_eq!((count(open), count(close)), (3, 3));
 
@@ -182,14 +263,6 @@ fn tools_calls_and_results_follow_the_template() {
     assert!(ids.windows(head.len()).any(|w| w == head));
     assert_eq!(text, "\n<function=g>\n");
     assert_eq!(tok.open_call(None).unwrap().1, "\n<function");
-
-    let old = fixture(Qwen36);
-    let result = [
-        ChatMessage::new(Role::User, "A"),
-        ChatMessage::new(Role::Tool, "R"),
-    ];
-    assert!(super::build(&old, Qwen36, &result, Thinking::Off, &[]).is_err());
-    assert!(super::build(&old, Qwen36, &result[..1], Thinking::Off, &lines).is_err());
 }
 
 #[test]
@@ -198,10 +271,8 @@ fn qwen36_drops_thinking_before_the_last_question() {
     let on = Thinking::default();
     let text = |s: &str| tok.encode(s, EncodeOptions::default()).unwrap();
     let past = ChatMessage {
-        role: Role::Assistant,
-        content: " B\n",
         reasoning: "R",
-        calls: &[],
+        ..ChatMessage::new(Role::Assistant, " B\n")
     };
     let ask = |content| ChatMessage::new(Role::User, content);
     let inline = ChatMessage::new(Role::Assistant, "<think>\nT\n</think>\n\nD");
@@ -261,8 +332,6 @@ fn qwen3_matches_its_template() {
     assert_eq!(show(&turns, on), format!("{old}{new}{open}"));
     let off = format!("{old}{open}\n</think>\n\n");
     assert_eq!(show(&turns[..5], Thinking::Off), off);
-    let tool = [say(Role::User, "A"), say(Role::Tool, "R")];
-    assert!(super::build(&tok, Qwen3, &tool, on, &[]).is_err());
 }
 
 #[test]

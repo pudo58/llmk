@@ -48,6 +48,7 @@ pub(super) fn load(index: &GgufIndex) -> Result<ExpConfig, String> {
         shared: true,
         qk_norm: true,
         rope_pairs: false,
+        qkv_bias: false,
         rope_freqs: Vec::new(),
         hidden,
         vocab: vocab_of(index)?,

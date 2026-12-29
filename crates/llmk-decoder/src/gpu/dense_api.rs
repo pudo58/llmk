@@ -19,14 +19,17 @@ pub(crate) struct DenseBatch {
     pub(super) span: Option<FullShape>,
 }
 
-/// Hình dạng attention mà `attn_full.ptx` nhận: head 128, nhìn cả prefix, không cổng.
+/// Hình dạng attention mà `attn_full.ptx` nhận: head 128 hoặc 64, nhìn cả prefix, không cổng.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct FullShape {
     pub n_q: usize,
     pub n_kv: usize,
+    pub head: usize,
     pub hidden: usize,
     /// RoPE xoay cặp chiều liền nhau (`llama`).
     pub pairs: bool,
+    /// q, k, v cộng bias sau phép chiếu (`qwen2`), khi đó không có norm q/k.
+    pub bias: bool,
 }
 
 impl FullShape {
@@ -34,9 +37,10 @@ impl FullShape {
         (n_q, n_kv, head): (usize, usize, usize),
         hidden: usize,
         pairs: bool,
+        bias: bool,
     ) -> Option<Self> {
-        use llmk_consts::decoder::gpu::drv::attn_full::{GROUP_MAX, HEAD};
-        let fits = head == HEAD
+        use llmk_consts::decoder::gpu::drv::attn_full::{GROUP_MAX, HEADS};
+        let fits = HEADS.contains(&head)
             && n_kv > 0
             && n_q > 0
             && n_q.is_multiple_of(n_kv)
@@ -47,8 +51,10 @@ impl FullShape {
         fits.then_some(Self {
             n_q,
             n_kv,
+            head,
             hidden,
             pairs,
+            bias,
         })
     }
 }
@@ -93,12 +99,12 @@ pub(crate) fn attention_dense(
     }
 }
 
-/// Attention nhìn cả prefix của một lô `n` token, head 128 (`attn_full.ptx`).
+/// Attention nhìn cả prefix của một lô `n` token (`attn_full.ptx`).
 #[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) struct FullAttention<'a> {
     /// q, k, v, output.
     pub weights: [&'a [u8]; 4],
-    /// Rỗng khi model không chuẩn hoá q/k.
+    /// Norm q, k. Có `shape.bias`: phần đầu là bias của q, k, v nối liền. Rỗng khi model không có cả hai.
     pub norms: [&'a [u8]; 2],
     pub slot: usize,
     /// Số lớp attention của model và số vị trí nên chừa: K/V của mọi lớp được cấp cùng lúc.
@@ -109,7 +115,7 @@ pub(crate) struct FullAttention<'a> {
     pub out: u64,
     pub n: usize,
     pub shape: FullShape,
-    /// `[n, 64]` cặp `(sin, cos)`.
+    /// `[n, head / 2]` cặp `(sin, cos)`.
     pub table: &'a [f32],
     pub eps: f32,
     /// K, V của mọi vị trí trước lô.
@@ -131,6 +137,53 @@ pub(crate) fn attention_full(
     {
         let _ = (plan, job);
         Ok(false)
+    }
+}
+
+/// Xem `rt::layers_grow`.
+pub(crate) fn layers_grow(session: &llmk_core::Session) -> Result<(), GemvError> {
+    #[cfg(any(windows, target_os = "linux"))]
+    {
+        rt::layers_grow(session)
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        let _ = session;
+        Ok(())
+    }
+}
+
+/// Xem `rt::layer_enter`. `room`: (số vị trí K/V cần chỗ, số giá trị K của một vị trí).
+pub(crate) fn layer_enter(
+    session: &llmk_core::Session,
+    layer: usize,
+    room: (usize, usize),
+) -> Result<(), GemvError> {
+    #[cfg(any(windows, target_os = "linux"))]
+    {
+        rt::layer_enter(session, layer, room)
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        let _ = (session, layer, room);
+        Ok(())
+    }
+}
+
+/// Xem `rt::layer_leave`.
+pub(crate) fn layer_leave(
+    session: &llmk_core::Session,
+    layer: usize,
+    next: bool,
+) -> Result<(), GemvError> {
+    #[cfg(any(windows, target_os = "linux"))]
+    {
+        rt::layer_leave(session, layer, next)
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        let _ = (session, layer, next);
+        Ok(())
     }
 }
 

@@ -174,6 +174,10 @@ impl ExpModel {
         self.plan.layer_fallback()
     }
 
+    pub(crate) fn plain_ffn(&self) -> bool {
+        self.cfg.dense()
+    }
+
     /// Xem `ffn::fill_card`.
     pub(crate) fn fill_card(&self, session: &mut Session) -> Result<usize, ExpError> {
         super::super::ffn::fill_card(session, &self.cfg, &self.weights.layers)

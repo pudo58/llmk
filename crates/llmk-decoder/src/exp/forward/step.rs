@@ -32,6 +32,9 @@ pub(super) fn run(
     ple: Option<&PleToken>,
 ) -> Result<Option<Vec<f32>>, ExpError> {
     let start = Instant::now();
+    if model.cfg.dense() {
+        crate::gpu::layers_grow(session)?;
+    }
     if !crate::gpu::res_write(&seq.state.residual)? {
         return Ok(None);
     }
@@ -90,7 +93,7 @@ pub(super) fn run(
     if flow.mode.block {
         crate::gpu::flow_close()?;
     }
-    crate::gpu::mix_read(&mut [], Some(&mut mixed))?;
+    crate::gpu::mix_ahead(&mut mixed)?;
     if flow.mode.block {
         model.flow_finish(&flow, &mut seq.state)?;
     }

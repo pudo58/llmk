@@ -14,6 +14,7 @@ pub enum OutValue {
     F32(f32),
     I32Array(Vec<i32>),
     BoolArray(Vec<bool>),
+    F32Array(Vec<f32>),
 }
 
 #[derive(Clone, Debug)]
@@ -109,6 +110,14 @@ pub fn write_gguf(
                 push_u64(&mut out, items.len() as u64);
                 for item in items {
                     push_u32(&mut out, *item as u32);
+                }
+            }
+            OutValue::F32Array(items) => {
+                push_u32(&mut out, 9);
+                push_u32(&mut out, 6);
+                push_u64(&mut out, items.len() as u64);
+                for item in items {
+                    push_u32(&mut out, item.to_bits());
                 }
             }
             OutValue::BoolArray(items) => {

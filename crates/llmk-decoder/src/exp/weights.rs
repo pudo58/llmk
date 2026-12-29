@@ -94,6 +94,10 @@ pub struct AttnWeights {
     pub qk_norm: Option<[ResidentId; 2]>,
     pub q_norm_f32: Vec<f32>,
     pub k_norm_f32: Vec<f32>,
+    /// Bias của q, k, v nối liền; rỗng khi model không có.
+    pub bias: Vec<f32>,
+    /// `bias` dạng byte cho card, địa chỉ không đổi khi model còn mở.
+    pub bias_raw: Vec<u8>,
     pub indexer: Option<Indexer>,
     pub plan: AttentionPlan,
 }
@@ -105,8 +109,11 @@ pub struct Indexer {
 }
 
 impl AttnWeights {
-    /// Byte norm q, k; rỗng khi model không có.
-    pub fn norms<'a>(&self, session: &'a Session) -> [&'a [u8]; 2] {
+    /// Byte norm q, k, hoặc `[bias, rỗng]` khi model cộng bias; rỗng khi model không có cả hai.
+    pub fn norms<'a>(&'a self, session: &'a Session) -> [&'a [u8]; 2] {
+        if !self.bias.is_empty() {
+            return [&self.bias_raw, &[]];
+        }
         self.qk_norm
             .map_or([&[]; 2], |ids| ids.map(|id| session.resident(id)))
     }
@@ -318,6 +325,12 @@ pub(super) fn load_block(
         q_norm_f32 = f32_named(session, &q)?;
         k_norm_f32 = f32_named(session, &k)?;
     }
+    let mut bias = Vec::new();
+    if cfg.qkv_bias {
+        for part in ["attn_q.bias", "attn_k.bias", "attn_v.bias"] {
+            bias.extend(f32_named(session, &name(part))?);
+        }
+    }
     let idx_k = name("indexer.k_proj.weight");
     Ok(BlockWeights::Attn(AttnWeights {
         plan: attention,
@@ -325,6 +338,8 @@ pub(super) fn load_block(
         qk_norm,
         q_norm_f32,
         k_norm_f32,
+        bias_raw: bias.iter().flat_map(|v| v.to_le_bytes()).collect(),
+        bias,
         proj: [
             id(name("attn_q.weight"))?,
             id(name("attn_k.weight"))?,

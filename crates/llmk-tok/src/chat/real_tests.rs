@@ -106,10 +106,8 @@ fn history_matches_the_reference_template() {
     let [four, three] = models();
     let user = |text| ChatMessage::new(Role::User, text);
     let bot = |content, reasoning| ChatMessage {
-        role: Role::Assistant,
-        content,
         reasoning,
-        calls: &[],
+        ..ChatMessage::new(Role::Assistant, content)
     };
     let first = [
         ChatMessage::new(Role::System, " Bạn là An. "),

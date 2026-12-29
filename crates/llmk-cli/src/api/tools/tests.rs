@@ -14,7 +14,7 @@ fn tools(fields: &str) -> Result<Tools, String> {
 
 /// Đọc `text` theo từng mẩu `step` ký tự. Trả tên, JSON tham số, và chữ không phải lời gọi.
 fn read(tools: &Arc<Tools>, text: &str, step: usize) -> (Vec<String>, String, Option<String>) {
-    let mut call = CallReader::new(tools.clone());
+    let mut call = TagCall::new(tools.clone());
     let mut out = Vec::new();
     let chars: Vec<char> = text.chars().collect();
     for part in chars.chunks(step) {

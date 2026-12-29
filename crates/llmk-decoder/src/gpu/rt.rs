@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 use super::{
     AttnJob, DeltaJob, DevForm, ExpertHold, ExpertJob, GdnJob, GpuError, HcJob, MatSpec, RESERVE,
-    SharedMats, owner::access, resident_mats, vram_layout,
+    SharedMats, layer_part, layer_plan, owner::access, places, resident_mats, vram_layout,
 };
 
 mod arena;
@@ -28,8 +28,11 @@ use llmk_consts::decoder::gpu::rt::{
 
 mod attn_full;
 mod gemv;
+mod guest;
 pub(crate) use attn_full::attention_full;
 pub(crate) use gemv::*;
+use guest::LayerRuntime;
+pub(crate) use guest::{layer_enter, layer_leave, layers_grow};
 mod moe;
 pub(crate) use moe::*;
 mod moe_batch;
@@ -267,6 +270,8 @@ pub(crate) struct Runtime {
     later: Vec<u64>,
     /// Bản phác của LM head, `None` khi không dựng.
     sketch: Option<super::drv::Sketch>,
+    /// Chỗ của từng lớp khi model FFN thường có thể lớn hơn card.
+    layers: guest::Layers,
     ahead: sketch::LmAhead,
     /// Đang nhường VRAM cho ứng dụng khác (`rt/share.rs`).
     lent: Option<share::Lent>,
@@ -304,6 +309,7 @@ impl Runtime {
             lost: Vec::new(),
             later: Vec::new(),
             sketch: None,
+            layers: Default::default(),
             ahead: Default::default(),
             lent: None,
         }
@@ -315,15 +321,41 @@ pub(super) fn open(session: &Session) -> Result<Runtime, GpuError> {
     let dev = Device::open()?;
     let (free, _) = dev.mem_info()?;
     let budget = free.saturating_sub(RESERVE);
-    if layout.pinned > budget {
+    let split = layer_plan(session.index()).map_err(GpuError::msg)?;
+    let whole = layout.pinned <= budget;
+    let whole = whole && split.as_ref().is_none_or(|plan| plan.whole(free));
+    let home = split.as_ref().map_or([0; 2], |plan| match whole {
+        true => [plan.layers.len(); 2],
+        false => plan.home(free).unwrap_or([0; 2]),
+    });
+    if !whole && home == [0; 2] {
         return Err(GpuError::msg(format!(
             "VRAM còn {free} byte, phần resident cần {} cộng {} byte đệm",
             layout.pinned, RESERVE
         )));
     }
     let name = dev.name()?;
-    let mats = resident_mats(session.index()).map_err(GpuError::msg)?;
+    let mut mats = resident_mats(session.index()).map_err(GpuError::msg)?;
     let mut rt = Runtime::bare(dev, name);
+    let mut pinned = layout.pinned;
+    if let Some(plan) = &split {
+        match guest::Layers::new(session, &mats, plan.layers.len(), home) {
+            Ok(layers) => rt.layers = layers,
+            // Card chứa cả model thì không chia lớp được cũng không sao.
+            Err(_) if whole => {}
+            Err(err) => return Err(err),
+        }
+        if !whole {
+            pinned = plan.bytes(home);
+            eprintln!(
+                "llmk: card giữ attention của {}/{all} lớp và FFN của {}/{all} lớp; phần còn lại tính trên CPU lúc viết, và lần lượt lên card lúc đọc prompt",
+                home[0],
+                home[1],
+                all = plan.layers.len()
+            );
+        }
+    }
+    mats.retain(|mat| on_card(&mat.name, home, split.is_some()));
     rt.pin(session, &mats)?;
     rt.open_sketch(session, (layout.slot, layout.count))?;
     let (free, _) = rt.dev.mem_info()?;
@@ -363,7 +395,7 @@ pub(super) fn open(session: &Session) -> Result<Runtime, GpuError> {
     eprintln!(
         "llmk: GPU {}, ghim {:.2} GiB, {} slot expert (Q4/Q6 giữ byte lượng tử)",
         rt.name,
-        layout.pinned as f64 / (1u64 << 30) as f64,
+        pinned as f64 / (1u64 << 30) as f64,
         rt.cap
     );
     if rt.dev.mem.fixed != 0 {
@@ -375,8 +407,14 @@ pub(super) fn open(session: &Session) -> Result<Runtime, GpuError> {
     }
     let _ = std::io::stderr().flush();
     // Card đã có mọi ma trận resident: trả RAM của bản host.
-    session.release_residents();
+    session.release_residents(|name| on_card(name, home, split.is_some()));
     Ok(rt)
+}
+
+/// Tensor `name` nằm sẵn trên card khi attention, FFN của `home` lớp đầu ở đó. `split`: model chia lớp được.
+fn on_card(name: &str, home: [usize; 2], split: bool) -> bool {
+    let here = |layer: u32| (layer as usize) < home[layer_part(name)];
+    !split || llmk_core::block_layer(name).is_none_or(here)
 }
 
 /// Tên card của runtime đang gắn.

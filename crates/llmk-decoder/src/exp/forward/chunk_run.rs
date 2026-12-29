@@ -66,6 +66,8 @@ pub(super) struct ChunkRun<'a> {
     pub(super) hc_mma: bool,
     pub(super) cap: usize,
     pub(super) keep_warm: bool,
+    /// Lô prefill bất kỳ, đủ điều kiện chép trước expert của các lớp sau (`load_ahead`).
+    pub(super) steady: bool,
     pub(super) slots: &'a [u64],
     pub(super) ys: u64,
     pub(super) bytes: usize,
@@ -120,6 +122,15 @@ impl<'a> ChunkRun<'a> {
         let _ = super::super::attn::take_core_ms();
         let verify = super::super::ffn::MissOnCpu::active();
         let cap = crate::gpu::expert_slots();
+        let steady = copy_plan::keep_warm(
+            lot.purpose != ChunkPurpose::Decode,
+            warm,
+            cap,
+            cfg.experts,
+            model.plan.lot_router(),
+            super::super::ffn::chunk_gpu_on,
+            session.plan().file.decision.mode == llmk_core::ExpertMode::Preload,
+        );
         Self {
             dense: crate::gpu::DenseBatch::new(n, model.plan.window),
             rope: None,
@@ -166,15 +177,8 @@ impl<'a> ChunkRun<'a> {
             // `LLMK_GPU_HC_MMA` chỉ áp cho prefill theo lô; lượt kiểm/nạp lại decode giữ FP32.
             hc_mma: !verify && model.plan.hc_mma,
             cap,
-            keep_warm: copy_plan::keep_warm(
-                lot.purpose == ChunkPurpose::BeforeWarm,
-                warm,
-                cap,
-                cfg.experts,
-                model.plan.lot_router(),
-                super::super::ffn::chunk_gpu_on,
-                session.plan().file.decision.mode == llmk_core::ExpertMode::Preload,
-            ),
+            keep_warm: steady && lot.purpose == ChunkPurpose::BeforeWarm,
+            steady,
             slots: lot.slots,
             ys: lot.ys,
             bytes: lot.bytes,

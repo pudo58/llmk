@@ -3,6 +3,9 @@ use super::*;
 mod bpe;
 #[cfg(test)]
 mod real_tests;
+mod spm;
+#[cfg(test)]
+mod spm_tests;
 #[cfg(test)]
 mod tests;
 
@@ -30,11 +33,17 @@ impl Tokenizer {
         };
 
         let mut bpe = bpe::Bpe::default();
+        let mut pieces = spm::Spm::default();
         let mut rest = text;
         while !rest.is_empty() {
             let found = special::find(self, rest, options.special);
             let end = found.map_or(rest.len(), |(pos, _)| pos);
-            for part in self.profile.pre.split(&rest[..end]) {
+            let spm = self.profile.pre == Pre::Spm;
+            if spm {
+                pieces.run(self, &rest[..end], &mut emit)?;
+            }
+            let parts = if spm { "" } else { &rest[..end] };
+            for part in self.profile.pre.split(parts) {
                 let bytes = part.as_bytes();
                 if let &[byte] = bytes {
                     emit(self.byte_id(byte))?;

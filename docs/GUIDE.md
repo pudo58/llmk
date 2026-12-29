@@ -38,9 +38,9 @@ A short question gets its first word 4–5 seconds after you launch the command.
 | Model | What works |
 | --- | --- |
 | Qwen4-35B-A3B (`qwen4exp`) | Everything |
-| Qwen3.5, Qwen3.6-35B-A3B (`qwen35moe`) | Chat and API. No tool calls yet. Past 16,384 tokens attention moves to the CPU and becomes several times slower |
-| Qwen3-30B-A3B (`qwen3moe`) | Experimental: chat and API, no tool calls. Long prompts read about as fast as Qwen4 on an RTX 4060 |
-| Qwen3 (`qwen3`), Llama 3.2 (`llama`) | Experimental: chat and API, no tool calls. The whole model must fit on the card, otherwise it runs on the CPU. Checked on Qwen3-0.6B, Qwen3-4B and Llama-3.2-3B |
+| Qwen3.5, Qwen3.6-35B-A3B (`qwen35moe`) | Chat, API and tool calls. Past 16,384 tokens attention moves to the CPU and becomes several times slower |
+| Qwen3-30B-A3B (`qwen3moe`) | Experimental: chat, API and tool calls. Long prompts read about as fast as Qwen4 on an RTX 4060 |
+| Qwen3 (`qwen3`), Qwen2.5 (`qwen2`), Llama 3.1 and 3.2, Mistral 7B v0.3 (`llama`) | Experimental: chat, API and tool calls. When the card cannot hold the whole model, part of it runs on the CPU while writing; prompts are still read on the card. Checked on Qwen3-0.6B, 4B and 14B, Qwen2.5-1.5B and 7B, Llama-3.2-1B and 3B, Llama-3.1-8B and Mistral-7B-v0.3; chat needs the template of one of these |
 
 Any other architecture is rejected when the model is opened.
 
@@ -52,7 +52,7 @@ llmk keeps every flag you set, chooses the rest, and prints its choices.
 | --- | --- | --- |
 | Card | Used when the GPU is Ampere or newer and free VRAM holds the model's resident weights (about 1.6 GiB). It does not need to hold every expert. Otherwise llmk runs on the CPU and prints why | `--gpu`, `--cpu` |
 | RAM | The smallest budget that loads the whole model. If RAM is short, experts are read from the SSD on demand, with a budget of free RAM minus 1 GiB | `--ram 24GiB` |
-| Context | `run`: just enough for the prompt and the answer. `serve`, `api`: 32,768, or 8,192 on the CPU or when the model does not fit in RAM. For `qwen3` and `llama`, at most what fits on the card with the model (about 25,000 for Qwen3-4B on 8 GB); a longer `--ctx` prints a warning | `--ctx` |
+| Context | `run`: just enough for the prompt and the answer. `serve`, `api`: 32,768, or 8,192 on the CPU or when the model does not fit in RAM. For `qwen3`, `qwen2` and `llama` that fit on the card, at most what fits next to the model (about 25,000 for Qwen3-4B on 8 GB); a longer `--ctx` prints a warning | `--ctx` |
 | New tokens | Chat 4,096, plain text 1,024, id files, `bench` and `tune` 128 | `--max-new` |
 
 If you set `--ram` to a number, add `--gpu` to use the card.
@@ -129,10 +129,12 @@ Other sampling parameters such as `presence_penalty` are ignored. Images, `n` ot
 
 ## Tool calls and OpenCode
 
-Tools work as in OpenAI's API: send `tools`, the model returns `tool_calls`, you run them and send the results back as `tool` messages. llmk never runs a tool itself. Qwen4 only.
+Tools work as in OpenAI's API: send `tools`, the model returns `tool_calls`, you run them and send the results back as `tool` messages. llmk never runs a tool itself. Works with every supported model.
 
 - `tool_choice` accepts `auto`, `none`, `required` or a tool name. `parallel_tool_calls: false` stops after the first call.
-- llmk does not force the model to follow the schema, so check the arguments yourself.
+- llmk does not force the model to follow the schema, so check the arguments yourself. For the models that write calls as JSON (all but Qwen4, 3.5 and 3.6) it repairs common slips: numbers and lists written as strings, unescaped quotes, missing closing brackets.
+- Leave thinking on when using tools with Qwen4. With it off, the model sometimes picks the wrong tool; llama.cpp shows the same.
+- Llama makes one call per answer, and often calls a tool when none is needed. Mistral 7B sometimes answers with text instead of a call; `tool_choice` forces one. With tools, Mistral rereads the whole conversation at every new question, because its format puts the tool list right before the last one.
 - Text in tool definitions and results cannot fake the model's control tokens, but it can still try to persuade the model. Ask the user before running any tool with consequences.
 
 **OpenCode.** Run `llmk api --model Qwen4-35B-A3B-Q4_K_M.gguf --ctx 131072`, then create `~/.config/opencode/opencode.json`:
@@ -282,8 +284,8 @@ The defaults are the fastest settings measured. The variables below are for expe
 | `LLMK_PREFILL_TAIL` | auto | Last tokens read one by one: 0 when RAM holds half the experts, otherwise 128 |
 | `LLMK_PREFILL_WARM` | 128 | After reading, copy the experts used most in the last N tokens to the card. `0`: off |
 | `LLMK_PREFILL_GPU` | on | `0`: compute experts that are not on the card with the CPU |
-| `LLMK_GPU_HC_MMA` | 5 | `0`: compute HC in FP32 instead of FP16 |
-| `LLMK_GPU_INT8` | on | `0`: `qwen3` and `llama` read prompts with FP16 products instead of 8-bit ones. Closer to FP32, about 35% slower |
+| `LLMK_GPU_HC_MMA` | 6 | `0`: compute HC in FP32; `5`: in FP16 instead of integers |
+| `LLMK_GPU_INT8` | on | `0`: `qwen3`, `qwen2` and `llama` read prompts with FP16 products instead of 8-bit ones. Closer to FP32, about 35% slower |
 | `LLMK_GPU_MOE_MMA_MIN` | 16 | Experts with at least this many tokens run on Tensor Cores. `0`: off |
 | `LLMK_GPU_DENSE_WINDOW` | 512 | Rows per chunk for DeltaNet, 64–4096 |
 | `LLMK_GPU_PREFETCH_MAX` | 128 | Most experts copied ahead for the next layer |

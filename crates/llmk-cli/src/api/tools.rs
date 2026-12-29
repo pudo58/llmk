@@ -1,6 +1,6 @@
 //! Gọi tool: khai báo của bên gọi, và lời gọi model đang viết.
 //!
-//! Qwen4 viết lời gọi giữa hai thẻ `<tool_call>`:
+//! Qwen4, 3.6 và 3.5 viết lời gọi giữa hai thẻ `<tool_call>`:
 //!
 //! ```text
 //! <function=tên>
@@ -10,16 +10,21 @@
 //! </function>
 //! ```
 //!
-//! `CallReader` đổi dần nó thành tên và JSON tham số của OpenAI. llmk không chạy tool và không ép model theo
+//! Các model khác viết JSON (`json_call.rs`). `CallReader` đổi dần cả hai thành tên và JSON tham số của
+//! OpenAI. llmk không chạy tool và không ép model theo
 //! đúng schema: bên gọi tự kiểm tham số.
 
 use std::sync::Arc;
 
 use llmk_consts::tok::chat::{FUNCTION, FUNCTION_END, PARAMETER, PARAMETER_END};
+use llmk_tok::CallShape;
 
 use super::http::Refusal;
 use super::json::{Json, quote};
 use crate::text::escape_json;
+
+mod json_call;
+use json_call::JsonCalls;
 
 /// `tool_choice`. `none` thì coi như yêu cầu không có tool nào.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -194,9 +199,69 @@ enum At {
     Done,
 }
 
-/// Đọc dần chữ giữa hai thẻ `<tool_call>`.
+/// Đọc dần phần lời gọi của câu trả lời. Mỗi mảnh ra kèm số thứ tự của lời gọi trong phần đó.
 #[derive(Debug)]
-pub(super) struct CallReader {
+pub(super) enum CallReader {
+    Tags(TagCall),
+    Json(JsonCalls),
+}
+
+impl CallReader {
+    /// `bare`: phần này không mở bằng thẻ.
+    pub fn new(tools: Arc<Tools>, shape: CallShape, bare: bool) -> Self {
+        if shape.json {
+            Self::Json(JsonCalls::new(tools, bare))
+        } else {
+            Self::Tags(TagCall::new(tools))
+        }
+    }
+
+    /// Trả chữ đã đọc ngay khi biết nó không phải lời gọi.
+    pub fn push(&mut self, text: &str, out: &mut Vec<(usize, Piece)>) -> Option<String> {
+        match self {
+            Self::Tags(call) => {
+                let mut pieces = Vec::new();
+                call.push(text, &mut pieces);
+                out.extend(pieces.into_iter().map(|piece| (0, piece)));
+                None
+            }
+            Self::Json(calls) => calls.push(text, out),
+        }
+    }
+
+    /// Số lời gọi đã trọn vẹn khi không có thẻ đóng để báo.
+    pub fn done(&self) -> usize {
+        match self {
+            Self::Tags(_) => 0,
+            Self::Json(calls) => calls.done,
+        }
+    }
+
+    /// Chữ đang giữ có thể vẫn là câu trả lời thường.
+    pub fn doubtful(&self) -> bool {
+        matches!(self, Self::Json(calls) if calls.doubtful())
+    }
+
+    /// Hết phần lời gọi: số lời gọi, hoặc chữ đã đọc nếu nó không phải lời gọi.
+    pub fn finish(self, out: &mut Vec<(usize, Piece)>) -> Result<usize, String> {
+        match self {
+            Self::Tags(call) => {
+                let mut pieces = Vec::new();
+                let text = call.finish(&mut pieces);
+                out.extend(pieces.into_iter().map(|piece| (0, piece)));
+                text.map_or(Ok(1), Err)
+            }
+            Self::Json(mut calls) => {
+                let text = calls.finish(out);
+                text.map_or(Ok(calls.done), Err)
+            }
+        }
+    }
+}
+
+/// Lời gọi của Qwen4, 3.6 và 3.5, giữa hai thẻ `<tool_call>`.
+#[derive(Debug)]
+pub(super) struct TagCall {
     tools: Arc<Tools>,
     /// Chỉ số của tool đang gọi trong `tools`.
     spec: Option<usize>,
@@ -206,7 +271,7 @@ pub(super) struct CallReader {
     held: String,
 }
 
-impl CallReader {
+impl TagCall {
     pub fn new(tools: Arc<Tools>) -> Self {
         Self {
             tools,

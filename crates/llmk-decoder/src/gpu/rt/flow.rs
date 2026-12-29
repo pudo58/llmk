@@ -10,7 +10,22 @@ impl Runtime {
     /// ngay ở đây, trước khi chọn chế độ token: đẩy giữa token làm MoE chạy liền trượt expert.
     /// Không còn gì để đẩy thì để attention báo lỗi như thường.
     fn kv_ahead(&mut self, (slots, need, kv_dim): (usize, usize, usize)) -> Result<(), GpuError> {
-        for slot in 0..slots {
+        let short = |rt: &Self| {
+            let home = rt.layers.kv_slots(slots);
+            (0..home)
+                .any(|slot| rt.dev.attn_kv_full(slot, need))
+                .then_some(home)
+        };
+        // Model FFN thường không có expert để đẩy, và Windows không báo thiếu VRAM: hỏi trước rồi trả bớt trọng số.
+        while self.layers.home[0] > 0
+            && let Some(home) = short(self)
+        {
+            let missing = super::super::drv::kv_missing(&self.dev, home, need, kv_dim);
+            if self.dev.mem_info()?.0 >= missing + RESERVE || !self.drop_part()? {
+                break;
+            }
+        }
+        for slot in 0..self.layers.kv_slots(slots) {
             while self.dev.attn_kv_full(slot, need) {
                 match self.dev.attn_kv_reserve(slot, need, kv_dim, true) {
                     Ok(()) => break,

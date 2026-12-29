@@ -5,13 +5,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
 
 use llmk_decoder::{DecodeSession, DecodeTiming, Finish, Marks, Sampling, Talk, Talks, Watch};
-use llmk_tok::{Role, Thinking, TokError, Tokenizer};
+use llmk_tok::{CallShape, EncodeOptions, Role, Thinking, TokError, Tokenizer};
 
 use super::history::History;
 use super::http::Refusal;
 use super::reply::{StopText, Usage};
 use super::request::ChatRequest;
-use super::tools::{CallReader, Pick, Tools};
+use super::tools::{CallReader, Pick, Piece, Tools};
 use super::{Event, fits};
 use crate::text::{self, Answer};
 
@@ -21,8 +21,12 @@ struct Writer<'a> {
     stops: StopText,
     out: Sender<Event>,
     tools: Arc<Tools>,
-    /// Thẻ mở và đóng lời gọi. `None` khi yêu cầu không có tool.
-    tags: Option<[u32; 2]>,
+    /// Cách model viết lời gọi. `None` khi yêu cầu không có tool.
+    shape: Option<CallShape>,
+    /// Được gọi nhiều tool trong câu này.
+    many: bool,
+    /// Câu trả lời đã có chữ, nên `{` không còn là đầu của một lời gọi.
+    begun: bool,
     /// Dừng ngay sau token này: lời gọi bắt buộc sẽ được mở ở đó.
     pause: Option<u32>,
     call: Option<CallReader>,
@@ -42,7 +46,8 @@ impl Writer<'_> {
     fn token(&mut self, id: u32) -> bool {
         let mut fresh = String::new();
         // Thẻ nằm trong phần suy nghĩ thì không phải lời gọi.
-        let tag = self.tags.filter(|_| !self.words.thinks());
+        let shape = self.shape.filter(|_| !self.words.thinks());
+        let called = self.call.as_ref().is_some_and(|call| call.done() > 0);
         let more = match self.words.push(id, &mut fresh) {
             Ok(more) => more && self.pause != Some(id),
             Err(err) => {
@@ -51,15 +56,17 @@ impl Writer<'_> {
             }
         };
         self.route(&fresh);
-        match tag {
-            Some([open, _]) if id == open => {
+        match shape {
+            Some(shape) if id == shape.open => {
                 self.close();
-                self.open("");
+                self.open("", false);
             }
-            Some([_, close]) if id == close && self.call.is_some() => {
+            Some(shape) if shape.close == Some(id) && self.call.is_some() => {
                 self.close();
-                return more && self.tools.many;
+                return more && self.many;
             }
+            // Không có thẻ đóng: để model tự kết câu, viết tiếp sau lời gọi duy nhất thì dừng.
+            Some(shape) if shape.close.is_none() && called && !self.many => return false,
             _ => {}
         }
         more && !self.stops.hit
@@ -67,13 +74,21 @@ impl Writer<'_> {
 
     /// Chữ mới thuộc về lời gọi đang mở, hoặc là câu trả lời.
     fn route(&mut self, fresh: &str) {
+        if self.shape.is_some_and(|shape| shape.bare) && !self.begun && !fresh.trim().is_empty() {
+            self.begun = true;
+            if self.call.is_none() && fresh.trim_start().starts_with('{') {
+                self.open("", true);
+            }
+        }
         if let Some(call) = &mut self.call {
             let mut pieces = Vec::new();
-            call.push(fresh, &mut pieces);
-            for piece in pieces {
-                let _ = self.out.send(Event::Call(self.calls, piece));
-            }
+            let text = call.push(fresh, &mut pieces);
+            self.send(pieces);
             self.text(String::new());
+            if let Some(text) = text {
+                self.call = None;
+                self.route(&text);
+            }
         } else {
             // Xuống dòng giữa hai lời gọi không phải câu trả lời.
             let fresh = if self.calls > 0 && fresh.trim().is_empty() {
@@ -87,11 +102,21 @@ impl Writer<'_> {
     }
 
     /// Mở một lời gọi, `head` là phần đã viết sẵn trong prompt.
-    fn open(&mut self, head: &str) {
+    /// `bare`: model không viết thẻ mở.
+    fn open(&mut self, head: &str, bare: bool) {
+        let Some(shape) = self.shape else {
+            return;
+        };
         let content = self.stops.finish();
         self.text(content);
-        self.call = Some(CallReader::new(self.tools.clone()));
+        self.call = Some(CallReader::new(self.tools.clone(), shape, bare));
         self.route(head);
+    }
+
+    fn send(&self, pieces: Vec<(usize, Piece)>) {
+        for (at, piece) in pieces {
+            let _ = self.out.send(Event::Call(self.calls + at, piece));
+        }
     }
 
     fn close(&mut self) {
@@ -101,12 +126,10 @@ impl Writer<'_> {
         let mut pieces = Vec::new();
         match call.finish(&mut pieces) {
             // Không đọc ra tên tool: đưa nguyên văn cho người dùng còn hơn làm mất.
-            Some(text) => self.text(text),
-            None => {
-                for piece in pieces {
-                    let _ = self.out.send(Event::Call(self.calls, piece));
-                }
-                self.calls += 1;
+            Err(text) => self.text(text),
+            Ok(calls) => {
+                self.send(pieces);
+                self.calls += calls;
             }
         }
     }
@@ -115,7 +138,7 @@ impl Writer<'_> {
         let mut fresh = String::new();
         self.words.finish(&mut fresh)?;
         self.route(&fresh);
-        if finish == Finish::End {
+        if finish == Finish::End || self.call.as_ref().is_some_and(CallReader::doubtful) {
             self.close();
         }
         let content = self.stops.finish();
@@ -167,6 +190,10 @@ impl<'a> Live<'a> {
             prefix: tok.first_question(&ids).map_err(bad)?,
             question: tok.answer_start(&ids).map_err(bad)?,
         };
+        let shape = match tools.lines.is_empty() {
+            true => None,
+            false => Some(tok.call_shape().map_err(bad)?),
+        };
         let mut head = match &tools.pick {
             Pick::Auto => None,
             Pick::Any => Some(tok.open_call(None).map_err(bad)?),
@@ -179,10 +206,9 @@ impl<'a> Live<'a> {
             stops: StopText::new(chat.stop.clone()),
             out,
             tools: tools.clone(),
-            tags: match tools.lines.is_empty() {
-                true => None,
-                false => Some(tok.tool_tags().map_err(bad)?),
-            },
+            many: tools.many && shape.is_none_or(|shape| shape.many),
+            shape,
+            begun: false,
             pause: None,
             call: None,
             calls: 0,
@@ -192,11 +218,14 @@ impl<'a> Live<'a> {
         if thinking == Thinking::Off || boundary.is_none() {
             if let Some((more, text)) = head.take() {
                 ids.extend(more);
-                writer.open(&text);
+                writer.open(&text, false);
             }
         } else if head.is_some() {
-            // Để model nghĩ xong rồi mới mở lời gọi.
+            // Để model nghĩ xong rồi mới mở lời gọi, sau phần ngăn mà template đặt giữa hai bên.
             writer.pause = boundary.map(|b| b.end_id);
+            let gap = boundary.map_or("", |b| b.separator);
+            let gap = tok.encode(gap, EncodeOptions::default()).map_err(bad)?;
+            head = head.map(|(more, text)| ([gap, more].concat(), text));
         }
         // Câu trả lời cũ không tính: chữ lẫn vào một lần rồi thì không được mở khoá cho lần sau.
         let asked = chat.messages.iter().filter(|m| m.role != Role::Assistant);
@@ -258,7 +287,7 @@ impl<'a> Live<'a> {
             .carry_on(&mut self.talk, &ids, marks, max_new, self.sampling)
             .map_err(server)?;
         self.before = Some(next);
-        self.writer.open(&text);
+        self.writer.open(&text, false);
         Ok(false)
     }
 

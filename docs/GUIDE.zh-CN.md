@@ -38,9 +38,9 @@ target/release/llmk api --model "$m"
 | 模型 | 可用功能 |
 | --- | --- |
 | Qwen4-35B-A3B（`qwen4exp`） | 全部 |
-| Qwen3.5、Qwen3.6-35B-A3B（`qwen35moe`） | 聊天和 API。暂不支持工具调用。超过 16,384 token 后注意力回到 CPU，速度会慢数倍 |
-| Qwen3-30B-A3B（`qwen3moe`） | 实验性：支持聊天和 API，暂不支持工具调用。在 RTX 4060 上读取长提示词的速度与 Qwen4 相当 |
-| Qwen3（`qwen3`）、Llama 3.2（`llama`） | 实验性：支持聊天和 API，暂不支持工具调用。显卡必须能放下整个模型，否则用 CPU 运行。已在 Qwen3-0.6B、Qwen3-4B 和 Llama-3.2-3B 上测试 |
+| Qwen3.5、Qwen3.6-35B-A3B（`qwen35moe`） | 聊天、API 和工具调用。超过 16,384 token 后注意力回到 CPU，速度会慢数倍 |
+| Qwen3-30B-A3B（`qwen3moe`） | 实验性：支持聊天、API 和工具调用。在 RTX 4060 上读取长提示词的速度与 Qwen4 相当 |
+| Qwen3（`qwen3`）、Qwen2.5（`qwen2`）、Llama 3.1 和 3.2、Mistral 7B v0.3（`llama`） | 实验性：支持聊天、API 和工具调用。显卡放不下整个模型时，输出阶段有一部分在 CPU 上计算；提示词仍在显卡上读取。已在 Qwen3-0.6B、4B 和 14B、Qwen2.5-1.5B 和 7B、Llama-3.2-1B 和 3B、Llama-3.1-8B、Mistral-7B-v0.3 上测试；聊天需要与其中之一相同的聊天模板 |
 
 其他架构在打开模型时会被拒绝。
 
@@ -52,7 +52,7 @@ target/release/llmk api --model "$m"
 | --- | --- | --- |
 | 显卡 | 显卡为 Ampere 或更新，且空闲显存能放下模型的常驻权重（约 1.6 GiB）时使用，不需要放下所有专家。否则用 CPU 运行并打印原因 | `--gpu`、`--cpu` |
 | 内存 | 能加载整个模型的最小预算。内存不足时按需从 SSD 读取专家，预算为空闲内存减 1 GiB | `--ram 24GiB` |
-| 上下文 | `run`：刚好容纳提示词和回答。`serve`、`api`：32,768；用 CPU 或内存放不下模型时为 8,192。对于 `qwen3` 和 `llama`，不超过显卡在放下模型后还能容纳的长度（8 GB 显卡上的 Qwen3-4B 约为 25,000）；`--ctx` 更长时会打印警告 | `--ctx` |
+| 上下文 | `run`：刚好容纳提示词和回答。`serve`、`api`：32,768；用 CPU 或内存放不下模型时为 8,192。对于能整个放进显卡的 `qwen3`、`qwen2` 和 `llama`，不超过显卡在放下模型后还能容纳的长度（8 GB 显卡上的 Qwen3-4B 约为 25,000）；`--ctx` 更长时会打印警告 | `--ctx` |
 | 新生成的 token 数 | 聊天 4,096，普通文本 1,024，ID 文件、`bench` 和 `tune` 为 128 | `--max-new` |
 
 `--ram` 设为数字时，需要加上 `--gpu` 才会使用显卡。
@@ -129,10 +129,12 @@ for part in llm.chat.completions.create(
 
 ## 工具调用与 OpenCode
 
-用法与 OpenAI 的 API 相同：发送 `tools`，模型返回 `tool_calls`，由调用方执行后以 `tool` 消息发回结果。llmk 自身不会执行任何工具。仅支持 Qwen4。
+用法与 OpenAI 的 API 相同：发送 `tools`，模型返回 `tool_calls`，由调用方执行后以 `tool` 消息发回结果。llmk 自身不会执行任何工具。所有支持的模型都可使用。
 
 - `tool_choice` 可为 `auto`、`none`、`required` 或某个工具名。`parallel_tool_calls: false` 会在第一次调用后停止。
-- llmk 不强制模型遵守 schema，请自行检查参数。
+- llmk 不强制模型遵守 schema，请自行检查参数。对于用 JSON 书写调用的模型（除 Qwen4、3.5 和 3.6 外的所有模型），llmk 会修正常见错误：写成字符串的数字和列表、未转义的引号、缺少的右括号。
+- 在 Qwen4 上使用工具时请保持思考开启。关闭后模型有时会选错工具，llama.cpp 上也是如此。
+- Llama 每次回答只调用一个工具，而且常在不需要时也调用。Mistral 7B 有时会用文字回答而不调用；可用 `tool_choice` 强制调用。使用工具时，Mistral 在每个新问题都会重新读取整个对话，因为它的格式把工具列表放在最后一个问题之前。
 - 工具声明和结果中的文字无法伪造模型的控制 token，但仍可能试图诱导模型。执行有后果的工具前请先询问用户。
 
 **OpenCode。** 运行 `llmk api --model Qwen4-35B-A3B-Q4_K_M.gguf --ctx 131072`，然后创建 `~/.config/opencode/opencode.json`：
@@ -282,8 +284,8 @@ quit                         -> 退出
 | `LLMK_PREFILL_TAIL` | auto | 末尾逐个读取的 token 数：内存能放下一半专家时为 0，否则为 128 |
 | `LLMK_PREFILL_WARM` | 128 | 读取后把最后 N 个 token 中最常用的专家复制到显卡。`0`：关闭 |
 | `LLMK_PREFILL_GPU` | 开 | `0`：不在显卡上的专家用 CPU 计算 |
-| `LLMK_GPU_HC_MMA` | 5 | `0`：用 FP32 代替 FP16 计算 HC |
-| `LLMK_GPU_INT8` | 开 | `0`：`qwen3` 和 `llama` 读取提示词时用 FP16 乘法代替 8 位乘法。更接近 FP32，约慢 35% |
+| `LLMK_GPU_HC_MMA` | 6 | `0`：用 FP32 计算 HC；`5`：用 FP16 代替整数 |
+| `LLMK_GPU_INT8` | 开 | `0`：`qwen3`、`qwen2` 和 `llama` 读取提示词时用 FP16 乘法代替 8 位乘法。更接近 FP32，约慢 35% |
 | `LLMK_GPU_MOE_MMA_MIN` | 16 | 至少有这么多 token 的专家在 Tensor Core 上计算。`0`：关闭 |
 | `LLMK_GPU_DENSE_WINDOW` | 512 | DeltaNet 每段的行数，64–4096 |
 | `LLMK_GPU_PREFETCH_MAX` | 128 | 为下一层提前复制的专家数上限 |

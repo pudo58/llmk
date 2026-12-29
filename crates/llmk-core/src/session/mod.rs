@@ -370,9 +370,9 @@ impl Session {
         &mut self.row_cache
     }
 
-    /// Trả RAM của tensor resident đang ánh xạ sau khi card đã có bản của nó.
-    pub fn release_residents(&self) {
-        self.hot_pool.release_pages();
+    /// Trả RAM của các tensor resident đang ánh xạ mà `on_card` nhận: card đã có bản của chúng.
+    pub fn release_residents(&self, on_card: impl Fn(&str) -> bool) {
+        self.hot_pool.release_pages(on_card);
     }
 
     pub fn hot_pool(&self) -> &HotPool {

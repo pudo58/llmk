@@ -2,9 +2,12 @@
 //! hàng còn cơ hội đứng đầu.
 
 use super::*;
-use llmk_consts::decoder::gpu::sketch::{BLOCK, COLS, LIST, LIST_BYTES, SIGMAS};
+use llmk_consts::decoder::gpu::kernel::{
+    K_SKETCH_ANY_EXACT, K_SKETCH_ANY_LEAD, K_SKETCH_ANY_SCAN, K_SKETCH_ANY_SEED, K_SKETCH_ANY_SEEDS,
+};
+use llmk_consts::decoder::gpu::sketch::{BLOCK, COLS, COLS_MAX, LIST, LIST_BYTES, SIGMAS};
 
-/// Bản phác trên card của một ma trận Q6_K `rows` × `COLS`.
+/// Bản phác trên card của một ma trận Q6_K.
 #[derive(Clone, Copy)]
 pub(crate) struct Sketch {
     /// Ma trận gốc trên card mà bản phác này thuộc về.
@@ -18,21 +21,26 @@ pub(crate) struct Sketch {
 }
 
 impl Sketch {
-    pub(crate) fn work_bytes(rows: usize) -> usize {
-        Self::list_at(rows) + LIST_BYTES
+    /// `sketch_*` hay `sketch_any_*` nhận được số cột này.
+    pub(crate) fn takes(cols: usize) -> bool {
+        cols.is_multiple_of(256) && (256..=COLS_MAX).contains(&cols)
     }
 
-    fn scores_at(rows: usize) -> usize {
-        256 + COLS * 4 + (rows + rows.div_ceil(BLOCK)) * 4
+    pub(crate) fn work_bytes(rows: usize, cols: usize) -> usize {
+        Self::list_at(rows, cols) + LIST_BYTES
     }
 
-    fn list_at(rows: usize) -> usize {
-        (Self::scores_at(rows) + rows.div_ceil(BLOCK) * 4).next_multiple_of(16)
+    fn scores_at(rows: usize, cols: usize) -> usize {
+        256 + cols * 4 + (rows + rows.div_ceil(BLOCK)) * 4
+    }
+
+    fn list_at(rows: usize, cols: usize) -> usize {
+        (Self::scores_at(rows, cols) + rows.div_ceil(BLOCK) * 4).next_multiple_of(16)
     }
 
     fn fits(self, mat: DevMat) -> bool {
         matches!(mat.kind, DevKind::Q6)
-            && mat.cols == COLS
+            && Self::takes(mat.cols)
             && self.of == mat.ptr
             && mat.rows > 0
             && mat.rows <= i32::MAX as usize
@@ -44,6 +52,8 @@ impl Sketch {
 pub(crate) struct PickPort {
     host: usize,
     event: usize,
+    /// Số f32 của đầu ra ở đầu `host`; khoá hoặc danh sách nằm ngay sau.
+    cols: usize,
 }
 
 pub(crate) trait SketchOps {
@@ -121,7 +131,7 @@ impl SketchOps for Device {
         sketch: Sketch,
         x: &[f32],
     ) -> Result<Option<u32>, GpuError> {
-        if !sketch.fits(mat) || x.len() != COLS {
+        if !sketch.fits(mat) || x.len() != mat.cols {
             return Ok(None);
         }
         self.bind()?;
@@ -140,7 +150,7 @@ impl SketchOps for Device {
         x: &[f32],
         k: usize,
     ) -> Result<Option<Vec<(f32, u32)>>, GpuError> {
-        if !sketch.fits(mat) || x.len() != COLS || k == 0 {
+        if !sketch.fits(mat) || x.len() != mat.cols || k == 0 {
             return Ok(None);
         }
         self.bind()?;
@@ -148,7 +158,10 @@ impl SketchOps for Device {
         self.sketch_queue(mat, sketch, sketch.work + 256, k)?;
         self.stream_sync()?;
         let mut raw = vec![0u8; LIST_BYTES];
-        self.dtoh_bytes(&mut raw, sketch.work + Sketch::list_at(mat.rows) as u64)?;
+        self.dtoh_bytes(
+            &mut raw,
+            sketch.work + Sketch::list_at(mat.rows, mat.cols) as u64,
+        )?;
         Ok(listed(&raw))
     }
 
@@ -161,47 +174,57 @@ impl SketchOps for Device {
     ) -> Result<(), GpuError> {
         let mut cell = sketch.work;
         let mut px = x;
-        let mut high = sketch.work + (256 + COLS * 4) as u64;
+        let mut high = sketch.work + (256 + mat.cols * 4) as u64;
         let mut best = high + (mat.rows * 4) as u64;
         let (mut bits, mut meta, mut weight) = (sketch.bits, sketch.meta, mat.ptr);
         let mut sigmas = SIGMAS;
         let mut rows = mat.rows as u32;
+        let mut cols = mat.cols as u32;
         let mut tiles = mat.rows.div_ceil(BLOCK) as u32;
         let block = BLOCK as u32;
-        let mut args = args![bits, meta, px, high, best, cell, sigmas, rows];
-        self.enqueue(self.kernels[K_SKETCH_SCAN], tiles, block, &mut args)?;
+        // Bản đóng sẵn số cột không có tham số cuối.
+        let any = usize::from(mat.cols != COLS);
+        let scan = [K_SKETCH_SCAN, K_SKETCH_ANY_SCAN][any];
+        let mut args = args![bits, meta, px, high, best, cell, sigmas, rows, cols];
+        self.enqueue(self.kernels[scan], tiles, block, &mut args[..8 + any])?;
         if top > 0 {
             return self.sketch_lead(mat, sketch, x, top);
         }
         let grid = tiles.div_ceil(8);
-        let mut args = args![weight, px, best, cell, tiles];
-        self.enqueue(self.kernels[K_SKETCH_SEED], grid, block, &mut args)?;
+        let seed = [K_SKETCH_SEED, K_SKETCH_ANY_SEED][any];
+        let mut args = args![weight, px, best, cell, tiles, cols];
+        self.enqueue(self.kernels[seed], grid, block, &mut args[..5 + any])?;
         let grid = tiles;
-        let mut args = args![weight, px, high, cell, rows];
-        self.enqueue(self.kernels[K_SKETCH_EXACT], grid, block, &mut args)
+        let exact = [K_SKETCH_EXACT, K_SKETCH_ANY_EXACT][any];
+        let mut args = args![weight, px, high, cell, rows, cols];
+        self.enqueue(self.kernels[exact], grid, block, &mut args[..5 + any])
     }
 
     fn sketch_lead(&self, mat: DevMat, sketch: Sketch, x: u64, top: usize) -> Result<(), GpuError> {
         let mut cell = sketch.work;
         let mut px = x;
-        let mut high = sketch.work + (256 + COLS * 4) as u64;
+        let mut high = sketch.work + (256 + mat.cols * 4) as u64;
         let mut best = high + (mat.rows * 4) as u64;
-        let mut scores = sketch.work + Sketch::scores_at(mat.rows) as u64;
-        let mut list = sketch.work + Sketch::list_at(mat.rows) as u64;
+        let mut scores = sketch.work + Sketch::scores_at(mat.rows, mat.cols) as u64;
+        let mut list = sketch.work + Sketch::list_at(mat.rows, mat.cols) as u64;
         let mut weight = mat.ptr;
         let mut rows = mat.rows as u32;
         let mut tiles = mat.rows.div_ceil(BLOCK) as u32;
         let mut top = top as u32;
+        let mut cols = mat.cols as u32;
+        let any = usize::from(mat.cols != COLS);
         let block = BLOCK as u32;
         let grid = tiles.div_ceil(8);
-        let mut args = args![weight, px, best, scores, tiles];
-        self.enqueue(self.kernels[K_SKETCH_SEEDS], grid, block, &mut args)?;
+        let seeds = [K_SKETCH_SEEDS, K_SKETCH_ANY_SEEDS][any];
+        let mut args = args![weight, px, best, scores, tiles, cols];
+        self.enqueue(self.kernels[seeds], grid, block, &mut args[..5 + any])?;
         let grid = tiles.div_ceil(block);
         let mut args = args![scores, cell, list, tiles, top];
         self.enqueue(self.kernels[K_SKETCH_RANK], grid, block, &mut args)?;
         let grid = tiles;
-        let mut args = args![weight, px, high, cell, list, rows];
-        self.enqueue(self.kernels[K_SKETCH_LEAD], grid, block, &mut args)
+        let lead = [K_SKETCH_LEAD, K_SKETCH_ANY_LEAD][any];
+        let mut args = args![weight, px, high, cell, list, rows, cols];
+        self.enqueue(self.kernels[lead], grid, block, &mut args[..6 + any])
     }
 
     fn mix_and_pick(
@@ -213,13 +236,17 @@ impl SketchOps for Device {
     ) -> Result<bool, GpuError> {
         let (off, _, _, hidden) = self.hc_shape;
         let x = self.hcb + (off * 4) as u64;
-        if self.hcb == 0 || !sketch.fits(mat) || mixed.len() != COLS || hidden != COLS {
+        if self.hcb == 0 || !sketch.fits(mat) || mixed.len() != mat.cols || hidden != mat.cols {
             return Ok(false);
         }
         if !x.is_multiple_of(16) {
             return Ok(false);
         }
         self.bind()?;
+        if self.pick.cols != mat.cols {
+            self.stream_sync()?;
+            self.pick_free();
+        }
         if self.pick.host == 0 {
             let mut event: *mut c_void = std::ptr::null_mut();
             // SAFETY: context current; 2 = CU_EVENT_DISABLE_TIMING.
@@ -227,11 +254,12 @@ impl SketchOps for Device {
             self.pick.event = event as usize;
             let mut host: *mut c_void = std::ptr::null_mut();
             // SAFETY: context current; cỡ khác 0. `pick_free` trả cả hai.
-            self.check(unsafe { (self.api.host_alloc)(&mut host, COLS * 4 + LIST_BYTES) })?;
+            self.check(unsafe { (self.api.host_alloc)(&mut host, mat.cols * 4 + LIST_BYTES) })?;
             self.pick.host = host as usize;
+            self.pick.cols = mat.cols;
         }
         // `host_copy` đi trên stream tính, không xếp hàng sau các lệnh chép expert ở bộ chép PCIe.
-        self.host_copy(self.pick.host as u64, x, COLS * 4)?;
+        self.host_copy(self.pick.host as u64, x, mat.cols * 4)?;
         self.tape_flush()?;
         let event = self.pick.event as *mut c_void;
         // SAFETY: event và stream do context này tạo.
@@ -239,17 +267,20 @@ impl SketchOps for Device {
         self.sketch_queue(mat, sketch, x, top)?;
         let (from, bytes) = match top {
             0 => (sketch.work, 16),
-            _ => (sketch.work + Sketch::list_at(mat.rows) as u64, LIST_BYTES),
+            _ => (
+                sketch.work + Sketch::list_at(mat.rows, mat.cols) as u64,
+                LIST_BYTES,
+            ),
         };
-        self.host_copy((self.pick.host + COLS * 4) as u64, from, bytes)?;
+        self.host_copy((self.pick.host + mat.cols * 4) as u64, from, bytes)?;
         self.stream_kick()?;
         let started = std::time::Instant::now();
         // SAFETY: event vừa ghi.
         self.check(unsafe { (self.api.event_sync)(event) })?;
         sync_note(started);
-        // SAFETY: `host_copy` đầu đã xong; vùng ghim đủ `COLS` f32 và chỉ card vừa ghi.
+        // SAFETY: `host_copy` đầu đã xong; vùng ghim đủ `mat.cols` f32 và chỉ card vừa ghi.
         mixed.copy_from_slice(unsafe {
-            std::slice::from_raw_parts(self.pick.host as *const f32, COLS)
+            std::slice::from_raw_parts(self.pick.host as *const f32, mat.cols)
         });
         Ok(true)
     }
@@ -257,8 +288,9 @@ impl SketchOps for Device {
     fn pick_wait(&self) -> Result<Option<u32>, GpuError> {
         self.bind()?;
         self.stream_sync()?;
-        // SAFETY: stream vừa xong nên khoá đã về; vùng ghim có `LIST_BYTES` byte sau `COLS` f32.
-        let key = unsafe { std::ptr::read((self.pick.host + COLS * 4) as *const [u8; 8]) };
+        // SAFETY: stream vừa xong nên khoá đã về; vùng ghim có `LIST_BYTES` byte sau `cols` f32.
+        let key =
+            unsafe { std::ptr::read((self.pick.host + self.pick.cols * 4) as *const [u8; 8]) };
         Ok(token_of(key))
     }
 
@@ -267,7 +299,10 @@ impl SketchOps for Device {
         self.stream_sync()?;
         // SAFETY: như `pick_wait`, và `mix_and_pick` với `top` khác 0 vừa ghi đủ `LIST_BYTES` byte.
         let raw = unsafe {
-            std::slice::from_raw_parts((self.pick.host + COLS * 4) as *const u8, LIST_BYTES)
+            std::slice::from_raw_parts(
+                (self.pick.host + self.pick.cols * 4) as *const u8,
+                LIST_BYTES,
+            )
         };
         Ok(listed(raw))
     }

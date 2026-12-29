@@ -2,7 +2,7 @@
 
 use super::state::norm_vec;
 use super::*;
-use llmk_consts::decoder::gpu::drv::attn_full::{FIXED, HEAD};
+use llmk_consts::decoder::gpu::drv::attn_full::FIXED;
 
 pub(crate) fn attention_full(
     plan: &mut super::super::DenseBatch,
@@ -21,7 +21,7 @@ fn full_lot(
     j: &super::super::FullAttention<'_>,
 ) -> Result<bool, GpuError> {
     let hidden = j.shape.hidden;
-    let (width, kv_dim) = (j.shape.n_q * HEAD, j.shape.n_kv * HEAD);
+    let (width, kv_dim) = (j.shape.n_q * j.shape.head, j.shape.n_kv * j.shape.head);
     let rows = [
         (width, hidden),
         (kv_dim, hidden),
@@ -59,20 +59,25 @@ fn full_lot(
 /// theo lớp thì expert đã chiếm hết card, mà trên Windows `cuMemAlloc` không báo thiếu: vùng tràn nằm ở
 /// RAM và các lớp cuối chậm đi hàng chục lần (xem `prefill_reserve`).
 fn kv_room(rt: &mut Runtime, slots: usize, need: usize, kv_dim: usize) -> Result<bool, GpuError> {
-    let missing = super::super::drv::kv_missing(&rt.dev, slots, need, kv_dim);
-    if missing == 0 {
-        return Ok(true);
+    loop {
+        // Attention ở RAM dùng K/V khách, đã cấp ở `layer_enter`.
+        let home = rt.layers.kv_slots(slots);
+        let missing = super::super::drv::kv_missing(&rt.dev, home, need, kv_dim);
+        if missing == 0 {
+            return Ok(true);
+        }
+        rt.make_free(missing.saturating_add(RESERVE))?;
+        // Trả attention thì phần K/V còn thiếu cũng ít đi: tính lại.
+        if rt.layers.kv_slots(slots) == home {
+            break;
+        }
     }
-    while rt.dev.mem_info()?.0 < missing.saturating_add(RESERVE) && rt.evict_vram()? {
-        rt.full = true;
-        rt.shrunk = true;
-    }
-    for slot in 0..slots {
+    for slot in 0..rt.layers.kv_slots(slots) {
         while let Err(err) = rt.dev.attn_kv_reserve(slot, need, kv_dim, true) {
             if err.code != CUDA_OOM {
                 return Err(err);
             }
-            if !rt.evict_vram()? {
+            if !rt.evict_lot()? {
                 return Ok(false);
             }
             rt.full = true;

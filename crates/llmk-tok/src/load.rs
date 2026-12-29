@@ -22,9 +22,11 @@ fn flag(index: &GgufIndex, key: &'static str) -> Result<bool, TokError> {
     index.meta_bool(key).ok_or(data(key, 0, "cần bool"))
 }
 
-/// Token mở đầu prompt của Llama 3, trừ khi file tắt hẳn.
+/// Token mở đầu prompt của Llama 3 và SentencePiece, trừ khi file tắt hẳn.
 fn bos(index: &GgufIndex, pre: Pre, types: &[u8]) -> Result<Option<u32>, TokError> {
-    if pre != Pre::Llama3 || (present(index, ADD_BOS)? && !flag(index, ADD_BOS)?) {
+    if !matches!(pre, Pre::Llama3 | Pre::Spm)
+        || (present(index, ADD_BOS)? && !flag(index, ADD_BOS)?)
+    {
         return Ok(None);
     }
     let id = index.meta_u64(BOS).and_then(|id| u32::try_from(id).ok());
@@ -35,14 +37,32 @@ fn bos(index: &GgufIndex, pre: Pre, types: &[u8]) -> Result<Option<u32>, TokErro
 }
 
 fn profile(index: &GgufIndex) -> Result<Profile, TokError> {
-    for key in [MODEL, PRE, EOS, TOKENS, TOKEN_TYPE, MERGES] {
-        if !present(index, key)? {
-            return Err(TokError::Missing(key));
+    let need = |keys: &[&'static str]| {
+        for &key in keys {
+            if !present(index, key)? {
+                return Err(TokError::Missing(key));
+            }
         }
+        Ok(())
+    };
+    need(&[MODEL])?;
+    let spm = match index.meta_str(MODEL).ok_or(data(MODEL, 0, "cần chuỗi"))? {
+        "gpt2" => false,
+        "llama" => true,
+        _ => return Err(TokError::Unsupported(MODEL)),
+    };
+    need(&[EOS, TOKENS, TOKEN_TYPE])?;
+    if spm {
+        need(&[SCORES])?;
+        if flag(index, ADD_EOS)? {
+            return Err(TokError::Unsupported(ADD_EOS));
+        }
+        return Ok(Profile {
+            pre: Pre::Spm,
+            nfc: false,
+        });
     }
-    if index.meta_str(MODEL).ok_or(data(MODEL, 0, "cần chuỗi"))? != "gpt2" {
-        return Err(TokError::Unsupported(MODEL));
-    }
+    need(&[PRE, MERGES])?;
     let pre = match index.meta_str(PRE).ok_or(data(PRE, 0, "cần chuỗi"))? {
         "qwen4" => Pre::WholeFirst,
         "qwen35" => Pre::MergeOnly,
@@ -80,8 +100,26 @@ fn append_symbols(
     Ok(())
 }
 
+/// Hạng điểm của từng ID, điểm cao đứng trước; điểm bằng nhau thì cùng hạng.
+fn ranks(index: &GgufIndex, len: usize) -> Result<Vec<u32>, TokError> {
+    let scores = index
+        .meta_f32s(SCORES)
+        .ok_or(data(SCORES, 0, "cần mảng f32"))?;
+    if scores.len() != len || scores.iter().any(|s| s.is_nan()) {
+        return Err(data(SCORES, scores.len().min(len), "số điểm khác số token"));
+    }
+    let mut order: Vec<usize> = (0..len).collect();
+    order.sort_by(|&a, &b| scores[b].total_cmp(&scores[a]));
+    let mut ranks = vec![0; len];
+    for pair in order.windows(2) {
+        ranks[pair[1]] = ranks[pair[0]] + u32::from(scores[pair[0]] != scores[pair[1]]);
+    }
+    Ok(ranks)
+}
+
 fn vocab(index: &GgufIndex) -> Result<Tokenizer, TokError> {
     let profile = profile(index)?;
+    let spm = profile.pre == Pre::Spm;
     let tokens = index.meta_strings(TOKENS)?;
     let raw = index
         .meta_i32s(TOKEN_TYPE)
@@ -103,9 +141,18 @@ fn vocab(index: &GgufIndex) -> Result<Tokenizer, TokError> {
     for (i, (token, kind)) in tokens.into_iter().zip(raw).enumerate() {
         let kind = match u8::try_from(kind) {
             Ok(k @ (NORMAL | CONTROL | USER_DEFINED | UNUSED)) => k,
+            // `<unk>` không bao giờ được mã hoá ra, và ẩn khi hiển thị.
+            Ok(UNKNOWN) if spm => CONTROL,
+            Ok(BYTE) if spm => BYTE,
             _ => return Err(data(TOKEN_TYPE, i, "loại token lạ")),
         };
-        if kind == NORMAL {
+        if kind == BYTE {
+            let hex = token.strip_prefix("<0x").and_then(|t| t.strip_suffix('>'));
+            let byte = hex.and_then(|hex| u8::from_str_radix(hex, 16).ok());
+            pieces.push(byte.ok_or(data(TOKENS, i, "token byte cần dạng <0xNN>"))?);
+        } else if kind == NORMAL && spm {
+            pieces.extend_from_slice(token.replace(SPM_SPACE, " ").as_bytes());
+        } else if kind == NORMAL {
             append_symbols(&mut pieces, token, TOKENS, i)?;
         } else {
             pieces.try_reserve(token.len())?;
@@ -136,6 +183,8 @@ fn vocab(index: &GgufIndex) -> Result<Tokenizer, TokError> {
         byte_id: [0; BYTE_COUNT],
         whole: Vec::new(),
         max_piece_len: 0,
+        ranks: if spm { ranks(index, len)? } else { Vec::new() },
+        space_first: spm && (!present(index, SPACE_FIRST)? || flag(index, SPACE_FIRST)?),
         specials: std::array::from_fn(|_| Vec::new()),
         merges: Vec::new(),
     })
@@ -171,12 +220,20 @@ pub(super) fn build(index: &GgufIndex) -> Result<Tokenizer, TokError> {
         }
     }
     let mut byte_id = [0; BYTE_COUNT];
+    if tok.profile.pre == Pre::Spm {
+        ids.clear();
+        let raw = (0..tok.types.len()).filter(|&i| tok.types[i] == BYTE);
+        ids.extend(raw.map(|i| (tok.bytes(i as u32), i as u32)));
+    }
     for (byte, id) in byte_id.iter_mut().enumerate() {
         *id = *ids
             .get(&[byte as u8][..])
             .ok_or(data(TOKENS, byte, "thiếu token cho byte này"))?;
     }
-    let merges = read_merges(index, &ids)?;
+    let merges = match tok.profile.pre {
+        Pre::Spm => Vec::new(),
+        _ => read_merges(index, &ids)?,
+    };
     drop(ids);
     whole.sort_unstable_by(|&a, &b| tok.bytes(a).cmp(tok.bytes(b)));
     tok.ends = ends;

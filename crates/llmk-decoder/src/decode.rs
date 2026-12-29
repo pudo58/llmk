@@ -11,6 +11,8 @@ pub use llmk_consts::decoder::decode::{
     PREFILL_BATCH_DEFAULT, PREFILL_TAIL_DEFAULT, PREFILL_TAIL_SMALL_RAM,
 };
 
+use llmk_consts::decoder::gpu::split::LOT_MIN;
+
 mod habit;
 mod library;
 mod session;
@@ -257,8 +259,18 @@ struct Turn<'a> {
     sampling: Option<Sampling>,
 }
 
+/// Nối tiếp chừng này token trở xuống thì đọc từng token. Model FFN thường trên card không có expert để giữ, nên
+/// chuyển sang lô ngay khi lô chạy được.
+fn step_max(dec: &GreedyDecoder) -> usize {
+    if crate::decoder::plain_on_card(dec) {
+        LOT_MIN - 1
+    } else {
+        STEP_MAX
+    }
+}
+
 /// Nạp phần `prompt` mà chuỗi chưa có. `single`: từng token một, không đụng tới expert đang nằm trên
-/// card; nối tiếp vài token (`STEP_MAX`) cũng vậy. Trả `false` khi `stop` yêu cầu dừng.
+/// card; nối tiếp vài token (`step_max`) cũng vậy. Trả `false` khi `stop` yêu cầu dừng.
 fn feed(
     dec: &mut GreedyDecoder,
     prompt: &[u32],
@@ -268,7 +280,7 @@ fn feed(
     timing: &mut DecodeTiming,
 ) -> Result<bool, DecodeError> {
     let mut at = dec.tokens_seen() as usize;
-    let few = at > 0 && prompt.len().saturating_sub(at) <= STEP_MAX;
+    let few = at > 0 && prompt.len().saturating_sub(at) <= step_max(dec);
     let mut batch = if single || few { 1 } else { prefill_batch() };
     let wide = dec.plan_read(prompt.len());
     if batch == PREFILL_BATCH_DEFAULT && !llmk_env::PREFILL_BATCH.is_set() {

@@ -209,7 +209,15 @@ pub(crate) fn print_vram(report: &llmk_decoder::VramReport) {
         "vram_expert_shortfall: {}",
         fmt_bytes(report.expert_shortfall_bytes)
     );
-    println!("vram_can_run: {}", yes(report.pinned_fits()));
+    println!("vram_can_run: {}", yes(report.refusal().is_none()));
+    if let Some(split) = report.split {
+        let [attn, ffn] = split.home;
+        println!(
+            "vram_layers: attention {attn}, ffn {ffn}, of {}",
+            split.layers
+        );
+        println!("vram_layer_bytes: {}", fmt_bytes(split.bytes));
+    }
     println!("vram_note: chưa trừ KV trên card, phần này lớn dần theo số token");
 }
 
@@ -221,7 +229,7 @@ pub(crate) fn print_help() {
     println!(
         "\
 llmk {}
-Runtime suy luận Qwen4, Qwen3.6, Qwen3 và Llama 3 (GGUF): planner, cache expert, greedy decode, CPU và CUDA.
+Runtime suy luận Qwen4, Qwen3.6, Qwen3, Qwen2.5, Llama 3 và Mistral (GGUF): planner, cache expert, greedy decode, CPU và CUDA.
 
 Chạy nhanh, llmk tự chọn card, RAM và ngữ cảnh cho máy này:
   llmk run --chat --model MODEL --prompt \"Xin chào\"

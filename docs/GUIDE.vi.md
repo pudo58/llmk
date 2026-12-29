@@ -38,9 +38,9 @@ Từ lúc gõ lệnh tới chữ đầu tiên của một câu ngắn mất 4–
 | Model | Dùng được gì |
 | --- | --- |
 | Qwen4-35B-A3B (`qwen4exp`) | Tất cả |
-| Qwen3.5, Qwen3.6-35B-A3B (`qwen35moe`) | Chat và API. Chưa có gọi tool. Quá 16.384 token thì attention về CPU và chậm đi vài lần |
-| Qwen3-30B-A3B (`qwen3moe`) | Thử nghiệm: chat và API, chưa có gọi tool. Đọc prompt dài nhanh ngang Qwen4 trên RTX 4060 |
-| Qwen3 (`qwen3`), Llama 3.2 (`llama`) | Thử nghiệm: chat và API, chưa có gọi tool. Card phải chứa được cả model, không thì chạy bằng CPU. Đã thử với Qwen3-0.6B, Qwen3-4B và Llama-3.2-3B |
+| Qwen3.5, Qwen3.6-35B-A3B (`qwen35moe`) | Chat, API và gọi tool. Quá 16.384 token thì attention về CPU và chậm đi vài lần |
+| Qwen3-30B-A3B (`qwen3moe`) | Thử nghiệm: chat, API và gọi tool. Đọc prompt dài nhanh ngang Qwen4 trên RTX 4060 |
+| Qwen3 (`qwen3`), Qwen2.5 (`qwen2`), Llama 3.1 và 3.2, Mistral 7B v0.3 (`llama`) | Thử nghiệm: chat, API và gọi tool. Card không chứa hết model thì một phần chạy trên CPU lúc viết; prompt vẫn đọc trên card. Đã thử với Qwen3-0.6B, 4B và 14B, Qwen2.5-1.5B và 7B, Llama-3.2-1B và 3B, Llama-3.1-8B, Mistral-7B-v0.3; chat cần đúng mẫu chat của một trong các model này |
 
 Kiến trúc khác bị từ chối lúc mở.
 
@@ -52,7 +52,7 @@ Cờ nào bạn đặt thì llmk giữ nguyên, phần còn lại llmk chọn v�
 | --- | --- | --- |
 | Card | Dùng card khi card từ đời Ampere và VRAM trống đủ cho phần nền của model (khoảng 1,6 GiB). Không cần chứa hết expert. Không đạt thì chạy CPU và in lý do | `--gpu`, `--cpu` |
 | RAM | Mức nhỏ nhất nạp hết model. Không đủ thì đọc expert từ SSD khi cần, với ngân sách bằng RAM trống trừ 1 GiB | `--ram 24GiB` |
-| Ngữ cảnh | `run`: vừa đủ prompt và phần sinh. `serve`, `api`: 32.768, hoặc 8.192 khi chạy CPU hay không nạp hết được model. Với `qwen3` và `llama` thì không quá mức card chứa được cùng model (khoảng 25.000 cho Qwen3-4B trên card 8 GB); đặt `--ctx` dài hơn thì llmk cảnh báo | `--ctx` |
+| Ngữ cảnh | `run`: vừa đủ prompt và phần sinh. `serve`, `api`: 32.768, hoặc 8.192 khi chạy CPU hay không nạp hết được model. Với `qwen3`, `qwen2` và `llama` nằm trọn trên card thì không quá mức card chứa được cùng model (khoảng 25.000 cho Qwen3-4B trên card 8 GB); đặt `--ctx` dài hơn thì llmk cảnh báo | `--ctx` |
 | Số token mới | Chat 4.096, văn bản 1.024, file ID, `bench` và `tune` 128 | `--max-new` |
 
 Đặt `--ram` bằng số thì phải thêm `--gpu` mới dùng card.
@@ -129,10 +129,12 @@ Tham số chọn token khác, như `presence_penalty`, bị bỏ qua. Ảnh, `n`
 
 ## Gọi tool và OpenCode
 
-Dùng như API của OpenAI: gửi `tools`, model trả `tool_calls`, bên gọi tự chạy rồi gửi kết quả bằng lượt `tool`. llmk không tự chạy tool nào. Chỉ có cho Qwen4.
+Dùng như API của OpenAI: gửi `tools`, model trả `tool_calls`, bên gọi tự chạy rồi gửi kết quả bằng lượt `tool`. llmk không tự chạy tool nào. Dùng được với mọi model hỗ trợ.
 
 - `tool_choice` nhận `auto`, `none`, `required` hoặc tên một tool. `parallel_tool_calls: false` dừng sau lời gọi đầu.
-- llmk không ép model theo đúng schema, nên bên gọi phải tự kiểm tham số.
+- llmk không ép model theo đúng schema, nên bên gọi phải tự kiểm tham số. Với các model viết lời gọi bằng JSON (mọi model trừ Qwen4, 3.5 và 3.6), llmk sửa giúp vài lỗi hay gặp: số hay danh sách viết thành chuỗi, dấu `"` thiếu `\`, thiếu ngoặc đóng.
+- Dùng tool với Qwen4 thì nên để model suy nghĩ. Tắt đi thì có lúc nó chọn nhầm tool; chạy bằng llama.cpp cũng vậy.
+- Llama gọi một tool mỗi câu trả lời, và hay gọi cả khi không cần. Mistral 7B có lúc trả lời bằng chữ thay vì gọi; muốn chắc chắn thì đặt `tool_choice`. Khi có tool, Mistral đọc lại cả hội thoại ở mỗi câu hỏi mới, vì định dạng của nó đặt danh sách tool ngay trước câu hỏi cuối.
 - Chữ trong khai báo và kết quả tool không giả được thẻ điều khiển của model, nhưng vẫn có thể viết lời dụ. Tool nào có hậu quả thì hỏi người dùng trước khi chạy.
 
 **OpenCode.** Chạy `llmk api --model Qwen4-35B-A3B-Q4_K_M.gguf --ctx 131072`, rồi tạo `~/.config/opencode/opencode.json`:
@@ -282,8 +284,8 @@ Mặc định là cấu hình nhanh nhất đã đo. Các biến dưới đây �
 | `LLMK_PREFILL_TAIL` | auto | Số token cuối đọc từng token: 0 khi RAM giữ được nửa số expert, không thì 128 |
 | `LLMK_PREFILL_WARM` | 128 | Sau khi đọc, chép lên card expert hay dùng trong N token cuối. `0`: tắt |
 | `LLMK_PREFILL_GPU` | bật | `0`: tính expert không có trên card bằng CPU |
-| `LLMK_GPU_HC_MMA` | 5 | `0`: tính HC bằng FP32 thay cho FP16 |
-| `LLMK_GPU_INT8` | bật | `0`: `qwen3` và `llama` đọc prompt bằng phép nhân FP16 thay cho 8 bit. Sát FP32 hơn, chậm hơn khoảng 35% |
+| `LLMK_GPU_HC_MMA` | 6 | `0`: tính HC bằng FP32; `5`: bằng FP16 thay cho số nguyên |
+| `LLMK_GPU_INT8` | bật | `0`: `qwen3`, `qwen2` và `llama` đọc prompt bằng phép nhân FP16 thay cho 8 bit. Sát FP32 hơn, chậm hơn khoảng 35% |
 | `LLMK_GPU_MOE_MMA_MIN` | 16 | Expert có từ ngần này token thì chạy trên Tensor Core. `0`: tắt |
 | `LLMK_GPU_DENSE_WINDOW` | 512 | Số hàng mỗi đoạn khi tính DeltaNet, 64–4096 |
 | `LLMK_GPU_PREFETCH_MAX` | 128 | Số expert tối đa chép trước cho lớp kế |

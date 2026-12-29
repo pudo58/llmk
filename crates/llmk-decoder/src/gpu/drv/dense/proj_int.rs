@@ -29,6 +29,13 @@ impl Gemm {
             Self::Int8 => n.min(load_rows(k)) * k * 2,
         }
     }
+
+    /// Vùng tạm đủ cho mọi ma trận `(hàng, cột)` trong `shapes`. Ma trận nhiều cột nhất chưa chắc cần nhiều nhất:
+    /// số hàng mỗi mẻ được làm tròn lên.
+    pub(crate) fn load_most(self, shapes: &[(usize, usize)]) -> usize {
+        let each = shapes.iter().map(|&(n, k)| self.load_tmp(n, k));
+        each.max().unwrap_or(0)
+    }
 }
 
 /// Số hàng giải mỗi mẻ: khoảng 4 MB FP16, để vùng tạm nằm gọn trong L2 của card.
@@ -206,4 +213,16 @@ impl Device {
             &mut args[..count],
         )
     }
+}
+
+/// Cỡ FFN của Qwen3-14B và Llama-3.2-3B: `gate` cần vùng tạm lớn hơn `down`.
+#[test]
+fn load_space_covers_every_matrix() {
+    for (hidden, inter) in [(5120, 17_408), (3072, 8192), (4096, 14_336)] {
+        let most = Gemm::Int8.load_most(&[(inter, hidden), (hidden, inter)]);
+        for (n, k) in [(inter, hidden), (hidden, inter)] {
+            assert!(n.min(load_rows(k)) * k * 2 <= most);
+        }
+    }
+    assert!(Gemm::Int8.load_tmp(17_408, 5120) > Gemm::Int8.load_tmp(5120, 17_408));
 }

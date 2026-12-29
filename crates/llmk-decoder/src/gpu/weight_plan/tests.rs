@@ -80,3 +80,27 @@ fn quant_with_odd_byte_count_is_refused_at_plan_time() {
     assert_eq!(form_of(GgmlType::Q8_0, 1, 64, 68), Ok((DevForm::Q8, 68)));
     assert!(form_of(GgmlType::Q8_0, 1, 64, 66).is_err());
 }
+
+/// q, k, v và gate, up nằm liền nhau khi cùng dạng và cùng số cột; ma trận khác dạng cắt đoạn.
+#[test]
+fn matrices_that_read_the_same_vector_sit_side_by_side() {
+    use GgmlType::{Q4K, Q6K};
+    let mats = plan(
+        "side",
+        vec![
+            mat("blk.0.attn_k.weight", Q4K, 256, 2),
+            mat("blk.0.attn_output.weight", Q4K, 256, 4),
+            mat("blk.0.attn_q.weight", Q4K, 256, 4),
+            mat("blk.0.attn_v.weight", Q6K, 256, 2),
+            mat("blk.0.ffn_down.weight", Q4K, 512, 4),
+            mat("blk.0.ffn_gate.weight", Q6K, 256, 6),
+            mat("blk.0.ffn_up.weight", Q6K, 256, 6),
+        ],
+    );
+    let (q4, q6) = (144, 210);
+    let q = Some((2, 0, 6 * q4));
+    let k = Some((2, 4 * q4, 6 * q4));
+    let (gate, up) = (Some((5, 0, 12 * q6)), Some((5, 6 * q6, 12 * q6)));
+    let want = vec![k, None, q, None, None, gate, up];
+    assert_eq!(places(&mats), want);
+}

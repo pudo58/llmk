@@ -23,7 +23,7 @@ struct Tmp {
     query: usize,
     /// Bước 3B: có `sel` thì lõi chạy trên bản K/V gom gọn `n_att` hàng.
     n_att: usize,
-    /// Head 128 không cổng: `attn_full.ptx` với chừng này khối.
+    /// Không cổng, nhìn cả prefix: `attn_full.ptx` với chừng này khối.
     full: Option<usize>,
     /// L12: split-K khi đủ vị trí; mỗi (head, phần) ghi (max, sum, pad, pad, acc[256]).
     splits: usize,
@@ -49,9 +49,10 @@ impl Tmp {
         let part = tab + r4(j.table.len().max(4));
         let reserved = if j.direct { ATTN_SPLIT_MAX } else { splits };
         let full = j.full.map(|_| full_splits(1, n_pos));
-        let parts = full.map_or(j.n_q * reserved * 260, |splits| {
-            full_part_len(j.n_q, 1, splits)
-        });
+        let parts = match j.full.zip(full) {
+            Some((shape, splits)) => full_part_len(shape, 1, splits),
+            None => j.n_q * reserved * 260,
+        };
         let sel = part + parts;
         let gk = sel + r4(j.sel.len());
         let gv = gk + j.sel.len() * kv_dim;
@@ -163,17 +164,25 @@ pub(super) fn run(
     let kv = Cache::new(entry, t.kv_dim, if j.full.is_some() { 2 } else { 4 });
     dev.grow_scratch(t.total.saturating_mul(4))?;
     dev.grow_y(j.out.rows.saturating_mul(4))?;
-    if !j.table.is_empty() {
-        dev.htod_bytes(dev.at(t.tab), f32_bytes(j.table))?;
-    }
+    let table = rope_table(dev, j, &t)?;
     if !j.sel.is_empty() && !j.direct {
         meta.extend(j.sel.iter().map(|&p| f32::from_bits(p)));
         dev.htod_bytes(dev.at(t.sel), f32_bytes(meta))?;
     }
     dev.ensure_readback(2 * t.kv_dim * 4 + t.index_bytes(j) + j.inject.len() * 4)?;
     project(dev, j, &t)?;
-    prepare(dev, j, &t, &kv)?;
-    let host = read_back(dev, j, &t, &kv)?;
+    // Token chạy liền: `span_prep` tự ghi K/V mới sang RAM. Lệnh chép trên cùng stream bắt card chuyển qua lại
+    // giữa bộ chép và bộ tính, tốn khoảng 15 µs mỗi lớp.
+    let own = j.flow && j.full.is_some();
+    let host = match own {
+        true => dev.flow_kv(j.slot, 2 * t.kv_dim, true)?,
+        false => 0,
+    };
+    prepare(dev, j, &t, &kv, (table, host as u64))?;
+    let host = match own {
+        true => host,
+        false => read_back(dev, j, &t, &kv)?,
+    };
     if j.direct {
         pick(dev, j, &t, &kv, meta)?;
     }
@@ -241,28 +250,57 @@ fn project(dev: &mut Device, j: &AttnLaunch<'_>, t: &Tmp) -> Result<(), GpuError
         // SAFETY: rb_event thuộc context này, ghi trước các projection chính.
         dev.check(unsafe { (dev.api.event_record)(dev.rb_event as *mut c_void, stream) })?;
     }
-    dev.launch_kind(mq, x, dev.at(t.qg))?;
-    dev.launch_kind(mk, x, dev.at(t.k))?;
-    dev.launch_kind(mv, x, dev.at(t.v))?;
+    let outs = [(mq, dev.at(t.qg)), (mk, dev.at(t.k)), (mv, dev.at(t.v))];
+    dev.launch_joined(&outs, x)?;
     if j.index.is_none() && mi.rows > 0 {
         dev.launch_kind(mi, x, dev.at(t.idx))?;
     }
     Ok(())
 }
 
-/// Norm và RoPE cho q, k; ghi K/V của vị trí mới vào cache.
-fn prepare(dev: &mut Device, j: &AttnLaunch<'_>, t: &Tmp, kv: &Cache) -> Result<(), GpuError> {
+/// Bảng `(sin, cos)` trên card. Mọi lớp của một token chạy liền dùng cùng bảng, nên chỉ chép ở lớp đầu.
+fn rope_table(dev: &mut Device, j: &AttnLaunch<'_>, t: &Tmp) -> Result<u64, GpuError> {
+    if j.table.is_empty() {
+        return Ok(dev.at(t.tab));
+    }
+    let bytes = f32_bytes(j.table);
+    if !j.flow || j.full.is_none() {
+        dev.htod_bytes(dev.at(t.tab), bytes)?;
+        return Ok(dev.at(t.tab));
+    }
+    if dev.rope.1 != bytes {
+        if dev.rope.1.len() != bytes.len() {
+            dev.stream_sync()?;
+            let old = std::mem::take(&mut dev.rope).0;
+            dev.free_ptr(old);
+            dev.rope.0 = dev.alloc(bytes.len())?;
+        }
+        dev.htod_bytes(dev.rope.0, bytes)?;
+        dev.rope.1 = bytes.to_vec();
+    }
+    Ok(dev.rope.0)
+}
+
+/// Norm và RoPE cho q, k; ghi K/V của vị trí mới vào cache. `table`: bảng RoPE; `host`: xem `FullPrep::host`.
+fn prepare(
+    dev: &mut Device,
+    j: &AttnLaunch<'_>,
+    t: &Tmp,
+    kv: &Cache,
+    (table, host): (u64, u64),
+) -> Result<(), GpuError> {
     if let Some(shape) = j.full {
         let (keys, values) = kv.new_row();
         return dev.full_prep(&FullPrep {
             shape,
             raw: [dev.at(t.qg), dev.at(t.k), dev.at(t.v)],
             norms: [j.q_norm, j.k_norm],
-            table: dev.at(t.tab),
+            table,
             q: dev.at(t.qn),
             new: [keys, values],
             tokens: 1,
             eps: j.eps,
+            host,
         });
     }
     let mut pqg = dev.at(t.qg);
@@ -270,7 +308,7 @@ fn prepare(dev: &mut Device, j: &AttnLaunch<'_>, t: &Tmp, kv: &Cache) -> Result<
     let mut pv = dev.at(t.v);
     let mut pqw = j.q_norm;
     let mut pkw = j.k_norm;
-    let mut ptab = dev.at(t.tab);
+    let mut ptab = table;
     let mut phalf = (j.table.len() / 2) as u32;
     let mut pqo = dev.at(t.qn);
     let (mut pko, mut pvo) = kv.new_row();

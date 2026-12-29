@@ -139,6 +139,13 @@ pub(crate) fn prewarm_layer(layer: usize) -> Result<(), GpuError> {
         .inspect_err(|_| rt.broken = true)
 }
 
+/// Xem `gpu::cap_experts`.
+pub(crate) fn cap_experts(least: usize) {
+    if let Some(rt) = access().as_mut() {
+        rt.full |= rt.experts.len() >= least;
+    }
+}
+
 /// Số expert đang có trong sổ cache card.
 pub(crate) fn experts_held() -> usize {
     access().as_ref().map_or(0, |rt| rt.experts.len())
