@@ -90,6 +90,8 @@ Chi tiết dễ sai khi cài lại:
 
 Khi đọc prompt, `moe_route_128` (`route_plain.ptx`) chọn 8 trong 128 expert ngay trên card, cùng softmax và cùng luật khi bằng điểm với `moe_route_b`; sau đó expert được chép trước như Qwen4. Đây là lịch `CardRows`: lớp nào card không nhận thì chọn trên CPU, không được nữa thì đi từng token. Lớp đầu của lô cấp luôn K/V cho cả 48 lớp. Cấp dần theo lớp thì expert chiếm hết card trước, rồi Windows đẩy VRAM sang RAM mà không báo lỗi: ba lớp cuối mất 1,1 giây mỗi lớp thay vì 21 ms.
 
+**gpt-oss** (`gpt-oss`) cũng một luồng. Mọi phép chiếu có bias; mỗi head attention có thêm một sink, là một vị trí ảo chỉ lấy bớt khối lượng softmax. Lớp chẵn chỉ nhìn 128 vị trí cuối. RoPE kéo giãn kiểu YaRN và nhân sin, cos với 1,3466. MoE 128 (hoặc 32) expert chọn 4, SwiGLU riêng: `min(g, 7) · sigmoid(1,702·g) · (clamp(u, ±7) + 1)`. Trọng số MXFP4 nhân với activation 8 bit như llama.cpp (`llmk-cpu/src/mxfp4.rs`). Attention, router và LM head chạy trên card. Expert đang nằm trên card cũng tính ở đó (`mxfp4.ptx`, FP32), cùng lúc CPU tính các expert trong RAM và đọc phần còn lại từ SSD (`ffn/oss.rs`); expert lớn nên một expert được chia cho nhiều luồng đọc. Card giữ các expert dùng nhiều nhất, tính theo tần suất giảm dần (`ffn/heat.rs`), và bản trong RAM của chúng nhường chỗ. Prompt đọc theo lô: mọi expert đi qua card một lần mỗi lớp, từ 7 token trở lên thì giải ra FP16 và nhân bằng Tensor Core. Hidden 2.880 không phải bội của 256, nên các phép nhân theo lô đệm cột 0 tới 3.072.
+
 **Model FFN thường** (`qwen3`, `qwen2`, `llama`) không có router: `FfnWeights::router` trống, gate, up, down nằm ở `shared` với hệ số 1. Khi đọc prompt (`Prefill::Dense`), `ffn_lot` nhân cả ba theo khối 512 token. Các phép nhân này và các phép chiếu của attention dùng số nguyên 8 bit (`proj_int.ptx`, `Gemm::Int8`): mỗi hàng chia thành đoạn 64 giá trị, mỗi đoạn một hệ số, nên giá trị ngoại lai chỉ làm thô đoạn của nó. Cách này đạt 54–63 TFLOPS so với 27–29 của FP16, và làm logits lệch 0,04–0,06 rms, nhỏ hơn cách làm tròn của CPU. `LLMK_GPU_INT8=0` trở về FP16. Khi viết, card không phải đợi CPU giữa các lớp. `plain_step.ptx` cộng đầu ra của khối vào residual rồi chuẩn hoá trong một lượt (trùng bit với `comb_rms`); q/k/v và gate/up nằm liền nhau trong VRAM để `launch_joined` nhân trong một lệnh; `span_prep` ghi thẳng K/V mới sang RAM ghim; bảng RoPE chỉ gửi một lần mỗi token. Trước đó hai lệnh `cuMemcpyDtoHAsync` mỗi lớp trên stream tính tốn khoảng 15 µs một lớp, vì card phải chuyển qua lại giữa bộ chép và bộ tính. Từ 32 token trở lên, attention dùng `attn_wide.ptx`: một khối giữ 128 hàng q của một head k/v, 4 warp dùng chung từng đoạn 32 vị trí qua bộ nhớ chia sẻ, nên K/V chỉ đọc từ card một lần cho 128 hàng và không cần bước gộp. Bộ nhớ chia sẻ xếp theo ô 16 × 16; xếp theo hàng dài 256 byte thì `ldmatrix` dồn vào một ngăn nhớ và mất một phần ba tốc độ. Ít token hơn thì dùng các kernel `span_*` của `attn_full.ptx`. Cả hai nhận số head qua tham số (tối đa 8 head q mỗi head k/v); `span64_*` và `wide64_part` là cùng các kernel đó cho head rộng 64 (Llama-3.2-1B). Llama xoay từng cặp giá trị liền nhau và có thể kèm `rope_freqs.weight`; cache K vẫn xếp cặp thành `(i, i + head / 2)`. Qwen2.5 không chuẩn hoá q/k mà cộng bias vào q, k, v; `span_prep` cộng trước khi xoay, từ một hàng xếp như q, k, v vừa chiếu. Mistral là file `llama` dùng tokenizer SentencePiece (`Pre::Spm`, `encode/spm.rs`): không tách đoạn, cặp nào ghép ra mảnh điểm cao nhất thì ghép trước. File không có `output.weight` thì bảng embedding cũng là LM head. Khi nhân bằng FP16, logits trên card lệch FP32 không quá 0,002 rms, còn cách làm tròn của CPU lệch 0,07–0,16. K/V về host trên một stream riêng, vào hai buffer ghim (`drv/dense/kv_back.rs`); host chỉ nhận K/V của một lớp khi lớp kế đã chạy, nên card không phải đợi việc đổi FP16 ra f32. Qwen3 MoE vẫn chép trên stream tính: stream thứ hai giành bus với việc nạp expert, đọc prompt chậm đi 25%. K/V trên card là FP16, đúng dạng kernel dùng để nhân, nên trùng bit với khi lưu FP32 mà chỉ tốn nửa chỗ (144 KiB mỗi token với Qwen3-4B); Qwen3 MoE cũng dùng cách này. Bản trong RAM vẫn là FP32. Head có độ rộng khác thì tính attention trên CPU.
 
 **Model dense lớn hơn card** được chia theo phần (`gpu/rt/guest.rs`, `LayerPlan` ở `gpu/layout.rs`): attention của mọi lớp lên card trước, rồi tới FFN cho tới khi hết VRAM. Attention đi trước vì K/V của nó lớn dần theo ngữ cảnh, và ở CPU thì mỗi token phải đọc lại tất cả. Lúc viết, phần không ở card đi đường lùi về CPU sẵn có, vì `resident_mat` không thấy trọng số của nó. Lúc đọc prompt, phần thiếu được chép vào một trong hai ô khách (`drv/guest.rs`) rồi chạy như bình thường: card tính lớp này trong lúc lớp kế được chép trên stream riêng, nên Llama-3.1-8B đọc 4.442 token ở 2.500–2.640 token/s khi giới hạn VRAM từ 2,6 tới 5,6 GB, so với 2.660 khi vừa cả model. Lô dưới 16 token ở lại CPU. Khi K/V hay vùng tạm cần chỗ, `drop_part` trả FFN cuối cùng về RAM, hết FFN thì tới attention cuối cùng; lô không bao giờ nhường lớp đang chạy. Bản K/V ở host luôn đủ, nên một phần có thể chuyển chỗ ở ranh giới token bất kỳ. Chỗ chừa cho lượt đọc sẽ bỏ không trong lúc viết, nên `grow` trả hai ô khách và vùng tạm của phép nhân rồi mỗi token đưa thêm một FFN lên card, tới khi còn trống 320 MiB; `shrink` trả lại đúng các FFN đó trước lô đọc kế. Trên RTX 4060, Qwen3-14B (9 GB) viết từ 6,9 lên 10,9 token/s sau prompt ngắn và từ 4,7 lên 6,1 sau 10.000 token; llama.cpp đạt cao nhất 10,5 và 4,9. `LLMK_DETERMINISTIC` tắt phần này, vì FFN trên card và trên CPU làm tròn khác nhau.
@@ -148,7 +150,7 @@ Tiếp sức cần mọi expert trong RAM và router 256/8. Không đủ thì ca
 
 **Tài liệu dài.** Quá 16.384 token, K/V chuyển sang 8 bit trong RAM (khoảng 10,7 KB mỗi token), card chỉ giữ 8.704 hàng mỗi lớp mà attention đang nhìn. Khi đọc, kernel `pick_scan` chấm khối bằng số nguyên nên trùng bit với CPU. Lô lớn hơn (8.192 hoặc 12.288 token) để chia chi phí chép expert. Sai số thêm do 8 bit ở cùng mức với prefill FP16 mặc định. Tài liệu từ 32.768 token được ghi xuống đĩa, mỗi khối 4 MB có mã kiểm (`decoder/books.rs`). Đọc 400.000 token trong một phút là không thể trên RTX 4060: riêng phép nhân đã cần 77 giây ở đỉnh lý thuyết.
 
-**Nhường máy** (`decoder/share.rs`). Windows cho xin quá VRAM thật rồi lặng lẽ đẩy sang RAM. llmk đọc bộ đếm hiệu năng mỗi nửa giây để biết ai đang thiếu, gỡ expert cũ nhất giữa hai token, và lấy lại sau 5 giây yên. RAM còn dưới 1,5 GB thì trả expert cho Windows tới khi còn 4 GB.
+**Nhường máy** (`decoder/share.rs`). Windows cho xin quá VRAM thật rồi lặng lẽ đẩy sang RAM. llmk đọc bộ đếm hiệu năng mỗi nửa giây để biết ai đang thiếu, gỡ expert cũ nhất giữa hai token, và lấy lại sau 5 giây yên. RAM còn dưới 1,5 GB thì trả expert cho Windows tới khi còn 2,25 GB, hoặc 4 GB nếu đã dưới 0,75 GB. Đừng trả nhiều hơn mức cần: phần đã trả phải đọc lại từ SSD ở mỗi lượt đọc prompt, RAM lại đầy và lại phải trả.
 
 **Nhớ thói quen** (`exp/habit.rs`). Dấu vết của câu hỏi là số lần từng expert được chọn. Câu mới giống một note cũ (cosine, expert hiếm nặng cân hơn) thì expert của câu trả lời cũ được chép lên trước. Số expert trượt mỗi token giảm từ 47,6 xuống 37,4 trong mô phỏng.
 
@@ -230,7 +232,7 @@ Test cần model thật đều `#[ignore]`; dòng `ignore` ghi biến cần đ�
 
 **Ràng buộc.** Mọi lớp là MoE có shared expert và cổng, chọn 1–8 expert, tối đa 256 expert và 64 lớp trên card, có `output.weight` riêng.
 
-**Đường nhanh cần:** router 256 chọn 8; gate, up, down của expert là Q4_K hoặc Q6_K; DeltaNet và attention đúng kích thước ở trên. Router 128/8 không có shared expert chỉ chọn trên card khi đọc prompt. Router khác vẫn chạy trên card nhưng CPU chọn expert, và không có đoán trước nhiều token.
+**Đường nhanh cần:** router 256 chọn 8; gate, up, down của expert là Q4_K hoặc Q6_K; DeltaNet và attention đúng kích thước ở trên. Router 128/8 không có shared expert chỉ chọn trên card khi đọc prompt. Router khác vẫn chạy trên card nhưng CPU chọn expert, và không có đoán trước nhiều token. Lượt kiểm tiếp sức của các token đoán trước còn cần shared expert cùng kiểu nén với expert của lớp (`FfnWeights::one_type`); lệch kiểu thì kiểm bằng đường lô thường.
 
 **Kiểm.** `LLMK_PLAN=1` in đường của từng lớp và số token đi từng đường: rơi khỏi đường lô dự kiến là chưa đạt, dù logits đúng. So CPU với llama.cpp bằng chuỗi ép trước, rồi so card với CPU. Thử lô lẻ, hai phía mốc 2.048 vị trí, cache nóng và lạnh, và chạy lại sau reset.
 
@@ -238,10 +240,12 @@ Test cần model thật đều `#[ignore]`; dòng `ignore` ghi biến cần đ�
 
 - BPE mức byte cho GGUF `gpt2` với `pre` là `qwen4`, `qwen35`, `qwen2` hoặc `llama-bpe`, và SentencePiece cho file `llama` (Mistral). Tách đoạn viết tay, bảng Unicode sinh bằng `ref/gen_tok_unicode.py`.
 - `qwen4` tra nguyên đoạn trong từ vựng trước, không có mới ghép; `qwen35` luôn ghép; `qwen2` (Qwen3, Qwen2.5) luôn ghép và không coi dấu tổ hợp là chữ.
-- Tám mẫu chat (Qwen4, 3.6, 3.5, 3 và 2.5, Llama 3.1 và 3.2, Mistral v0.3) viết cứng, nhận ra bằng mã của template trong file. Không chạy Jinja: hỗ trợ nửa vời sẽ cho prompt sai mà không báo. Mẫu lạ thì báo lỗi.
+- Chín mẫu chat (Qwen4, 3.6, 3.5, 3 và 2.5, Llama 3.1 và 3.2, Mistral v0.3, gpt-oss) viết cứng, nhận ra bằng mã của template trong file. Không chạy Jinja: hỗ trợ nửa vời sẽ cho prompt sai mà không báo. Mẫu lạ thì báo lỗi.
 - Qwen3.6 bỏ phần suy nghĩ trước câu hỏi cuối và chỉ nhận `system` ở đầu.
 - Với Mistral, `system` đứng trước câu hỏi đầu như llama.cpp; template trong file thì từ chối nó.
-- Lời gọi tool có hai dạng. Qwen4, 3.6 và 3.5 viết thẻ XML (`TagCall` trong `api/tools.rs`); Qwen3, Qwen2.5, Llama và Mistral viết JSON (`api/tools/json_call.rs`). `Tokenizer::call_shape` cho biết model mở và đóng lời gọi thế nào. Tham số được gửi dần ngay khi model viết; JSON đúng và đúng kiểu đã khai báo thì ra nguyên từng byte. Llama có thể gọi mà không viết thẻ mở: câu trả lời bắt đầu bằng `{` được giữ lại tới khi biết chắc nó gọi một tool đã khai báo, không phải thì gửi đi như chữ thường. Template trong file Mistral không có tool, nên phần này theo `mistral-common`. Prompt mẫu nằm ở `ref/fixtures/chat/tools_dense.json`; `dense_tool_prompts_match_the_reference` so từng token trên model trong `LLMK_GGUF`.
+- gpt-oss viết câu trả lời thành nhiều lượt: `analysis` là phần suy nghĩ, `final` là câu trả lời, và lượt có người nhận `to=functions.tên` là lời gọi tool. `text/turns.rs` đọc các lượt đó, `form/turns.rs` ép tên tool ở đầu lượt rồi ép tham số. Khai báo tool viết bằng TypeScript (`tools/typescript.rs`), giữ cả khoảng trắng lạ của template. Lúc tắt suy nghĩ mà có tool, prompt mang sẵn một câu suy nghĩ ngắn (`OSS_DECIDE`): để trống thì bản 20b gọi tool cho hơn nửa số câu hỏi thường.
+- Khuôn câu trả lời (`api/form.rs`) dùng cho `response_format` và lời gọi tool của các model Qwen và gpt-oss. `form/schema.rs` và `form/call.rs` dựng một văn phạm trên byte, `form/grammar.rs` đi theo từng byte bằng một tập ngăn xếp. Decoder chỉ thấy trait `Mold`: token nào được phép, và đoạn nào bắt buộc. Khi token điểm cao nhất bị cấm thì thử tiếp trong 32 token đứng đầu, không có mới xét cả từ vựng. Đoạn bắt buộc được viết thẳng, không chạy LM head, nhưng chỉ tới trước token có thể dính với chữ tự do: viết sẵn dấu `"` mở chuỗi làm Qwen3-4B sai ký tự đầu của nội dung file (đúng 9/20 so với 17/20), vì nó quen viết `"@` thành một token. `Format::tell` báo cho model cần JSON một dòng; bỏ câu đó thì Qwen4 mở khối mã, bị chặn, rồi nhặt token vô nghĩa.
+- Lời gọi tool có hai dạng. Qwen4, 3.6 và 3.5 viết thẻ XML (`TagCall` trong `api/tools.rs`); các model khác viết JSON (`api/tools/json_call.rs`). `Tokenizer::call_shape` cho biết model mở và đóng lời gọi thế nào. Tham số được gửi dần ngay khi model viết; JSON đúng và đúng kiểu đã khai báo thì ra nguyên từng byte. Llama có thể gọi mà không viết thẻ mở: câu trả lời bắt đầu bằng `{` được giữ lại tới khi biết chắc nó gọi một tool đã khai báo, không phải thì gửi đi như chữ thường. Template trong file Mistral không có tool, nên phần này theo `mistral-common`. Prompt mẫu nằm ở `ref/fixtures/chat/tools_dense.json`; `dense_tool_prompts_match_the_reference` so từng token trên model trong `LLMK_GGUF`.
 - Chưa có chuẩn hoá NFC và ảnh.
 - 115 mẫu tách đoạn chạy trong CI. 498 mẫu lấy từ `llama-tokenize` cần file model.
 
@@ -301,6 +305,31 @@ Trên card: RTX 4060 có 272 GB/s VRAM trên giấy, GEMV lớn đạt 160–195
 
 So với llama.cpp b13171 cùng máy, cùng file, đo ngày 12/12: viết sau prompt 400 token 45,9 so với 29,1 token/s. Bảng đầy đủ ở [README](../README.md#detailed-benchmarks).
 
+**Việc agent thật** (31/12/2026). OpenCode 2.6.7 làm ba việc nhỏ trên code Python, hai vòng xoay, mỗi việc có test ẩn chấm. Khoảng 22 GB RAM trống trước khi mở, mọi máy chủ nhận cùng tham số, không suy nghĩ, ngữ cảnh 32.768.
+
+| Máy chủ | Tổng 6 lượt | Đạt | Đợi mỗi yêu cầu | Viết |
+| --- | ---: | ---: | ---: | ---: |
+| Strata 0.1.96, bản Q4 của nó, có MTP | 230 giây | 6/6 | 1,0 giây | 63 token/s |
+| llmk, file của `llmk shrink` | 233 giây | 5/6 | 1,6 giây | 63 token/s |
+| llmk, `Q4_K_M` | 424 giây | 6/6 | 2,4 giây | 45 token/s |
+| llama.cpp b13171, tự chia lớp | 532 giây | 6/6 | 1,5 giây | 31 token/s |
+
+Số token mỗi bên viết khác nhau (8.400 tới 12.400), nên tổng thời gian chỉ so được ở mức lớn. `Q4_K_M` chậm vì máy hụt RAM giữa chừng. Lượt trật là model quên một điều kiện của đề; llama.cpp cũng quên đúng điều đó ở một lượt thử. llmk còn thua Strata ở đọc nối vài trăm token sau mỗi lần gọi tool.
+
+**gpt-oss** (31/12/2026, RTX 4060, viết 150 token sau prompt ngắn hoặc 100 token sau prompt dài; llama.cpp b13171 với `-ub 2048` trên cùng prompt 2.766 token):
+
+| | llmk | llama.cpp |
+|---|---|---|
+| 120b, đọc 2.766 token | 153 token/s | 23 |
+| 120b, đọc 78 token | 10,0 s | khoảng 30 s |
+| 120b, viết | trung vị 128 ms, khoảng 7,5 token/s | 2,0–3,3 token/s |
+| 20b, đọc 2.766 token | 732 token/s | 220 |
+| 20b, viết | trung vị 29 ms | 26–28 token/s |
+
+Bản 120b (59 GiB, trần 21 GiB RAM) dùng 144 expert 13,2 MB mỗi token; khoảng 18 cái phải đọc từ SSD, và CPU còn phải đợi chúng 47 ms. Mô phỏng trên router thật: card giữ expert theo tần suất và RAM không giữ bản trùng thì còn trượt 16,6, so với 22,6 khi chỉ có LRU trong RAM. SSD đạt 4,3 GB/s, nhưng chỉ còn 3,3–3,7 khi file đang được ánh xạ, nên mỗi lần đọc lấy trọn một ma trận. Chạy không ánh xạ lại không nhanh hơn, vì phải giữ thêm 1,7 GiB trong RAM. Trong RAM, mỗi ma trận nằm lệch đúng bằng chỗ của nó trong file, để ổ đĩa ghi thẳng vào mà không qua buffer (`session/spread.rs`): viết nhanh hơn khoảng 6%.
+
+Expert được đọc bởi sáu luồng giữ sẵn (`session/early.rs`), mỗi luồng một ma trận. Trong lúc tính một lớp, `ffn/foresee.rs` đưa đầu vào MoE của lớp đó qua norm và router của hai lớp sau để đoán expert, rồi đọc sớm những expert đoán chắc. Đọc sớm mọi expert đoán được thì không lợi: một lớp trước, bốn expert đứng đầu trúng 78% số phải đọc nhưng kèm 0,33 lần đọc thừa cho mỗi expert đó, và lần đọc thừa tranh SSD với lần đọc đang cần. Chỉ lấy expert có điểm hơn hẳn (`SOON_GAPS`) và chừa một nửa số luồng cho việc gấp thì mỗi token bớt khoảng 11 ms. Expert đọc sớm nằm ngoài cache tới khi được dùng thật, và phần của mỗi expert được cộng theo thứ tự cố định, nên logits trùng từng byte dù đoán trúng hay trật và RAM nhiều hay ít. VRAM trống khác nhau thì logits vẫn có thể lệch ở mức làm tròn, vì card và CPU tính expert bằng hai cách. Trên bản 20b, KL so với FP32 là 0,00003 qua 150 token.
+
 ## Đã thử và bỏ
 
 Đọc mục này trước khi thử một ý tưởng mới. Số là token/s trừ khi ghi khác.
@@ -328,6 +357,7 @@ So với llama.cpp b13171 cùng máy, cùng file, đo ngày 12/12: viết sau pr
 | Luật đoán lỏng hơn | ×0,64–0,92 trên văn bản thường | Đoán sai đắt hơn đoán đúng được lợi |
 | Tính mọi expert của lượt kiểm trên CPU | 22 so với 49 | |
 | Gom token theo expert trong lượt kiểm | 41,5 → 41,2 ms | Expert trượt thường chỉ có một token dùng |
+| Nạp đoạn JSON bắt buộc theo lô | 14 token: 194 → 546 ms | Biết chắc token kế vẫn không giúp gì: mỗi token có expert trượt riêng |
 
 **Kernel và lịch chạy**
 
@@ -345,6 +375,13 @@ So với llama.cpp b13171 cùng máy, cùng file, đo ngày 12/12: viết sau pr
 | Kernel attention riêng cho một token, mỗi warp 16 hàng thay vì 32 | dưới 0,7% | Đo rời nhanh gấp đôi; trong model thì băng thông VRAM quyết định |
 | Chia attention của một token thành 24–96 khối, hoặc mỗi khối giữ mọi head K/V | trong khoảng nhiễu | Như trên |
 | Bản phác LM head 1 bit | phải chấm lại 54.000–101.000 hàng | Sai số gấp 1,7 lần |
+
+**Kiểu nén trọng số**
+
+| Ý tưởng | Kết quả | Vì sao |
+| --- | --- | --- |
+| `hc_*_up` của Qwen4 nén lại từ trọng số gốc, mỗi mã 4 bit chọn một trong 16 mức không đều (T4, cùng cỡ Q4_K) | loss 2,755 → 2,663, nhưng đúng 279 so với 280 trên 342 lượt câu hỏi, toán và code | Chỉ 80 ma trận, 0,3% file; tốc độ bằng nhau mà thêm một kernel, một kiểu GGUF riêng |
+| T4 cho expert | sai số 0,39% so với 0,53% của Q4_K; loss hơn 0,010 ± 0,008 | Expert ít nhạy: 20 ma trận `down` từ Q6_K xuống Q4_K loss cũng không đổi. Từ đó có `llmk shrink` |
 
 **CPU, đĩa**
 

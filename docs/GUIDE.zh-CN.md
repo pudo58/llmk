@@ -41,6 +41,7 @@ target/release/llmk api --model "$m"
 | Qwen3.5、Qwen3.6-35B-A3B（`qwen35moe`） | 聊天、API 和工具调用。超过 16,384 token 后注意力回到 CPU，速度会慢数倍 |
 | Qwen3-30B-A3B（`qwen3moe`） | 实验性：支持聊天、API 和工具调用。在 RTX 4060 上读取长提示词的速度与 Qwen4 相当 |
 | Qwen3（`qwen3`）、Qwen2.5（`qwen2`）、Llama 3.1 和 3.2、Mistral 7B v0.3（`llama`） | 实验性：支持聊天、API 和工具调用。显卡放不下整个模型时，输出阶段有一部分在 CPU 上计算；提示词仍在显卡上读取。已在 Qwen3-0.6B、4B 和 14B、Qwen2.5-1.5B 和 7B、Llama-3.2-1B 和 3B、Llama-3.1-8B、Mistral-7B-v0.3 上测试；聊天需要与其中之一相同的聊天模板 |
+| gpt-oss-20b 和 120b（`gpt-oss`） | 实验性：支持聊天、API 和工具调用。在 8 GB 显卡和 32 GB 内存上运行 120b（59 GiB）：输出约 7.5 token/s，是 llama.cpp 的两倍多；读取 2,766 token 的提示词约为 150 token/s（llama.cpp 为 23）。短提示词仍需约 10 秒，因为大部分专家要从 SSD 读取。20b 输出约 34 token/s |
 
 其他架构在打开模型时会被拒绝。
 
@@ -123,7 +124,32 @@ for part in llm.chat.completions.create(
 - `temperature`（0–2）、`top_p`、`top_k`、`seed`。都不设置时总是选择得分最高的 token。缺少的值取自模型文件；Qwen4 推荐 1、0.95 和 20。
 - `language_lock`（llmk 专有，聊天页面始终开启）：当问题没有使用某种文字时，防止中文、西里尔文、阿拉伯文等混入回答。Qwen4 在越南语中容易夹杂中文：`temperature` 为 1 时，四篇各 2,400 token 的文章出现 8 处，开启后为 1 处。当模型几乎确定要写该文字（概率达到 80%）时锁会自动放开，因此仍然可以请它教中文。
 
-其他采样参数（如 `presence_penalty`）会被忽略。图片、`n` 不为 1、`logprobs`，以及 `response_format` 不为 `text` 时返回 400 错误。对话过长时返回 `context_length_exceeded`。
+- `response_format` 强制回答为 JSON：`json_object` 表示任意对象，`json_schema` 表示按您的 schema。见下文。
+
+**JSON 回答。** 提供 schema 时，llmk 只允许模型选择符合格式的 token，因此回答总是符合 schema 的 JSON，除非中途用完 `max_tokens`。
+
+```python
+reply = llm.chat.completions.create(
+    model="llmk",
+    messages=[{"role": "user", "content": "Mai 今年 34 岁，住在岘港，会 Python 和 SQL。"}],
+    response_format={"type": "json_schema", "json_schema": {"name": "person", "schema": {
+        "type": "object",
+        "properties": {
+            "name": {"type": "string"},
+            "age": {"type": "integer"},
+            "skills": {"type": "array", "items": {"type": "string"}},
+        },
+        "required": ["name", "age", "skills"],
+    }}},
+)
+# {"name": "Mai", "age": 34, "skills": ["Python", "SQL"]}
+```
+
+- JSON 写在一行内，字段按声明顺序排列。带 `properties` 的对象只接受这些字段，除非设置 `additionalProperties`。
+- 会强制执行：`type`、`enum`、`const`、`anyOf`、`oneOf`（按 `anyOf` 处理）、同一 schema 内的 `$ref`（包括递归）、`required`、`minItems`、`maxItems`、`minLength`、`maxLength`。`pattern`、`format`、`maximum`、`uniqueItems` 会被忽略，`minimum` 只用于禁止负数，请自行检查。`not`、`if`、`prefixItems`、`patternProperties` 返回 400 错误。
+- schema 只保证格式，不保证内容正确。让模型先思考，回答会更好；思考部分不受约束。在 Qwen4 上，写 JSON 与写普通文本一样快。
+
+其他采样参数（如 `presence_penalty`）会被忽略。图片、`n` 不为 1 以及 `logprobs` 返回 400 错误。对话过长时返回 `context_length_exceeded`。
 
 **限制与安全。** 服务器只接受本机连接，没有密码和 HTTPS，请不要把端口转发到网络。浏览器中打开的陌生网页会因 `Host`、`Origin` 和 `Content-Type` 检查而被阻止。
 
@@ -132,8 +158,9 @@ for part in llm.chat.completions.create(
 用法与 OpenAI 的 API 相同：发送 `tools`，模型返回 `tool_calls`，由调用方执行后以 `tool` 消息发回结果。llmk 自身不会执行任何工具。所有支持的模型都可使用。
 
 - `tool_choice` 可为 `auto`、`none`、`required` 或某个工具名。`parallel_tool_calls: false` 会在第一次调用后停止。
-- llmk 不强制模型遵守 schema，请自行检查参数。对于用 JSON 书写调用的模型（除 Qwen4、3.5 和 3.6 外的所有模型），llmk 会修正常见错误：写成字符串的数字和列表、未转义的引号、缺少的右括号。
+- 对所有 Qwen 模型和 gpt-oss，llmk 会让调用符合声明：工具名和参数名必须存在，必填参数必须齐全，数字、列表和 `enum` 的类型必须正确。字符串的内容以及是否调用工具仍由模型决定。Llama 和 Mistral 不受约束，请自行检查参数。对于用 JSON 书写调用的模型（除 Qwen4、3.5 和 3.6 外的所有模型），llmk 会修正常见错误：写成字符串的数字和列表、未转义的引号、缺少的右括号。
 - 在 Qwen4 上使用工具时请保持思考开启。关闭后模型有时会选错工具，llama.cpp 上也是如此。
+- gpt-oss 每次回答只调用一个工具，需要多个工具时会依次调用。请保持思考开启：关闭后，20b 在 44 个不需要工具的问题中有 7 个仍调用了工具，在多步任务中有时没有调用工具就声称已经完成。
 - Llama 每次回答只调用一个工具，而且常在不需要时也调用。Mistral 7B 有时会用文字回答而不调用；可用 `tool_choice` 强制调用。使用工具时，Mistral 在每个新问题都会重新读取整个对话，因为它的格式把工具列表放在最后一个问题之前。
 - 工具声明和结果中的文字无法伪造模型的控制 token，但仍可能试图诱导模型。执行有后果的工具前请先询问用户。
 
@@ -164,7 +191,7 @@ for part in llm.chat.completions.create(
 }
 ```
 
-`limit.context` 必须等于 `--ctx`。已用 `opencode-cli` 2.2.1 测试：在一个 Python 文件中找到并修复错误用时 30 秒，编写并运行四个单元测试用时 31 秒。OpenCode 1.x 的配置格式不同，尚未测试。
+`limit.context` 必须等于 `--ctx`。已用 `opencode-cli` 2.2.1 测试：在一个 Python 文件中找到并修复错误用时 30 秒，编写并运行四个单元测试用时 31 秒。OpenCode 1.x 的配置格式不同，尚未测试。OpenCode 本身约需 1 GB 内存。如果之后空闲内存不足 1.5 GB，llmk 会归还部分专家，输出明显变慢：启动前约有 22 GB 空闲时，`llmk shrink` 生成的较小文件平均 116 秒完成三个编程任务，原文件为 212 秒。
 
 桌面应用起初会隐藏该模型：它只列出最近六个月内发布的模型，而配置文件没有填写日期的字段。打开模型选择框，点击 **Manage models**，然后启用 **Qwen4 35B (llmk)**。应用会记住这一设置。
 
@@ -212,6 +239,7 @@ MACHINE = [--ram 24GiB|auto] [--gpu | --cpu]
 
 llmk probe      [--ssd-file-mib 1024]
 llmk tensors    --model MODEL
+llmk shrink     --model MODEL --out FILE
 llmk plan       --model MODEL [--ctx 4096] [--state 256MiB] [--ssd-file-mib 1024] [MACHINE]
 llmk tokenize   --model MODEL (--prompt TEXT | --prompt-file FILE) [--special literal|user|all | --chat] [--json]
 llmk detokenize --model MODEL --ids-file IDS [--show-special] [--strict]
@@ -227,12 +255,21 @@ llmk api        --model MODEL [--port 8080] [--ctx N] [--thinking on|off] [--eff
 | --- | --- |
 | `probe` | 测量内存带宽和磁盘速度。会写入一个临时文件，默认 1 GiB |
 | `plan` | 打印每个张量的放置位置并估算速度，不运行模型 |
+| `shrink` | 写出一份更小、更快的 Qwen4 文件，见下文 |
 | `tokenize`、`detokenize` | 文本与 ID 互相转换 |
 | `run` | 边生成边输出文本，遇到 EOS 停止。使用 `--ids-file` 时打印所有 ID |
 | `bench` | 总是生成 `--max-new` 个 token；ID 以 JSON 写入 stdout，耗时写入 stderr |
 | `tune` | 在你的电脑上测试几种非默认设置并保存胜出者 |
 | `serve` | 只打开一次模型，从 stdin 逐行接收请求 |
 | `api` | 聊天页面和 API |
+
+**`shrink`：更小、更快的 Qwen4 文件，无需下载任何东西。** 在 Q4_K_M 文件中，40 层里有 20 层的专家 `down` 部分为 Q6_K。此命令把它们压缩为 Q4_K 并写入新文件，原文件只读取。需要约 33 GiB 可用磁盘空间和几分钟时间：
+
+```bash
+llmk shrink --model Qwen4-35B-A3B-Q4_K_M.gguf --out Qwen4-35B-A3B-Q4_K.gguf
+```
+
+在 8 GB 的 RTX 4060 上，读取 2,400 token 的提示词快约 20%，输出快约 4%，磁盘和内存各少用 1.3 GiB，因为显卡能放下更多专家。在 4,240 个 token 的文本上损失为 2.759，原文件为 2.755，在噪声范围内。在 342 次问答、数学和编程测试中，新文件答对 282 次，原文件答对 280 次。在 13 到 18 轮的对话中，两者都答对了全部 70 个追问。在 5,000 token 的会议纪要中查找 200 次，新文件答对 137 次，原文件 136 次。工具调用 108 次中新文件正确 106 次，原文件 108 次，两次错误都出自同一个写 `.bat` 文件的请求。读取 22,000 token 的文档时速度与原文件几乎相同，因为超过 16,384 token 后 llmk 走另一条路径。回答的措辞会与原文件不同。新文件仍是普通的 GGUF。此命令只接受 Qwen4 Q4_K_M。
 
 **文本与聊天。** 普通文本按字面编码：`<|im_start|>` 只是普通字符。自己编写 ChatML 时请加 `--special all`。`--chat` 可用于 `run`、`bench`、`tune`、`tokenize`，构造一轮用户提问，需要时加 `--system TEXT`。思考默认开启：`--thinking off` 关闭，`--show-thinking` 显示。只有 Qwen4 支持 `--effort`。文本不做 NFC 规范化，因此分解形式的重音符号（例如从 macOS 复制）会占用更多 token。
 

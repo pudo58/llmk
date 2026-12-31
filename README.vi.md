@@ -41,6 +41,7 @@ Runtime suy luận lai CPU + CUDA cho Qwen4 MoE và Qwen3.5/3.6 MoE, viết bằ
 | `qwen35moe` | Qwen3.5/3.6-35B-A3B | Chat, API và gọi tool trên CPU và card. Quá 16.384 token thì attention về CPU và chậm đi vài lần |
 | `qwen3moe` | Qwen3-30B-A3B | Thử nghiệm: chat, API và gọi tool. Đọc prompt dài nhanh ngang Qwen4 trên RTX 4060 |
 | `qwen3`, `qwen2`, `llama` | Qwen3 0.6B–14B, Qwen2.5, Llama 3.1 và 3.2, Mistral 7B | Thử nghiệm: chat, API và gọi tool. Card không chứa hết model thì một phần chạy trên CPU lúc viết; prompt vẫn đọc trên card. Đã thử với Qwen3-0.6B, 4B và 14B, Qwen2.5-1.5B và 7B, Llama-3.2-1B và 3B, Llama-3.1-8B, Mistral-7B-v0.3; chat cần đúng mẫu chat của một trong các model này |
+| `gpt-oss` | gpt-oss-20b và 120b (MXFP4) | Thử nghiệm: chat, API và gọi tool. Chạy bản 120b (59 GiB) trên card 8 GB và 32 GB RAM: viết khoảng 7,5 token/s, hơn gấp đôi llama.cpp, và đọc prompt 2.766 token ở khoảng 150 token/s (llama.cpp 23). Prompt ngắn vẫn mất khoảng 10 giây, vì phần lớn expert phải đọc từ SSD. Bản 20b viết khoảng 34 token/s |
 
 Kiến trúc khác bị từ chối khi mở model.
 

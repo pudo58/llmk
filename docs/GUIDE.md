@@ -41,6 +41,7 @@ A short question gets its first word 4–5 seconds after you launch the command.
 | Qwen3.5, Qwen3.6-35B-A3B (`qwen35moe`) | Chat, API and tool calls. Past 16,384 tokens attention moves to the CPU and becomes several times slower |
 | Qwen3-30B-A3B (`qwen3moe`) | Experimental: chat, API and tool calls. Long prompts read about as fast as Qwen4 on an RTX 4060 |
 | Qwen3 (`qwen3`), Qwen2.5 (`qwen2`), Llama 3.1 and 3.2, Mistral 7B v0.3 (`llama`) | Experimental: chat, API and tool calls. When the card cannot hold the whole model, part of it runs on the CPU while writing; prompts are still read on the card. Checked on Qwen3-0.6B, 4B and 14B, Qwen2.5-1.5B and 7B, Llama-3.2-1B and 3B, Llama-3.1-8B and Mistral-7B-v0.3; chat needs the template of one of these |
+| gpt-oss-20b and 120b (`gpt-oss`) | Experimental: chat, API and tool calls. Runs the 120b (59 GiB) on an 8 GB card and 32 GB of RAM: writes about 7.5 tokens/s, more than twice llama.cpp, and reads a 2,766-token prompt at about 150 tokens/s (llama.cpp 23). Short prompts still take about 10 seconds, because most experts have to come from the SSD. The 20b writes about 34 tokens/s |
 
 Any other architecture is rejected when the model is opened.
 
@@ -123,7 +124,32 @@ for part in llm.chat.completions.create(
 - `temperature` (0–2), `top_p`, `top_k`, `seed`. With none of them set, llmk always takes the highest-scoring token. Values you leave out come from the model file; Qwen4 recommends 1, 0.95 and 20.
 - `language_lock` (llmk only, always on in the chat page) stops Chinese, Cyrillic, Arabic and other scripts from slipping into an answer when the question does not use them. Qwen4 tends to mix Chinese into Vietnamese: four texts of 2,400 tokens at `temperature` 1 had 8 such places, 1 with the lock. When the model is almost certain about such a character (80% or more), the lock opens, so asking for Chinese lessons still works.
 
-Other sampling parameters such as `presence_penalty` are ignored. Images, `n` other than 1, `logprobs`, and any `response_format` other than `text` return error 400. A conversation that is too long returns `context_length_exceeded`.
+- `response_format` forces the answer to be JSON: `json_object` for any object, `json_schema` for your own schema. See below.
+
+**JSON answers.** With a schema, llmk only lets the model pick tokens that fit, so the answer is always JSON that follows the schema, unless `max_tokens` runs out halfway.
+
+```python
+reply = llm.chat.completions.create(
+    model="llmk",
+    messages=[{"role": "user", "content": "Mai is 34, lives in Da Nang and knows Python and SQL."}],
+    response_format={"type": "json_schema", "json_schema": {"name": "person", "schema": {
+        "type": "object",
+        "properties": {
+            "name": {"type": "string"},
+            "age": {"type": "integer"},
+            "skills": {"type": "array", "items": {"type": "string"}},
+        },
+        "required": ["name", "age", "skills"],
+    }}},
+)
+# {"name": "Mai", "age": 34, "skills": ["Python", "SQL"]}
+```
+
+- The JSON is written on one line, with fields in the order you declare them. An object with `properties` only accepts those fields unless you set `additionalProperties`.
+- Enforced: `type`, `enum`, `const`, `anyOf`, `oneOf` (treated as `anyOf`), `$ref` inside the same schema including recursion, `required`, `minItems`, `maxItems`, `minLength`, `maxLength`. `pattern`, `format`, `maximum` and `uniqueItems` are ignored, and `minimum` is only used to forbid negative numbers, so check these yourself. `not`, `if`, `prefixItems` and `patternProperties` return error 400.
+- The schema guarantees the form, not that the content is right. Answers are better when the model may think first; thinking is not constrained. On Qwen4, JSON is written as fast as ordinary text.
+
+Other sampling parameters such as `presence_penalty` are ignored. Images, `n` other than 1 and `logprobs` return error 400. A conversation that is too long returns `context_length_exceeded`.
 
 **Limits and safety.** The server only accepts connections from this machine and has no password or HTTPS, so do not forward the port to a network. Unknown web pages open in your browser are blocked by checks on `Host`, `Origin` and `Content-Type`.
 
@@ -132,8 +158,9 @@ Other sampling parameters such as `presence_penalty` are ignored. Images, `n` ot
 Tools work as in OpenAI's API: send `tools`, the model returns `tool_calls`, you run them and send the results back as `tool` messages. llmk never runs a tool itself. Works with every supported model.
 
 - `tool_choice` accepts `auto`, `none`, `required` or a tool name. `parallel_tool_calls: false` stops after the first call.
-- llmk does not force the model to follow the schema, so check the arguments yourself. For the models that write calls as JSON (all but Qwen4, 3.5 and 3.6) it repairs common slips: numbers and lists written as strings, unescaped quotes, missing closing brackets.
+- With every Qwen model and gpt-oss, llmk makes calls follow the declaration: tool and parameter names must exist, required parameters must be present, and numbers, lists and `enum` values must have the right type. The model still decides what goes in strings, and whether to call a tool at all. Llama and Mistral are not constrained, so check their arguments yourself. For the models that write calls as JSON (all but Qwen4, 3.5 and 3.6) it repairs common slips: numbers and lists written as strings, unescaped quotes, missing closing brackets.
 - Leave thinking on when using tools with Qwen4. With it off, the model sometimes picks the wrong tool; llama.cpp shows the same.
+- gpt-oss makes one call per answer and works through several tools one after another. Keep its thinking on: with it off, the 20b called a tool for 7 of 44 questions that needed none, and in multi-step tasks it sometimes says the work is done without having called the tool.
 - Llama makes one call per answer, and often calls a tool when none is needed. Mistral 7B sometimes answers with text instead of a call; `tool_choice` forces one. With tools, Mistral rereads the whole conversation at every new question, because its format puts the tool list right before the last one.
 - Text in tool definitions and results cannot fake the model's control tokens, but it can still try to persuade the model. Ask the user before running any tool with consequences.
 
@@ -164,7 +191,7 @@ Tools work as in OpenAI's API: send `tools`, the model returns `tool_calls`, you
 }
 ```
 
-`limit.context` must equal `--ctx`. Tested with `opencode-cli` 2.2.1: it found and fixed a bug in a Python file in 30 seconds, and wrote and ran four unit tests in 31. OpenCode 1.x uses a different config format and has not been tried.
+`limit.context` must equal `--ctx`. Tested with `opencode-cli` 2.2.1: it found and fixed a bug in a Python file in 30 seconds, and wrote and ran four unit tests in 31. OpenCode 1.x uses a different config format and has not been tried. OpenCode itself needs about 1 GB of RAM. If that leaves less than 1.5 GB free, llmk hands experts back and writes much more slowly: with about 22 GB free before starting, the smaller file made by `llmk shrink` finished three coding tasks in 116 seconds on average, the original in 212.
 
 The desktop app hides the model at first: it only lists models released in the last six months, and the config file has no field for the date. Open the model selector, choose **Manage models** and turn on **Qwen4 35B (llmk)**. The app remembers this.
 
@@ -212,6 +239,7 @@ MACHINE = [--ram 24GiB|auto] [--gpu | --cpu]
 
 llmk probe      [--ssd-file-mib 1024]
 llmk tensors    --model MODEL
+llmk shrink     --model MODEL --out FILE
 llmk plan       --model MODEL [--ctx 4096] [--state 256MiB] [--ssd-file-mib 1024] [MACHINE]
 llmk tokenize   --model MODEL (--prompt TEXT | --prompt-file FILE) [--special literal|user|all | --chat] [--json]
 llmk detokenize --model MODEL --ids-file IDS [--show-special] [--strict]
@@ -227,12 +255,21 @@ llmk api        --model MODEL [--port 8080] [--ctx N] [--thinking on|off] [--eff
 | --- | --- |
 | `probe` | Measures RAM bandwidth and disk speed. Writes a temporary file, 1 GiB by default |
 | `plan` | Prints where each tensor goes and estimates speed without running the model |
+| `shrink` | Writes a smaller, faster copy of a Qwen4 file, see below |
 | `tokenize`, `detokenize` | Turn text into ids and back |
 | `run` | Generates text as it goes and stops at EOS. With `--ids-file` it prints every id |
 | `bench` | Always generates `--max-new` tokens; ids as JSON on stdout, timings on stderr |
 | `tune` | Measures a few non-default settings on your machine and saves the winner |
 | `serve` | Opens the model once and takes one request per line on stdin |
 | `api` | Chat page and API |
+
+**`shrink`: a smaller, faster Qwen4 file with nothing to download.** In a Q4_K_M file, 20 of the 40 layers keep the `down` part of their experts in Q6_K. This command packs them to Q4_K and writes a new file; the original is only read. It needs about 33 GiB of free disk and a few minutes:
+
+```bash
+llmk shrink --model Qwen4-35B-A3B-Q4_K_M.gguf --out Qwen4-35B-A3B-Q4_K.gguf
+```
+
+On an 8 GB RTX 4060 the smaller file reads a 2,400-token prompt about 20% faster, writes about 4% faster, and takes 1.3 GiB less disk and RAM, because the card holds more experts. Loss on 4,240 tokens of text is 2.759 against 2.755, within noise. Over 342 question, math and coding runs the smaller file got 282 right and the original 280. In conversations of 13 to 18 turns both answered all 70 follow-up questions. On 200 look-ups in 5,000-token meeting minutes it got 137 right against 136. On tool calls it got 106 of 108 against 108; both misses were the same request to write a `.bat` file. A 22,000-token document reads at nearly the same speed as with the original, because llmk takes another path past 16,384 tokens. Answers will be worded differently from the original file's. The new file is still an ordinary GGUF. The command only accepts Qwen4 Q4_K_M.
 
 **Text and chat.** Plain text is encoded literally: `<|im_start|>` is ordinary characters. If you write ChatML yourself, add `--special all`. `--chat` with `run`, `bench`, `tune` or `tokenize` builds one user turn; add `--system TEXT` if you need it. Thinking is on by default: `--thinking off` disables it and `--show-thinking` shows it. Only Qwen4 accepts `--effort`. Text is not NFC-normalized, so decomposed accents (for example copied from macOS) use more tokens.
 

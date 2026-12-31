@@ -41,6 +41,7 @@ Từ lúc gõ lệnh tới chữ đầu tiên của một câu ngắn mất 4–
 | Qwen3.5, Qwen3.6-35B-A3B (`qwen35moe`) | Chat, API và gọi tool. Quá 16.384 token thì attention về CPU và chậm đi vài lần |
 | Qwen3-30B-A3B (`qwen3moe`) | Thử nghiệm: chat, API và gọi tool. Đọc prompt dài nhanh ngang Qwen4 trên RTX 4060 |
 | Qwen3 (`qwen3`), Qwen2.5 (`qwen2`), Llama 3.1 và 3.2, Mistral 7B v0.3 (`llama`) | Thử nghiệm: chat, API và gọi tool. Card không chứa hết model thì một phần chạy trên CPU lúc viết; prompt vẫn đọc trên card. Đã thử với Qwen3-0.6B, 4B và 14B, Qwen2.5-1.5B và 7B, Llama-3.2-1B và 3B, Llama-3.1-8B, Mistral-7B-v0.3; chat cần đúng mẫu chat của một trong các model này |
+| gpt-oss-20b và 120b (`gpt-oss`) | Thử nghiệm: chat, API và gọi tool. Chạy bản 120b (59 GiB) trên card 8 GB và 32 GB RAM: viết khoảng 7,5 token/s, hơn gấp đôi llama.cpp, và đọc prompt 2.766 token ở khoảng 150 token/s (llama.cpp 23). Prompt ngắn vẫn mất khoảng 10 giây, vì phần lớn expert phải đọc từ SSD. Bản 20b viết khoảng 34 token/s |
 
 Kiến trúc khác bị từ chối lúc mở.
 
@@ -123,7 +124,32 @@ for part in llm.chat.completions.create(
 - `temperature` (0–2), `top_p`, `top_k`, `seed`. Không đặt gì thì luôn lấy token có điểm cao nhất. Bật ngẫu nhiên mà thiếu thông số nào thì lấy theo file model; Qwen4 khuyên 1, 0,95 và 20.
 - `language_lock` (riêng của llmk, trang chat luôn bật): chặn chữ Trung, Kirin, Ả Rập... chen vào câu khi câu hỏi không dùng chữ đó. Qwen4 hay chen chữ Trung vào tiếng Việt: bốn bài 2.400 token ở `temperature` 1 có 8 chỗ lẫn, bật khoá còn 1. Khi model gần như chắc chắn muốn viết chữ đó (từ 80% xác suất) thì khoá tự mở, nên vẫn nhờ dạy tiếng Trung được.
 
-Tham số chọn token khác, như `presence_penalty`, bị bỏ qua. Ảnh, `n` khác 1, `logprobs` và `response_format` khác `text` trả lỗi 400. Hội thoại quá dài trả `context_length_exceeded`.
+- `response_format` ép câu trả lời thành JSON: `json_object` cho object bất kỳ, `json_schema` theo schema của bạn. Xem dưới đây.
+
+**Trả lời bằng JSON.** Khi có schema, llmk chỉ cho model chọn token hợp khuôn, nên câu trả lời luôn là JSON đúng schema, trừ khi hết `max_tokens` giữa chừng.
+
+```python
+reply = llm.chat.completions.create(
+    model="llmk",
+    messages=[{"role": "user", "content": "Chị Mai, 34 tuổi, sống ở Đà Nẵng, biết Python và SQL."}],
+    response_format={"type": "json_schema", "json_schema": {"name": "nguoi", "schema": {
+        "type": "object",
+        "properties": {
+            "ten": {"type": "string"},
+            "tuoi": {"type": "integer"},
+            "ky_nang": {"type": "array", "items": {"type": "string"}},
+        },
+        "required": ["ten", "tuoi", "ky_nang"],
+    }}},
+)
+# {"ten": "Mai", "tuoi": 34, "ky_nang": ["Python", "SQL"]}
+```
+
+- JSON viết trên một dòng, trường theo thứ tự khai báo. Object có `properties` thì chỉ nhận các trường đó, trừ khi đặt `additionalProperties`.
+- Ép được: `type`, `enum`, `const`, `anyOf`, `oneOf` (như `anyOf`), `$ref` trong cùng schema kể cả đệ quy, `required`, `minItems`, `maxItems`, `minLength`, `maxLength`. `pattern`, `format`, `maximum`, `uniqueItems` bị bỏ qua, và `minimum` chỉ dùng để cấm số âm: hãy tự kiểm những thứ này. `not`, `if`, `prefixItems`, `patternProperties` trả lỗi 400.
+- Khuôn chỉ bảo đảm dạng, không bảo đảm nội dung đúng. Để model suy nghĩ thì trả lời tốt hơn; phần suy nghĩ không bị ép. Với Qwen4, viết JSON nhanh ngang văn bản thường.
+
+Tham số chọn token khác, như `presence_penalty`, bị bỏ qua. Ảnh, `n` khác 1 và `logprobs` trả lỗi 400. Hội thoại quá dài trả `context_length_exceeded`.
 
 **Giới hạn và an toàn.** Máy chủ chỉ nhận kết nối từ chính máy này, không có mật khẩu và HTTPS, nên đừng chuyển tiếp cổng ra mạng. Trang web lạ mở trong trình duyệt bị chặn bằng cách kiểm `Host`, `Origin` và `Content-Type`.
 
@@ -132,8 +158,9 @@ Tham số chọn token khác, như `presence_penalty`, bị bỏ qua. Ảnh, `n`
 Dùng như API của OpenAI: gửi `tools`, model trả `tool_calls`, bên gọi tự chạy rồi gửi kết quả bằng lượt `tool`. llmk không tự chạy tool nào. Dùng được với mọi model hỗ trợ.
 
 - `tool_choice` nhận `auto`, `none`, `required` hoặc tên một tool. `parallel_tool_calls: false` dừng sau lời gọi đầu.
-- llmk không ép model theo đúng schema, nên bên gọi phải tự kiểm tham số. Với các model viết lời gọi bằng JSON (mọi model trừ Qwen4, 3.5 và 3.6), llmk sửa giúp vài lỗi hay gặp: số hay danh sách viết thành chuỗi, dấu `"` thiếu `\`, thiếu ngoặc đóng.
+- Với mọi model Qwen và gpt-oss, llmk ép lời gọi theo khai báo: tên tool và tên tham số phải có thật, tham số bắt buộc phải đủ, số, danh sách và `enum` phải đúng kiểu. Nội dung chuỗi vẫn do model quyết định, và việc có gọi tool hay không cũng vậy. Llama và Mistral không được ép, nên bên gọi phải tự kiểm. Với các model viết lời gọi bằng JSON (mọi model trừ Qwen4, 3.5 và 3.6), llmk sửa giúp vài lỗi hay gặp: số hay danh sách viết thành chuỗi, dấu `"` thiếu `\`, thiếu ngoặc đóng.
 - Dùng tool với Qwen4 thì nên để model suy nghĩ. Tắt đi thì có lúc nó chọn nhầm tool; chạy bằng llama.cpp cũng vậy.
+- gpt-oss gọi một tool mỗi câu trả lời, việc cần nhiều tool thì gọi lần lượt. Hãy để nó suy nghĩ: tắt đi thì trong 82 câu thử trên bản 20b, nó gọi thừa 7 trên 44 câu không cần tool, và với việc nhiều bước có lúc nói đã làm xong mà chưa gọi tool.
 - Llama gọi một tool mỗi câu trả lời, và hay gọi cả khi không cần. Mistral 7B có lúc trả lời bằng chữ thay vì gọi; muốn chắc chắn thì đặt `tool_choice`. Khi có tool, Mistral đọc lại cả hội thoại ở mỗi câu hỏi mới, vì định dạng của nó đặt danh sách tool ngay trước câu hỏi cuối.
 - Chữ trong khai báo và kết quả tool không giả được thẻ điều khiển của model, nhưng vẫn có thể viết lời dụ. Tool nào có hậu quả thì hỏi người dùng trước khi chạy.
 
@@ -164,7 +191,7 @@ Dùng như API của OpenAI: gửi `tools`, model trả `tool_calls`, bên gọi
 }
 ```
 
-`limit.context` phải bằng `--ctx`. Đã thử với `opencode-cli` 2.2.1: tìm và sửa lỗi trong một file Python (30 giây), viết và chạy bốn unit test (31 giây). OpenCode 1.x khai báo kiểu khác, chưa thử.
+`limit.context` phải bằng `--ctx`. Đã thử với `opencode-cli` 2.2.1: tìm và sửa lỗi trong một file Python (30 giây), viết và chạy bốn unit test (31 giây). OpenCode 1.x khai báo kiểu khác, chưa thử. Bản thân OpenCode cần khoảng 1 GB RAM. Sau đó mà máy còn dưới 1,5 GB trống thì llmk phải trả bớt expert và viết chậm hẳn: với khoảng 22 GB trống trước khi mở, file nhẹ do `llmk shrink` tạo làm xong ba việc sửa code trong trung bình 116 giây, file gốc 212 giây.
 
 App có cửa sổ lúc đầu ẩn model này: nó chỉ hiện model phát hành trong sáu tháng gần đây, mà file cấu hình không có chỗ ghi ngày. Mở bảng chọn model, bấm **Manage models** rồi bật **Qwen4 35B (llmk)**. App nhớ lựa chọn này.
 
@@ -212,6 +239,7 @@ MÁY    = [--ram 24GiB|auto] [--gpu | --cpu]
 
 llmk probe      [--ssd-file-mib 1024]
 llmk tensors    --model MODEL
+llmk shrink     --model MODEL --out FILE
 llmk plan       --model MODEL [--ctx 4096] [--state 256MiB] [--ssd-file-mib 1024] [MÁY]
 llmk tokenize   --model MODEL (--prompt TEXT | --prompt-file FILE) [--special literal|user|all | --chat] [--json]
 llmk detokenize --model MODEL --ids-file IDS [--show-special] [--strict]
@@ -227,12 +255,21 @@ llmk api        --model MODEL [--port 8080] [--ctx N] [--thinking on|off] [--eff
 | --- | --- |
 | `probe` | Đo băng thông RAM và tốc độ đọc đĩa. Ghi một file tạm, mặc định 1 GiB |
 | `plan` | In tensor nào nằm ở đâu và ước lượng tốc độ, không chạy model |
+| `shrink` | Ghi một bản Qwen4 nhẹ và nhanh hơn, xem bên dưới |
 | `tokenize`, `detokenize` | Đổi văn bản thành ID và ngược lại |
 | `run` | Sinh văn bản, in dần, dừng ở EOS. Với `--ids-file` thì in mọi ID |
 | `bench` | Luôn sinh đủ `--max-new`, in ID dạng JSON ra stdout và thời gian ra stderr |
 | `tune` | Đo vài cấu hình khác mặc định trên máy bạn và lưu cái thắng |
 | `serve` | Mở model một lần, nhận yêu cầu từng dòng qua stdin |
 | `api` | Trang chat và API |
+
+**`shrink`: file Qwen4 nhẹ và nhanh hơn, không phải tải gì.** Trong file Q4_K_M, 20 trên 40 lớp giữ phần `down` của expert ở Q6_K. Lệnh này nén chúng xuống Q4_K rồi ghi ra file mới; file cũ chỉ được đọc. Cần khoảng 33 GiB đĩa trống và vài phút:
+
+```bash
+llmk shrink --model Qwen4-35B-A3B-Q4_K_M.gguf --out Qwen4-35B-A3B-Q4_K.gguf
+```
+
+Trên RTX 4060 8 GB, bản nhẹ đọc prompt 2.400 token nhanh hơn khoảng 20%, viết nhanh hơn khoảng 4% và bớt 1,3 GiB cả trên đĩa lẫn RAM, vì card giữ được nhiều expert hơn. Loss trên 4.240 token văn bản là 2,759 so với 2,755, trong khoảng nhiễu. Trên 342 lượt câu hỏi, toán và code, bản nhẹ đúng 282, file cũ đúng 280. Hội thoại 13 đến 18 lượt: cả hai đúng 70/70 câu hỏi lại. 200 câu tra biên bản họp dài 5.000 token: 137 so với 136. Gọi tool: 106 so với 108 trên 108, hai lần trật là cùng một câu ghi file `.bat`. Tài liệu 22.000 token đọc nhanh gần như file cũ, vì quá 16.384 token thì llmk đi đường khác. Câu trả lời sẽ khác chữ với file cũ. File mới vẫn là GGUF thường. Lệnh chỉ nhận Qwen4 Q4_K_M.
 
 **Văn bản và chat.** Văn bản thường được mã hoá nguyên chữ: `<|im_start|>` là các ký tự bình thường. Tự viết ChatML thì thêm `--special all`. `--chat` với `run`, `bench`, `tune`, `tokenize` tạo một lượt hỏi, thêm `--system TEXT` nếu cần. Suy nghĩ mặc định bật; `--thinking off` để tắt, `--show-thinking` để xem. Chỉ Qwen4 đổi được `--effort`. Văn bản không được chuẩn hoá NFC, nên dấu tiếng Việt dạng tổ hợp (chép từ macOS) tốn nhiều token hơn.
 
