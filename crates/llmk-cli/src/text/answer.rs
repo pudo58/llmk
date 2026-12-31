@@ -2,6 +2,7 @@
 
 use std::io::Write as _;
 
+use super::turns::Turns;
 use super::*;
 
 pub(crate) struct Answer<'a> {
@@ -10,6 +11,8 @@ pub(crate) struct Answer<'a> {
     stream: StreamDecoder<'a>,
     /// `Some` khi còn trong phần thinking.
     boundary: Option<ThinkingBoundary>,
+    /// `Some`: câu trả lời chia lượt, các trường trên không dùng.
+    turns: Option<Turns<'a>>,
     /// Phần phân cách sau thẻ đóng còn phải bỏ, có thể nằm trong một hoặc nhiều token.
     separator: &'static str,
     held: String,
@@ -30,11 +33,15 @@ impl<'a> Answer<'a> {
             stream: tok.stream(options),
             boundary: match &view {
                 View::Split(boundary) => Some(*boundary),
-                View::Raw | View::Chat => None,
+                View::Raw | View::Chat | View::Turns(..) => None,
+            },
+            turns: match view {
+                View::Turns(marks, start) => Some(Turns::new(tok, options, marks, start)),
+                _ => None,
             },
             separator: match view {
                 View::Chat => llmk_tok::answer_lead(tok),
-                View::Raw | View::Split(_) => "",
+                View::Raw | View::Split(_) | View::Turns(..) => "",
             },
             held: String::new(),
             thinking: String::new(),
@@ -45,7 +52,15 @@ impl<'a> Answer<'a> {
 
     /// Còn trong phần thinking.
     pub fn thinks(&self) -> bool {
-        self.boundary.is_some()
+        match &self.turns {
+            Some(turns) => turns.thinks(),
+            None => self.boundary.is_some(),
+        }
+    }
+
+    /// Tên tool mà lượt vừa mở gọi. Chữ sau đó là tham số của nó.
+    pub fn take_call(&mut self) -> Option<String> {
+        self.turns.as_mut()?.take_call()
     }
 
     /// Nối phần chữ mới vào `out`. Trả `false` từ ID kết thúc trở đi, các ID đó bị bỏ qua.
@@ -55,6 +70,9 @@ impl<'a> Answer<'a> {
             return Ok(false);
         }
         self.count += 1;
+        if let Some(turns) = &mut self.turns {
+            return turns.push(id, &mut self.thinking, out);
+        }
         match self.boundary {
             Some(boundary) if id == boundary.end_id => {
                 self.stream.finish(&mut self.thinking)?;
@@ -84,6 +102,11 @@ impl<'a> Answer<'a> {
 
     /// Xuất phần còn giữ. Trả số token đã nhận nếu chưa gặp thẻ đóng thinking.
     pub fn finish(&mut self, out: &mut String) -> Result<Option<usize>, TokError> {
+        if let Some(turns) = &mut self.turns {
+            let silent = turns.silent();
+            turns.finish(&mut self.thinking, out)?;
+            return Ok(silent.then_some(self.count));
+        }
         if self.boundary.is_some() {
             self.stream.finish(&mut self.thinking)?;
             return Ok(Some(self.count));

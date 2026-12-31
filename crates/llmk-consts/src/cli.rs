@@ -3,6 +3,8 @@ pub mod args;
 
 pub mod auto;
 
+pub mod form;
+
 pub mod print;
 
 pub mod serve;

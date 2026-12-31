@@ -4,7 +4,7 @@ use std::path::Path;
 use llmk_decoder::Finish;
 use llmk_tok::{
     ChatOptions, DecodeOptions, DisplayPolicy, EncodeOptions, SpecialPolicy, StreamDecoder,
-    Thinking, ThinkingBoundary, TokError, Tokenizer, Utf8Policy,
+    Thinking, ThinkingBoundary, TokError, Tokenizer, TurnFormat, TurnMarks, Utf8Policy,
 };
 
 use crate::args::{ChatArgs, PromptSource};
@@ -12,10 +12,11 @@ use crate::error::Stop;
 use crate::ids::{format_ids, read_ids};
 
 mod answer;
+mod turns;
 pub(crate) use answer::{Answer, Live};
 pub(crate) use llmk_tok::escape_json;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 /// Nguồn ID không cần metadata tokenizer.
 pub(crate) fn load(
@@ -67,21 +68,48 @@ enum View {
     Raw,
     Chat,
     Split(ThinkingBoundary),
+    /// Câu trả lời chia lượt.
+    Turns(TurnMarks, TurnStart),
+}
+
+/// Prompt dừng ở đâu của một câu trả lời chia lượt.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TurnStart {
+    /// Trong phần suy nghĩ.
+    Think,
+    /// Trong câu trả lời.
+    Answer,
+    /// Ở đầu lượt: model tự chọn kênh.
+    Head,
+}
+
+/// Cách đọc câu trả lời có phần suy nghĩ riêng.
+fn split(tok: &Tokenizer) -> Result<View, TokError> {
+    if let Some(marks) = tok.turn_marks()? {
+        return Ok(View::Turns(marks, TurnStart::Think));
+    }
+    Ok(tok.thinking_boundary()?.map_or(View::Chat, View::Split))
 }
 
 fn view(tok: &Tokenizer, chat: Option<&ChatArgs>, json: bool) -> Result<View, Stop> {
     Ok(match chat {
         None => View::Raw,
         Some(c) if c.thinking == Thinking::Off || (c.show_thinking && !json) => View::Chat,
-        Some(_) => tok.thinking_boundary()?.map_or(View::Chat, View::Split),
+        Some(_) => split(tok)?,
     })
 }
 
-/// Dựng dần câu trả lời của một lượt chat, thinking để riêng.
-pub(crate) fn chat_answer(tok: &Tokenizer, thinking: Thinking) -> Result<Answer<'_>, TokError> {
-    let view = match thinking {
-        Thinking::Off => View::Chat,
-        Thinking::On(_) => tok.thinking_boundary()?.map_or(View::Chat, View::Split),
+/// Dựng dần câu trả lời của một lượt chat, thinking để riêng. `tools`: yêu cầu có khai báo tool.
+pub(crate) fn chat_answer(
+    tok: &Tokenizer,
+    thinking: Thinking,
+    tools: bool,
+) -> Result<Answer<'_>, TokError> {
+    let view = match (thinking, tok.turn_marks()?) {
+        (Thinking::On(_), _) => split(tok)?,
+        (_, Some(marks)) if tools => View::Turns(marks, TurnStart::Head),
+        (_, Some(marks)) => View::Turns(marks, TurnStart::Answer),
+        _ => View::Chat,
     };
     Ok(Answer::new(tok, DisplayPolicy::HideSpecial, view))
 }

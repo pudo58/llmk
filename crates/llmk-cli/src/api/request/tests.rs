@@ -68,9 +68,9 @@ fn tool_prompts_match_the_reference_template() {
 
 /// `tools_dense.json`: Qwen2.5, Qwen3, 3.5, 3.6 và Llama 3.1 dựng bằng `/apply-template` của llama.cpp b13171,
 /// thêm phần mở thinking của Qwen3 và ngày cố định của Llama. Qwen3.6 dựng với `preserve_thinking=false`, là
-/// mặc định của template. Mistral viết theo `mistral-common`.
+/// mặc định của template. gpt-oss thêm phần mở kênh `analysis`, ngày thay bằng `{DATE}`. Mistral viết theo `mistral-common`.
 #[test]
-#[ignore = "cần LLMK_GGUF là Qwen2.5, Qwen3, 3.5, 3.6, Llama 3.1 hoặc Mistral v0.3"]
+#[ignore = "cần LLMK_GGUF là Qwen2.5, Qwen3, 3.5, 3.6, Llama 3.1, Mistral v0.3 hoặc gpt-oss"]
 fn dense_tool_prompts_match_the_reference() {
     let path = llmk_env::GGUF.os().unwrap().into_string().unwrap();
     let file = path.rsplit(['/', '\\']).next().unwrap().to_lowercase();
@@ -81,6 +81,7 @@ fn dense_tool_prompts_match_the_reference() {
         ("qwen3-", "qwen3"),
         ("llama-3.1", "llama31"),
         ("mistral-7b", "mistral"),
+        ("gpt-oss", "oss"),
     ];
     let (_, of) = marks.iter().find(|(mark, _)| file.contains(mark)).unwrap();
     let tok = llmk_tok::open(&path).unwrap();
@@ -108,11 +109,12 @@ fn same_prompts(tok: &llmk_tok::Tokenizer, cases: &str, wanted: impl Fn(&Json) -
         let chat = ChatRequest::parse(case.get("body").unwrap().dump().as_bytes()).unwrap();
         let messages: Vec<_> = chat.messages.iter().map(Message::view).collect();
         let text = case.get("text").and_then(Json::str).unwrap();
+        let text = &text.replace("{DATE}", &llmk_tok::iso_today());
         assert_eq!(
             tok.chat_messages(
                 &messages,
                 chat.thinking.unwrap_or_default(),
-                &chat.tools.lines
+                chat.tools.lines(tok)
             )
             .unwrap(),
             tok.encode(text, all).unwrap(),

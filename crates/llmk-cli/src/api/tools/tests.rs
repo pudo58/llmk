@@ -147,3 +147,14 @@ fn sloppy_calls_still_give_valid_json() {
         (vec![], String::new(), Some(odd.into()))
     );
 }
+
+/// Chữ mẫu do llama.cpp dựng từ template của gpt-oss.
+#[test]
+fn declarations_become_typescript_like_the_template_does() {
+    let json = r#"{"tools": [{"type": "function", "function": {"name": "get_weather", "description": "Get the current weather", "parameters": {"type": "object", "properties": {"city": {"type": "string", "description": "City name"}, "unit": {"type": "string", "enum": ["celsius", "fahrenheit"], "default": "celsius"}}, "required": ["city"]}}}, {"type": "function", "function": {"name": "create_event", "description": "Create a calendar event", "parameters": {"type": "object", "properties": {"title": {"type": "string"}, "start": {"type": "string", "description": "ISO 8601 start time"}, "minutes": {"type": "integer", "default": 30}, "guests": {"type": "array", "items": {"type": "string"}}, "notify": {"type": "boolean"}, "place": {"type": "object", "properties": {"name": {"type": "string"}, "floor": {"type": "integer"}}, "required": ["name"]}, "note": {"type": ["string", "null"]}, "ratio": {"oneOf": [{"type": "number"}, {"type": "string", "description": "text form"}]}, "tags": {"type": "array"}, "rows": {"type": "array", "items": {"type": "object", "properties": {"a": {"type": "string"}, "b": {"type": "number"}}, "required": ["a", "b"]}}}, "required": ["title", "start"]}}}, {"type": "function", "function": {"name": "now", "description": "Current date and time"}}, {"type": "function", "function": {"name": "noop", "description": "Nothing", "parameters": {"type": "object", "properties": {}}}}]}"#;
+    let tools = Tools::read(&Json::parse(json).unwrap()).unwrap();
+    assert_eq!(
+        tools.typed.concat(),
+        "// Get the current weather\ntype get_weather = (_: {\n// City name\ncity: string,\nunit?: \"celsius\" | \"fahrenheit\", // default: celsius,\n}) => any;\n\n// Create a calendar event\ntype create_event = (_: {\ntitle: string,\n// ISO 8601 start time\nstart: string,\nminutes?: number, // default: 30,\nguests?: string[],\nnotify?: boolean,\nplace?: {\nname: \n                string, floor?: \n                number},\nnote?: string | null,\nratio?: number | \nstring// text form,\ntags?: any[],\nrows?: any[],\n}) => any;\n\n// Current date and time\ntype now = () => any;\n\n// Nothing\ntype noop = () => any;\n\n"
+    );
+}

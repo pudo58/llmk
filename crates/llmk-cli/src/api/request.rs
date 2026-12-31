@@ -7,6 +7,7 @@ use llmk_consts::tok::script;
 use llmk_decoder::Sampling;
 use llmk_tok::{CallArg, ChatMessage, Effort, Role, Thinking, ToolCall};
 
+use super::form::Format;
 use super::http::Refusal;
 use super::json::{Json, quote};
 use super::tools::Tools;
@@ -21,6 +22,7 @@ pub(super) struct ChatRequest {
     pub stop: Vec<String>,
     pub choice: Choice,
     pub tools: Arc<Tools>,
+    pub format: Option<Format>,
     pub stream: bool,
     /// Gửi số token ở đoạn cuối của luồng.
     pub usage: bool,
@@ -99,6 +101,17 @@ pub(super) struct Message {
 }
 
 impl Message {
+    pub fn system(content: String) -> Self {
+        Self {
+            role: Role::System,
+            content,
+            reasoning: String::new(),
+            calls: Vec::new(),
+            id: String::new(),
+            json: String::new(),
+        }
+    }
+
     pub fn view(&self) -> ChatMessage<'_> {
         ChatMessage {
             role: self.role,
@@ -160,6 +173,10 @@ impl ChatRequest {
             .and_then(Json::bool);
         let mut messages = list.iter().map(message).collect::<Result<Vec<_>, _>>()?;
         sort_results(&mut messages);
+        let format = Format::read(&json)?;
+        if let Some(format) = &format {
+            format.tell(&mut messages);
+        }
         Ok(Self {
             messages,
             thinking: thinking(&json)?,
@@ -171,6 +188,7 @@ impl ChatRequest {
                 .collect(),
             choice: Choice::read(&json)?,
             tools: Arc::new(tools),
+            format,
             stream: field(&json, "stream", "true hoặc false", Json::bool)?.unwrap_or(false),
             usage: usage.unwrap_or(false),
         })
@@ -190,13 +208,6 @@ fn reject_unsupported(json: &Json) -> Result<(), Refusal> {
     }
     if json.get("logprobs").and_then(Json::bool) == Some(true) {
         return Err(bad("chưa hỗ trợ logprobs"));
-    }
-    let format = json.get("response_format").and_then(|f| f.get("type"));
-    if format
-        .and_then(Json::str)
-        .is_some_and(|kind| kind != "text")
-    {
-        return Err(bad("chưa hỗ trợ response_format khác text"));
     }
     Ok(())
 }

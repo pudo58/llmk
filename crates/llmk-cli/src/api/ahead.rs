@@ -66,7 +66,7 @@ pub(super) fn read(
     let bad = |err: TokError| Refusal::new(400, err.to_string());
     let messages = chat.messages.iter().map(|m| m.view()).collect();
     let thinking = chat.thinking.unwrap_or(thinking);
-    let (now, same) = draft(tok, messages, thinking, &chat.tools.lines).map_err(bad)?;
+    let (now, same) = draft(tok, messages, thinking, chat.tools.lines(tok)).map_err(bad)?;
     fits(now.len(), ctx)?;
     let mut usage = Usage {
         prompt: now.len(),

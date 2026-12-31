@@ -4,11 +4,15 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
 
-use llmk_decoder::{DecodeSession, DecodeTiming, Finish, Marks, Sampling, Talk, Talks, Watch};
-use llmk_tok::{CallShape, EncodeOptions, Role, Thinking, TokError, Tokenizer};
+use llmk_decoder::{
+    DecodeSession, DecodeTiming, Finish, Marks, Mold, Sampling, Talk, Talks, Watch,
+};
+use llmk_tok::{CallShape, Role, Thinking, TokError, Tokenizer, TurnFormat};
 
+use super::form::Form;
 use super::history::History;
 use super::http::Refusal;
+use super::json::quote;
 use super::reply::{StopText, Usage};
 use super::request::ChatRequest;
 use super::tools::{CallReader, Pick, Piece, Tools};
@@ -55,8 +59,20 @@ impl Writer<'_> {
                 return false;
             }
         };
+        if let Some(name) = self.words.take_call() {
+            // Cùng cách đọc với lời gọi viết trọn bằng JSON.
+            let head = format!("{{\"name\": {}, \"arguments\": ", quote(&name));
+            self.close();
+            self.open(&head, false);
+            return more;
+        }
         self.route(&fresh);
         match shape {
+            Some(shape) if shape.turns => {
+                if !more {
+                    self.close();
+                }
+            }
             Some(shape) if id == shape.open => {
                 self.close();
                 self.open("", false);
@@ -113,6 +129,17 @@ impl Writer<'_> {
         self.route(head);
     }
 
+    /// Phần mở lời gọi đã viết sẵn vào prompt: `ids`, và chữ của nó sau thẻ mở.
+    fn follow(&mut self, ids: &[u32], text: &str) {
+        if self.shape.is_some_and(|shape| shape.turns) {
+            for &id in ids {
+                self.token(id);
+            }
+        } else {
+            self.open(text, false);
+        }
+    }
+
     fn send(&self, pieces: Vec<(usize, Piece)>) {
         for (at, piece) in pieces {
             let _ = self.out.send(Event::Call(self.calls + at, piece));
@@ -152,6 +179,8 @@ pub(super) struct Live<'a> {
     chat: ChatRequest,
     gone: Arc<AtomicBool>,
     writer: Writer<'a>,
+    /// Khuôn câu trả lời phải theo.
+    form: Option<Form<'a>>,
     /// Phần mở lời gọi tool bắt buộc, còn đợi model nghĩ xong.
     head: Option<(Vec<u32>, String)>,
     talk: Talk,
@@ -181,16 +210,15 @@ impl<'a> Live<'a> {
         let messages: Vec<_> = chat.messages.iter().map(|m| m.view()).collect();
         let bad = |err: TokError| Refusal::new(400, err.to_string());
         let tools = &chat.tools;
-        let ids = tok
-            .chat_messages(&messages, thinking, &tools.lines)
-            .map_err(bad)?;
+        let lines = tools.lines(tok);
+        let ids = tok.chat_messages(&messages, thinking, lines).map_err(bad)?;
         let mut ids = history.adopt(tok, ids);
         let prompt = ids.len();
         let marks = Marks {
             prefix: tok.first_question(&ids).map_err(bad)?,
             question: tok.answer_start(&ids).map_err(bad)?,
         };
-        let shape = match tools.lines.is_empty() {
+        let shape = match lines.is_empty() {
             true => None,
             false => Some(tok.call_shape().map_err(bad)?),
         };
@@ -202,7 +230,7 @@ impl<'a> Live<'a> {
         fits(prompt, ctx)?;
         let _ = out.send(Event::Started);
         let mut writer = Writer {
-            words: text::chat_answer(tok, thinking).map_err(bad)?,
+            words: text::chat_answer(tok, thinking, shape.is_some()).map_err(bad)?,
             stops: StopText::new(chat.stop.clone()),
             out,
             tools: tools.clone(),
@@ -215,16 +243,24 @@ impl<'a> Live<'a> {
             broken: None,
         };
         let boundary = tok.thinking_boundary().map_err(bad)?;
-        if thinking == Thinking::Off || boundary.is_none() {
+        let thinks = boundary.filter(|_| thinking != Thinking::Off);
+        let mut form = Form::new(
+            tok,
+            chat.format.as_ref(),
+            tools,
+            shape,
+            thinks.map(|b| (b.end_id, b.separator)),
+        )?;
+        if thinks.is_none() {
             if let Some((more, text)) = head.take() {
+                follow(&mut form, &more);
+                writer.follow(&more, &text);
                 ids.extend(more);
-                writer.open(&text, false);
             }
         } else if head.is_some() {
             // Để model nghĩ xong rồi mới mở lời gọi, sau phần ngăn mà template đặt giữa hai bên.
             writer.pause = boundary.map(|b| b.end_id);
-            let gap = boundary.map_or("", |b| b.separator);
-            let gap = tok.encode(gap, EncodeOptions::default()).map_err(bad)?;
+            let gap = tok.call_gap().map_err(bad)?;
             head = head.map(|(more, text)| ([gap, more].concat(), text));
         }
         // Câu trả lời cũ không tính: chữ lẫn vào một lần rồi thì không được mở khoá cho lần sau.
@@ -240,6 +276,7 @@ impl<'a> Live<'a> {
             chat,
             gone,
             writer,
+            form,
             head,
             talk,
             ctx,
@@ -262,9 +299,9 @@ impl<'a> Live<'a> {
     pub fn beat(&mut self, session: &mut DecodeSession, quota: u32) -> Result<bool, Refusal> {
         let (writer, gone) = (&mut self.writer, &self.gone);
         let watch = Watch {
-            mold: None,
             stop: &|| gone.load(Ordering::Relaxed),
             token: &mut |id| writer.token(id),
+            mold: self.form.as_mut().map(|form| form as &mut dyn Mold),
         };
         let done = session
             .write(&mut self.talk, watch, quota)
@@ -280,6 +317,7 @@ impl<'a> Live<'a> {
             return Ok(true);
         };
         // Nghĩ xong: mở lời gọi rồi viết tiếp ngay sau đó.
+        follow(&mut self.form, &more);
         let ids = [ids, &more].concat();
         let timing = *self.talk.timing();
         let max_new = room(&ids, self.ctx, self.chat.max_new, timing.gen_tokens)?;
@@ -288,7 +326,7 @@ impl<'a> Live<'a> {
             .carry_on(&mut self.talk, &ids, marks, max_new, self.sampling)
             .map_err(server)?;
         self.before = Some(next);
-        self.writer.open(&text, false);
+        self.writer.follow(&more, &text);
         Ok(false)
     }
 
@@ -332,6 +370,13 @@ impl<'a> Live<'a> {
             generated: timing.gen_tokens as usize,
         };
         Ok(Event::Done(finish, self.writer.calls > 0, usage))
+    }
+}
+
+/// Báo cho khuôn phần câu trả lời viết sẵn trong prompt.
+fn follow(form: &mut Option<Form<'_>>, ids: &[u32]) {
+    for &id in ids {
+        form.iter_mut().for_each(|form| form.take(id));
     }
 }
 

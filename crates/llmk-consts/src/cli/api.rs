@@ -19,6 +19,9 @@ pub const BEAT_ALONE: u32 = 8;
 /// Số câu trả lời gần đây được nhớ nguyên dãy token (`api/history.rs`).
 pub const ANSWERS: usize = 16;
 
+/// Kiểu của phần tử mảng dài hơn chừng này ký tự thì template của gpt-oss viết `any`.
+pub const TYPE_MAX: usize = 50;
+
 /// Dòng đầu và các header của một yêu cầu.
 pub const MAX_HEAD: usize = 64 << 10;
 

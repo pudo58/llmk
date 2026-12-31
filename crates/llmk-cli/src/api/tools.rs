@@ -11,19 +11,20 @@
 //! ```
 //!
 //! Các model khác viết JSON (`json_call.rs`). `CallReader` đổi dần cả hai thành tên và JSON tham số của
-//! OpenAI. llmk không chạy tool và không ép model theo
-//! đúng schema: bên gọi tự kiểm tham số.
+//! OpenAI. llmk không chạy tool. Tên và kiểu tham số được ép
+//! theo khai báo (`form.rs`), trừ các model viết lời gọi không có thẻ đóng.
 
 use std::sync::Arc;
 
 use llmk_consts::tok::chat::{FUNCTION, FUNCTION_END, PARAMETER, PARAMETER_END};
-use llmk_tok::CallShape;
+use llmk_tok::{CallShape, Tokenizer, TurnFormat};
 
 use super::http::Refusal;
 use super::json::{Json, quote};
 use crate::text::escape_json;
 
 mod json_call;
+mod typescript;
 use json_call::JsonCalls;
 
 /// `tool_choice`. `none` thì coi như yêu cầu không có tool nào.
@@ -37,17 +38,25 @@ pub(super) enum Pick {
 }
 
 #[derive(Debug)]
-struct Spec {
-    name: String,
+pub(super) struct Spec {
+    pub name: String,
+    /// `parameters`, `Null` khi không khai báo.
+    pub schema: Json,
+}
+
+impl Spec {
     /// `parameters.properties`.
-    params: Json,
+    pub fn params(&self) -> &Json {
+        self.schema.get("properties").unwrap_or(&Json::Null)
+    }
 }
 
 #[derive(Debug, Default)]
 pub(super) struct Tools {
-    /// Khai báo từng tool đúng như template viết.
-    pub lines: Vec<String>,
-    specs: Vec<Spec>,
+    /// Khai báo từng tool đúng như template viết: JSON, và TypeScript cho gpt-oss.
+    lines: Vec<String>,
+    typed: Vec<String>,
+    pub specs: Vec<Spec>,
     pub pick: Pick,
     /// Được gọi nhiều tool trong một câu trả lời.
     pub many: bool,
@@ -58,6 +67,15 @@ fn bad(message: impl Into<String>) -> Refusal {
 }
 
 impl Tools {
+    /// Khai báo từng tool theo template của `tok`.
+    pub fn lines(&self, tok: &Tokenizer) -> &[String] {
+        if tok.typed_tools() {
+            &self.typed
+        } else {
+            &self.lines
+        }
+    }
+
     pub fn read(json: &Json) -> Result<Self, Refusal> {
         let list = match json.get("tools") {
             Some(tools) => tools.items().ok_or_else(|| bad("tools phải là mảng"))?,
@@ -84,14 +102,11 @@ impl Tools {
             } else {
                 format!(r#"{{"type": "function", "function": {}}}"#, function.dump())
             });
-            let params = function
-                .get("parameters")
-                .and_then(|p| p.get("properties"))
-                .cloned()
-                .unwrap_or(Json::Null);
+            tools.typed.push(typescript::declare(function, name));
+            let schema = function.get("parameters").cloned().unwrap_or(Json::Null);
             tools.specs.push(Spec {
                 name: name.into(),
-                params,
+                schema,
             });
         }
         let wrong =
@@ -128,13 +143,13 @@ impl Tools {
 /// Cách đọc giá trị của một tham số. Model viết chuỗi để nguyên và viết kiểu khác thành JSON, nên phải nhìn
 /// schema mới biết `5` là số hay chuỗi.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Kind {
+pub(super) enum Kind {
     Text,
     TextOrNull,
     Json,
 }
 
-fn kind(params: &Json, name: &str) -> Kind {
+pub(super) fn kind(params: &Json, name: &str) -> Kind {
     let Some(schema) = params.get(name) else {
         // Tham số không khai báo: không có căn cứ để đổi kiểu.
         return Kind::Text;
@@ -320,7 +335,7 @@ impl TagCall {
                     };
                     let name = self.held[PARAMETER.len()..end].trim();
                     let comma = if self.some { ", " } else { "" };
-                    let params = self.spec.map(|at| &self.tools.specs[at].params);
+                    let params = self.spec.map(|at| self.tools.specs[at].params());
                     let kind = kind(params.unwrap_or(&Json::Null), name);
                     let mark = if kind == Kind::Text { "\"" } else { "" };
                     out.push(Piece::Args(format!("{comma}{}: {mark}", quote(name))));

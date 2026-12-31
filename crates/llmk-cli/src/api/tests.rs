@@ -167,7 +167,7 @@ fn chat_requests_follow_the_openai_format() {
         (r#""n":2"#, "n = 1"),
         (r#""logprobs":true"#, "logprobs"),
         (
-            r#""response_format":{"type":"json_object"}"#,
+            r#""response_format":{"type":"json_schema"}"#,
             "response_format",
         ),
         (r#""max_tokens":0"#, "max_tokens"),

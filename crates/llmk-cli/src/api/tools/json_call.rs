@@ -329,7 +329,7 @@ impl JsonCalls {
 
     fn params(&self, name: &str) -> Json {
         let spec = self.tools.specs.iter().find(|spec| spec.name == name);
-        spec.map_or(Json::Null, |spec| spec.params.clone())
+        spec.map_or(Json::Null, |spec| spec.params().clone())
     }
 
     /// Chữ ở đầu không phải lời gọi. Sau lời gọi đầu tiên thì bỏ chữ đó.

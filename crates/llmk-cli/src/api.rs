@@ -31,6 +31,7 @@ use crate::serve;
 
 mod ahead;
 mod answer;
+mod form;
 mod history;
 mod http;
 mod json;
