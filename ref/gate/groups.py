@@ -34,6 +34,7 @@ CHAT = [
     ("chuỗi dài, trùng bit", LONG, ["--lib", "decode::resume_tests"], 6),
     ("đổi sang chuỗi dài giữa chừng", dict(TEST_GPU=1, LONG_CTX=2040), ["--lib", "resumed_turns_cross"], 1),
     ("CPU nghẽn giữa câu trả lời", STALL, ["--lib", "a_stalled_answer"], 1),
+    ("lô đoán, shared khác kiểu nén", dict(TEST_GPU=1), ["--lib", "mixed_shared_type"], 1),
 ]
 
 

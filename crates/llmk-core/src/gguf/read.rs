@@ -229,6 +229,7 @@ pub(super) fn open_with_limit(
     }
     let alignment = alignment_of(&metadata)?;
     let mut tensors = Vec::with_capacity(n_tensors.min(4096) as usize);
+    let mut type_at = Vec::with_capacity(tensors.capacity());
     for _ in 0..n_tensors {
         let name = reader.string()?;
         let n_dims = reader.u32()? as usize;
@@ -242,6 +243,7 @@ pub(super) fn open_with_limit(
         for _ in 0..n_dims {
             dims.push(reader.u64()?);
         }
+        type_at.push(reader.pos);
         let type_id = reader.u32()?;
         let offset = reader.u64()?;
         let ty = GgmlType::from_u32(type_id).ok_or_else(|| GgufError::UnknownType {
@@ -273,6 +275,7 @@ pub(super) fn open_with_limit(
         metadata,
         tensors,
         spec: crate::ModelSpec::default(),
+        type_at,
     };
     index.spec = crate::ModelSpec::read(&index);
     tie_output(&mut index);

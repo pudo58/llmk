@@ -80,7 +80,11 @@ impl LotSteps for ExpModel {
         use llmk_consts::decoder::decode::VERIFY_MAX;
         let cfg = &self.cfg;
         let n = tokens.len();
-        if cfg.rank == 0 || n > VERIFY_MAX + 1 || !self.relay_ready(session) {
+        if cfg.rank == 0
+            || n > VERIFY_MAX + 1
+            || !self.relay_ready(session)
+            || !self.weights.layers.iter().all(|lw| lw.ffn.one_type())
+        {
             return Ok(None);
         }
         let Some(layers) = self.lot_picks(&seq.state, n) else {

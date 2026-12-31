@@ -17,6 +17,11 @@ pub(crate) enum Cmd {
     Tensors {
         model: PathBuf,
     },
+    /// Nén expert Q6_K xuống Q4_K, ghi ra file mới.
+    Shrink {
+        model: PathBuf,
+        out: PathBuf,
+    },
     Plan {
         job: Job,
         ssd_file_mib: u64,
@@ -104,6 +109,13 @@ pub(crate) fn parse(args: &[String]) -> Result<Cmd, Stop> {
             reject_unknown(args)?;
             Ok(Cmd::Tensors {
                 model: required(args, "--model")?,
+            })
+        }
+        "shrink" => {
+            reject_unknown(args)?;
+            Ok(Cmd::Shrink {
+                model: required(args, "--model")?,
+                out: required(args, "--out")?,
             })
         }
         "plan" => {

@@ -29,6 +29,7 @@ pub const TEXT_FLAGS: &[&str] = &[
 pub const COMMAND_FLAGS: &[(&str, &[&str])] = &[
     ("probe", &["--ssd-file-mib"]),
     ("tensors", &["--model"]),
+    ("shrink", &["--model", "--out"]),
     (
         "plan",
         &[

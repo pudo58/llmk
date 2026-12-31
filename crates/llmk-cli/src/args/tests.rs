@@ -47,6 +47,22 @@ fn force_ids_only_for_single_turn() {
 }
 
 #[test]
+fn shrink_needs_both_paths() {
+    let Cmd::Shrink { model, out } = parse(&args("shrink --out o --model m")).unwrap() else {
+        panic!("expected shrink");
+    };
+    assert_eq!([model, out], ["m", "o"].map(PathBuf::from));
+    for bad in [
+        "shrink --model m",
+        "shrink --out o",
+        "shrink --model m --out o --gpu",
+        "run --model m --ids-file i --out o",
+    ] {
+        assert!(parse(&args(bad)).is_err(), "{bad}");
+    }
+}
+
+#[test]
 fn parses_plan_flags() {
     let cmd = parse(&args("plan --ram 24GiB --model m.gguf")).unwrap();
     match cmd {

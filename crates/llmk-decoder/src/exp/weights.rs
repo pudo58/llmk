@@ -161,6 +161,14 @@ impl FfnWeights {
     pub fn router_bytes<'a>(&self, session: &'a Session) -> &'a [u8] {
         self.router.map_or(&[], |m| m.bytes(session))
     }
+
+    /// Shared expert cùng kiểu nén với expert của lớp. Lô tiếp sức nhân cả hai trong một lệnh nên
+    /// cần điều này; các đường khác thì không.
+    pub fn one_type(&self) -> bool {
+        self.shared
+            .as_ref()
+            .is_none_or(|shared| shared.mats.map(|m| m.ty) == self.types)
+    }
 }
 
 pub struct LayerWeights {

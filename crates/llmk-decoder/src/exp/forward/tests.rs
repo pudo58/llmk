@@ -17,6 +17,20 @@ fn packed_base_needs_back_to_back_slots() {
     assert_eq!(packed_base(&slots[..1], bytes, 8), Some(4096));
 }
 
+#[cfg(any(windows, target_os = "linux"))]
+const IDS: [u32; 11] = [19, 20, 31, 17, 23, 33, 55, 31, 18, 14, 11];
+
+/// Embedding giả của `ids`.
+#[cfg(any(windows, target_os = "linux"))]
+fn embeds(hidden: usize, ids: &[u32]) -> Vec<Vec<f32>> {
+    let row = |id: u32| {
+        (0..hidden)
+            .map(|i| (((i + id as usize) * 7 % 31) as f32 - 15.) / 256.)
+            .collect()
+    };
+    ids.iter().copied().map(row).collect()
+}
+
 /// So cả trạng thái thật của model, với nơi tính expert cố định giữa hai lần chạy.
 #[cfg(any(windows, target_os = "linux"))]
 #[test]
@@ -30,15 +44,8 @@ fn verified_prefix_state_bits() {
     let exp = ExpModel::load(&session, true).unwrap();
     let mut gpu = crate::gpu::Owner::reserve().unwrap();
     gpu.attach(&session).unwrap();
-    let ids = [19, 20, 31, 17, 23, 33, 55, 31, 18, 14, 11];
-    let embeds: Vec<Vec<_>> = ids
-        .iter()
-        .map(|&id| {
-            (0..exp.cfg.hidden)
-                .map(|i| (((i + id as usize) * 7 % 31) as f32 - 15.) / 256.)
-                .collect()
-        })
-        .collect();
+    let ids = IDS;
+    let embeds = embeds(exp.cfg.hidden, &ids);
     let mut run = |n: usize, keep: usize| {
         gpu.reset(false).unwrap();
         gpu.install(|| {
@@ -100,4 +107,58 @@ fn verified_prefix_state_bits() {
             assert!(x == &y, "a={a} vùng {i}, lệch tối đa {max}");
         }
     }
+}
+
+/// Shared expert khác kiểu nén với expert: lượt kiểm phải bỏ lô tiếp sức và chạy bằng lô thường,
+/// không báo lỗi. Trộn bằng cách mượn `down` của lớp khác, nên cần file còn cả Q6_K lẫn Q4_K.
+#[cfg(any(windows, target_os = "linux"))]
+#[test]
+#[ignore = "CUDA, LLMK_GGUF Qwen4 Q4_K_M"]
+fn mixed_shared_type_leaves_the_lot() {
+    use super::lot::LotSteps;
+    use super::*;
+    let model = std::path::PathBuf::from(llmk_env::GGUF.os().unwrap());
+    let mut session = Session::open(&model, 22 << 30, 1 << 30).unwrap();
+    session.preload_routed_experts().unwrap();
+    let mut exp = ExpModel::load(&session, true).unwrap();
+    let mut gpu = crate::gpu::Owner::reserve().unwrap();
+    gpu.attach(&session).unwrap();
+    // Tiếp sức cần quá `ATTN_SPLIT_POS` vị trí.
+    let ids: Vec<u32> = IDS.into_iter().cycle().take(84).collect();
+    let embeds = embeds(exp.cfg.hidden, &ids);
+    let (head, draft) = ids.split_at(80);
+    // `true`: qua lô tiếp sức.
+    let mut run = |exp: &ExpModel| {
+        gpu.reset(false).unwrap();
+        gpu.install(|| {
+            let mut seq = exp.sequence();
+            assert!(
+                exp.prefill_chunk(&mut seq, &mut session, &embeds[..80], head, false)
+                    .unwrap()
+            );
+            let rows = &embeds[80..];
+            let lot = exp.verify_lot(&mut seq, &mut session, rows, draft).unwrap();
+            let relayed = lot.is_some();
+            let (mark, heads) = match lot {
+                Some(done) => done,
+                None => exp
+                    .verify_chunk(&mut seq, &mut session, rows, draft)
+                    .unwrap()
+                    .unwrap(),
+            };
+            assert_eq!(heads.len(), draft.len());
+            assert!(exp.finish_verify(&mut seq, &session, mark, 2).unwrap());
+            relayed
+        })
+    };
+    assert!(run(&exp), "file gốc phải chạy được lô tiếp sức");
+    let down = |exp: &ExpModel, layer: usize| {
+        exp.weights.layers[layer].ffn.shared.as_ref().unwrap().mats[2]
+    };
+    let other = (1..exp.cfg.n_layers)
+        .map(|layer| down(&exp, layer))
+        .find(|m| m.ty != down(&exp, 0).ty)
+        .expect("file chỉ có một kiểu nén");
+    exp.weights.layers[0].ffn.shared.as_mut().unwrap().mats[2] = other;
+    assert!(!run(&exp), "khác kiểu nén thì không được vào lô tiếp sức");
 }

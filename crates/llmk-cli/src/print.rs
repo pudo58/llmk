@@ -239,6 +239,7 @@ Chạy nhanh, llmk tự chọn card, RAM và ngữ cảnh cho máy này:
 
   llmk probe [--ssd-file-mib 1024]
   llmk tensors --model MODEL
+  llmk shrink --model MODEL --out FILE
   llmk plan --model MODEL [--ctx 4096] [--state 256MiB] [--ssd-file-mib 1024] [MÁY]
   llmk tokenize --model MODEL (--prompt TEXT | --prompt-file FILE) [--special literal|user|all | --chat] [--json]
   llmk detokenize --model MODEL --ids-file IDS [--show-special] [--strict]
@@ -272,6 +273,7 @@ run, bench, serve và api nhận thêm [--tuned] [--tune-file FILE] để dùng 
 Khi llmk tự chọn RAM thì cấu hình tune đúng máy này được áp luôn.
 api mở trang chat tại http://127.0.0.1:8080 và API chat theo chuẩn OpenAI tại /v1, chỉ nhận kết nối từ máy này.
 --thinking và --effort là mặc định khi yêu cầu không nói gì.
+shrink chỉ dùng cho Qwen4 Q4_K_M: nén expert Q6_K xuống Q4_K, ghi ra file mới nhỏ hơn và chạy nhanh hơn. File cũ giữ nguyên.
 serve đọc từng dòng stdin sau khi mở model và in ready:
   gen MAX_NEW ID ID ...        -> ok ID ... | stopped ID ... | err LÝ DO
   text MAX_NEW PAYLOAD         -> ok-text TEXT | stopped-text TEXT | err LÝ DO

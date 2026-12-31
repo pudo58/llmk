@@ -51,6 +51,8 @@ pub struct GgufIndex {
     pub tensors: Vec<TensorInfo>,
     /// Đọc một lần lúc mở, trước khi phân loại lớp MTP.
     pub(crate) spec: crate::ModelSpec,
+    /// Chỗ ghi số hiệu kiểu của từng tensor trong file, cùng thứ tự với `tensors`.
+    pub(crate) type_at: Vec<u64>,
 }
 
 impl GgufIndex {
@@ -58,6 +60,12 @@ impl GgufIndex {
     /// không đổi giá trị này.
     pub fn spec(&self) -> &crate::ModelSpec {
         &self.spec
+    }
+
+    /// Vị trí 4 byte số hiệu kiểu của tensor `name` trong file. Ngay sau đó là 8 byte `offset`.
+    pub fn type_offset(&self, name: &str) -> Option<u64> {
+        let at = self.tensors.iter().position(|t| t.name == name)?;
+        self.type_at.get(at).copied()
     }
 
     fn meta_value(&self, key: &str) -> Option<&MetaValue> {

@@ -196,6 +196,10 @@ mod tests {
         assert_eq!(index.meta_u32s("test.flags"), Some(vec![1, 2, 3]));
         assert_eq!(index.tensors.len(), 1);
         assert_eq!(index.tensors[0].class, TensorClass::Gather);
+        let at = index.type_offset("token_embd.weight").unwrap() as usize;
+        assert_eq!(&bytes[at..at + 4], &0u32.to_le_bytes());
+        assert_eq!(&bytes[at - 8..at], &2u64.to_le_bytes());
+        assert_eq!(index.type_offset("w"), None);
         let start = index.data_start as usize;
         assert_eq!(&bytes[start..start + 4], &1.5f32.to_le_bytes());
     }

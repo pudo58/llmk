@@ -8,6 +8,7 @@ version = "0.1.0"
 dependencies = [
  "llmk-consts",
  "llmk-core",
+ "llmk-cpu",
  "llmk-decoder",
  "llmk-env",
  "llmk-tok",

@@ -5,6 +5,9 @@ use super::gemv::GemvError;
 use super::pool::{self, RowPtr};
 use llmk_consts::cpu::q4k::{BLOCK_BYTES, QK_K};
 
+mod pack;
+pub use pack::pack_block_q4_k;
+
 fn get_scale_min_k4(j: usize, scales: &[u8; 12]) -> (u8, u8) {
     if j < 4 {
         (scales[j] & 63, scales[j + 4] & 63)

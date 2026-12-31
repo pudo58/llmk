@@ -20,7 +20,7 @@ pub use copy::copy_stream;
 pub use dispatch::{ActMode, GemvDType, Q8kAct, gemv, gemv_mode, gemv_q8k, uses_q8k};
 pub use gemv::{GemvError, gemv_bf16, gemv_f32, gemv_q8_0};
 pub use pool::{WorkerPool, parallel_for};
-pub use q4k::{dequant_block_q4_k, gemv_q4_k};
+pub use q4k::{dequant_block_q4_k, gemv_q4_k, pack_block_q4_k};
 pub use q5_0::gemv_q5_0;
 pub use q6k::{dequant_block_q6_k, dot_q6_k_q8_k, gemv_q6_k, gemv_q6_k_llama};
 pub use quant::{quantize_row_q8_0, quantize_row_q8_k};

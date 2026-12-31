@@ -12,6 +12,7 @@ mod gate;
 mod ids;
 mod print;
 mod serve;
+mod shrink;
 mod text;
 mod tune;
 
@@ -60,6 +61,7 @@ fn run() -> Result<(), Stop> {
             let index = open(&model).map_err(|err| Stop::Data(err.to_string()))?;
             print_tensors(&index);
         }
+        Cmd::Shrink { model, out } => shrink::convert(&model, &out)?,
         Cmd::Plan {
             mut job,
             ssd_file_mib,
