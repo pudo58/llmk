@@ -28,6 +28,17 @@ pub mod ffn {
     /// 16 → 3,8 lần chép và 19,4 expert trượt/token.
     pub const ADMIT_DEFAULT: u64 = 16;
 
+    /// gpt-oss (`ffn/heat.rs`): điểm của expert giảm một nửa sau chừng này token, và expert trượt phải nóng gấp chừng
+    /// này lần expert nguội nhất trên card mới được thay nó. Mô phỏng trên router thật của 120b: 16,6 lần đọc SSD
+    /// mỗi token, so với 22,6 khi card không giữ gì.
+    pub const HEAT_HALF: f32 = 32.0;
+    pub const HEAT_GAIN: f32 = 2.0;
+
+    /// Đọc sớm expert đoán cho từng lớp sau (`ffn/foresee.rs`): điểm router phải hơn expert đầu tiên không được
+    /// chọn chừng này. Trên 120b, ngưỡng 0,2 đoán trúng khoảng một nửa số expert phải đọc mà hầu như không đọc
+    /// thừa; đọc thừa thì tranh SSD với expert đang cần.
+    pub const SOON_GAPS: [f32; 2] = [0.1, 0.2];
+
     pub const GROUP_LEGACY: usize = 3;
 
     pub const GROUP_SKIP: usize = 4;

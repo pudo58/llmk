@@ -66,7 +66,7 @@ pub(crate) trait FlowOps {
     fn flow_delta(&mut self, l: &FlowDelta) -> Result<u64, GpuError>;
 
     /// Như `hc_combine(src, ..)` nhưng gain tính trên card.
-    fn flow_combine(&mut self, src: u64, hidden: usize) -> Result<(), GpuError>;
+    fn flow_combine(&mut self, src: u64, extra: u64, hidden: usize) -> Result<(), GpuError>;
 
     /// Kết quả router của lần `moe_gpu` kế vào hàng `layer`; `None` trả về đường thường.
     fn flow_route(&self, layer: Option<usize>) -> Result<(), GpuError>;
@@ -211,7 +211,7 @@ impl FlowOps for Device {
         Ok(y)
     }
 
-    fn flow_combine(&mut self, src: u64, hidden: usize) -> Result<(), GpuError> {
+    fn flow_combine(&mut self, src: u64, extra: u64, hidden: usize) -> Result<(), GpuError> {
         let (_, _, hc, width) = self.hc_shape;
         let total = hc * hidden;
         if src == 0 || hc == 0 || width != hidden || total * 4 > self.res_cap {
@@ -229,7 +229,7 @@ impl FlowOps for Device {
             }
         };
         self.comb_pending
-            .set(Some((src, 0, gain, hidden as u32, total as u32)));
+            .set(Some((src, extra, gain, hidden as u32, total as u32)));
         Ok(())
     }
 

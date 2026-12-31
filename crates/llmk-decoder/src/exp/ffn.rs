@@ -1,7 +1,10 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use llmk_core::{ExpertKey, Session, SessionError, ShareRam};
-use llmk_cpu::{GemvDType, GemvError, Q8kAct, WorkerPool, gemv, gemv_q8k, uses_q8k};
+use llmk_cpu::{
+    GemvDType, GemvError, Q8kAct, Q80Act, WorkerPool, gemv, gemv_mxfp4, gemv_q8k, uses_q8k,
+    uses_q80,
+};
 
 use super::ExpError;
 use super::config::ExpConfig;
@@ -10,7 +13,7 @@ use super::copy_plan::{
     miss_path, x_contiguous,
 };
 use super::math::sigmoid;
-use super::weights::{FfnWeights, SharedWeights};
+use super::weights::{FfnOss, FfnWeights, SharedWeights};
 use crate::moe::{add_routed, expert_weights_from_packed, swiglu_parts, top_k_indices};
 use llmk_consts::decoder::exp::ffn::{
     GROUP_LEGACY, GROUP_SKIP, MOE_LAYER_MAX, ROUTE_SLOTS, ROUTE_WORDS, TASK_BYTES,
@@ -44,8 +47,13 @@ mod prewarm;
 mod relay;
 pub(crate) use prewarm::*;
 pub(crate) use relay::*;
+mod foresee;
+mod heat;
 mod host_rows;
+mod oss;
+pub(crate) use heat::Heat;
 pub(crate) use host_rows::*;
+pub(crate) use oss::*;
 mod router;
 pub(crate) use router::*;
 
@@ -95,6 +103,7 @@ impl Drop for MissOnCpu {
 enum MatInput<'a> {
     F32(&'a [f32]),
     Q8k(&'a Q8kAct),
+    Q80(&'a Q80Act),
 }
 
 /// Một ma trận trong một pha: `rows` hàng nhân `input`, ghi vào `out[out_at..out_at + rows]`.
@@ -152,6 +161,7 @@ fn run_mats(mats: &[Mat<'_>], out: &mut [f32]) -> Result<(), GemvError> {
         let result = match mat.input {
             MatInput::F32(x) => gemv(mat.ty, w, end - start, mat.cols, x, dst),
             MatInput::Q8k(act) => gemv_q8k(mat.ty, w, end - start, mat.cols, act, dst),
+            MatInput::Q80(act) => gemv_mxfp4(w, end - start, act, dst),
         };
         if result.is_err() {
             failed.store(true, Ordering::Relaxed);
@@ -179,6 +189,7 @@ fn routed_batched(
     hidden: usize,
     inter: usize,
     x: &[f32],
+    oss: Option<&FfnOss>,
     out: &mut [f32],
 ) -> Result<(), GemvError> {
     if blobs.len() != picked.len() {
@@ -191,6 +202,7 @@ fn routed_batched(
             row: 0,
             blob,
             scale: scales[id as usize],
+            bias: oss.map(|oss| oss.expert(id as usize)),
         })
         .collect();
     routed_rows(&jobs, part_lens, types, (hidden, inter), &[x], out)
@@ -201,6 +213,45 @@ pub(crate) struct RowMiss<'a> {
     pub row: usize,
     pub blob: &'a [u8],
     pub scale: f32,
+    /// Bias gate, up, down của `gpt-oss`; có thì SwiGLU là loại có chặn.
+    pub bias: Option<[&'a [f32]; 3]>,
+}
+
+/// Một hàng activation đã lượng tử theo kiểu của trọng số.
+enum Act {
+    Q8k(Q8kAct),
+    Q80(Q80Act),
+}
+
+impl Act {
+    /// `None`: kiểu này nhân thẳng với f32.
+    fn of(ty: GemvDType, x: &[f32]) -> Result<Option<Self>, GemvError> {
+        Ok(if uses_q8k(ty) {
+            Some(Self::Q8k(Q8kAct::new(x)?))
+        } else if uses_q80(ty) {
+            Some(Self::Q80(Q80Act::new(x)?))
+        } else {
+            None
+        })
+    }
+
+    fn input(&self) -> MatInput<'_> {
+        match self {
+            Self::Q8k(act) => MatInput::Q8k(act),
+            Self::Q80(act) => MatInput::Q80(act),
+        }
+    }
+}
+
+/// SwiGLU của `gpt-oss`: `gate` và `up` đã cộng bias, kết quả ở `gate`.
+fn clamped_glu(gate: &mut [f32], up: &[f32]) {
+    const LIMIT: f32 = 7.0;
+    const SLOPE: f32 = 1.702;
+    let mut open: Vec<f32> = gate.iter().map(|g| SLOPE * g.min(LIMIT)).collect();
+    llmk_cpu::sigmoid_inplace(&mut open);
+    for ((g, o), u) in gate.iter_mut().zip(open).zip(up) {
+        *g = g.min(LIMIT) * o * (u.clamp(-LIMIT, LIMIT) + 1.0);
+    }
 }
 
 /// SwiGLU của từng expert trong `jobs` trên `xs[row]`, nhân `scale` rồi cộng vào hàng `row` của `out`
@@ -225,14 +276,14 @@ fn routed_rows(
         .map_err(|_| GemvError::Shape)?;
     let [gate_ty, up_ty, down_ty] = types;
     // Pha gate + up của mọi expert của một token đọc cùng một hàng x.
-    let quantized = uses_q8k(gate_ty) && uses_q8k(up_ty);
+    let one_type = gate_ty == up_ty || uses_q8k(gate_ty) && uses_q8k(up_ty);
     let mut shared = Vec::with_capacity(xs.len());
     for (row, x) in xs.iter().enumerate() {
-        let used = quantized && jobs.iter().any(|job| job.row == row);
-        shared.push(if used { Some(Q8kAct::new(x)?) } else { None });
+        let used = one_type && jobs.iter().any(|job| job.row == row);
+        shared.push(if used { Act::of(gate_ty, x)? } else { None });
     }
     let input = |row: usize| match &shared[row] {
-        Some(act) => MatInput::Q8k(act),
+        Some(act) => act.input(),
         None => MatInput::F32(xs[row]),
     };
     let mut gu = vec![0f32; 2 * k * inter];
@@ -263,19 +314,22 @@ fn routed_rows(
         .collect();
     run_mats(&mats, &mut gu)?;
     let mut act = vec![0f32; k * inter];
-    let mut quantized = uses_q8k(down_ty).then(|| Vec::with_capacity(k));
+    let mut quantized = Vec::with_capacity(k);
     for (e, a) in act.chunks_exact_mut(inter).enumerate() {
-        let gate = &gu[2 * e * inter..(2 * e + 1) * inter];
-        let up = &gu[(2 * e + 1) * inter..(2 * e + 2) * inter];
+        let (gate, up) = gu[2 * e * inter..(2 * e + 2) * inter].split_at_mut(inter);
         a.copy_from_slice(gate);
-        llmk_cpu::silu_inplace(a);
-        for (a, u) in a.iter_mut().zip(up) {
-            *a *= u;
+        if let Some([gate, more, _]) = jobs[e].bias {
+            a.iter_mut().zip(gate).for_each(|(a, b)| *a += b);
+            up.iter_mut().zip(more).for_each(|(u, b)| *u += b);
+            clamped_glu(a, up);
+        } else {
+            llmk_cpu::silu_inplace(a);
+            for (a, u) in a.iter_mut().zip(up) {
+                *a *= *u;
+            }
         }
         // Mỗi expert có một hàng SwiGLU riêng, dùng chung cho mọi khúc down.
-        if let Some(rows) = &mut quantized {
-            rows.push(Q8kAct::new(a)?);
-        }
+        quantized.push(Act::of(down_ty, a)?);
     }
     let mut down = vec![0f32; k * hidden];
     let mats: Vec<Mat<'_>> = ews
@@ -286,18 +340,21 @@ fn routed_rows(
             w: ew.down,
             rows: hidden,
             cols: inter,
-            input: match &quantized {
-                Some(rows) => MatInput::Q8k(&rows[e]),
+            input: match &quantized[e] {
+                Some(act) => act.input(),
                 None => MatInput::F32(&act[e * inter..(e + 1) * inter]),
             },
             out_at: e * hidden,
         })
         .collect();
     run_mats(&mats, &mut down)?;
-    for (job, down) in jobs.iter().zip(down.chunks_exact(hidden)) {
+    for (job, down) in jobs.iter().zip(down.chunks_exact_mut(hidden)) {
+        if let Some([_, _, bias]) = job.bias {
+            down.iter_mut().zip(bias).for_each(|(d, b)| *d += b);
+        }
         let row = &mut out[job.row * hidden..(job.row + 1) * hidden];
         for (slot, value) in row.iter_mut().zip(down) {
-            *slot += job.scale * value;
+            *slot += job.scale * *value;
         }
     }
     Ok(())

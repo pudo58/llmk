@@ -14,7 +14,7 @@ mod special;
 mod split;
 pub use chat::{
     CallArg, CallShape, ChatMessage, ChatOptions, Effort, Role, Thinking, ThinkingBoundary,
-    ToolCall, escape_json,
+    ToolCall, Turn, TurnFormat, TurnMarks, escape_json, iso_today,
 };
 pub use decode::{DecodeOptions, StreamDecoder, Utf8Policy};
 pub use encode::EncodeOptions;
@@ -39,6 +39,8 @@ pub enum Pre {
     /// `llama-bpe` (Llama 3): tra nguyên đoạn trước, dấu tổ hợp không thuộc đoạn chữ, và tối đa ba chữ số
     /// một đoạn.
     Llama3,
+    /// `gpt-4o` (gpt-oss): tra nguyên đoạn trước, luật tách riêng (`split/o200k.rs`).
+    O200k,
     /// SentencePiece (Llama 2, Mistral): không tách đoạn, ghép theo điểm của mảnh.
     Spm,
 }
@@ -46,11 +48,13 @@ pub enum Pre {
 impl Pre {
     fn split(self, text: &str) -> split::Splits<'_> {
         let marks = !matches!(self, Self::MergeNoMarks | Self::Llama3);
-        split::split(text, marks).digits(if self == Self::Llama3 { 3 } else { 1 })
+        split::split(text, marks)
+            .digits(if self == Self::Llama3 { 3 } else { 1 })
+            .cased(self == Self::O200k)
     }
 
     fn whole_first(self) -> bool {
-        matches!(self, Self::WholeFirst | Self::Llama3)
+        matches!(self, Self::WholeFirst | Self::Llama3 | Self::O200k)
     }
 }
 

@@ -6,7 +6,9 @@
 
 mod pack;
 
+mod fp4_api;
 mod moe_api;
+pub(crate) use fp4_api::*;
 pub(crate) use moe_api::*;
 mod dense_api;
 pub(crate) use dense_api::*;

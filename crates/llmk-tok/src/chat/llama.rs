@@ -74,12 +74,21 @@ pub(super) fn build(
 
 /// Ngày hôm nay theo UTC, như `strftime_now("%d %b %Y")`.
 pub(super) fn today() -> String {
+    written(date())
+}
+
+fn written((year, month, day): (u64, u64, u64)) -> String {
+    format!("{day:02} {} {year}", MONTHS[month as usize - 1])
+}
+
+/// (năm, tháng, ngày) hôm nay theo UTC.
+pub(super) fn date() -> (u64, u64, u64) {
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
     date_of(now.map_or(0, |d| d.as_secs() / 86_400))
 }
 
 /// Ngày thứ `days` từ 1/1/1970 theo lịch Gregory (thuật toán `civil_from_days` của Hinnant).
-fn date_of(days: u64) -> String {
+fn date_of(days: u64) -> (u64, u64, u64) {
     let z = days + 719_468;
     let (era, doe) = (z / 146_097, z % 146_097);
     let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
@@ -88,12 +97,12 @@ fn date_of(days: u64) -> String {
     let day = doy - (153 * mp + 2) / 5 + 1;
     let month = (mp + 2) % 12;
     let year = yoe + era * 400 + u64::from(month < 2);
-    format!("{day:02} {} {year}", MONTHS[month as usize])
+    (year, month + 1, day)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::date_of;
+    use super::{date_of, written};
 
     #[test]
     fn dates_cross_months_and_leap_days() {
@@ -105,7 +114,7 @@ mod tests {
             (20_453, "31 Dec 2025"),
             (20_454, "01 Jan 2026"),
         ] {
-            assert_eq!(date_of(days), date);
+            assert_eq!(written(date_of(days)), date);
         }
     }
 }

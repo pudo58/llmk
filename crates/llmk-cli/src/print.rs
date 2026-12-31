@@ -229,7 +229,7 @@ pub(crate) fn print_help() {
     println!(
         "\
 llmk {}
-Runtime suy luận Qwen4, Qwen3.6, Qwen3, Qwen2.5, Llama 3 và Mistral (GGUF): planner, cache expert, greedy decode, CPU và CUDA.
+Runtime suy luận Qwen4, Qwen3.6, Qwen3, Qwen2.5, Llama 3, Mistral và gpt-oss (GGUF): planner, cache expert, greedy decode, CPU và CUDA.
 
 Chạy nhanh, llmk tự chọn card, RAM và ngữ cảnh cho máy này:
   llmk run --chat --model MODEL --prompt \"Xin chào\"

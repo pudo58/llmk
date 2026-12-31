@@ -4,10 +4,12 @@ use super::*;
 
 mod batch;
 mod fast;
+mod fp4;
 mod many;
 mod plain;
 pub(crate) use batch::*;
 pub(crate) use fast::*;
+pub(crate) use fp4::*;
 pub(crate) use many::MoeManyOps;
 pub(crate) use plain::MoePlainOps;
 

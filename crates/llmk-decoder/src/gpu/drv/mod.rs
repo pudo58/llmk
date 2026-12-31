@@ -59,7 +59,7 @@ pub(crate) use gdn::GdnLaunch;
 pub(crate) use hc::HcLaunch;
 pub(crate) use long::{FillBox, PackedRows};
 pub(crate) use lot::{LotHc, LotMoe};
-pub(crate) use moe::{ColdPair, MmaJob, MoeLaunch};
+pub(crate) use moe::{ColdPair, Fp4Expert, MmaJob, MoeLaunch};
 pub(crate) use moe_group::GroupJob;
 pub(crate) use pick::{KeyLanes, ScanBox, ScanRow};
 pub(crate) use ple::PleLaunch;
@@ -81,7 +81,9 @@ pub(crate) mod ops {
     pub(crate) use super::long::LongOps;
     pub(crate) use super::lot::LotOps;
     pub(crate) use super::mem::{BulkOps, CopyOps, MemOps, PinOps, PrefetchOps, PrewarmOps};
-    pub(crate) use super::moe::{MoeBatchOps, MoeFastOps, MoeManyOps, MoeOps, MoePlainOps};
+    pub(crate) use super::moe::{
+        MoeBatchOps, MoeFastOps, MoeFp4Ops, MoeManyOps, MoeOps, MoePlainOps,
+    };
     pub(crate) use super::moe_group::MoeGroupOps;
     pub(crate) use super::pick::PickOps;
     pub(crate) use super::plain::PlainOps;

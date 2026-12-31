@@ -138,6 +138,7 @@ impl ExecutionPlan {
         Self {
             gpu,
             prefill: match gpu && cfg.dense() {
+                _ if gpu && cfg.oss.is_some() => Prefill::HostRows,
                 true => Prefill::Dense,
                 _ => Prefill::of(gpu, ffn::router_shape8(cfg), ffn::router_plain8(cfg)),
             },
@@ -212,7 +213,10 @@ impl ExecutionPlan {
             && (cfg.n_q, cfg.n_kv, cfg.head_dim) == (16, 2, 256);
         let whole = self.gpu && cfg.indexer_dim == 0 && compress <= 1 && !cfg.attn_gate;
         let heads = (cfg.n_q, cfg.n_kv, cfg.head_dim);
-        let prefix = crate::gpu::FullShape::of(heads, cfg.hidden, cfg.rope_pairs, cfg.qkv_bias);
+        let prefix = match &cfg.oss {
+            Some(oss) => crate::gpu::FullShape::with_sinks(heads, cfg.hidden, oss.window_of(layer)),
+            None => crate::gpu::FullShape::of(heads, cfg.hidden, cfg.rope_pairs, cfg.qkv_bias),
+        };
         let prefix = prefix.filter(|_| whole);
         AttentionPlan {
             compress,

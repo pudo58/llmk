@@ -6,6 +6,7 @@ use crate::moe::ggml_gemv_dtype;
 mod check;
 use check::*;
 mod dense;
+mod gpt_oss;
 mod qwen3;
 mod qwen35;
 
@@ -56,6 +57,22 @@ pub enum Gate {
     Silu,
 }
 
+/// Phần riêng của `gpt-oss`: sink và bias ở mọi phép chiếu, SwiGLU có chặn.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Oss {
+    /// Lớp chẵn chỉ nhìn chừng này vị trí cuối, kể cả vị trí đang tính.
+    pub window: usize,
+    /// Hệ số nhân vào sin và cos của RoPE.
+    pub rope_gain: f32,
+}
+
+impl Oss {
+    /// Cửa sổ của `layer`. `None`: nhìn mọi vị trí.
+    pub fn window_of(&self, layer: usize) -> Option<usize> {
+        layer.is_multiple_of(2).then_some(self.window)
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct ExpConfig {
     pub residual: Residual,
@@ -73,6 +90,8 @@ pub struct ExpConfig {
     pub qkv_bias: bool,
     /// Số chia tần số RoPE của từng cặp (`rope_freqs.weight`), trống khi không kéo giãn.
     pub rope_freqs: Vec<f32>,
+    /// `Some` ở `gpt-oss`.
+    pub oss: Option<Oss>,
     pub hidden: usize,
     pub vocab: usize,
     pub n_layers: usize,
@@ -122,7 +141,9 @@ impl ExpConfig {
         let angle = |(i, div): (usize, &f32)| {
             (pos as f32 * self.rope_base.powf(step * i as f32) / div).sin_cos()
         };
-        self.rope_freqs.iter().enumerate().map(angle).collect()
+        let gain = self.oss.map_or(1.0, |oss| oss.rope_gain);
+        let table = self.rope_freqs.iter().enumerate().map(angle);
+        table.map(|(sin, cos)| (sin * gain, cos * gain)).collect()
     }
 
     /// Số hàng của `attn_q`, gồm cả hàng cổng.
@@ -185,10 +206,11 @@ impl ExpConfig {
         match llmk_core::Arch::from_name(name) {
             Some(llmk_core::Arch::Qwen35Moe) => qwen35::load(index),
             Some(llmk_core::Arch::Qwen3Moe) => qwen3::load(index),
+            Some(llmk_core::Arch::GptOss) => gpt_oss::load(index),
             Some(arch) if arch.dense() => dense::load(index, arch.name()),
             Some(llmk_core::Arch::Qwen4Exp) => Self::load_qwen4(index),
             _ => Err(format!(
-                "architecture {name}, cần qwen4exp, qwen35moe, qwen3moe, qwen3, qwen2 hoặc llama"
+                "architecture {name}, cần qwen4exp, qwen35moe, qwen3moe, gpt-oss, qwen3, qwen2 hoặc llama"
             )),
         }
     }
@@ -289,6 +311,7 @@ impl ExpConfig {
             rope_pairs: false,
             qkv_bias: false,
             rope_freqs: Vec::new(),
+            oss: None,
             hidden,
             vocab,
             n_layers,

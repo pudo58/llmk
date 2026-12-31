@@ -42,6 +42,11 @@ impl std::error::Error for CacheError {}
 
 pub trait RandomRead {
     fn read_at(&mut self, offset: u64, dst: &mut [u8]) -> Result<(), CacheError>;
+
+    /// Đọc ít nhất `need` byte vào đầu `dst`. Chỗ trong file, `dst` và độ dài của nó đều căn `DIRECT_ALIGN`.
+    fn read_aligned(&mut self, offset: u64, dst: &mut [u8], need: usize) -> Result<(), CacheError> {
+        self.read_at(offset, &mut dst[..need])
+    }
 }
 
 /// Bộ đếm cache expert RAM, cộng dồn tới lần `take_stats` kế. Số lần và byte luôn đếm;
@@ -163,6 +168,21 @@ impl<R: RandomRead> ExpertCache<R> {
             stats: CacheStats::default(),
             profile: llmk_env::PROFILE.on(),
             lazy: None,
+        }
+    }
+
+    /// Expert `keys` đang rảnh thành nạn nhân trước tiên của LRU.
+    pub fn cool(&mut self, keys: &[ExpertKey]) {
+        for key in keys {
+            let Some(&at) = self.index.get(key) else {
+                continue;
+            };
+            let slot = self.slots[at].as_mut().expect("index trỏ tới slot sống");
+            if slot.users == 0 {
+                self.idle.remove(&(slot.last_used, at));
+                slot.last_used = 0;
+                self.idle.insert((0, at));
+            }
         }
     }
 

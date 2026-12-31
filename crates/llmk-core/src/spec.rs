@@ -16,11 +16,12 @@ pub enum Arch {
     Qwen3Moe,
     Qwen3,
     Qwen2,
+    GptOss,
 }
 
 impl Arch {
     /// Thứ tự dò tiền tố metadata, như các tra cứu cũ.
-    fn all() -> [Arch; 7] {
+    fn all() -> [Arch; 8] {
         [
             Arch::Llama,
             Arch::Qwen4,
@@ -29,6 +30,7 @@ impl Arch {
             Arch::Qwen3Moe,
             Arch::Qwen3,
             Arch::Qwen2,
+            Arch::GptOss,
         ]
     }
 
@@ -42,6 +44,7 @@ impl Arch {
             Arch::Qwen3Moe => "qwen3moe",
             Arch::Qwen3 => "qwen3",
             Arch::Qwen2 => "qwen2",
+            Arch::GptOss => "gpt-oss",
         }
     }
 

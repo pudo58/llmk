@@ -4,6 +4,7 @@ mod attn_full_cases;
 mod bench_cases;
 mod delta_cases;
 mod flow_cases;
+mod fp4_cases;
 mod gemv_cases;
 mod group_cases;
 mod guest_cases;

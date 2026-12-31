@@ -33,7 +33,11 @@ pub(super) fn insert_expert(
     upload: ExpertUpload<'_>,
 ) -> Result<Option<ExpertHold>, GpuError> {
     let tag = super::prefetch::prefetch_tag(job.key);
+    let pieces = upload.pieces;
     insert_with(job, upload, &mut |rt, ptr, raw| {
+        if raw.is_empty() {
+            return rt.dev.upload_gather(ptr, &pieces);
+        }
         if rt.dev.prefetch_take(tag, ptr, raw.len())? {
             return Ok(());
         }
@@ -53,8 +57,9 @@ pub(super) fn insert_with<'a>(
 ) -> Result<Option<ExpertHold>, GpuError> {
     let hosts = host_keys(job)?;
     // Giữ cỡ slot của catalog cho cả arena và Own. DMA chỉ cần gate, up, down.
-    let bytes = job.blob.len();
-    let ExpertUpload { parts, raw } = upload;
+    let ExpertUpload { parts, raw, pieces } = upload;
+    let used: usize = pieces.iter().map(|piece| piece.len()).sum();
+    let bytes = if raw.is_empty() { used } else { job.blob.len() };
     let mut slot = access();
     let Some(rt) = slot.as_mut() else {
         return Ok(None);
@@ -107,7 +112,7 @@ pub(super) fn insert_with<'a>(
         return Err(err);
     }
     INS_UP_US.fetch_add(up_tick.elapsed().as_micros() as u64, Relaxed);
-    PAD_SKIP_BYTES.fetch_add((bytes - raw.len()) as u64, Relaxed);
+    PAD_SKIP_BYTES.fetch_add((bytes - used) as u64, Relaxed);
     let key = job.key;
     let last = rt.tick();
     rt.experts.insert(
@@ -169,7 +174,9 @@ pub(super) fn reclaim_pick(slots: impl Iterator<Item = LruEntry>) -> Option<u32>
 
 pub(super) struct ExpertUpload<'a> {
     pub(super) parts: [Part; 3],
+    /// Byte của cả ba ma trận khi chúng nằm liền nhau; rỗng khi rời nhau (`session/spread.rs`).
     pub(super) raw: &'a [u8],
+    pub(super) pieces: [&'a [u8]; 3],
 }
 
 pub(super) fn parts_of<'a>(job: &ExpertJob<'a>) -> Result<Option<ExpertUpload<'a>>, GpuError> {
@@ -212,12 +219,12 @@ pub(super) fn parts_of<'a>(job: &ExpertJob<'a>) -> Result<Option<ExpertUpload<'a
             .checked_add(len)
             .ok_or_else(|| GpuError::msg("tràn expert"))?;
     }
-    if at > job.blob.len() {
-        return Err(GpuError::msg("expert ngắn hơn catalog"));
-    }
+    let pieces = split3(job.blob, job.part_lens).map_err(GpuError::msg)?;
+    let joined = pieces[0].as_ptr() == job.blob.as_ptr();
     Ok(Some(ExpertUpload {
         parts,
-        raw: &job.blob[..at],
+        raw: if joined { &job.blob[..at] } else { &[] },
+        pieces,
     }))
 }
 
@@ -225,6 +232,8 @@ pub(super) fn quant_of(ty: GemvDType) -> Option<(u32, usize)> {
     match ty {
         GemvDType::Q4K => Some((0, 144)),
         GemvDType::Q6K => Some((1, 210)),
+        // Chỉ `rt/fp4.rs` tính được dạng này: `expert_mats` không nhận nó.
+        GemvDType::Mxfp4 => Some((2, 136)),
         _ => None,
     }
 }
@@ -235,20 +244,7 @@ pub(super) fn host_keys(job: &ExpertJob<'_>) -> Result<[HostKey; 3], GpuError> {
 }
 
 pub(super) fn split3<'a>(blob: &'a [u8], lens: &[usize]) -> Result<[&'a [u8]; 3], String> {
-    if lens.len() < 3 {
-        return Err("expert thiếu ba phần".into());
-    }
-    let mut at = 0usize;
-    let mut out: [&[u8]; 3] = [&[], &[], &[]];
-    for (slot, len) in out.iter_mut().zip(lens.iter().take(3)) {
-        let end = at.checked_add(*len).ok_or("tràn expert")?;
-        if end > blob.len() {
-            return Err("expert ngắn hơn catalog".into());
-        }
-        *slot = &blob[at..end];
-        at = end;
-    }
-    Ok(out)
+    llmk_core::expert_parts(blob, lens).ok_or_else(|| "expert ngắn hơn catalog".into())
 }
 
 pub(super) fn f32_slice_bytes(src: &[f32]) -> &[u8] {

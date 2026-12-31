@@ -239,6 +239,7 @@ impl DecodeSession {
             let watch = Watch {
                 stop: &|| false,
                 token: &mut |_| true,
+                mold: None,
             };
             run_on(&mut self.dec, &turn, 0.0, watch)
         })

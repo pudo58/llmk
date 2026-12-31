@@ -5,6 +5,8 @@ use crate::gguf::{GgufIndex, TensorClass};
 use crate::plan::{ExpertUnit, FilePlan, PlanError};
 
 use super::error::SessionError;
+use super::spread::{Aligned, place};
+use llmk_consts::engine::io::SPREAD_EXTRA;
 
 #[derive(Clone, Debug)]
 struct LayerSlices {
@@ -17,9 +19,44 @@ pub struct ExpertCatalog {
     pub per_expert_bytes: usize,
     pub experts_per_layer: u32,
     by_layer: BTreeMap<u32, LayerSlices>,
+    /// Expert trong RAM xếp theo `spread.rs`.
+    spread: bool,
 }
 
 impl ExpertCatalog {
+    /// Xếp expert để ổ đĩa ghi thẳng vào chỗ của nó, khi mọi lớp có đúng ba ma trận và cùng cỡ.
+    pub(crate) fn spread_out(&mut self) {
+        let whole = |layer: &LayerSlices| {
+            let bytes: usize = layer.parts.iter().map(|part| part.2).sum();
+            layer.parts.len() == 3 && bytes == self.per_expert_bytes
+        };
+        self.spread = self.by_layer.values().all(whole);
+    }
+
+    pub(crate) fn spread(&self) -> bool {
+        self.spread
+    }
+
+    /// Số byte một expert chiếm trong cache RAM.
+    pub(crate) fn slot_bytes(&self) -> usize {
+        self.per_expert_bytes + if self.spread { SPREAD_EXTRA } else { 0 }
+    }
+
+    /// Các lần đọc của expert `key` vào `dst`, xem `spread::place`.
+    pub(crate) fn placed<'a>(
+        &self,
+        key: ExpertKey,
+        dst: &'a mut [u8],
+    ) -> Result<Vec<Aligned<'a>>, CacheError> {
+        let layer = self.by_layer.get(&key.layer);
+        let parts = layer.filter(|_| key.expert < self.experts_per_layer);
+        let parts = parts.and_then(|layer| <&[_; 3]>::try_from(&layer.parts[..]).ok());
+        let parts = parts.ok_or_else(|| CacheError::Io(format!("không có expert {key:?}")))?;
+        let at =
+            |&(_, base, len): &(u8, u64, usize)| (base + u64::from(key.expert) * len as u64, len);
+        place(dst, parts.each_ref().map(at))
+    }
+
     pub fn build(index: &GgufIndex, plan: &FilePlan) -> Result<Self, SessionError> {
         if plan.unit != ExpertUnit::PerExpert {
             return Err(SessionError::ExpertLayout(
@@ -82,6 +119,7 @@ impl ExpertCatalog {
             per_expert_bytes,
             experts_per_layer,
             by_layer,
+            spread: false,
         })
     }
 
@@ -104,8 +142,14 @@ impl ExpertCatalog {
         key: ExpertKey,
         dst: &mut [u8],
     ) -> Result<(), CacheError> {
-        if dst.len() != self.per_expert_bytes {
+        if dst.len() != self.slot_bytes() {
             return Err(CacheError::Io("độ dài buffer expert không khớp".into()));
+        }
+        if self.spread {
+            for (offset, piece, need) in self.placed(key, dst)? {
+                reader.read_aligned(offset, piece, need)?;
+            }
+            return Ok(());
         }
         let slices = self
             .by_layer
@@ -134,6 +178,38 @@ impl ExpertCatalog {
         Ok(())
     }
 
+    /// Các đoạn của expert `key`, mỗi đoạn tối đa `most` byte: chỗ trong file và phần của `dst` nhận nó.
+    pub(crate) fn split<'a>(
+        &self,
+        key: ExpertKey,
+        mut dst: &'a mut [u8],
+        most: usize,
+    ) -> Result<Vec<(u64, &'a mut [u8])>, CacheError> {
+        let slices = self
+            .by_layer
+            .get(&key.layer)
+            .filter(|_| key.expert < self.experts_per_layer)
+            .ok_or_else(|| CacheError::Io(format!("không có expert {key:?}")))?;
+        let mut out = Vec::new();
+        for &(_, base, len) in &slices.parts {
+            let mut offset = base
+                .checked_add(u64::from(key.expert) * len as u64)
+                .ok_or(CacheError::Overflow)?;
+            let mut left = len;
+            while left > 0 {
+                let take = left.min(most);
+                let (piece, rest) = dst
+                    .split_at_mut_checked(take)
+                    .ok_or_else(|| CacheError::Io("expert vượt buffer".into()))?;
+                out.push((offset, piece));
+                (dst, left) = (rest, left - take);
+                offset += take as u64;
+            }
+        }
+        dst.fill(0);
+        Ok(out)
+    }
+
     /// M5: đọc một nhóm expert đã xếp theo (lớp, ID). Expert cùng lớp có ID gần nhau
     /// (cách tối đa `gap`) gộp thành một lần đọc mỗi phần (gate/up/down), tối đa `run` expert;
     /// byte của từng expert giống hệt `read_expert`.
@@ -144,12 +220,16 @@ impl ExpertCatalog {
         gap: u32,
         run: u32,
     ) -> Result<(), CacheError> {
-        let len = self.per_expert_bytes;
+        let len = self.slot_bytes();
         for item in items.iter_mut() {
             if item.1.len() != len {
                 item.1.clear();
                 item.1.resize(len, 0);
             }
+        }
+        if self.spread {
+            let mut each = items.iter_mut();
+            return each.try_for_each(|item| self.read_expert(reader, item.0, &mut item.1));
         }
         let mut tmp: Vec<u8> = Vec::new();
         let mut i = 0;

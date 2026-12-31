@@ -262,6 +262,7 @@ impl<'a> Live<'a> {
     pub fn beat(&mut self, session: &mut DecodeSession, quota: u32) -> Result<bool, Refusal> {
         let (writer, gone) = (&mut self.writer, &self.gone);
         let watch = Watch {
+            mold: None,
             stop: &|| gone.load(Ordering::Relaxed),
             token: &mut |id| writer.token(id),
         };

@@ -281,6 +281,7 @@ pub(super) fn token_outs(
             hidden,
             intermediate,
             input,
+            None,
             &mut out,
         )
         .map_err(layout_err)?;

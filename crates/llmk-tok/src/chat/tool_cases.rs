@@ -6,11 +6,15 @@ use llmk_core::OutValue;
 
 fn text(tok: &Tokenizer, turns: &[ChatMessage<'_>], tools: &[String]) -> Result<String, TokError> {
     let ids = tok.chat_messages(turns, Thinking::Off, tools)?;
+    Ok(text_of(tok, &ids))
+}
+
+fn text_of(tok: &Tokenizer, ids: &[u32]) -> String {
     let keep = DecodeOptions {
         display: DisplayPolicy::Keep,
         utf8: Utf8Policy::Strict,
     };
-    tok.decode(&ids, keep)
+    tok.decode(ids, keep).unwrap()
 }
 
 fn call(name: &str, json: &str, id: &str) -> ToolCall {
@@ -271,4 +275,89 @@ fn qwen36_declares_tools_before_the_system_text() {
         text(&tok, &turns, &lines()).unwrap(),
         format!("{head}{}", body("True", "None"))
     );
+}
+
+/// Chữ mẫu do llama.cpp dựng từ template của gpt-oss, phần khai báo tool rút gọn thành `T;`.
+#[test]
+fn harmony_tool_turns_follow_the_template() {
+    let tok = super::tests::oss();
+    let weather = [call("get_weather", r#"{"city": "Hà Nội"}"#, "c1")];
+    let now = [call("now", "{}", "c2")];
+    let mut ask = say(Role::Assistant, "");
+    (ask.reasoning, ask.calls) = ("Need weather.", &weather);
+    let mut again = ask;
+    (again.reasoning, again.calls) = ("Check time.", &now);
+    let question = say(Role::User, "Thời tiết Hà Nội?");
+    let running = [question, ask, result(r#"{"temp": 31}"#, "c1", "")];
+    let whole = [
+        say(Role::System, "Be brief."),
+        question,
+        ask,
+        result("31 độ,\n\"nắng\" <b>", "c1", ""),
+        say(Role::Assistant, "31 độ."),
+        say(Role::User, "Mấy giờ?"),
+        again,
+        result("10:00", "c2", ""),
+    ];
+    let tools = [String::from("T;\n\n")];
+    let write = |messages: &[ChatMessage<'_>], thinking| {
+        let ids = tok.chat_messages(messages, thinking, &tools).unwrap();
+        text_of(&tok, &ids)
+    };
+    let on = Thinking::On(Effort::High);
+    let open = "<|channel|>analysis<|message|>";
+    for (messages, want) in [
+        (
+            &running[..],
+            "<|start|>developer<|message|># Tools\n\n## functions\n\nnamespace functions {\n\nT;\n\n} // namespace functions<|end|><|start|>user<|message|>Thời tiết Hà Nội?<|end|><|start|>assistant<|channel|>analysis<|message|>Need weather.<|end|><|start|>assistant to=functions.get_weather<|channel|>commentary json<|message|>{\"city\": \"Hà Nội\"}<|call|><|start|>functions.get_weather to=assistant<|channel|>commentary<|message|>\"{\\\"temp\\\": 31}\"<|end|><|start|>assistant",
+        ),
+        (
+            &whole,
+            "<|start|>developer<|message|># Instructions\n\nBe brief.\n\n# Tools\n\n## functions\n\nnamespace functions {\n\nT;\n\n} // namespace functions<|end|><|start|>user<|message|>Thời tiết Hà Nội?<|end|><|start|>assistant to=functions.get_weather<|channel|>commentary json<|message|>{\"city\": \"Hà Nội\"}<|call|><|start|>functions.get_weather to=assistant<|channel|>commentary<|message|>\"31 độ,\\n\\\"nắng\\\" <b>\"<|end|><|start|>assistant<|channel|>final<|message|>31 độ.<|end|><|start|>user<|message|>Mấy giờ?<|end|><|start|>assistant<|channel|>analysis<|message|>Check time.<|end|><|start|>assistant to=functions.now<|channel|>commentary json<|message|>{}<|call|><|start|>functions.now to=assistant<|channel|>commentary<|message|>\"10:00\"<|end|><|start|>assistant",
+        ),
+    ] {
+        let text = write(messages, on);
+        let (head, rest) = text.split_once("<|end|>").unwrap();
+        assert!(head.ends_with(&format!("{OSS_CHANNELS}{OSS_TOOLS}")));
+        assert_eq!(rest, format!("{want}{open}"));
+        // Tắt suy nghĩ, ngay sau kết quả tool: một phần suy nghĩ rỗng, rồi model tự chọn kênh.
+        let off = write(messages, Thinking::Off);
+        assert!(off.ends_with(&format!(
+            "<|start|>assistant{open}<|end|><|start|>assistant"
+        )));
+    }
+    let off = write(&[question], Thinking::Off);
+    assert!(off.ends_with(&format!(
+        "<|start|>assistant{open}{OSS_DECIDE}<|end|><|start|>assistant"
+    )));
+    // Cả chữ lẫn phần suy nghĩ: chữ ở kênh model viết nó.
+    let mut both = ask;
+    both.content = "Để tôi xem.";
+    assert!(write(&[question, both], on).contains(
+        "analysis<|message|>Need weather.<|end|><|start|>assistant<|channel|>commentary<|message|>Để tôi xem.<|end|>"
+    ));
+    let lone = [question, result("x", "c1", "")];
+    assert!(tok.chat_messages(&lone, on, &tools).is_err());
+
+    let shape = tok.call_shape().unwrap();
+    assert!(shape.turns && !shape.many && Some(shape.open) != shape.close);
+    let head = |name| text_of(&tok, &tok.open_call(name).unwrap().0);
+    assert_eq!(head(None), "<|channel|>commentary to");
+    assert_eq!(
+        head(Some("now")),
+        "<|channel|>commentary to=functions.now <|constrain|>json<|message|>"
+    );
+    for (head, turn) in [
+        ("assistant analysis", Turn::Think),
+        ("assistant final", Turn::Answer),
+        (" commentary", Turn::Answer),
+        (" commentary to=functions.now  json", Turn::Call("now")),
+        (
+            "assistant to=functions.now commentary json",
+            Turn::Call("now"),
+        ),
+        ("assistant analysis to=python code", Turn::Call("python")),
+    ] {
+        assert_eq!(Turn::of(head), turn);
+    }
 }

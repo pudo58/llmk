@@ -50,6 +50,7 @@ impl Case {
         let watch = Watch {
             stop: &|| false,
             token: &mut |_| true,
+            mold: None,
         };
         let (all, timing) = self
             .session
@@ -159,6 +160,7 @@ fn conversations_survive_each_other() {
         let watch = Watch {
             stop: &|| false,
             token: &mut |_| true,
+            mold: None,
         };
         assert!(case.session.write(&mut talk, watch, u32::MAX).unwrap());
         let (all, timing) = case.session.close(talk).unwrap();
@@ -231,6 +233,7 @@ fn interleaved_answers_match_answers_written_alone() {
             let watch = Watch {
                 stop: &|| false,
                 token: &mut |_| true,
+                mold: None,
             };
             *done = case.session.write(talk, watch, 7).unwrap();
         }

@@ -26,8 +26,12 @@ impl LayerRun<'_> {
         if !cx.hc_lot(session, cfg, &self.lw.hc_attn, out, cx.hc_mma)? {
             return Ok(false);
         }
+        if cfg.oss.is_some() && cx.heads == 0 {
+            cx.heads = cx.tmp.alloc(cx.n * cfg.n_q * cfg.head_dim * 4)?;
+        }
         let tick = cx.tick();
-        let (bufs, inject) = ((cx.xbuf, cx.ys), (cx.injbuf, &mut cx.tok_inj[..]));
+        let bufs = (cx.xbuf, cx.ys, cx.heads);
+        let inject = (cx.injbuf, &mut cx.tok_inj[..]);
         let state = &mut seq.state;
         let ran = attn::host_batch(session, cfg, state, self.layer, w, bufs, cx.n, inject)?;
         if ran {

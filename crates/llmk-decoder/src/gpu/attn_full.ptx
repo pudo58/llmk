@@ -1365,7 +1365,7 @@ FP_OUT:
 .visible .entry span_part(
     .param .u64 pq, .param .u64 pk, .param .u64 pv, .param .u64 ppart,
     .param .u32 pbase, .param .u32 pcount, .param .u32 pparts
-    , .param .u32 pnq, .param .u32 pnkv
+    , .param .u32 pnq, .param .u32 pnkv, .param .u32 pwindow
 )
 {
     .shared .align 16 .b8 fa_q[8192];
@@ -1383,7 +1383,9 @@ FP_OUT:
     and.b32 %col, %lane, 3;
     shl.b32 %col, %col, 1;
     .reg .pred %real;
-    .reg .u32 %nq, %nkv, %group, %qrow, %kvrow, %gbytes, %row, %per, %sub, %head, %block;
+    .reg .u32 %nq, %nkv, %group, %qrow, %kvrow, %gbytes, %row, %per, %sub, %head, %block, %window, %from<4>, %late;
+    .reg .s32 %floor;
+    ld.param.u32 %window, [pwindow];
     ld.param.u32 %nq, [pnq];
     ld.param.u32 %nkv, [pnkv];
     div.u32 %group, %nq, %nkv;
@@ -1427,6 +1429,9 @@ FP_OUT:
     add.u32 %i, %base, %u;
     add.u32 %i, %i, 1;
     selp.u32 %len0, %i, 0, %ok0;
+    setp.gt.u32 %p, %len0, %window;
+    sub.u32 %from0, %len0, %window;
+    selp.u32 %from0, %from0, 0, %p;
     mov.b32 %h, 0;
     shr.u32 %row, %tx, 6;
     add.u32 %row, %row, 0;
@@ -1477,6 +1482,9 @@ FA_Q01:
     add.u32 %i, %base, %u;
     add.u32 %i, %i, 1;
     selp.u32 %len1, %i, 0, %ok1;
+    setp.gt.u32 %p, %len1, %window;
+    sub.u32 %from1, %len1, %window;
+    selp.u32 %from1, %from1, 0, %p;
     mov.b32 %h, 0;
     shr.u32 %row, %tx, 6;
     add.u32 %row, %row, 0;
@@ -1527,6 +1535,9 @@ FA_Q11:
     add.u32 %i, %base, %u;
     add.u32 %i, %i, 1;
     selp.u32 %len2, %i, 0, %ok2;
+    setp.gt.u32 %p, %len2, %window;
+    sub.u32 %from2, %len2, %window;
+    selp.u32 %from2, %from2, 0, %p;
     mov.b32 %h, 0;
     shr.u32 %row, %tx, 6;
     add.u32 %row, %row, 0;
@@ -1577,6 +1588,9 @@ FA_Q21:
     add.u32 %i, %base, %u;
     add.u32 %i, %i, 1;
     selp.u32 %len3, %i, 0, %ok3;
+    setp.gt.u32 %p, %len3, %window;
+    sub.u32 %from3, %len3, %window;
+    selp.u32 %from3, %from3, 0, %p;
     mov.b32 %h, 0;
     shr.u32 %row, %tx, 6;
     add.u32 %row, %row, 0;
@@ -1626,7 +1640,15 @@ FA_Q31:
     add.u32 %npos, %base, %u;
     add.u32 %u, %base, %tile;
     add.u32 %u, %u, 1;
+    setp.gt.u32 %p, %u, %window;
+    sub.u32 %i, %u, %window;
+    selp.u32 %i, %i, 0, %p;
+    shr.u32 %i, %i, 4;
+    mov.b32 %floor, %i;
     selp.u32 %least, 0, %u, %real;
+    setp.gt.u32 %p, %npos, %window;
+    sub.u32 %late, %npos, %window;
+    selp.u32 %late, %late, 0, %p;
     sub.u32 %last, %npos, 1;
     and.b32 %u, %lane, 15;
     mul.wide.u32 %off, %u, 256;
@@ -1785,6 +1807,9 @@ FA_Q31:
     sub.u32 %unit, %unit, %split;
     div.u32 %unit, %unit, %parts;
     mad.lo.u32 %unit, %unit, %parts, %split;
+    mov.b32 %go, %unit;
+    setp.lt.s32 %p, %go, %floor;
+    @%p bra FA_DONE;
 FA_LOOP:
     shl.b32 %at, %unit, 4;
     add.u32 %u, %at, 0;
@@ -1895,46 +1920,63 @@ FA_LOOP:
     mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%c12,%c13,%c14,%c15}, {%a0,%a1,%a2,%a3}, {%b2,%b3}, {%c12,%c13,%c14,%c15};
     add.u32 %u, %at, 16;
     setp.gt.u32 %masked, %u, %least;
+    setp.lt.or.u32 %masked, %at, %late, %masked;
     @!%masked bra FA_SEEN;
     add.u32 %u, %at, 0;
     add.u32 %u, %u, %col;
     setp.ge.u32 %p, %u, %len0;
+    setp.lt.or.u32 %p, %u, %from0, %p;
     selp.f32 %c0, 0fc97423f0, %c0, %p;
     setp.ge.u32 %p, %u, %len1;
+    setp.lt.or.u32 %p, %u, %from1, %p;
     selp.f32 %c2, 0fc97423f0, %c2, %p;
     setp.ge.u32 %p, %u, %len2;
+    setp.lt.or.u32 %p, %u, %from2, %p;
     selp.f32 %c8, 0fc97423f0, %c8, %p;
     setp.ge.u32 %p, %u, %len3;
+    setp.lt.or.u32 %p, %u, %from3, %p;
     selp.f32 %c10, 0fc97423f0, %c10, %p;
     add.u32 %u, %at, 1;
     add.u32 %u, %u, %col;
     setp.ge.u32 %p, %u, %len0;
+    setp.lt.or.u32 %p, %u, %from0, %p;
     selp.f32 %c1, 0fc97423f0, %c1, %p;
     setp.ge.u32 %p, %u, %len1;
+    setp.lt.or.u32 %p, %u, %from1, %p;
     selp.f32 %c3, 0fc97423f0, %c3, %p;
     setp.ge.u32 %p, %u, %len2;
+    setp.lt.or.u32 %p, %u, %from2, %p;
     selp.f32 %c9, 0fc97423f0, %c9, %p;
     setp.ge.u32 %p, %u, %len3;
+    setp.lt.or.u32 %p, %u, %from3, %p;
     selp.f32 %c11, 0fc97423f0, %c11, %p;
     add.u32 %u, %at, 8;
     add.u32 %u, %u, %col;
     setp.ge.u32 %p, %u, %len0;
+    setp.lt.or.u32 %p, %u, %from0, %p;
     selp.f32 %c4, 0fc97423f0, %c4, %p;
     setp.ge.u32 %p, %u, %len1;
+    setp.lt.or.u32 %p, %u, %from1, %p;
     selp.f32 %c6, 0fc97423f0, %c6, %p;
     setp.ge.u32 %p, %u, %len2;
+    setp.lt.or.u32 %p, %u, %from2, %p;
     selp.f32 %c12, 0fc97423f0, %c12, %p;
     setp.ge.u32 %p, %u, %len3;
+    setp.lt.or.u32 %p, %u, %from3, %p;
     selp.f32 %c14, 0fc97423f0, %c14, %p;
     add.u32 %u, %at, 9;
     add.u32 %u, %u, %col;
     setp.ge.u32 %p, %u, %len0;
+    setp.lt.or.u32 %p, %u, %from0, %p;
     selp.f32 %c5, 0fc97423f0, %c5, %p;
     setp.ge.u32 %p, %u, %len1;
+    setp.lt.or.u32 %p, %u, %from1, %p;
     selp.f32 %c7, 0fc97423f0, %c7, %p;
     setp.ge.u32 %p, %u, %len2;
+    setp.lt.or.u32 %p, %u, %from2, %p;
     selp.f32 %c13, 0fc97423f0, %c13, %p;
     setp.ge.u32 %p, %u, %len3;
+    setp.lt.or.u32 %p, %u, %from3, %p;
     selp.f32 %c15, 0fc97423f0, %c15, %p;
 FA_SEEN:
     setp.ne.u32 %grow, 0, 0;
@@ -2347,7 +2389,7 @@ FA_KEEP:
     mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%acc124,%acc125,%acc126,%acc127}, {%w4,%w5,%w6,%w7}, {%b0,%b1}, {%acc124,%acc125,%acc126,%acc127};
     sub.s32 %go, %unit, %parts;
     mov.b32 %unit, %go;
-    setp.ge.s32 %p, %go, 0;
+    setp.ge.s32 %p, %go, %floor;
     @%p bra FA_LOOP;
 FA_DONE:
     ld.param.u64 %out, [ppart];
@@ -2494,7 +2536,7 @@ FA_ST3:
     ret;
 }
 
-.visible .entry span_merge(.param .u64 ppart, .param .u64 pout, .param .u32 pn, .param .u32 pnq)
+.visible .entry span_merge(.param .u64 ppart, .param .u64 pout, .param .u32 pn, .param .u32 pnq, .param .u64 psinks)
 {
     .reg .pred %p;
     .reg .f32 %m, %t, %w, %a, %s, %acc, %sum;
@@ -2541,6 +2583,18 @@ FM_SUM:
     add.u32 %i, %i, 1;
     setp.lt.u32 %p, %i, %n;
     @%p bra FM_SUM;
+    // A sink is one more score per head whose value is zero.
+    ld.param.u64 %va, [psinks];
+    setp.eq.u64 %p, %va, 0;
+    @%p bra FM_DIV;
+    mul.wide.u32 %off, %h, 4;
+    add.u64 %va, %va, %off;
+    ld.global.f32 %t, [%va];
+    sub.f32 %t, %t, %m;
+    mul.f32 %t, %t, 0f3fb8aa3b;
+    ex2.approx.ftz.f32 %w, %t;
+    add.f32 %sum, %sum, %w;
+FM_DIV:
     div.rn.f32 %acc, %acc, %sum;
     ld.param.u64 %out, [pout];
     mul.wide.u32 %off, %tok, %qrow;
@@ -2735,7 +2789,7 @@ FP_OUT:
 .visible .entry span64_part(
     .param .u64 pq, .param .u64 pk, .param .u64 pv, .param .u64 ppart,
     .param .u32 pbase, .param .u32 pcount, .param .u32 pparts
-    , .param .u32 pnq, .param .u32 pnkv
+    , .param .u32 pnq, .param .u32 pnkv, .param .u32 pwindow
 )
 {
     .shared .align 16 .b8 fa_q[4096];
@@ -2753,7 +2807,9 @@ FP_OUT:
     and.b32 %col, %lane, 3;
     shl.b32 %col, %col, 1;
     .reg .pred %real;
-    .reg .u32 %nq, %nkv, %group, %qrow, %kvrow, %gbytes, %row, %per, %sub, %head, %block;
+    .reg .u32 %nq, %nkv, %group, %qrow, %kvrow, %gbytes, %row, %per, %sub, %head, %block, %window, %from<4>, %late;
+    .reg .s32 %floor;
+    ld.param.u32 %window, [pwindow];
     ld.param.u32 %nq, [pnq];
     ld.param.u32 %nkv, [pnkv];
     div.u32 %group, %nq, %nkv;
@@ -2797,6 +2853,9 @@ FP_OUT:
     add.u32 %i, %base, %u;
     add.u32 %i, %i, 1;
     selp.u32 %len0, %i, 0, %ok0;
+    setp.gt.u32 %p, %len0, %window;
+    sub.u32 %from0, %len0, %window;
+    selp.u32 %from0, %from0, 0, %p;
     mov.b32 %h, 0;
     shr.u32 %row, %tx, 5;
     add.u32 %row, %row, 0;
@@ -2826,6 +2885,9 @@ FA_Q00:
     add.u32 %i, %base, %u;
     add.u32 %i, %i, 1;
     selp.u32 %len1, %i, 0, %ok1;
+    setp.gt.u32 %p, %len1, %window;
+    sub.u32 %from1, %len1, %window;
+    selp.u32 %from1, %from1, 0, %p;
     mov.b32 %h, 0;
     shr.u32 %row, %tx, 5;
     add.u32 %row, %row, 0;
@@ -2855,6 +2917,9 @@ FA_Q10:
     add.u32 %i, %base, %u;
     add.u32 %i, %i, 1;
     selp.u32 %len2, %i, 0, %ok2;
+    setp.gt.u32 %p, %len2, %window;
+    sub.u32 %from2, %len2, %window;
+    selp.u32 %from2, %from2, 0, %p;
     mov.b32 %h, 0;
     shr.u32 %row, %tx, 5;
     add.u32 %row, %row, 0;
@@ -2884,6 +2949,9 @@ FA_Q20:
     add.u32 %i, %base, %u;
     add.u32 %i, %i, 1;
     selp.u32 %len3, %i, 0, %ok3;
+    setp.gt.u32 %p, %len3, %window;
+    sub.u32 %from3, %len3, %window;
+    selp.u32 %from3, %from3, 0, %p;
     mov.b32 %h, 0;
     shr.u32 %row, %tx, 5;
     add.u32 %row, %row, 0;
@@ -2912,7 +2980,15 @@ FA_Q30:
     add.u32 %npos, %base, %u;
     add.u32 %u, %base, %tile;
     add.u32 %u, %u, 1;
+    setp.gt.u32 %p, %u, %window;
+    sub.u32 %i, %u, %window;
+    selp.u32 %i, %i, 0, %p;
+    shr.u32 %i, %i, 4;
+    mov.b32 %floor, %i;
     selp.u32 %least, 0, %u, %real;
+    setp.gt.u32 %p, %npos, %window;
+    sub.u32 %late, %npos, %window;
+    selp.u32 %late, %late, 0, %p;
     sub.u32 %last, %npos, 1;
     and.b32 %u, %lane, 15;
     mul.wide.u32 %off, %u, 128;
@@ -3071,6 +3147,9 @@ FA_Q30:
     sub.u32 %unit, %unit, %split;
     div.u32 %unit, %unit, %parts;
     mad.lo.u32 %unit, %unit, %parts, %split;
+    mov.b32 %go, %unit;
+    setp.lt.s32 %p, %go, %floor;
+    @%p bra FA_DONE;
 FA_LOOP:
     shl.b32 %at, %unit, 4;
     add.u32 %u, %at, 0;
@@ -3141,46 +3220,63 @@ FA_LOOP:
     mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%c12,%c13,%c14,%c15}, {%a0,%a1,%a2,%a3}, {%b2,%b3}, {%c12,%c13,%c14,%c15};
     add.u32 %u, %at, 16;
     setp.gt.u32 %masked, %u, %least;
+    setp.lt.or.u32 %masked, %at, %late, %masked;
     @!%masked bra FA_SEEN;
     add.u32 %u, %at, 0;
     add.u32 %u, %u, %col;
     setp.ge.u32 %p, %u, %len0;
+    setp.lt.or.u32 %p, %u, %from0, %p;
     selp.f32 %c0, 0fc97423f0, %c0, %p;
     setp.ge.u32 %p, %u, %len1;
+    setp.lt.or.u32 %p, %u, %from1, %p;
     selp.f32 %c2, 0fc97423f0, %c2, %p;
     setp.ge.u32 %p, %u, %len2;
+    setp.lt.or.u32 %p, %u, %from2, %p;
     selp.f32 %c8, 0fc97423f0, %c8, %p;
     setp.ge.u32 %p, %u, %len3;
+    setp.lt.or.u32 %p, %u, %from3, %p;
     selp.f32 %c10, 0fc97423f0, %c10, %p;
     add.u32 %u, %at, 1;
     add.u32 %u, %u, %col;
     setp.ge.u32 %p, %u, %len0;
+    setp.lt.or.u32 %p, %u, %from0, %p;
     selp.f32 %c1, 0fc97423f0, %c1, %p;
     setp.ge.u32 %p, %u, %len1;
+    setp.lt.or.u32 %p, %u, %from1, %p;
     selp.f32 %c3, 0fc97423f0, %c3, %p;
     setp.ge.u32 %p, %u, %len2;
+    setp.lt.or.u32 %p, %u, %from2, %p;
     selp.f32 %c9, 0fc97423f0, %c9, %p;
     setp.ge.u32 %p, %u, %len3;
+    setp.lt.or.u32 %p, %u, %from3, %p;
     selp.f32 %c11, 0fc97423f0, %c11, %p;
     add.u32 %u, %at, 8;
     add.u32 %u, %u, %col;
     setp.ge.u32 %p, %u, %len0;
+    setp.lt.or.u32 %p, %u, %from0, %p;
     selp.f32 %c4, 0fc97423f0, %c4, %p;
     setp.ge.u32 %p, %u, %len1;
+    setp.lt.or.u32 %p, %u, %from1, %p;
     selp.f32 %c6, 0fc97423f0, %c6, %p;
     setp.ge.u32 %p, %u, %len2;
+    setp.lt.or.u32 %p, %u, %from2, %p;
     selp.f32 %c12, 0fc97423f0, %c12, %p;
     setp.ge.u32 %p, %u, %len3;
+    setp.lt.or.u32 %p, %u, %from3, %p;
     selp.f32 %c14, 0fc97423f0, %c14, %p;
     add.u32 %u, %at, 9;
     add.u32 %u, %u, %col;
     setp.ge.u32 %p, %u, %len0;
+    setp.lt.or.u32 %p, %u, %from0, %p;
     selp.f32 %c5, 0fc97423f0, %c5, %p;
     setp.ge.u32 %p, %u, %len1;
+    setp.lt.or.u32 %p, %u, %from1, %p;
     selp.f32 %c7, 0fc97423f0, %c7, %p;
     setp.ge.u32 %p, %u, %len2;
+    setp.lt.or.u32 %p, %u, %from2, %p;
     selp.f32 %c13, 0fc97423f0, %c13, %p;
     setp.ge.u32 %p, %u, %len3;
+    setp.lt.or.u32 %p, %u, %from3, %p;
     selp.f32 %c15, 0fc97423f0, %c15, %p;
 FA_SEEN:
     setp.ne.u32 %grow, 0, 0;
@@ -3465,7 +3561,7 @@ FA_KEEP:
     mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%acc92,%acc93,%acc94,%acc95}, {%w4,%w5,%w6,%w7}, {%b0,%b1}, {%acc92,%acc93,%acc94,%acc95};
     sub.s32 %go, %unit, %parts;
     mov.b32 %unit, %go;
-    setp.ge.s32 %p, %go, 0;
+    setp.ge.s32 %p, %go, %floor;
     @%p bra FA_LOOP;
 FA_DONE:
     ld.param.u64 %out, [ppart];
@@ -3580,7 +3676,7 @@ FA_ST3:
     ret;
 }
 
-.visible .entry span64_merge(.param .u64 ppart, .param .u64 pout, .param .u32 pn, .param .u32 pnq)
+.visible .entry span64_merge(.param .u64 ppart, .param .u64 pout, .param .u32 pn, .param .u32 pnq, .param .u64 psinks)
 {
     .reg .pred %p;
     .reg .f32 %m, %t, %w, %a, %s, %acc, %sum;
@@ -3627,6 +3723,18 @@ FM_SUM:
     add.u32 %i, %i, 1;
     setp.lt.u32 %p, %i, %n;
     @%p bra FM_SUM;
+    // A sink is one more score per head whose value is zero.
+    ld.param.u64 %va, [psinks];
+    setp.eq.u64 %p, %va, 0;
+    @%p bra FM_DIV;
+    mul.wide.u32 %off, %h, 4;
+    add.u64 %va, %va, %off;
+    ld.global.f32 %t, [%va];
+    sub.f32 %t, %t, %m;
+    mul.f32 %t, %t, 0f3fb8aa3b;
+    ex2.approx.ftz.f32 %w, %t;
+    add.f32 %sum, %sum, %w;
+FM_DIV:
     div.rn.f32 %acc, %acc, %sum;
     ld.param.u64 %out, [pout];
     mul.wide.u32 %off, %tok, %qrow;

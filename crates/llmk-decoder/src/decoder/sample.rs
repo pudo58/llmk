@@ -26,12 +26,12 @@ pub(crate) struct Dice {
 }
 
 /// Điểm cao trước, bằng điểm thì ID nhỏ trước.
-fn by_score(a: &(f32, u32), b: &(f32, u32)) -> std::cmp::Ordering {
+pub(super) fn by_score(a: &(f32, u32), b: &(f32, u32)) -> std::cmp::Ordering {
     b.0.total_cmp(&a.0).then(a.1.cmp(&b.1))
 }
 
 /// `k` token đứng đầu, đã xếp. Hầu hết đoạn không có token nào vượt mức hiện tại nên được bỏ qua cả đoạn.
-fn leaders(logits: &[f32], k: usize) -> Vec<(f32, u32)> {
+pub(super) fn leaders(logits: &[f32], k: usize) -> Vec<(f32, u32)> {
     const BLOCK: usize = 64;
     let mut best: Vec<(f32, u32)> = Vec::with_capacity(k + 1);
     let mut cut = f32::NEG_INFINITY;

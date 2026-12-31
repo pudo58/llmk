@@ -159,17 +159,33 @@ impl Writing {
         // D5: một lượt nạp `1 + draft` token và sinh từng ấy token, nên phải vừa cả phần
         // context còn lại lẫn số token còn được sinh.
         let room = (ctx - seen).min((request.max_new - self.timing.gen_tokens) as usize);
-        let draft = self.spec.draft(&self.out, room - 1);
+        let bound = watch.mold.as_ref().is_some_and(|mold| mold.binds());
+        let must = match &watch.mold {
+            Some(mold) if bound && room > 1 => mold.must(MUST_MAX.min(room - 1)),
+            _ => Vec::new(),
+        };
+        let draft = if must.is_empty() {
+            self.spec.draft(&self.out, room - 1)
+        } else {
+            Vec::new()
+        };
         let dice = request.sampling.map(|how| Dice {
             how,
             at: self.out.len(),
         });
-        if !draft.is_empty() {
-            let ids = dec.verify_draft(self.cur, &draft, dice)?;
+        if !draft.is_empty() || !must.is_empty() {
+            let ids = match &mut watch.mold {
+                Some(mold) if !must.is_empty() => {
+                    dec.write_sure(self.cur, &must, dice, &mut **mold)?
+                }
+                mold => dec.verify_draft(self.cur, &draft, dice, again(mold))?,
+            };
             if let Some(log) = &mut self.routes {
                 log.commit(self.timing.gen_tokens, ids.len())?;
             }
-            self.spec.note(draft.len(), ids.len() - 1);
+            if must.is_empty() {
+                self.spec.note(draft.len(), ids.len() - 1);
+            }
             for id in ids {
                 self.out.push(id);
                 self.cur = id;
@@ -182,24 +198,32 @@ impl Writing {
                     return Ok(true);
                 }
             }
-            return Ok(false);
+            return Ok(self.settle(watch));
         }
         #[cfg(any(windows, target_os = "linux"))]
-        let fast = if self.g4 > 0 {
+        let fast = if self.g4 > 0 && !bound {
             Some(dec.generate_g4(self.cur)?)
         } else {
             None
         };
         #[cfg(not(any(windows, target_os = "linux")))]
         let fast: Option<u32> = None;
+        let told = fast.is_none() && (dice.is_some() || bound);
         let next = match fast {
             Some(id) => id,
-            None if dice.is_some() => dec.draw_next(self.cur, dice)?,
+            None if dice.is_some() || bound => {
+                dec.draw_next(self.cur, dice, again(&mut watch.mold))?
+            }
             None => dec
                 .step_with_dump(self.cur, true, request.dump)?
                 .expect("generate phải trả token"),
         };
         let next = select_next(request.forced, self.timing.gen_tokens, next);
+        if let Some(mold) = &mut watch.mold
+            && !told
+        {
+            mold.take(next);
+        }
         if let Some(log) = &mut self.routes {
             log.commit(self.timing.gen_tokens, 1)?;
         }
@@ -214,7 +238,21 @@ impl Writing {
             self.timing.finish = Finish::End;
             return Ok(true);
         }
-        Ok(false)
+        Ok(self.settle(watch))
+    }
+
+    /// Khuôn báo câu trả lời đã trọn thì tự viết token kết thúc. Token cuối của `out` không bao giờ cần nạp,
+    /// nên chuỗi trong decoder vẫn khớp.
+    fn settle(&mut self, watch: &mut Watch<'_>) -> bool {
+        let Some(end) = watch.mold.as_ref().and_then(|mold| mold.end()) else {
+            return false;
+        };
+        self.out.push(end);
+        self.cur = end;
+        self.timing.gen_tokens += 1;
+        (watch.token)(end);
+        self.timing.finish = Finish::End;
+        true
     }
 
     /// In số đo khi được bật, rồi trả prompt nối câu trả lời.

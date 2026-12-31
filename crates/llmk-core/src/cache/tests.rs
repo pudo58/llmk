@@ -33,6 +33,23 @@ fn clear_idle_requires_release_and_restores_slot_order() {
     assert_eq!(cache.read_count(), 2);
 }
 
+/// Expert bị hạ nhường chỗ trước expert cũ hơn nó; expert đang có người giữ thì không đổi.
+#[test]
+fn cooled_experts_leave_first() {
+    let mut cache = ExpertCache::new(reader(), 3);
+    let key = |expert| ExpertKey { layer: 0, expert };
+    let slots = [1, 2, 3].map(|e| cache.acquire(key(e), e as u64 * 16, 16).unwrap());
+    cache.release(slots[0]).unwrap();
+    cache.release(slots[1]).unwrap();
+    cache.cool(&[key(2), key(3), key(9)]);
+    cache.release(slots[2]).unwrap();
+    for (new, gone) in [(4, 2), (5, 1), (6, 3)] {
+        let slot = cache.acquire(key(new), new as u64 * 16, 16).unwrap();
+        cache.release(slot).unwrap();
+        assert!(!cache.contains(key(gone)), "{gone} phải ra trước");
+    }
+}
+
 #[test]
 fn acquire_batch_matches_sequential_acquire() {
     let mut seq = ExpertCache::new(reader(), 3);

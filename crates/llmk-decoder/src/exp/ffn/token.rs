@@ -11,6 +11,7 @@ pub(super) struct Shape<'a> {
     pub(super) types: [GemvDType; 3],
     pub(super) hidden: usize,
     pub(super) intermediate: usize,
+    pub(super) oss: Option<&'a FfnOss>,
 }
 
 impl<'a> Shape<'a> {
@@ -21,6 +22,7 @@ impl<'a> Shape<'a> {
             types: w.types,
             hidden: cfg.hidden,
             intermediate: cfg.ffn,
+            oss: w.oss.as_ref(),
         }
     }
 
@@ -151,6 +153,7 @@ impl Picked<'_> {
             hidden,
             inter,
             self.x,
+            s.oss,
             out,
         )
         .map_err(layout_err)
@@ -250,6 +253,19 @@ impl Picked<'_> {
         let parallel = self.ids.len() > 1
             && session.expert_cache().capacity() >= self.ids.len()
             && WorkerPool::with_current(|pool| pool.is_some_and(|pool| pool.workers() > 1));
+        if self.shape.oss.is_some() && parallel {
+            return self.host_stream(session, out, |_, _| Ok(()));
+        }
+        if self.shape.oss.is_some() {
+            for at in 0..self.ids.len() {
+                session.with_expert(self.shape.key(self.ids[at]), |blob| {
+                    let mut blobs = [&[][..]; ROUTE_SLOTS];
+                    blobs[at] = blob;
+                    self.on_cpu(&blobs[..self.ids.len()], &[at], out)
+                })?;
+            }
+            return Ok(());
+        }
         if !parallel {
             for &id in self.ids {
                 scratch.fill(0.0);
@@ -281,6 +297,62 @@ impl Picked<'_> {
             .map_err(layout_err)
         })?;
         Ok(())
+    }
+}
+
+impl Picked<'_> {
+    /// Như `host`, tính các expert đang có trong RAM trong lúc các expert còn lại đọc từ SSD. Tính xong hết,
+    /// `after` nhận vị trí trong `ids` và byte của từng expert. Phần của mỗi expert để riêng rồi cộng, và `after`
+    /// được gọi, theo thứ tự `ids`: kết quả không phụ thuộc expert nào đọc xong trước.
+    pub(super) fn host_stream(
+        &self,
+        session: &mut Session,
+        out: &mut [f32],
+        mut after: impl FnMut(usize, &[u8]) -> Result<(), SessionError>,
+    ) -> Result<(), ExpError> {
+        let hidden = self.shape.hidden;
+        let mut each = vec![0f32; self.ids.len() * hidden];
+        session.with_experts_stream(&self.keys(), |stream| {
+            let mut left = stream.order().to_vec();
+            while !left.is_empty() {
+                let (mut now, rest): (Vec<usize>, Vec<usize>) =
+                    left.iter().partition(|&&i| stream.ready_now(i));
+                left = rest;
+                if now.is_empty() {
+                    now.push(left.remove(0));
+                }
+                let got = now.iter().map(|&i| Ok((i, stream.get(i)?)));
+                let got = got.collect::<Result<Vec<_>, SessionError>>()?;
+                self.apart(&got, &mut each)?;
+            }
+            (0..self.ids.len()).try_for_each(|i| after(i, stream.get(i)?))
+        })?;
+        for row in each.chunks_exact(hidden) {
+            out.iter_mut().zip(row).for_each(|(sum, x)| *sum += x);
+        }
+        Ok(())
+    }
+
+    /// Expert thứ `i` (byte `blob`) ghi vào hàng `i` của `each`.
+    fn apart(&self, got: &[(usize, &[u8])], each: &mut [f32]) -> Result<(), SessionError> {
+        let s = &self.shape;
+        let jobs = got.iter().map(|&(i, blob)| RowMiss {
+            row: i,
+            blob,
+            scale: self.logits[self.ids[i] as usize],
+            bias: s.oss.map(|oss| oss.expert(self.ids[i] as usize)),
+        });
+        let jobs: Vec<_> = jobs.collect();
+        let xs = vec![self.x; self.ids.len()];
+        routed_rows(
+            &jobs,
+            s.part_lens,
+            s.types,
+            (s.hidden, s.intermediate),
+            &xs,
+            each,
+        )
+        .map_err(layout_err)
     }
 }
 

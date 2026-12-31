@@ -16,6 +16,7 @@ pub fn step(
     };
     let mut logits = vec![0f32; cfg.experts];
     router.gemv(session, x, &mut logits)?;
+    add_router_bias(w, &mut logits);
     let ids = route(cfg, &mut logits)?;
     let token = Picked {
         shape: Shape::new(cfg, layer, w),
@@ -26,6 +27,7 @@ pub fn step(
     let shared = shared_job(session, cfg, w, x);
     let with_shared = shared.is_some();
     if crate::gpu::gpu_on()
+        && w.oss.is_none()
         && !ids.is_empty()
         && session.with_experts(&token.keys(), |blobs| {
             token.run(blobs, shared.flatten(), &mut out)
@@ -66,6 +68,13 @@ fn shared_host(
         *slot += value * gain;
     }
     Ok(())
+}
+
+pub(super) fn add_router_bias(w: &FfnWeights, logits: &mut [f32]) {
+    if let Some(oss) = &w.oss {
+        let pairs = logits.iter_mut().zip(&oss.router_bias);
+        pairs.for_each(|(x, b)| *x += b);
+    }
 }
 
 /// Chọn `top_k` expert theo luật router của model (`select_row`).
@@ -181,6 +190,7 @@ pub(super) fn gpu_route_rest(
             hidden,
             intermediate,
             x,
+            w.oss.as_ref(),
             &mut out,
         )
         .map_err(|err| SessionError::ExpertLayout(err.to_string()))?;

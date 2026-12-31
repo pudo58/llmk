@@ -78,6 +78,12 @@ pub(super) struct ChunkRun<'a> {
     pub(super) kv_late: Vec<super::super::attn::KvLate>,
     /// Expert các lớp kế nạp thẳng vào cache card (`ffn::load_ahead`) thay cho PF48.
     pub(super) ahead: bool,
+    /// gpt-oss: đầu ra lõi attention của cả lô, chờ chiếu.
+    pub(super) heads: u64,
+    /// gpt-oss: danh sách hàng và trọng số của các expert một lớp, trên card.
+    pub(super) lists: u64,
+    /// gpt-oss: expert được giữ lại qua các lớp của lô.
+    pub(super) keep: super::super::ffn::LotKeep,
 }
 
 /// Đầu vào cố định của một lô: token, ô residual trên card và chỗ cho đầu ra của khối.
@@ -186,6 +192,9 @@ impl<'a> ChunkRun<'a> {
             prefetch: None,
             kv_late: Vec::new(),
             ahead: false,
+            heads: 0,
+            lists: 0,
+            keep: Default::default(),
         }
     }
 

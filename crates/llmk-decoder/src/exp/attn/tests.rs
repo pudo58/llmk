@@ -238,3 +238,13 @@ fn keeps_top_blocks_and_the_tail() {
     let got = select_blocks(&scores, 22, 4, 8);
     assert_eq!(got, vec![4, 5, 6, 7, 12, 13, 14, 15, 20, 21]);
 }
+
+#[test]
+fn a_sink_takes_its_share_of_the_mass() {
+    let mut scores = [1.0f32, 2.0];
+    softmax_with(&mut scores, Some(2.0));
+    let total = 1f32.exp() + 2.0 * 2f32.exp();
+    for (got, want) in scores.iter().zip([1f32, 2.0]) {
+        assert!((got - want.exp() / total).abs() < 1e-6);
+    }
+}

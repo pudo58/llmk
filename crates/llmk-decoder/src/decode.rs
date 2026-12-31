@@ -2,9 +2,11 @@ use std::fmt;
 use std::fs::File;
 use std::path::Path;
 
-use crate::decoder::{DecoderError, Dice, Draw, GreedyDecoder, MakeWay, Resume, Sampling, Swap};
+use crate::decoder::{
+    DecoderError, Dice, Draw, GreedyDecoder, MakeWay, Resume, Sampling, Swap, WriteSure, again,
+};
 use llmk_consts::decoder::decode::{
-    LONG_GAP, MARK_GAP, PREFIX_MIN, STEP_MAX, VERIFY_AUTO, VERIFY_MAX, VERIFY_MIN_MATCH,
+    LONG_GAP, MARK_GAP, MUST_MAX, PREFIX_MIN, STEP_MAX, VERIFY_AUTO, VERIFY_MAX, VERIFY_MIN_MATCH,
     VERIFY_MIN_STREAK,
 };
 pub use llmk_consts::decoder::decode::{
@@ -89,6 +91,9 @@ fn prefill_tail_for(dec: &GreedyDecoder) -> usize {
     if let Some(v) = llmk_env::PREFILL_TAIL.parse::<usize>() {
         return v;
     }
+    if crate::decoder::keeps_hot(dec) {
+        return PREFILL_TAIL_DEFAULT;
+    }
     let session = dec.session();
     let total = session
         .catalog()
@@ -132,6 +137,7 @@ pub fn decode_timed(request: DecodeRequest<'_>) -> Result<(Vec<u32>, DecodeTimin
     let watch = Watch {
         stop: &|| false,
         token: &mut |_| true,
+        mold: None,
     };
     decode_watched(request, None, watch)
 }

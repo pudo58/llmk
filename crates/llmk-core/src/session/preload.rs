@@ -219,9 +219,16 @@ pub trait ShareRam {
     /// # Safety
     /// Như `ExpertLoad::give`.
     unsafe fn drop_ram(&mut self, keys: &[ExpertKey]);
+
+    /// Expert `keys` nhường chỗ trước mọi expert khác khi cache RAM đầy.
+    fn cool_experts(&mut self, keys: &[ExpertKey]);
 }
 
 impl ShareRam for Session {
+    fn cool_experts(&mut self, keys: &[ExpertKey]) {
+        self.expert_cache.cool(keys);
+    }
+
     fn giving_ram(&self) -> bool {
         self.expert_cache.giving()
     }

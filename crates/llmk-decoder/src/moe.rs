@@ -72,6 +72,7 @@ pub fn ggml_gemv_dtype(ty: GgmlType) -> Option<GemvDType> {
         GgmlType::Q5_0 => GemvDType::Q5_0,
         GgmlType::Q4K => GemvDType::Q4K,
         GgmlType::Q6K => GemvDType::Q6K,
+        GgmlType::Mxfp4 => GemvDType::Mxfp4,
         _ => return None,
     })
 }
@@ -83,21 +84,7 @@ pub fn expert_weights_from_packed<'a>(
     hidden: usize,
     intermediate: usize,
 ) -> Result<ExpertWeights<'a>, MoeError> {
-    if part_lens.len() < 3 {
-        return Err(MoeError::Layout);
-    }
-    let mut pos = 0usize;
-    let mut slice_at = |len: usize| -> Result<&'a [u8], MoeError> {
-        if pos + len > buf.len() {
-            return Err(MoeError::Layout);
-        }
-        let s = &buf[pos..pos + len];
-        pos += len;
-        Ok(s)
-    };
-    let gate = slice_at(part_lens[0])?;
-    let up = slice_at(part_lens[1])?;
-    let down = slice_at(part_lens[2])?;
+    let [gate, up, down] = llmk_core::expert_parts(buf, part_lens).ok_or(MoeError::Layout)?;
     Ok(ExpertWeights {
         gate,
         up,

@@ -141,6 +141,7 @@ fn lot_layer<'a>(
                 row,
                 blob,
                 scale: route.weight(slot),
+                bias: w.oss.as_ref().map(|oss| oss.expert(id as usize)),
             });
         }
     }
@@ -206,6 +207,7 @@ fn relay_layer<'a>(
         cfg.hidden,
         cfg.ffn,
         x,
+        w.oss.as_ref(),
         y,
     )?;
     if layer_stats() {

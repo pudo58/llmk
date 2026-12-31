@@ -10,7 +10,8 @@ pub(crate) fn host_batch_ready(state: &ExpState, w: &AttnWeights) -> bool {
 }
 
 /// Attention của `n` token có `x` (`[n, hidden]`) trên card; đầu ra ghi vào `ys` cùng dạng. K/V mới nối
-/// vào cache host. `inject` là (vùng trên card, đích) của gain. `false`: card không nhận, cache
+/// vào cache host. `heads` là vùng tạm trên card cho đầu ra của lõi, cần khi phép chiếu ra không phải
+/// Q4_K/Q6_K. `inject` là (vùng trên card, đích) của gain. `false`: card không nhận, cache
 /// chưa đổi.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn host_batch(
@@ -19,7 +20,7 @@ pub(crate) fn host_batch(
     state: &mut ExpState,
     layer: usize,
     w: &AttnWeights,
-    (x, ys): (u64, u64),
+    (x, ys, heads): (u64, u64, u64),
     n: usize,
     inject: (u64, &mut [f32]),
 ) -> Result<bool, ExpError> {
@@ -57,14 +58,26 @@ pub(crate) fn host_batch(
     }
     state.k_cache[slot].extend_from_slice(&k);
     state.v_cache[slot].extend_from_slice(&v);
-    let attn = lot_attend(cfg, state, slot, &rows, base);
+    let attn = lot_attend(cfg, state, slot, &rows, base, w.oss.as_deref());
     let mut out = vec![0f32; n * hidden];
     let weights = [(w.out.bytes(session), hidden)];
-    if !crate::gpu::try_gemm_host(&weights, cfg.n_q * head, &attn, &mut [&mut out])? {
+    let width = cfg.n_q * head;
+    let projected = if heads == 0 {
+        crate::gpu::try_gemm_host(&weights, width, &attn, &mut [&mut out])?
+    } else {
+        crate::gpu::dev_write(heads, &attn)?;
+        crate::gpu::try_gemv_rows_dev(&weights, width, (heads, width, n), &mut [&mut out])?
+    };
+    if !projected {
         state.k_cache[slot].truncate(base * kv_dim);
         state.v_cache[slot].truncate(base * kv_dim);
         state.k_lanes[slot].truncate(base.div_ceil(DOT_LANES) * kv_dim * DOT_LANES);
         return Ok(false);
+    }
+    if let Some(oss) = &w.oss {
+        for row in out.chunks_exact_mut(hidden) {
+            row.iter_mut().zip(&oss.out_bias).for_each(|(x, b)| *x += b);
+        }
     }
     crate::gpu::dev_write(ys, &out)?;
     Ok(true)
@@ -79,6 +92,7 @@ fn lot_attend(
     slot: usize,
     rows: &[(Vec<f32>, Vec<f32>)],
     base: usize,
+    oss: Option<&AttnOss>,
 ) -> Vec<f32> {
     const PARTS: usize = 64;
     let width = cfg.n_q * cfg.head_dim;
@@ -91,8 +105,19 @@ fn lot_attend(
             let out = unsafe { std::slice::from_raw_parts_mut(ptr.get().add(t * width), width) };
             let (q, gate) = &rows[t];
             let n_pos = base + t + 1;
-            let seen = &all[..n_pos];
-            attend_heads(cfg, state, slot, (q, gate), seen, n_pos, 0..cfg.n_q, out);
+            let window = oss.and_then(|oss| oss.window).unwrap_or(n_pos);
+            let seen = &all[n_pos.saturating_sub(window)..n_pos];
+            attend_heads(
+                cfg,
+                state,
+                slot,
+                (q, gate),
+                seen,
+                n_pos,
+                oss,
+                0..cfg.n_q,
+                out,
+            );
         }
     });
     attn

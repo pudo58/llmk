@@ -7,6 +7,8 @@ use llmk_core::ExpertKey;
 #[derive(Default)]
 pub(crate) struct Admission {
     pub(in crate::exp) clock: u64,
+    /// gpt-oss: tần suất dùng của từng expert.
+    pub(in crate::exp) heat: crate::exp::ffn::Heat,
     ghosts: std::collections::HashMap<ExpertKey, u64>,
     verifying: bool,
     before: std::collections::HashMap<ExpertKey, u64>,

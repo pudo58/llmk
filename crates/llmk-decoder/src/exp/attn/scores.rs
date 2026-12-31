@@ -13,6 +13,9 @@ pub(super) fn positions(
     pos: u32,
     n_pos: usize,
 ) -> Result<Vec<usize>, ExpError> {
+    if let Some(window) = w.oss.as_ref().and_then(|oss| oss.window) {
+        return Ok((n_pos.saturating_sub(window)..n_pos).collect());
+    }
     let compress = w.plan.compress;
     if compress <= 1 || n_pos <= cfg.indexer_topk {
         return Ok((0..n_pos).collect());
@@ -244,9 +247,11 @@ pub(super) fn dot_lanes(a: &[f32], rows: &[&[f32]; DOT_LANES]) -> [f32; DOT_LANE
     acc
 }
 
-pub(super) fn softmax(scores: &mut [f32]) {
-    let max = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-    let mut sum = 0.0f32;
+/// Softmax tại chỗ. `sink` là điểm của một vị trí ảo cùng chia khối lượng.
+pub(super) fn softmax_with(scores: &mut [f32], sink: Option<f32>) {
+    let first = sink.unwrap_or(f32::NEG_INFINITY);
+    let max = scores.iter().copied().fold(first, f32::max);
+    let mut sum = sink.map_or(0.0, |sink| crate::exp::math::exp32(sink - max));
     for v in scores.iter_mut() {
         *v = crate::exp::math::exp32(*v - max);
         sum += *v;

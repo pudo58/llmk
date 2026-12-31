@@ -59,6 +59,7 @@ pub(crate) fn step_dev(
     let Some(shared) = shared_job(session, cfg, w, &x) else {
         return Ok(DevFfn::Host { x });
     };
+    add_router_bias(w, &mut logits);
     let ids = route(cfg, &mut logits)?;
     let token = Picked {
         shape: Shape::new(cfg, layer, w),
@@ -66,6 +67,9 @@ pub(crate) fn step_dev(
         logits: &logits,
         x: &x,
     };
+    if let Some(oss) = &w.oss {
+        return oss::token_dev(session, &token, oss, x_dev, (cfg, layers), admission);
+    }
     let queued = session.with_experts(&token.keys(), |blobs| {
         token.queue(blobs, x_dev, shared, admission, &mut since)
     })?;

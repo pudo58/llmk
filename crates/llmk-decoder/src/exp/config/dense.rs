@@ -50,6 +50,7 @@ pub(super) fn load(index: &GgufIndex, arch: &str) -> Result<ExpConfig, String> {
         rope_pairs: arch == llmk_core::Arch::Llama.name(),
         qkv_bias: arch == llmk_core::Arch::Qwen2.name(),
         rope_freqs: Vec::new(),
+        oss: None,
         hidden,
         vocab: vocab_of(index)?,
         n_layers,

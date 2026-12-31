@@ -30,6 +30,10 @@ pub(crate) struct FullShape {
     pub pairs: bool,
     /// q, k, v cộng bias sau phép chiếu (`qwen2`), khi đó không có norm q/k.
     pub bias: bool,
+    /// Mỗi hàng chỉ nhìn chừng này vị trí cuối, kể cả vị trí của nó; 0 là mọi vị trí.
+    pub window: usize,
+    /// `gpt-oss`: norm thứ hai là sink của từng head, rồi bias của phép chiếu ra (dành cho lô).
+    pub sinks: bool,
 }
 
 impl FullShape {
@@ -55,6 +59,23 @@ impl FullShape {
             hidden,
             pairs,
             bias,
+            window: 0,
+            sinks: false,
+        })
+    }
+
+    /// Như `of` cho `gpt-oss`: có sink, và hidden chỉ cần là bội của 64 (phép nhân đệm thêm cột 0).
+    pub(crate) fn with_sinks(
+        heads: (usize, usize, usize),
+        hidden: usize,
+        window: Option<usize>,
+    ) -> Option<Self> {
+        let shape = Self::of(heads, hidden.next_multiple_of(256), false, true)?;
+        hidden.is_multiple_of(64).then_some(Self {
+            hidden,
+            window: window.unwrap_or(0),
+            sinks: true,
+            ..shape
         })
     }
 }
@@ -104,7 +125,8 @@ pub(crate) fn attention_dense(
 pub(crate) struct FullAttention<'a> {
     /// q, k, v, output.
     pub weights: [&'a [u8]; 4],
-    /// Norm q, k. Có `shape.bias`: phần đầu là bias của q, k, v nối liền. Rỗng khi model không có cả hai.
+    /// Norm q, k. Có `shape.bias`: phần đầu là bias của q, k, v nối liền, phần sau xem `shape.sinks`. Rỗng khi
+    /// model không có cả hai.
     pub norms: [&'a [u8]; 2],
     pub slot: usize,
     /// Số lớp attention của model và số vị trí nên chừa: K/V của mọi lớp được cấp cùng lúc.

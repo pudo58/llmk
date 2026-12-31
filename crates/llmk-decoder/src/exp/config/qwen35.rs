@@ -50,6 +50,7 @@ pub(super) fn load(index: &GgufIndex) -> Result<ExpConfig, String> {
         rope_pairs: false,
         qkv_bias: false,
         rope_freqs: Vec::new(),
+        oss: None,
         hidden,
         vocab: vocab_of(index)?,
         n_layers,

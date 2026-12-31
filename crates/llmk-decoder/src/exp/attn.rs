@@ -4,7 +4,7 @@ use super::ExpError;
 use super::config::ExpConfig;
 use super::rope::{imrope, imrope_apply, imrope_table};
 use super::state::ExpState;
-use super::weights::AttnWeights;
+use super::weights::{AttnOss, AttnWeights};
 use crate::norm::rms_norm;
 use llmk_consts::decoder::exp::attn::DOT_LANES;
 
@@ -94,6 +94,9 @@ pub fn step(
     let attn = core(session, cfg, state, w, slot, x, qg, k, v, &idx_raw)?;
     let mut out = vec![0f32; cfg.hidden];
     w.out.gemv(session, &attn, &mut out)?;
+    if let Some(oss) = &w.oss {
+        out.iter_mut().zip(&oss.out_bias).for_each(|(x, b)| *x += b);
+    }
     Ok(out)
 }
 
@@ -294,7 +297,15 @@ fn core(
         std::sync::atomic::Ordering::Relaxed,
     );
     let tick = std::time::Instant::now();
-    let attn = core_attend(cfg, state, slot, &q, &gate, &selected, n_pos);
+    let attn = core_attend(
+        cfg,
+        state,
+        slot,
+        (&q, &gate),
+        &selected,
+        n_pos,
+        w.oss.as_deref(),
+    );
     CORE_US.fetch_add(
         tick.elapsed().as_micros() as u64,
         std::sync::atomic::Ordering::Relaxed,
@@ -325,6 +336,7 @@ fn attend_heads(
     (q, gate): (&[f32], &[f32]),
     selected: &[usize],
     n_pos: usize,
+    oss: Option<&AttnOss>,
     heads: std::ops::Range<usize>,
     out: &mut [f32],
 ) {
@@ -391,7 +403,8 @@ fn attend_heads(
             }
         }
         for r in 0..nh {
-            softmax(&mut scores[r * ns..(r + 1) * ns]);
+            let sink = oss.map(|oss| oss.sinks[h0 + r]);
+            softmax_with(&mut scores[r * ns..(r + 1) * ns], sink);
         }
         let outs = &mut out[(h0 - heads.start) * head..(h1 - heads.start) * head];
         for (idx, &p) in selected.iter().enumerate() {
@@ -423,10 +436,10 @@ fn core_attend(
     cfg: &ExpConfig,
     state: &ExpState,
     slot: usize,
-    q: &[f32],
-    gate: &[f32],
+    (q, gate): (&[f32], &[f32]),
     selected: &[usize],
     n_pos: usize,
+    oss: Option<&AttnOss>,
 ) -> Vec<f32> {
     let head = cfg.head_dim;
     let mut attn = vec![0f32; cfg.n_q * head];
@@ -445,6 +458,7 @@ fn core_attend(
             (q, gate),
             selected,
             n_pos,
+            oss,
             start..end,
             out,
         );

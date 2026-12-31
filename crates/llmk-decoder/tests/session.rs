@@ -24,7 +24,16 @@ fn run(
     stop: &dyn Fn() -> bool,
 ) -> Result<(Vec<u32>, DecodeTiming), DecodeError> {
     let token = &mut |_| true;
-    session.run(ids, ctx, max_new, Watch { stop, token })
+    session.run(
+        ids,
+        ctx,
+        max_new,
+        Watch {
+            stop,
+            token,
+            mold: None,
+        },
+    )
 }
 
 #[test]
@@ -103,6 +112,7 @@ fn session_runs_are_isolated_and_can_be_stopped() {
     let watch = Watch {
         stop: &never,
         token: &mut token,
+        mold: None,
     };
     let (got, timing) = session.run(&a, ctx, 8, watch).unwrap();
     assert_eq!((timing.finish, timing.gen_tokens), (Finish::End, 3));

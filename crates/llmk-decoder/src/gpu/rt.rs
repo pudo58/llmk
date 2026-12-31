@@ -27,7 +27,9 @@ use llmk_consts::decoder::gpu::rt::{
 };
 
 mod attn_full;
+mod fp4;
 mod gemv;
+pub(crate) use fp4::*;
 mod guest;
 pub(crate) use attn_full::attention_full;
 pub(crate) use gemv::*;

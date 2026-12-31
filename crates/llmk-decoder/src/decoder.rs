@@ -24,6 +24,7 @@ pub(crate) use books::Books;
 mod generate;
 mod head;
 mod late;
+mod mold;
 mod resume;
 mod sample;
 mod share;
@@ -31,6 +32,8 @@ mod shelf;
 pub(crate) use generate::Draw;
 pub use head::*;
 use late::LateRetry;
+pub use mold::Mold;
+pub(crate) use mold::{WriteSure, again};
 pub(crate) use resume::Resume;
 pub(crate) use sample::Dice;
 pub use sample::Sampling;
@@ -325,7 +328,7 @@ impl GreedyDecoder {
         } else if let Some(arch) = arch {
             // File thật của kiến trúc khác: báo lỗi thay vì chạy stack thu nhỏ ra token sai.
             return Err(DecoderError::Layout(format!(
-                "architecture {arch} chưa hỗ trợ (cần qwen4exp, qwen35moe, qwen3moe, qwen3 hoặc llama)"
+                "architecture {arch} chưa hỗ trợ (cần qwen4exp, qwen35moe, qwen3moe, gpt-oss, qwen3 hoặc llama)"
             )));
         } else {
             None
@@ -541,6 +544,11 @@ impl GreedyDecoder {
 /// Xem `ExpModel::joins_tail`.
 pub(crate) fn joins_tail(dec: &GreedyDecoder) -> bool {
     dec.model.exp.as_ref().is_some_and(ExpModel::joins_tail)
+}
+
+/// Lô đọc tự giữ lại expert nóng cho lúc viết (gpt-oss trên card): không cần chừa đuôi đọc từng token.
+pub(crate) fn keeps_hot(dec: &GreedyDecoder) -> bool {
+    dec.model.exp.as_ref().is_some_and(ExpModel::keeps_hot)
 }
 
 /// Model FFN thường, không có expert, đang chạy trên card.

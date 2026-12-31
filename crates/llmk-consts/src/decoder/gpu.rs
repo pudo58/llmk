@@ -1,4 +1,13 @@
 pub mod drv {
+    /// Expert MXFP4 theo lô (`drv/moe/fp4.rs`).
+    pub mod fp4 {
+        /// Số token mỗi mẻ GEMM.
+        pub const TILE: usize = 512;
+
+        /// Tới chừng này token thì nhân thẳng từng token rẻ hơn giải cả expert ra FP16.
+        pub const FEW: usize = 6;
+    }
+
     pub mod relay {
         /// Kiểu tiếp sức chỉ chạy với `hidden` này: một khối 512 luồng, mỗi luồng 4 f32.
         pub const RELAY_HIDDEN: usize = 2048;

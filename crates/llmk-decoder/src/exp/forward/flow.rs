@@ -121,7 +121,7 @@ impl FlowLayers for ExpModel {
         if flow.mode.block
             && let Some(y) = super::super::ffn::dense_step(session, &self.cfg, w, x_dev)?
         {
-            crate::gpu::flow_combine(y, self.cfg.hidden)?;
+            crate::gpu::flow_combine(y, None, self.cfg.hidden)?;
             return Ok(true);
         }
         if !flow.mode.moe {
@@ -130,7 +130,7 @@ impl FlowLayers for ExpModel {
         let Some(y) = super::super::ffn::step_flow(session, &self.cfg, layer, w, x_dev)? else {
             return Ok(false);
         };
-        crate::gpu::flow_combine(y, self.cfg.hidden)?;
+        crate::gpu::flow_combine(y, None, self.cfg.hidden)?;
         flow.moe.push(layer);
         Ok(true)
     }
@@ -172,6 +172,10 @@ impl ExpModel {
     /// thoại nằm ở ranh giới lô.
     pub(crate) fn joins_tail(&self) -> bool {
         self.plan.layer_fallback()
+    }
+
+    pub(crate) fn keeps_hot(&self) -> bool {
+        self.cfg.oss.is_some() && self.plan.layer_fallback()
     }
 
     pub(crate) fn plain_ffn(&self) -> bool {

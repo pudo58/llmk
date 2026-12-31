@@ -196,7 +196,11 @@ impl LayerRun<'_> {
             }
         };
         match queued {
-            Some(y) => cx.combine_one(y, None)?,
+            Some(y) => {
+                gains_of(&cx.inject, &mut cx.gains);
+                let bias = self.lw.block.out_bias();
+                crate::gpu::combine(y, None, bias, &cx.gains, cx.hidden)?;
+            }
             None => {
                 let mut x = vec![0f32; cx.hidden];
                 crate::gpu::mix_read(&mut cx.inject, Some(&mut x))?;

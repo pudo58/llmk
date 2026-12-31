@@ -2,6 +2,7 @@
 
 use llmk_consts::tok::unicode::{LETTER_MARK, MARK, NUMBER, WHITE};
 
+mod o200k;
 #[cfg(test)]
 mod tests;
 
@@ -40,9 +41,16 @@ pub(crate) struct Splits<'a> {
     rest: &'a str,
     marks: bool,
     digits: usize,
+    cased: bool,
 }
 
 impl Splits<'_> {
+    /// Theo luật của `gpt-4o`.
+    pub(crate) fn cased(mut self, cased: bool) -> Self {
+        self.cased = cased;
+        self
+    }
+
     /// Số chữ số tối đa mỗi đoạn.
     pub(crate) fn digits(mut self, digits: usize) -> Self {
         self.digits = digits;
@@ -56,6 +64,7 @@ pub(crate) fn split(text: &str, marks: bool) -> Splits<'_> {
         rest: text,
         marks,
         digits: 1,
+        cased: false,
     }
 }
 
@@ -64,7 +73,11 @@ impl<'a> Iterator for Splits<'a> {
 
     fn next(&mut self) -> Option<Self::Item> {
         let first = self.rest.chars().next()?;
-        let end = segment_len(self.rest, first, self.marks, self.digits);
+        let end = if self.cased {
+            o200k::segment_len(self.rest, first)
+        } else {
+            segment_len(self.rest, first, self.marks, self.digits)
+        };
         let (part, rest) = self.rest.split_at(end);
         self.rest = rest;
         Some(part)

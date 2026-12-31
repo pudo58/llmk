@@ -2,6 +2,7 @@
 
 use super::super::{DenseBatch, FullShape};
 use super::dense::{Gemm, KvForm, gemm_kind};
+use super::moe::Fp4Kernels;
 use super::*;
 use llmk_consts::decoder::gpu::drv::attn_full::{
     FIXED, GROUP_MAX, PART_HEAD, SPLIT_MAX, SPLIT_POS, TILE, WARPS, WIDE_MIN, WIDE_ROWS,
@@ -20,9 +21,9 @@ pub(super) fn full_part_len(s: FullShape, tokens: usize, splits: usize) -> usize
     tokens * splits * WARPS * s.n_q * (s.head + PART_HEAD)
 }
 
-/// Kiểu số của các phép chiếu. Qwen3-30B giữ FP16: thời gian của nó nằm ở expert.
+/// Kiểu số của các phép chiếu. Qwen3-30B và gpt-oss giữ FP16: thời gian của chúng nằm ở expert.
 fn proj_kind(shape: FullShape) -> Gemm {
-    if shape.fixed() {
+    if shape.fixed() || shape.sinks {
         Gemm::Half
     } else {
         gemm_kind()
@@ -35,6 +36,8 @@ struct LotMap {
     /// Trọng số FP16 của đầu ra; q, k, v nằm ở đầu vùng.
     out_w: usize,
     raw: usize,
+    /// Chỉ khi hidden phải đệm: đầu vào đã đệm và đầu ra chưa cộng bias.
+    wide: usize,
     q: usize,
     att: usize,
     tmp: usize,
@@ -51,16 +54,21 @@ impl LotMap {
         let tile = tile.clamp(64, if s.fixed() { 256 } else { 512 });
         let tile = tile.next_multiple_of(64);
         let kind = proj_kind(s);
-        let out_w = kind.bytes(rows, s.hidden);
+        let cols = s.cols();
+        let out_w = kind.bytes(rows, cols);
         let raw = out_w + kind.bytes(s.hidden, width);
         let q = raw + tile * rows * 4;
         let att = q + tile * width * 4;
         let tmp = att + tile * width * 4;
         // Đầu vào của một tile, hoặc một mẻ trọng số lúc giải.
-        let mut work = kind.bytes(tile, width.max(s.hidden));
+        let mut work = kind.bytes(tile, width.max(cols));
         work = work.max(kind.load_tmp(rows, s.hidden));
         work = work.max(kind.load_tmp(s.hidden, width));
-        let table = tmp + work;
+        if s.sinks {
+            work = work.max(width * s.hidden * 2);
+        }
+        let wide = tmp + work;
+        let table = wide + if s.sinks { tile * cols * 4 } else { 0 };
         let part = table + tile * s.head * 4;
         // Tile lẻ cuối có thể ít token nên chia nhiều khối, nhưng không quá phần của `split` token.
         let split = if s.wide(tile) { WIDE_MIN } else { tile };
@@ -69,6 +77,7 @@ impl LotMap {
             tile,
             out_w,
             raw,
+            wide,
             q,
             att,
             tmp,
@@ -88,6 +97,19 @@ impl FullShape {
     /// Hàng q, k, v ghép liền sau phép chiếu (f32).
     fn raw_rows(self) -> usize {
         (self.n_q + 2 * self.n_kv) * self.head
+    }
+
+    /// Số cột của trọng số q, k, v sau khi đệm: phép nhân theo khối cần bội của 256.
+    fn cols(self) -> usize {
+        self.hidden.next_multiple_of(256)
+    }
+
+    /// Cửa sổ dưới dạng tham số kernel.
+    fn seen(self) -> u32 {
+        match self.window {
+            0 => u32::MAX,
+            n => n as u32,
+        }
     }
 
     /// Số token một khối giữ: 32 hàng q chia theo số head mỗi nhóm.
@@ -150,6 +172,8 @@ pub(crate) struct FullCore {
     pub base: usize,
     pub tokens: usize,
     pub splits: usize,
+    /// Sink của từng head, 0 khi model không có.
+    pub sinks: u64,
 }
 
 pub(crate) trait AttnFullOps {
@@ -214,6 +238,7 @@ impl AttnFullOps for Device {
         let mut base = job.base as u32;
         let mut count = job.tokens as u32;
         let [_, span_part, span_merge, wide] = job.shape.kernels();
+        let (mut sinks, mut window) = (job.sinks, job.shape.seen());
         if job.shape.wide(job.tokens) {
             let (mut nq, mut nkv) = (job.shape.n_q as u32, job.shape.n_kv as u32);
             let per = WIDE_ROWS / (job.shape.n_q / job.shape.n_kv);
@@ -222,7 +247,7 @@ impl AttnFullOps for Device {
                 nkv,
                 job.tokens.div_ceil(per) as u32,
                 WIDE_ROWS as u32,
-                &mut args![q, k, v, out, base, count, nq, nkv],
+                &mut args![q, k, v, out, base, count, nq, nkv, sinks, window],
             );
         }
         let mut splits = job.splits as u32;
@@ -230,13 +255,13 @@ impl AttnFullOps for Device {
         let (mut nq, mut nkv) = (job.shape.n_q as u32, job.shape.n_kv as u32);
         let grid = (nkv * splits, job.tokens.div_ceil(job.shape.tile()) as u32);
         let threads = WARPS as u32 * WARP;
-        // `span_*` thêm số head ở cuối danh sách tham số.
-        let mut args = args![q, k, v, part, base, count, splits, nq, nkv];
-        let mut last = args![part, out, parts, nq];
+        // `span_*` thêm số head, cửa sổ và sink ở cuối danh sách tham số.
+        let mut args = args![q, k, v, part, base, count, splits, nq, nkv, window];
+        let mut last = args![part, out, parts, nq, sinks];
         let (lone, merge, a, m) = if job.shape.fixed() {
             (K_FULL_PART, K_FULL_MERGE, 7, 3)
         } else {
-            (span_part, span_merge, 9, 4)
+            (span_part, span_merge, 10, 5)
         };
         self.enqueue_2d(self.kernels[lone], grid.0, grid.1, threads, &mut args[..a])?;
         self.enqueue_2d(
@@ -288,15 +313,24 @@ fn lot(
     let at = |off: usize| plan.ptr + off as u64;
     let (raw, tmp) = (at(map.raw), at(map.tmp));
     let kind = proj_kind(shape);
-    dev.gemm_load(kind, &mats[..3], plan.ptr, tmp)?;
+    if shape.sinks {
+        load_padded(dev, &mats[..3], shape.cols(), plan.ptr, tmp)?;
+    } else {
+        dev.gemm_load(kind, &mats[..3], plan.ptr, tmp)?;
+    }
     dev.gemm_load(kind, &mats[3..], at(map.out_w), tmp)?;
     for start in (0..j.n).step_by(map.tile) {
         let m = map.tile.min(j.n - start);
         let row = (start * hidden * 4) as u64;
         let table = &j.table[start * head..(start + m) * head];
         dev.htod_bytes(at(map.table), f32_bytes(table))?;
-        let from = (j.x + row, hidden);
-        dev.gemm(kind, from, plan.ptr, raw, tmp, (m, rows, hidden))?;
+        let cols = shape.cols();
+        let mut from = (j.x + row, hidden);
+        if shape.sinks {
+            dev.fp4_rows(from.0, 0, at(map.wide), (m, hidden, cols))?;
+            from = (at(map.wide), cols);
+        }
+        dev.gemm(kind, from, plan.ptr, raw, tmp, (m, rows, cols))?;
         let rk = raw + (width * 4) as u64;
         let old = (base + start) as u64 * kv_row;
         dev.full_prep(&FullPrep {
@@ -320,18 +354,46 @@ fn lot(
             base: base + start,
             tokens: m,
             splits: full_splits(m, base + start + m),
+            sinks: if shape.sinks { norms[1] } else { 0 },
         })?;
         let (att, wo) = (at(map.att), at(map.out_w));
         let to = j.out + row;
-        dev.gemm(kind, (att, width), wo, to, tmp, (m, hidden, width))?;
+        if shape.sinks {
+            // Chỗ của đầu vào đã đệm giờ rảnh. Bias đứng sau các sink.
+            let bare = at(map.wide);
+            dev.gemm(kind, (att, width), wo, bare, tmp, (m, hidden, width))?;
+            dev.memset_zero(to, m * hidden * 4)?;
+            let bias = norms[1] + (shape.n_q * 4) as u64;
+            dev.fp4_add((bare, bias), (0, 0, 1.0), to, (m, hidden))?;
+        } else {
+            dev.gemm(kind, (att, width), wo, to, tmp, (m, hidden, width))?;
+        }
     }
     let new = [k, v].map(|p| p + base as u64 * kv_row);
-    let form = if shape.fixed() {
+    let form = if shape.fixed() || shape.sinks {
         KvForm::Half
     } else {
         KvForm::Side
     };
     dev.kv_back_start(new, j.n * kv_row as usize, form)?;
     dev.attn_kv[j.slot].2 = base + j.n;
+    Ok(())
+}
+
+/// Giải `mats` ra FP16, mỗi hàng đệm 0 tới `cols` cột, nối liền nhau ở `dst`. `tmp` đủ một ma trận chưa đệm.
+fn load_padded(
+    dev: &Device,
+    mats: &[DevMat],
+    cols: usize,
+    dst: u64,
+    tmp: u64,
+) -> Result<(), GpuError> {
+    let mut at = dst;
+    for mat in mats {
+        dev.expand_dense(*mat, tmp)?;
+        // Hai giá trị FP16 đi như một f32: kernel chỉ chép.
+        dev.fp4_rows(tmp, 0, at, (mat.rows, mat.cols / 2, cols / 2))?;
+        at += (mat.rows * cols * 2) as u64;
+    }
     Ok(())
 }

@@ -204,13 +204,19 @@ pub(crate) fn flow_delta(job: &DeltaJob<'_>) -> Result<Option<u64>, GemvError> {
 }
 
 /// Combine của khối `src` với gain tính trên card.
-pub(crate) fn flow_combine(src: u64, hidden: usize) -> Result<(), GemvError> {
+/// `extra`: vector cố định của model cộng thêm vào `src`, ghim trên card ở lần đầu.
+pub(crate) fn flow_combine(
+    src: u64,
+    extra: Option<&[f32]>,
+    hidden: usize,
+) -> Result<(), GemvError> {
     let mut slot = access();
     let Some(rt) = slot.as_mut() else {
         return Err(GemvError::Device("GPU đã tắt giữa token".into()));
     };
-    rt.dev
-        .flow_combine(src, hidden)
+    let extra = super::state::norm_vec(rt, extra.map_or(&[], f32_slice_bytes));
+    extra
+        .and_then(|extra| rt.dev.flow_combine(src, extra, hidden))
         .map_err(|err| GemvError::Device(err.msg))
 }
 

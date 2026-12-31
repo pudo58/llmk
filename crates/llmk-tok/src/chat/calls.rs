@@ -53,6 +53,8 @@ pub struct CallShape {
     pub bare: bool,
     /// Template nhận nhiều lời gọi trong một lượt.
     pub many: bool,
+    /// Lời gọi là một lượt riêng (`TurnMarks`), tên tool nằm ở đầu lượt. `open` không dùng để nhận ra nó.
+    pub turns: bool,
 }
 
 impl Tokenizer {
@@ -67,6 +69,7 @@ impl Tokenizer {
                 json,
                 bare: false,
                 many: true,
+                turns: false,
             })
         };
         let open_ended = |tag, bare| -> Result<CallShape, TokError> {
@@ -76,6 +79,7 @@ impl Tokenizer {
                 json: true,
                 bare,
                 many: !bare,
+                turns: false,
             })
         };
         match kind {
@@ -83,13 +87,26 @@ impl Tokenizer {
             ChatKind::Qwen25 | ChatKind::Qwen3 => tagged(true),
             ChatKind::Llama3 | ChatKind::Llama31 => open_ended(PYTHON_TAG, true),
             ChatKind::Mistral => open_ended(TOOL_CALLS, false),
+            // Model dừng ở `<|call|>` nên mỗi lượt chỉ có một lời gọi.
+            ChatKind::Oss => Ok(CallShape {
+                open: special_id(self, CHANNEL)?,
+                close: Some(special_id(self, CALL)?),
+                json: true,
+                bare: false,
+                many: false,
+                turns: true,
+            }),
         }
     }
 
     /// Phần nối vào prompt để câu trả lời chắc chắn là một lần gọi tool, và chữ của phần đó sau thẻ mở.
     /// Không có `name` thì model tự chọn tool.
+    /// Với `CallShape::turns`, phần này đứng sau `<|start|>assistant` và chữ trả về luôn rỗng.
     pub fn open_call(&self, name: Option<&str>) -> Result<(Vec<u32>, String), TokError> {
         let shape = self.call_shape()?;
+        if shape.turns {
+            return Ok((harmony::call_head(self, name)?, String::new()));
+        }
         let head = |args| match name {
             Some(name) => format!(r#"{{"name": {}, "{args}":"#, quote(name)),
             None => r#"{"name":"#.into(),

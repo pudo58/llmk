@@ -11,7 +11,7 @@ cả hàng thì mọi luồng trúng cùng một ngăn nhớ và phải xếp h�
 Trong lúc tính đoạn này, lệnh đọc đoạn kế đã chạy (`%n`). Thứ tự đoạn từ mới về cũ như `span_part`.
 """
 
-from gen_attn_full import FAR, LOG2E, SCALE
+from gen_attn_full import FAR, LOG2E, SCALE, before
 from ptx_text import write
 
 ROWS, WARPS, STEP = 128, 4, 32
@@ -37,7 +37,8 @@ def header(z):
     return f"""
 .visible .entry {z.name}(
     .param .u64 pq, .param .u64 pk, .param .u64 pv, .param .u64 pout,
-    .param .u32 pbase, .param .u32 pcount, .param .u32 pnq, .param .u32 pnkv
+    .param .u32 pbase, .param .u32 pcount, .param .u32 pnq, .param .u32 pnkv,
+    .param .u64 psinks, .param .u32 pwindow
 )
 {{
     .shared .align 16 .b8 fw_s[{z.smem}];
@@ -45,8 +46,8 @@ def header(z):
     .reg .f32 %acc<128>, %c<32>, %m<4>, %nm<4>, %sum<4>, %x, %y, %r<4>, %f<4>;
     .reg .b32 %a<4>, %b<4>, %w<16>, %n<{8 * z.quads}>, %h0, %h1;
     .reg .u32 %tx, %lane, %warp, %g, %col, %grp, %tile, %count, %base, %nq, %nkv, %group, %per, %qrow, %kvrow;
-    .reg .u32 %row<4>, %len<4>, %least, %last, %unit, %at, %u, %i, %nrow, %ncol;
-    .reg .s32 %go;
+    .reg .u32 %row<4>, %len<4>, %least, %last, %unit, %at, %u, %i, %nrow, %ncol, %window, %from<4>, %late;
+    .reg .s32 %go, %floor;
     .reg .u64 %q, %kb, %vb, %out, %off, %sm, %sa, %sk, %sv, %sq, %ss, %dst, %pa;
     mov.u32 %tx, %tid.x;
     and.b32 %lane, %tx, 31;
@@ -54,6 +55,7 @@ def header(z):
     shr.u32 %g, %lane, 2;
     and.b32 %col, %lane, 3;
     shl.b32 %col, %col, 1;
+    ld.param.u32 %window, [pwindow];
     ld.param.u32 %nq, [pnq];
     ld.param.u32 %nkv, [pnkv];
     ld.param.u32 %count, [pcount];
@@ -153,6 +155,7 @@ def rows(emit, z):
         emit("add.u32 %u, %u, %base;")
         emit("add.u32 %u, %u, 1;")
         emit(f"selp.u32 %len{slot}, %u, 0, %ok{slot};")
+        before(emit, f"%from{slot}", f"%len{slot}")
     # Cả khối: vị trí mà mọi hàng đều nhìn được, và vị trí cuối của token cuối.
     emit("add.u32 %u, %tile, %per;")
     emit("setp.gt.u32 %p, %u, %count;")
@@ -162,6 +165,12 @@ def rows(emit, z):
     emit("add.u32 %u, %base, %tile;")
     emit("add.u32 %u, %u, 1;")
     emit("selp.u32 %least, 0, %u, %p;")
+    # Đoạn cũ nhất mà token đầu khối còn nhìn, và vị trí đầu cửa sổ của token cuối.
+    before(emit, "%i", "%u")
+    emit("shr.u32 %i, %i, 5;")
+    emit("mov.b32 %floor, %i;")
+    emit("add.u32 %u, %last, 1;")
+    before(emit, "%late", "%u")
 
 
 def pointers(emit, z):
@@ -227,6 +236,7 @@ def scores(emit, z):
                          f"{{{v}}}, {{%a0,%a1,%a2,%a3}}, {{%w{w},%w{w + 1}}}, {{{v}}};")
     emit(f"add.u32 %u, %at, {STEP};")
     emit("setp.gt.u32 %masked, %u, %least;")
+    emit("setp.lt.or.u32 %masked, %at, %late, %masked;")
     emit("@!%masked bra FW_SEEN;")
     for b in range(4):
         for j in range(2):
@@ -235,6 +245,7 @@ def scores(emit, z):
             for slot in range(4):
                 i = score_at(slot, b, j)
                 emit(f"setp.ge.u32 %p, %u, %len{slot};")
+                emit(f"setp.lt.or.u32 %p, %u, %from{slot}, %p;")
                 emit(f"selp.f32 %c{i}, {FAR}, %c{i}, %p;")
     emit("FW_SEEN:")
 
@@ -299,10 +310,22 @@ def store(emit, z):
             emit(f"shfl.sync.bfly.b32 %x, %sum{slot}, {step}, 31, 0xffffffff;")
             emit(f"add.f32 %sum{slot}, %sum{slot}, %x;")
         emit(f"@!%ok{slot} bra FW_ST{slot};")
-        emit(f"div.rn.f32 %x, 0f3f800000, %sum{slot};")
         emit(f"div.u32 %i, %row{slot}, %group;")
         emit(f"rem.u32 %u, %row{slot}, %group;")
         emit("mad.lo.u32 %u, %grp, %group, %u;")
+        # Sink: thêm một điểm của head này vào tổng, giá trị của nó là 0.
+        emit("ld.param.u64 %pa, [psinks];")
+        emit("setp.eq.u64 %p, %pa, 0;")
+        emit(f"@%p bra FW_DIV{slot};")
+        emit("mul.wide.u32 %off, %u, 4;")
+        emit("add.u64 %pa, %pa, %off;")
+        emit("ld.global.f32 %x, [%pa];")
+        emit(f"sub.f32 %x, %x, %m{slot};")
+        emit(f"mul.f32 %x, %x, {LOG2E};")
+        emit("ex2.approx.ftz.f32 %x, %x;")
+        emit(f"add.f32 %sum{slot}, %sum{slot}, %x;")
+        emit(f"FW_DIV{slot}:")
+        emit(f"div.rn.f32 %x, 0f3f800000, %sum{slot};")
         emit("add.u32 %i, %i, %tile;")
         emit("mad.lo.u32 %u, %i, %nq, %u;")
         emit(f"mul.wide.u32 %off, %u, {z.head * 4};")
@@ -340,7 +363,8 @@ def body(z):
     for q in range(2 * z.quads):
         regs = ", ".join(f"%n{4 * q + i}" for i in range(4))
         emit(f"st.shared.v4.b32 [%dst+{z.sk + q * z.each // 16 * z.band + q * z.each % 16 * 32}], {{{regs}}};")
-    emit("setp.eq.u32 %p, %unit, 0;")
+    emit("mov.b32 %go, %unit;")
+    emit("setp.le.s32 %p, %go, %floor;")
     emit("@%p bra FW_LAST;")
     emit("sub.u32 %at, %unit, 1;")
     fetch(emit, z, "%at")
@@ -352,7 +376,7 @@ def body(z):
     values(emit, z)
     emit("sub.s32 %go, %unit, 1;")
     emit("mov.b32 %unit, %go;")
-    emit("setp.ge.s32 %p, %go, 0;")
+    emit("setp.ge.s32 %p, %go, %floor;")
     emit("@%p bra FW_LOOP;")
     store(emit, z)
     return "\n".join(lines) + "\n}\n"

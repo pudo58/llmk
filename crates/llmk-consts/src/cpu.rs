@@ -1,3 +1,5 @@
+pub mod mxfp4;
+
 pub mod pool;
 
 pub mod q4k;

@@ -21,12 +21,14 @@ pub const SPM_SPACE: char = '\u{2581}';
 
 /// Token control làm phần sinh dừng, cùng với EOS của GGUF. Qwen đóng một lượt bằng thẻ đầu
 /// và đặt thẻ sau giữa hai tài liệu.
-pub const END_NAMES: [&[u8]; 5] = [
+pub const END_NAMES: [&[u8]; 7] = [
     b"<|im_end|>",
     b"<|endoftext|>",
     b"<|eot_id|>",
     b"<|eom_id|>",
     b"<|end_of_text|>",
+    b"<|return|>",
+    b"<|call|>",
 ];
 
 pub const NORMAL: u8 = 1;

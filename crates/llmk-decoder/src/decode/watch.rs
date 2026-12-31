@@ -14,10 +14,14 @@ pub enum Finish {
     Stopped,
 }
 
+use crate::decoder::Mold;
+
 pub struct Watch<'a> {
     /// Hỏi trước mỗi lô prefill và mỗi bước sinh. Trả `true` thì dừng.
     pub stop: &'a dyn Fn() -> bool,
     /// Nhận từng ID mới ngay khi có. Trả `false` thì kết thúc tại đó, ID vừa nhận vẫn nằm
     /// trong kết quả.
     pub token: &'a mut dyn FnMut(u32) -> bool,
+    /// Khuôn câu trả lời phải theo.
+    pub mold: Option<&'a mut dyn Mold>,
 }

@@ -24,6 +24,38 @@ pub const QWEN25_SYSTEM: &str =
 
 /// Mistral-7B-Instruct-v0.3-GGUF của bartowski.
 pub const MISTRAL: (usize, u64) = (470, 0x8c73_4b90_b4f8_d84d);
+/// gpt-oss-20b và 120b của ggml-org.
+pub const OSS: (usize, u64) = (16_738, 0x5da6_6262_d54a_9064);
+pub const OSS_HEAD: &str = "You are ChatGPT, a large language model trained by OpenAI.\nKnowledge cutoff: 2024-06\nCurrent date: ";
+pub const OSS_CHANNELS: &str =
+    "# Valid channels: analysis, commentary, final. Channel must be included for every message.";
+pub const OSS_RULES: &str = "# Instructions\n\n";
+pub const START: &str = "<|start|>";
+pub const CHANNEL: &str = "<|channel|>";
+pub const MESSAGE: &str = "<|message|>";
+pub const END: &str = "<|end|>";
+pub const DEVELOPER: &str = "developer";
+pub const ANALYSIS: &str = "analysis";
+pub const FINAL: &str = "final";
+pub const COMMENTARY: &str = "commentary";
+/// Đứng trước kiểu nội dung trong phần đầu của một lời gọi.
+pub const CONSTRAIN: &str = "<|constrain|>";
+/// Kết thúc một lời gọi tool.
+pub const CALL: &str = "<|call|>";
+/// Dòng thêm vào sau `OSS_CHANNELS` khi có tool.
+pub const OSS_TOOLS: &str =
+    "\nCalls to these tools must go to the commentary channel: 'functions'.";
+/// Khai báo tool trong lượt developer, trước và sau các dòng `type`.
+pub const OSS_SPACE: &str = "# Tools\n\n## functions\n\nnamespace functions {\n\n";
+pub const OSS_SPACE_END: &str = "} // namespace functions";
+/// Phần suy nghĩ viết sẵn khi tắt suy nghĩ mà có tool. Để trống thì gpt-oss-20b gọi tool cho hơn nửa số câu hỏi
+/// thường. Đổi câu này phải đo lại cả hai phía: câu khác bớt gọi thừa hơn nhưng model lại nhận là đã làm việc
+/// mà không gọi tool.
+pub const OSS_DECIDE: &str = "I can only see or change files, data and other systems by calling a tool. I call one if the request depends on that; otherwise I answer directly.";
+/// Người nhận của một lượt và không gian tên của tool.
+pub const TO: &str = "to=";
+pub const FUNCTIONS: &str = "functions.";
+
 pub const INST: &str = "[INST]";
 pub const INST_END: &str = "[/INST]";
 

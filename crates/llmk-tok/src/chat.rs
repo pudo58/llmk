@@ -5,12 +5,14 @@ use super::*;
 use llmk_consts::tok::chat::*;
 
 mod calls;
+mod harmony;
 mod hermes;
 mod llama;
 mod mistral;
 mod qwen36;
 pub use calls::{CallArg, CallShape, ToolCall, escape_json};
 use calls::{quote, tool_tags};
+pub use harmony::{Turn, TurnFormat, TurnMarks, iso_today};
 
 #[cfg(test)]
 mod real_tests;
@@ -99,13 +101,14 @@ pub(super) enum ChatKind {
     /// Llama 3.1: như `Llama3`, ngày trong lượt system cố định.
     Llama31,
     Mistral,
+    Oss,
 }
 
 impl ChatKind {
     fn thinks(self) -> bool {
         matches!(
             self,
-            Self::Qwen4 | Self::Qwen36 | Self::Qwen35 | Self::Qwen3
+            Self::Qwen4 | Self::Qwen36 | Self::Qwen35 | Self::Qwen3 | Self::Oss
         )
     }
 }
@@ -131,6 +134,7 @@ pub(super) fn identify(index: &GgufIndex) -> Option<ChatKind> {
         LLAMA3 => Some(ChatKind::Llama3),
         LLAMA31 => Some(ChatKind::Llama31),
         MISTRAL => Some(ChatKind::Mistral),
+        OSS => Some(ChatKind::Oss),
         _ => None,
     }
 }
@@ -151,7 +155,8 @@ impl Tokenizer {
     }
 
     /// Dựng cả hội thoại rồi mở lượt assistant kế. Không nhận thẻ trong nội dung. `tools` là khai báo của
-    /// từng tool, mỗi cái một dòng JSON.
+    /// từng tool, mỗi cái một dòng JSON, hoặc
+    /// một khai báo TypeScript khi `typed_tools`.
     pub fn chat_messages(
         &self,
         messages: &[ChatMessage<'_>],
@@ -168,7 +173,11 @@ impl Tokenizer {
         if self.chat_kind.is_some_and(|kind| !kind.thinks()) {
             return Ok(ids.len());
         }
-        let think = special_id(self, THINK_START)?;
+        let think = match self.chat_kind {
+            Some(ChatKind::Oss) => CHANNEL,
+            _ => THINK_START,
+        };
+        let think = special_id(self, think)?;
         Ok(ids.iter().rposition(|&id| id == think).unwrap_or(ids.len()))
     }
 
@@ -195,6 +204,13 @@ impl Tokenizer {
         if !kind.thinks() {
             return Ok(None);
         }
+        if kind == ChatKind::Oss {
+            return Ok(Some(ThinkingBoundary {
+                end_id: special_id(self, END)?,
+                // Phần ngăn là đầu của lượt kế, đọc theo `turn_marks`.
+                separator: "",
+            }));
+        }
         Ok(Some(ThinkingBoundary {
             end_id: special_id(self, THINK_END)?,
             separator: match kind {
@@ -210,6 +226,7 @@ fn turn_id(tok: &Tokenizer) -> Result<u32, TokError> {
     let name = match tok.chat_kind {
         Some(ChatKind::Llama3 | ChatKind::Llama31) => HEADER,
         Some(ChatKind::Mistral) => INST,
+        Some(ChatKind::Oss) => START,
         _ => IM_START,
     };
     special_id(tok, name)
@@ -357,6 +374,7 @@ fn build(
         ChatKind::Llama3 => return llama::build(tok, messages, tools, &llama::today()),
         ChatKind::Llama31 => return llama::build(tok, messages, tools, LLAMA31_DATE),
         ChatKind::Mistral => return mistral::build(tok, messages, tools),
+        ChatKind::Oss => return harmony::build(tok, messages, thinking, tools),
         _ => {}
     }
     let mut frame = Frame::new(tok, kind)?;

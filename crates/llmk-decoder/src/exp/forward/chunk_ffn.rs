@@ -24,6 +24,12 @@ impl LayerRun<'_> {
             }
             return Ok(());
         }
+        if self.lw.ffn.oss.is_some() {
+            if !oss_lot(self, cx, seq, session)? {
+                self.ffn_tokens(cx, seq, session)?;
+            }
+            return Ok(());
+        }
         let Some(Routes { by, toks, fence }) = self.route(cx, seq, session)? else {
             // Lớp này không ghi heat: bỏ danh sách làm nóng cuối lô thay vì để thiếu lớp.
             cx.heat_partial = true;
@@ -188,6 +194,39 @@ fn combine_moe(
         crate::gpu::dev_settle();
     }
     Ok(run?)
+}
+
+/// MoE của gpt-oss cho cả lô và combine. `false`: card không nhận, residual chưa đổi.
+fn oss_lot(
+    at: &LayerRun<'_>,
+    cx: &mut ChunkRun<'_>,
+    seq: &mut ExpSequence,
+    session: &mut Session,
+) -> Result<bool, ExpError> {
+    let cfg = &at.model.cfg;
+    let out = cx.split_out()?;
+    if !cx.hc_lot(session, cfg, &at.lw.hc_ffn, out, cx.hc_mma)? {
+        return Ok(false);
+    }
+    let tick = cx.tick();
+    crate::gpu::dev_zero(cx.ys, cx.n * cx.hidden * 4)?;
+    if cx.lists == 0 {
+        cx.lists = cx.tmp.alloc(cx.n * cfg.top_k * 8)?;
+    }
+    let bufs = (cx.xbuf, cx.ys, cx.lists);
+    let keep = (&mut cx.keep, &mut seq.admission.heat);
+    let ran = ffn::oss_lot(session, cfg, at.layer, &at.lw.ffn, bufs, cx.n, keep)?;
+    if ran {
+        // Một luồng residual: inject luôn bằng 0.
+        cx.tok_inj.fill(0.0);
+        cx.gains_from_inject();
+        cx.swap_last()?;
+        cx.combine_block()?;
+    }
+    // Router đã đợi attention của lớp này, nên K/V có sẵn ở host.
+    cx.kv_done(&mut seq.state, 0)?;
+    cx.moe_t += since(tick);
+    Ok(ran)
 }
 
 /// FFN thường của cả lô và combine. `false`: card không nhận, residual chưa đổi.

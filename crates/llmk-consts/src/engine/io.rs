@@ -2,8 +2,13 @@
 /// sector 512 byte lẫn 4 KiB.
 pub const DIRECT_ALIGN: usize = 4096;
 
+/// Phần thừa của một expert xếp theo `session/spread.rs`: tối đa bảy trang căn lề, và bốn số ở cuối.
+pub const SPREAD_EXTRA: usize = 8 * DIRECT_ALIGN;
+/// Số đầu trong bốn số đó.
+pub const SPREAD_MARK: u64 = 0x5bd1_e995_7f4a_7c15;
+
 /// Mỗi lần đọc không đệm tối đa chừng này byte, để buffer căn lề không phình theo tensor.
-pub const DIRECT_CHUNK: usize = 4 << 20;
+pub const DIRECT_CHUNK: usize = 5 << 20;
 
 /// Hai đoạn cách nhau tối đa chừng này byte thì đọc chung một lần, bỏ phần hở.
 pub const PIECE_GAP: u64 = 64 << 10;
@@ -12,6 +17,19 @@ pub const PIECE_GAP: u64 = 64 << 10;
 /// lần đọc không đệm nếu file còn được ánh xạ, nên lần đọc phải lớn: đo trên NVMe MSI M450, 4 MiB
 /// được 2,6 GB/s, 32 MiB được 3,3 GB/s.
 pub const LOAD_CHUNK: usize = 32 << 20;
+
+/// Expert từ cỡ này thì một expert được chia cho `SPLIT_READS` luồng đọc, mỗi luồng một ma trận (tối đa
+/// `SPLIT_PIECE` byte khi phải đọc qua buffer riêng), và `SPLIT_TEAMS` expert đọc cùng lúc để ổ luôn có việc chờ.
+pub const SPLIT_FROM: usize = 8 << 20;
+pub const SPLIT_PIECE: usize = 5 << 20;
+pub const SPLIT_READS: usize = 3;
+pub const SPLIT_TEAMS: usize = 2;
+
+/// Đọc sớm expert lớn (`session/early.rs`): số luồng đọc, số luồng tối đa được bận với expert mới chỉ đoán, và số
+/// buffer lấy từ cache RAM cho chúng.
+pub const EARLY_READS: usize = 6;
+pub const EARLY_BUSY: usize = 3;
+pub const EARLY_SLOTS: usize = 16;
 
 /// `LLMK_LOAD_READ`: số luồng đọc expert lúc mở model, mỗi luồng giữ một buffer `LOAD_CHUNK`. Một
 /// luồng chỉ được khoảng 1,3 GB/s, 4 luồng đã chạm trần của ổ, 8 luồng không nhanh hơn.

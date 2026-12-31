@@ -87,6 +87,9 @@ pub const VERIFY_MAX: usize = 14;
 /// riêng và mất nhiều hơn khi đoán sai.
 pub const VERIFY_AUTO: usize = 6;
 
+/// Số token khuôn đã định sẵn được viết mỗi lượt, để bên gọi còn dừng được giữa chừng.
+pub const MUST_MAX: usize = 14;
+
 /// D5: hậu tố khớp ngắn nhất được phép đoán. Khớp ngắn (tên, cụm từ, câu trích) hay rẽ sang hướng
 /// khác giữa lượt.
 pub const VERIFY_MIN_MATCH: usize = 16;

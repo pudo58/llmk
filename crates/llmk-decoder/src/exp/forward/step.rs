@@ -156,9 +156,10 @@ impl Step {
         let cfg = &model.cfg;
         let tick = self.tick();
         let state = &mut seq.state;
+        let bias = model.weights.layers[layer].block.out_bias();
         match model.block_dev(flow, session, state, layer, x_dev, &mut self.inject)? {
-            Some((y, true)) => crate::gpu::flow_combine(y, cfg.hidden)?,
-            Some((y, false)) => self.combine(y, None, None, cfg.hidden)?,
+            Some((y, true)) => crate::gpu::flow_combine(y, bias, cfg.hidden)?,
+            Some((y, false)) => self.combine(y, None, bias, cfg.hidden)?,
             None => {
                 let mut x = vec![0f32; cfg.hidden];
                 crate::gpu::mix_read(&mut self.inject, Some(&mut x))?;

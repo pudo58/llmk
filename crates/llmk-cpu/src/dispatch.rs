@@ -19,6 +19,7 @@ pub enum GemvDType {
     Q5_0,
     Q4K,
     Q6K,
+    Mxfp4,
 }
 
 /// `F32` nhân thẳng với activation float. `LlamaCompat` lượng tử hoá activation như llama.cpp.
@@ -86,6 +87,11 @@ pub fn gemv_mode(
         (GemvDType::Q5_0, _) => gemv_q5_0(weight, rows, cols, x, y),
         (GemvDType::Q8_0, ActMode::F32) => gemv_q8_f32(weight, rows, cols, x, y),
         (GemvDType::Q8_0, ActMode::LlamaCompat) => gemv_q8_llama(weight, rows, cols, x, y),
+        (GemvDType::Mxfp4, ActMode::F32) => super::mxfp4::gemv_f32(weight, rows, cols, x, y),
+        (GemvDType::Mxfp4, ActMode::LlamaCompat) if cols == x.len() => {
+            super::mxfp4::gemv_mxfp4(weight, rows, &super::mxfp4::Q80Act::new(x)?, y)
+        }
+        (GemvDType::Mxfp4, _) => Err(GemvError::Shape),
         (GemvDType::Q4K, ActMode::F32) => gemv_q4_f32(weight, rows, cols, x, y),
         (GemvDType::Q6K, ActMode::F32) => gemv_q6_k(weight, rows, cols, x, y),
         (GemvDType::Q4K | GemvDType::Q6K, ActMode::LlamaCompat) => {
@@ -142,6 +148,11 @@ fn gemv_q4_f32(
 /// Đường mặc định của `gemv` có dùng activation Q8_K cho kiểu này hay không.
 pub fn uses_q8k(ty: GemvDType) -> bool {
     matches!(ty, GemvDType::Q4K | GemvDType::Q6K) && default_mode() == ActMode::LlamaCompat
+}
+
+/// Như `uses_q8k`, cho activation Q8_0 của MXFP4.
+pub fn uses_q80(ty: GemvDType) -> bool {
+    ty == GemvDType::Mxfp4 && default_mode() == ActMode::LlamaCompat
 }
 
 /// Một hàng activation Q8_K có thể chia sẻ chỉ đọc giữa các ma trận và khúc hàng.

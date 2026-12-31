@@ -234,10 +234,10 @@ impl RelaySteps for ExpModel {
             let x = hc_dev(session, cfg, &lw.hc_attn, true)?
                 .ok_or_else(|| ExpError::Layout(format!("HC lớp {layer} rời card")))?;
             match self.block_dev(flow, session, &mut seq.state, layer, x, &mut inject)? {
-                Some((y, true)) => crate::gpu::flow_combine(y, cfg.hidden)?,
+                Some((y, true)) => crate::gpu::flow_combine(y, lw.block.out_bias(), cfg.hidden)?,
                 Some((y, false)) => {
                     gains_of(&inject, &mut gains);
-                    crate::gpu::combine(y, None, None, &gains, cfg.hidden)?;
+                    crate::gpu::combine(y, None, lw.block.out_bias(), &gains, cfg.hidden)?;
                 }
                 None => return Err(ExpError::Layout(format!("khối lớp {layer} rời card"))),
             }

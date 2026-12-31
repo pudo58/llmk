@@ -117,6 +117,7 @@ fn answer(
     let watch = Watch {
         stop: stopped,
         token: &mut token,
+        mold: None,
     };
     let (all, timing) = session
         .run(&ids, job.ctx, max_new, watch)

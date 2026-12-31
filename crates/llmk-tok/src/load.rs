@@ -67,6 +67,7 @@ fn profile(index: &GgufIndex) -> Result<Profile, TokError> {
         "qwen4" => Pre::WholeFirst,
         "qwen35" => Pre::MergeOnly,
         "qwen2" => Pre::MergeNoMarks,
+        "gpt-4o" => Pre::O200k,
         "llama-bpe" | "llama3" | "llama-v3" => Pre::Llama3,
         _ => return Err(TokError::Unsupported(PRE)),
     };

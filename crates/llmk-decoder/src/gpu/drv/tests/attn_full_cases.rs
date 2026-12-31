@@ -46,14 +46,18 @@ fn angle(pos: usize, pair: usize, half: usize) -> f64 {
 }
 
 /// Đầu ra của head `h` ở vị trí `pos`, `k` và `v` là hàng K/V của head đó ở mọi vị trí.
-fn attend(q: &[f64], k: &[Vec<f64>], v: &[Vec<f64>]) -> Vec<f64> {
+/// `sink`: thêm một điểm có giá trị 0.
+fn attend(q: &[f64], k: &[Vec<f64>], v: &[Vec<f64>], sink: Option<f64>) -> Vec<f64> {
     let score: Vec<f64> = k
         .iter()
         .map(|k| q.iter().zip(k).map(|(a, b)| a * b).sum::<f64>() / (q.len() as f64).sqrt())
         .collect();
-    let max = score.iter().copied().fold(f64::MIN, f64::max);
+    let max = score
+        .iter()
+        .copied()
+        .fold(sink.unwrap_or(f64::MIN), f64::max);
     let p: Vec<f64> = score.iter().map(|s| (s - max).exp()).collect();
-    let sum: f64 = p.iter().sum();
+    let sum = p.iter().sum::<f64>() + sink.map_or(0.0, |s| (s - max).exp());
     (0..q.len())
         .map(|d| p.iter().zip(v).map(|(p, v)| p * v[d]).sum::<f64>() / sum)
         .collect()
@@ -99,6 +103,8 @@ fn check(dev: &mut Device, shape: FullShape, (base, n, splits): (usize, usize, u
     let praw = put(&raw);
     let ones = put(&vec![1.0; head]);
     let shift = put(&bias);
+    let sinks = noise(nq, &mut seed);
+    let psinks = put(&sinks);
     let tab = put(&table);
     let qo = put(&vec![0.0; n * nq * head]);
     let out = put(&vec![0.0; n * nq * head]);
@@ -143,6 +149,7 @@ fn check(dev: &mut Device, shape: FullShape, (base, n, splits): (usize, usize, u
         base,
         tokens: n,
         splits,
+        sinks: if shape.sinks { psinks } else { 0 },
     })
     .unwrap();
     let mut got = vec![0f32; n * nq * head];
@@ -171,7 +178,12 @@ fn check(dev: &mut Device, shape: FullShape, (base, n, splits): (usize, usize, u
             vs.push(wide(&row[(nq + shape.n_kv + g) * head..][..head]));
             for h in g * group..(g + 1) * group {
                 let q = prepared(&row[h * head..][..head], base + t, norm, shape.pairs);
-                let want = attend(&q, &ks, &vs);
+                let from = match shape.window {
+                    0 => 0,
+                    window => ks.len().saturating_sub(window),
+                };
+                let sink = shape.sinks.then(|| f64::from(sinks[h]));
+                let want = attend(&q, &ks[from..], &vs[from..], sink);
                 let have = &got[(t * nq + h) * head..][..head];
                 for (a, b) in have.iter().zip(&want) {
                     let gap = (f64::from(*a) - b).abs();
@@ -183,7 +195,7 @@ fn check(dev: &mut Device, shape: FullShape, (base, n, splits): (usize, usize, u
             }
         }
     }
-    for ptr in [praw, ones, shift, copy, tab, k, v, qo, out, part] {
+    for ptr in [praw, ones, shift, psinks, copy, tab, k, v, qo, out, part] {
         dev.free_ptr(ptr);
     }
 }
@@ -222,6 +234,11 @@ fn full_attention_matches_the_cpu() {
             ((12, 4, 64), false, true),
         ] {
             let shape = FullShape::of(heads, 2048, pairs, bias).unwrap();
+            check(&mut dev, shape, (base, n, splits));
+        }
+        // gpt-oss: sink, có và không có cửa sổ.
+        for window in [None, Some(128), Some(20)] {
+            let shape = FullShape::with_sinks((64, 8, 64), 2880, window).unwrap();
             check(&mut dev, shape, (base, n, splits));
         }
     }

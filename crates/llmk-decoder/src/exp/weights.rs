@@ -99,7 +99,19 @@ pub struct AttnWeights {
     /// `bias` dạng byte cho card, địa chỉ không đổi khi model còn mở.
     pub bias_raw: Vec<u8>,
     pub indexer: Option<Indexer>,
+    pub oss: Option<Box<AttnOss>>,
     pub plan: AttentionPlan,
+}
+
+/// Phần riêng của attention `gpt-oss`.
+pub struct AttnOss {
+    /// Điểm của vị trí ảo mỗi head: lấy bớt khối lượng softmax, không góp gì vào đầu ra.
+    pub sinks: Vec<f32>,
+    pub out_bias: Vec<f32>,
+    /// `sinks` rồi `out_bias` dạng byte cho card.
+    pub tail: Vec<u8>,
+    /// Số vị trí cuối lớp này nhìn. `None`: nhìn tất cả.
+    pub window: Option<usize>,
 }
 
 pub struct Indexer {
@@ -109,10 +121,11 @@ pub struct Indexer {
 }
 
 impl AttnWeights {
-    /// Byte norm q, k, hoặc `[bias, rỗng]` khi model cộng bias; rỗng khi model không có cả hai.
+    /// Byte norm q, k, hoặc bias rồi `AttnOss::tail` khi model cộng bias; rỗng khi model không có cả hai.
     pub fn norms<'a>(&'a self, session: &'a Session) -> [&'a [u8]; 2] {
         if !self.bias.is_empty() {
-            return [&self.bias_raw, &[]];
+            let tail = self.oss.as_ref().map_or(&[][..], |oss| &oss.tail);
+            return [&self.bias_raw, tail];
         }
         self.qk_norm
             .map_or([&[]; 2], |ids| ids.map(|id| session.resident(id)))
@@ -139,6 +152,16 @@ pub enum BlockWeights {
     Attn(AttnWeights),
 }
 
+impl BlockWeights {
+    /// Bias cộng vào đầu ra của khối (`gpt-oss`); `host_step` đã cộng sẵn, đường card thì chưa.
+    pub fn out_bias(&self) -> Option<&[f32]> {
+        match self {
+            Self::Attn(w) => w.oss.as_ref().map(|oss| oss.out_bias.as_slice()),
+            Self::Delta(_) => None,
+        }
+    }
+}
+
 pub struct SharedWeights {
     /// Gate, up, down.
     pub mats: [Matrix; 3],
@@ -154,6 +177,24 @@ pub struct FfnWeights {
     pub shared: Option<SharedWeights>,
     pub types: [GemvDType; 3],
     pub part_lens: Vec<usize>,
+    pub oss: Option<FfnOss>,
+}
+
+/// Phần riêng của MoE `gpt-oss`.
+pub struct FfnOss {
+    pub router_bias: Vec<f32>,
+    /// Bias gate, up, down của mọi expert, nối theo ID.
+    pub bias: [Vec<f32>; 3],
+}
+
+impl FfnOss {
+    pub fn expert(&self, id: usize) -> [&[f32]; 3] {
+        let experts = self.router_bias.len();
+        self.bias.each_ref().map(|all| {
+            let width = all.len() / experts;
+            &all[id * width..(id + 1) * width]
+        })
+    }
 }
 
 impl FfnWeights {
@@ -339,14 +380,29 @@ pub(super) fn load_block(
             bias.extend(f32_named(session, &name(part))?);
         }
     }
+    let raw = |all: &[f32]| -> Vec<u8> { all.iter().flat_map(|v| v.to_le_bytes()).collect() };
+    let oss = match &cfg.oss {
+        Some(oss) => {
+            let sinks = f32_named(session, &name("attn_sinks.weight"))?;
+            let out_bias = f32_named(session, &name("attn_output.bias"))?;
+            Some(Box::new(AttnOss {
+                tail: [raw(&sinks), raw(&out_bias)].concat(),
+                sinks,
+                out_bias,
+                window: oss.window_of(layer),
+            }))
+        }
+        None => None,
+    };
     let idx_k = name("indexer.k_proj.weight");
     Ok(BlockWeights::Attn(AttnWeights {
         plan: attention,
         indexer,
+        oss,
         qk_norm,
         q_norm_f32,
         k_norm_f32,
-        bias_raw: bias.iter().flat_map(|v| v.to_le_bytes()).collect(),
+        bias_raw: raw(&bias),
         bias,
         proj: [
             id(name("attn_q.weight"))?,
@@ -379,6 +435,7 @@ pub(super) fn load_ffn(
                 gate: Vec::new(),
             }),
             part_lens: Vec::new(),
+            oss: None,
         });
     }
     let types = [
@@ -398,7 +455,19 @@ pub(super) fn load_ffn(
     } else {
         None
     };
+    let oss = match cfg.oss {
+        Some(_) => Some(FfnOss {
+            router_bias: f32_named(session, &name("ffn_gate_inp.bias"))?,
+            bias: [
+                f32_named(session, &name("ffn_gate_exps.bias"))?,
+                f32_named(session, &name("ffn_up_exps.bias"))?,
+                f32_named(session, &name("ffn_down_exps.bias"))?,
+            ],
+        }),
+        None => None,
+    };
     Ok(FfnWeights {
+        oss,
         gpu_route: plan.card_router() && super::plan::batched_experts(types),
         router: Some(id(name("ffn_gate_inp.weight"))?),
         shared,

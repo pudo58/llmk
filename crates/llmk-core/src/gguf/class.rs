@@ -41,6 +41,10 @@ pub fn classify(name: &str) -> TensorClass {
     if name.contains("shexp") || name.contains("shared_expert") || name.contains("shared.expert") {
         return TensorClass::Resident;
     }
+    // Bias của expert (gpt-oss) nhỏ, nằm luôn trong RAM.
+    if name.ends_with("_exps.bias") {
+        return TensorClass::Resident;
+    }
     if name.contains("exps") || name.contains("experts") || name.contains(".expert") {
         return TensorClass::Expert;
     }

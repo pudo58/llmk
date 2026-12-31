@@ -109,13 +109,16 @@ impl RamPolicy {
     /// `free` là RAM trống của máy. `gone` là số byte expert không nằm trong RAM khi đang nhường, `None`
     /// khi không nhường.
     fn next(&mut self, free: u64, gone: Option<u64>) -> Step {
-        const GOAL: u64 = 4 << 30;
+        /// Hụt chút ít thì trả vừa đủ: phần trả đi phải đọc lại từ đĩa ở mỗi lượt đọc prompt.
+        const GOAL: u64 = RAM_LOW + (768 << 20);
+        const DIRE_GOAL: u64 = 4 << 30;
         /// Lấy lại xong vẫn phải còn chừng này.
         const SPARE: u64 = 3 << 30;
         const CALM: u32 = 20;
         if free < RAM_LOW {
             self.calm = 0;
-            return Step::Give(GOAL - free);
+            let goal = if free < RAM_DIRE { DIRE_GOAL } else { GOAL };
+            return Step::Give(goal - free);
         }
         match gone {
             Some(gone) if free >= gone + SPARE => self.calm += 1,
@@ -397,7 +400,8 @@ mod tests {
     fn ram_is_given_when_low_and_regained_when_it_fits() {
         let mut ram = RamPolicy::default();
         assert_eq!(ram.next(mib(5000), None), Step::Keep);
-        assert_eq!(ram.next(mib(1000), None), Step::Give(mib(3096)));
+        assert_eq!(ram.next(mib(1000), None), Step::Give(mib(1304)));
+        assert_eq!(ram.next(mib(700), None), Step::Give(mib(3396)));
         // Đủ chỗ cho phần đã trả cộng 3 GB, và yên 20 lần đo.
         let gone = Some(mib(4000));
         for _ in 0..40 {

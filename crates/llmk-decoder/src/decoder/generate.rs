@@ -55,7 +55,7 @@ impl GreedyDecoder {
         token: u32,
         draft: &[u32],
     ) -> Result<Vec<u32>, DecoderError> {
-        self.verify_draft(token, draft, None)
+        self.verify_draft(token, draft, None, None)
     }
 
     /// Bước 1: làm nóng cache expert trên card sau lô prefill cuối (`ExpModel::prefill_warm`).
@@ -103,9 +103,26 @@ pub(crate) trait Draw {
         token: u32,
         draft: &[u32],
         dice: Option<Dice>,
+        mold: Option<&mut dyn Mold>,
     ) -> Result<Vec<u32>, DecoderError>;
 
-    fn draw_next(&mut self, token: u32, dice: Option<Dice>) -> Result<u32, DecoderError>;
+    /// `mold` được báo token vừa chọn, như trong `verify_draft`.
+    fn draw_next(
+        &mut self,
+        token: u32,
+        dice: Option<Dice>,
+        mold: Option<&mut dyn Mold>,
+    ) -> Result<u32, DecoderError>;
+
+    fn draw(&mut self, token: u32, dice: Dice) -> Result<u32, DecoderError>;
+
+    /// Chọn trong các token `mold` cho phép.
+    fn draw_in(
+        &mut self,
+        token: u32,
+        dice: Option<Dice>,
+        mold: &dyn Mold,
+    ) -> Result<u32, DecoderError>;
 }
 
 impl Draw for GreedyDecoder {
@@ -114,9 +131,10 @@ impl Draw for GreedyDecoder {
         token: u32,
         draft: &[u32],
         dice: Option<Dice>,
+        mut mold: Option<&mut dyn Mold>,
     ) -> Result<Vec<u32>, DecoderError> {
         if draft.is_empty() || self.model.exp.is_none() || self.runtime.gpu.is_none() {
-            return Ok(vec![self.draw_next(token, dice)?]);
+            return Ok(vec![self.draw_next(token, dice, mold)?]);
         }
         let chunk: Vec<u32> = std::iter::once(token)
             .chain(draft.iter().copied())
@@ -155,10 +173,17 @@ impl Draw for GreedyDecoder {
                 }
                 .into_iter();
                 for (i, head) in heads.iter().enumerate() {
-                    let id = match dice {
-                        Some(dice) => model.sample(head, dice, i)?,
-                        None => greedy.next().expect("mỗi vị trí một token"),
+                    let best = greedy.next();
+                    let id = match (&mut mold, dice) {
+                        (Some(mold), _) if mold.binds() => {
+                            model.choose_in(head, dice, i, best, &**mold)?
+                        }
+                        (_, Some(dice)) => model.sample(head, dice, i)?,
+                        (_, None) => best.expect("mỗi vị trí một token"),
                     };
+                    if let Some(mold) = &mut mold {
+                        mold.take(id);
+                    }
                     out.push(id);
                     if draft.get(i).is_some_and(|&guess| guess != id) {
                         break;
@@ -184,7 +209,7 @@ impl Draw for GreedyDecoder {
             },
         )?;
         let Some((out, ready)) = checked else {
-            return Ok(vec![self.draw_next(token, dice)?]);
+            return Ok(vec![self.draw_next(token, dice, mold)?]);
         };
         if !ready {
             let before = tick.map(|_| std::time::Instant::now());
@@ -227,10 +252,25 @@ impl Draw for GreedyDecoder {
         Ok(out)
     }
 
-    fn draw_next(&mut self, token: u32, dice: Option<Dice>) -> Result<u32, DecoderError> {
-        let Some(dice) = dice else {
-            return self.generate_next(token);
+    fn draw_next(
+        &mut self,
+        token: u32,
+        dice: Option<Dice>,
+        mold: Option<&mut dyn Mold>,
+    ) -> Result<u32, DecoderError> {
+        let bound = mold.as_ref().is_some_and(|mold| mold.binds());
+        let id = match (&mold, dice) {
+            (Some(mold), _) if bound => self.draw_in(token, dice, &**mold)?,
+            (_, Some(dice)) => self.draw(token, dice)?,
+            (_, None) => self.generate_next(token)?,
         };
+        if let Some(mold) = mold {
+            mold.take(id);
+        }
+        Ok(id)
+    }
+
+    fn draw(&mut self, token: u32, dice: Dice) -> Result<u32, DecoderError> {
         self.run_token(|model, seq| {
             #[cfg(any(windows, target_os = "linux"))]
             {
@@ -241,6 +281,24 @@ impl Draw for GreedyDecoder {
             }
             let hidden = model.forward_token(seq, token)?;
             model.sample(&hidden, dice, 0)
+        })
+    }
+
+    fn draw_in(
+        &mut self,
+        token: u32,
+        dice: Option<Dice>,
+        mold: &dyn Mold,
+    ) -> Result<u32, DecoderError> {
+        self.run_token(|model, seq| {
+            #[cfg(any(windows, target_os = "linux"))]
+            {
+                let head = (model.session.resident(model.output), model.output_rows);
+                let head = model.norm_weight.is_none().then_some(head);
+                crate::gpu::lm_plan(head, mold::mold_top(dice));
+            }
+            let hidden = model.forward_token(seq, token)?;
+            model.choose_in(&hidden, dice, 0, None, mold)
         })
     }
 }

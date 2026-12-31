@@ -270,7 +270,14 @@ pub const K_HQ_MAT: usize = 128;
 pub const K_HQ_ROWS: usize = 129;
 pub const K_HQ_PROJ: usize = 130;
 
-pub const KERNEL_NAMES: [&CStr; 131] = [
+/// Expert MXFP4 của gpt-oss (`mxfp4.ptx`).
+pub const K_FP4_GEMV: usize = 131;
+pub const K_FP4_HALF: usize = 132;
+pub const K_FP4_ROWS: usize = 133;
+pub const K_FP4_GLU: usize = 134;
+pub const K_FP4_ADD: usize = 135;
+
+pub const KERNEL_NAMES: [&CStr; 136] = [
     c"gemv",
     c"dequant",
     c"q4gemv",
@@ -402,4 +409,9 @@ pub const KERNEL_NAMES: [&CStr; 131] = [
     c"hq_mat",
     c"hq_rows",
     c"hq_proj",
+    c"fp4_gemv",
+    c"fp4_half",
+    c"fp4_rows",
+    c"fp4_glu",
+    c"fp4_add",
 ];

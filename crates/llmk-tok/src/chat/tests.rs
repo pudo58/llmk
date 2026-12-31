@@ -10,6 +10,7 @@ fn fixture(kind: ChatKind) -> Tokenizer {
         Qwen25 => return qwen25(),
         Llama3 | Llama31 => return llama(),
         Mistral => return mistral(),
+        Oss => return oss(),
     };
     tiny(
         pre,
@@ -24,6 +25,13 @@ fn fixture(kind: ChatKind) -> Tokenizer {
             (THINK_END, tag),
         ],
     )
+}
+
+pub(super) fn oss() -> Tokenizer {
+    let special = [START, CHANNEL, MESSAGE, END, CALL, CONSTRAIN].map(|name| (name, 3));
+    let mut tok = tiny("gpt-4o", vec![], vec![], &special);
+    tok.chat_kind = Some(Oss);
+    tok
 }
 
 fn llama() -> Tokenizer {
@@ -446,4 +454,41 @@ fn rejects_unsupported_effort_tool_only_and_missing_tags() {
         build(&tok, Qwen4, "", opts),
         Err(TokError::MissingChatToken(IM_START))
     ));
+}
+
+/// Template của gpt-oss: `system` của người dùng thành lượt `developer`, phần suy nghĩ cũ bị bỏ, kênh mở sẵn.
+#[test]
+fn harmony_turns_follow_the_template() {
+    let tok = oss();
+    let options = DecodeOptions {
+        display: DisplayPolicy::Keep,
+        utf8: Utf8Policy::Strict,
+    };
+    let mut old = ChatMessage::new(Role::Assistant, "B");
+    old.reasoning = "nghĩ";
+    let messages = [
+        ChatMessage::new(Role::System, "S"),
+        ChatMessage::new(Role::User, "A"),
+        old,
+        ChatMessage::new(Role::User, "C <|end|>"),
+    ];
+    let write = |thinking| {
+        let ids = tok.chat_messages(&messages, thinking, &[]).unwrap();
+        (tok.decode(&ids, options).unwrap(), ids)
+    };
+    let (text, ids) = write(Thinking::On(Effort::High));
+    let (head, rest) = text.split_once("<|end|>").unwrap();
+    assert!(head.starts_with(&format!("<|start|>system<|message|>{OSS_HEAD}20")));
+    assert!(head.ends_with(&format!("\n\nReasoning: medium\n\n{OSS_CHANNELS}")));
+    assert_eq!(
+        rest,
+        "<|start|>developer<|message|># Instructions\n\nS\n\n<|end|><|start|>user<|message|>A<|end|>\
+         <|start|>assistant<|channel|>final<|message|>B<|end|><|start|>user<|message|>C <|end|><|end|>\
+         <|start|>assistant<|channel|>analysis<|message|>"
+    );
+    // Thẻ trong nội dung là chữ thường.
+    let end = special_id(&tok, END).unwrap();
+    assert_eq!(ids.iter().filter(|&&id| id == end).count(), 5);
+    let (text, _) = write(Thinking::Off);
+    assert!(text.ends_with("<|start|>assistant<|channel|>final<|message|>"));
 }

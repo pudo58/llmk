@@ -12,6 +12,9 @@ token: hàng `g` là token con `g // G`, head `g % G`; hàng thừa để 0 và 
 
 Softmax cộng dồn: giữ `m` là điểm lớn nhất đã thấy; gặp điểm lớn hơn thì nhân lại tổng và phần đã cộng với
 `exp(m cũ - m mới)`. Đi từ vị trí mới về cũ vì điểm lớn hay nằm gần, để ít phải nhân lại.
+
+`span_*` còn nhận cửa sổ (mỗi hàng chỉ nhìn chừng đó vị trí cuối; đoạn nằm ngoài cửa sổ của mọi hàng thì bỏ qua)
+và "sink" của `gpt-oss`: mỗi head thêm một điểm có giá trị 0, cộng vào tổng ở bước gộp.
 """
 
 from ptx_text import fill, write
@@ -211,7 +214,7 @@ FP_OUT:
 
 MERGE = """
 ?!span|.visible .entry <name>_merge(.param .u64 ppart, .param .u64 pout, .param .u32 pn)
-?span|.visible .entry <name>_merge(.param .u64 ppart, .param .u64 pout, .param .u32 pn, .param .u32 pnq)
+?span|.visible .entry <name>_merge(.param .u64 ppart, .param .u64 pout, .param .u32 pn, .param .u32 pnq, .param .u64 psinks)
 {
     .reg .pred %p;
     .reg .f32 %m, %t, %w, %a, %s, %acc, %sum;
@@ -259,6 +262,18 @@ FM_SUM:
     add.u32 %i, %i, 1;
     setp.lt.u32 %p, %i, %n;
     @%p bra FM_SUM;
+?span|    // A sink is one more score per head whose value is zero.
+?span|    ld.param.u64 %va, [psinks];
+?span|    setp.eq.u64 %p, %va, 0;
+?span|    @%p bra FM_DIV;
+?span|    mul.wide.u32 %off, %h, 4;
+?span|    add.u64 %va, %va, %off;
+?span|    ld.global.f32 %t, [%va];
+?span|    sub.f32 %t, %t, %m;
+?span|    mul.f32 %t, %t, <log2e>;
+?span|    ex2.approx.ftz.f32 %w, %t;
+?span|    add.f32 %sum, %sum, %w;
+?span|FM_DIV:
     div.rn.f32 %acc, %acc, %sum;
     ld.param.u64 %out, [pout];
     mul.wide.u32 %off, %tok, <qrow>;
@@ -275,7 +290,7 @@ HEADER = """
 .visible .entry <name>_part(
     .param .u64 pq, .param .u64 pk, .param .u64 pv, .param .u64 ppart,
     .param .u32 pbase, .param .u32 pcount, .param .u32 pparts
-?span|    , .param .u32 pnq, .param .u32 pnkv
+?span|    , .param .u32 pnq, .param .u32 pnkv, .param .u32 pwindow
 )
 {
     .shared .align 16 .b8 fa_q[<smem>];
@@ -293,7 +308,9 @@ HEADER = """
     and.b32 %col, %lane, 3;
     shl.b32 %col, %col, 1;
 ?span|    .reg .pred %real;
-?span|    .reg .u32 %nq, %nkv, %group, %qrow, %kvrow, %gbytes, %row, %per, %sub, %head, %block;
+?span|    .reg .u32 %nq, %nkv, %group, %qrow, %kvrow, %gbytes, %row, %per, %sub, %head, %block, %window, %from<4>, %late;
+?span|    .reg .s32 %floor;
+?span|    ld.param.u32 %window, [pwindow];
 ?span|    ld.param.u32 %nq, [pnq];
 ?span|    ld.param.u32 %nkv, [pnkv];
 ?span|    div.u32 %group, %nq, %nkv;
@@ -324,7 +341,7 @@ HEADER = """
 
 def loop_body(emit, shape):
     """Một đoạn 16 vị trí từ `%at`."""
-    head = shape["head"]
+    head, span = shape["head"], shape is not FIXED
     # K: cột của mảnh B là vị trí, mỗi luồng đọc cặp chiều liền nhau.
     for b in range(2):
         emit(f"add.u32 %u, %at, {8 * b};")
@@ -347,6 +364,8 @@ def loop_body(emit, shape):
     # Che vị trí sau token của hàng. `%c` thứ 8s + 4b + 2t + j: token 2s + t, vị trí at + 8b + col + j.
     emit("add.u32 %u, %at, 16;")
     emit("setp.gt.u32 %masked, %u, %least;")
+    if span:
+        emit("setp.lt.or.u32 %masked, %at, %late, %masked;")
     emit("@!%masked bra FA_SEEN;")
     for b in range(2):
         for j in range(2):
@@ -355,6 +374,8 @@ def loop_body(emit, shape):
             for tok in range(4):
                 i = 8 * (tok // 2) + 4 * b + 2 * (tok % 2) + j
                 emit(f"setp.ge.u32 %p, %u, %len{tok};")
+                if span:
+                    emit(f"setp.lt.or.u32 %p, %u, %from{tok}, %p;")
                 emit(f"selp.f32 %c{i}, {FAR}, %c{i}, %p;")
     emit("FA_SEEN:")
     emit("setp.ne.u32 %grow, 0, 0;")
@@ -409,6 +430,13 @@ def loop_body(emit, shape):
             a = ",".join(f"%w{4 * s + i}" for i in range(4))
             emit("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
                  f"{{{v}}}, {{{a}}}, {{%b0,%b1}}, {{{v}}};")
+
+
+def before(emit, to, seen):
+    """`to` = vị trí đầu tiên trong cửa sổ `%window` của một hàng nhìn các vị trí `< seen`."""
+    emit(f"setp.gt.u32 %p, {seen}, %window;")
+    emit(f"sub.u32 {to}, {seen}, %window;")
+    emit(f"selp.u32 {to}, {to}, 0, %p;")
 
 
 def slot_token(emit, slot, span):
@@ -474,6 +502,8 @@ def part(at):
         emit("add.u32 %i, %base, %u;")
         emit("add.u32 %i, %i, 1;")
         emit(f"selp.u32 %len{tok}, %i, 0, %ok{tok};")
+        if span:
+            before(emit, f"%from{tok}", f"%len{tok}")
         for j in range(8 // turns):
             emit("mov.b32 %h, 0;")
             if span:
@@ -495,7 +525,11 @@ def part(at):
         emit("add.u32 %npos, %base, %u;")
         emit("add.u32 %u, %base, %tile;")
         emit("add.u32 %u, %u, 1;")
+        before(emit, "%i", "%u")
+        emit("shr.u32 %i, %i, 4;")
+        emit("mov.b32 %floor, %i;")
         emit("selp.u32 %least, 0, %u, %real;")
+        before(emit, "%late", "%npos")
     else:
         emit("min.u32 %least, %len0, %len1;")
         emit("min.u32 %least, %least, %len2;")
@@ -531,12 +565,16 @@ def part(at):
     emit("sub.u32 %unit, %unit, %split;")
     emit("div.u32 %unit, %unit, %parts;")
     emit("mad.lo.u32 %unit, %unit, %parts, %split;")
+    if span:
+        emit("mov.b32 %go, %unit;")
+        emit("setp.lt.s32 %p, %go, %floor;")
+        emit("@%p bra FA_DONE;")
     emit("FA_LOOP:")
     emit("shl.b32 %at, %unit, 4;")
     loop_body(emit, at)
     emit("sub.s32 %go, %unit, %parts;")
     emit("mov.b32 %unit, %go;")
-    emit("setp.ge.s32 %p, %go, 0;")
+    emit(f"setp.ge.s32 %p, %go, {'%floor' if span else 0};")
     emit("@%p bra FA_LOOP;")
     emit("FA_DONE:")
     emit("ld.param.u64 %out, [ppart];")

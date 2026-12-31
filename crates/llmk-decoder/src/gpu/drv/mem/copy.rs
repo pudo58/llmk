@@ -17,6 +17,9 @@ pub(crate) trait CopyOps {
     /// sau mọi kernel đã xếp trên stream tính, nên ghi đè slot cũ an toàn.
     fn upload_queued(&mut self, dst: u64, src: &[u8]) -> Result<(), GpuError>;
 
+    /// Như `upload_queued` cho nhiều đoạn rời, xếp liền nhau từ `dst`.
+    fn upload_gather(&mut self, dst: u64, pieces: &[&[u8]]) -> Result<(), GpuError>;
+
     fn ensure_copy_stream(&mut self) -> Result<(), GpuError>;
 
     /// M3: `freeze == true`: copy expert từ giờ chỉ đợi các kernel đã xếp tới lúc này, không đợi
@@ -120,11 +123,19 @@ impl CopyOps for Device {
         if src.is_empty() {
             return Ok(());
         }
-        self.ensure_copy_stream()?;
-        self.prewarm_settle()?;
         if self.host_pins.region(src).is_some() {
+            self.ensure_copy_stream()?;
+            self.prewarm_settle()?;
             return self.upload_pinned(dst, src);
         }
+        self.upload_gather(dst, &[src])
+    }
+
+    fn upload_gather(&mut self, dst: u64, pieces: &[&[u8]]) -> Result<(), GpuError> {
+        self.bind()?;
+        self.ensure_copy_stream()?;
+        self.prewarm_settle()?;
+        let total = pieces.iter().map(|piece| piece.len()).sum::<usize>();
         let index = self.copy_at.get() % COPY_SLOTS;
         if self.copy_at.get() >= COPY_SLOTS {
             // M3: chỉ đợi DMA lần trước của chính slot này; các slot khác vẫn chạy, nên memcpy
@@ -132,18 +143,21 @@ impl CopyOps for Device {
             // SAFETY: event do ensure_copy_stream tạo và đã ghi trên cstream ở lần dùng slot trước.
             self.check(unsafe { (self.api.event_sync)(self.slot_done[index] as *mut c_void) })?;
         }
-        self.grow_copy_slot(index, src.len())?;
+        self.grow_copy_slot(index, total)?;
         let stage = StagePtr(self.copy_buf[index] as *mut u8);
         // Chép vào buffer ghim bằng cả pool: một luồng chỉ ~10 GB/s.
         const CHUNK: usize = 128 * 1024;
-        let chunks = src.len().div_ceil(CHUNK);
+        let mut jobs: Vec<(&[u8], usize)> = Vec::with_capacity(total.div_ceil(CHUNK) + 2);
+        let mut at = 0;
+        for chunk in pieces.iter().flat_map(|piece| piece.chunks(CHUNK)) {
+            jobs.push((chunk, at));
+            at += chunk.len();
+        }
+        let chunks = jobs.len();
         let fill = |start: usize, end: usize| {
-            let from = start * CHUNK;
-            let to = (end * CHUNK).min(src.len());
-            // SAFETY: slot ghim đủ `src.len()`, DMA cũ của slot đã xong; các khúc không chồng.
-            unsafe {
-                let (s, d) = (src.as_ptr().add(from), stage.get().add(from));
-                llmk_cpu::copy_stream(s, d, to - from);
+            for (chunk, at) in &jobs[start..end] {
+                // SAFETY: slot ghim đủ `total` byte, DMA cũ của slot đã xong; các khúc không chồng.
+                unsafe { llmk_cpu::copy_stream(chunk.as_ptr(), stage.get().add(*at), chunk.len()) };
             }
         };
         // Chỉ chờ nhóm chép nhỏ, tránh đánh thức cả pool GEMV cho mỗi expert.
@@ -158,7 +172,7 @@ impl CopyOps for Device {
             llmk_cpu::parallel_for(chunks, &fill);
         }
         // SAFETY: buffer vừa ghi xong, sống đến khi slot được dùng lại sau copy_sync/event.
-        let stage_bytes = unsafe { std::slice::from_raw_parts(stage.get(), src.len()) };
+        let stage_bytes = unsafe { std::slice::from_raw_parts(stage.get(), total) };
         let cstream = self.cstream as *mut c_void;
         self.tape_flush()?;
         if !self.fence_frozen.get() {

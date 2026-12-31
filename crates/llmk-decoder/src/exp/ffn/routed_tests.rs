@@ -60,7 +60,7 @@ fn routed_batched_matches_separate_gemv_bitwise() {
         let blobs: Vec<_> = packed.iter().map(Vec::as_slice).collect();
         pool.install(|| {
             routed_batched(
-                &blobs, &picked, &scales, &lens, types, hidden, inter, &x, &mut got,
+                &blobs, &picked, &scales, &lens, types, hidden, inter, &x, None, &mut got,
             )
             .unwrap();
         });
@@ -69,5 +69,59 @@ fn routed_batched_matches_separate_gemv_bitwise() {
             assert!(b.is_finite());
             assert_eq!(a.to_bits(), b.to_bits(), "{types:?} row={i}");
         }
+    }
+}
+
+/// Expert `gpt-oss`: bias ở cả ba phép chiếu và SwiGLU có chặn, so với công thức viết thẳng.
+#[test]
+fn biased_experts_use_the_clamped_glu() {
+    let (hidden, inter) = (QK_K, QK_K);
+    let x: Vec<_> = (0..hidden).map(|i| (i % 19) as f32 * 0.2 - 1.7).collect();
+    let parts: [Vec<u8>; 3] = std::array::from_fn(|i| weights(BF16, hidden * inter, 41 * i));
+    let line = |from: f32, step: f32, n: usize| -> Vec<f32> {
+        (0..n).map(|i| from + step * i as f32).collect()
+    };
+    // Bias trải từ âm tới dương để cả hai đầu của phép chặn đều được dùng.
+    let oss = FfnOss {
+        router_bias: vec![0.0],
+        bias: [
+            line(-20.0, 0.16, inter),
+            line(15.0, -0.12, inter),
+            line(-1.0, 0.01, hidden),
+        ],
+    };
+    let mut a = vec![0.; inter];
+    let mut u = vec![0.; inter];
+    let mut want = vec![0.; hidden];
+    gemv(BF16, &parts[0], inter, hidden, &x, &mut a).unwrap();
+    gemv(BF16, &parts[1], inter, hidden, &x, &mut u).unwrap();
+    for i in 0..inter {
+        let g = (a[i] + oss.bias[0][i]).min(7.0);
+        let up = (u[i] + oss.bias[1][i]).clamp(-7.0, 7.0);
+        a[i] = g / (1.0 + (-1.702 * g).exp()) * (up + 1.0);
+    }
+    gemv(BF16, &parts[2], hidden, inter, &a, &mut want).unwrap();
+    let blob = parts.concat();
+    let lens = parts.each_ref().map(Vec::len);
+    let mut got = vec![0.; hidden];
+    routed_batched(
+        &[&blob],
+        &[0],
+        &[0.5],
+        &lens,
+        [BF16; 3],
+        hidden,
+        inter,
+        &x,
+        Some(&oss),
+        &mut got,
+    )
+    .unwrap();
+    for (i, (got, want)) in got.iter().zip(want).enumerate() {
+        let want = 0.5 * (want + oss.bias[2][i]);
+        assert!(
+            (got - want).abs() <= 2e-3 * want.abs().max(1.0),
+            "{i}: {got} {want}"
+        );
     }
 }

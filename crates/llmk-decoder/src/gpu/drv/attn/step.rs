@@ -403,6 +403,7 @@ fn core(dev: &mut Device, j: &AttnLaunch<'_>, t: &Tmp, kv: &Cache) -> Result<(),
             base: kv.have,
             tokens: 1,
             splits,
+            sinks: if shape.sinks { j.k_norm } else { 0 },
         });
     }
     let mut pkvd = t.kv_dim as u32;

@@ -5,8 +5,12 @@ mod error;
 mod row_ahead;
 pub use row_ahead::RowAhead;
 mod row_pool;
+mod spread;
+pub use spread::expert_parts;
 
 use std::path::Path;
+
+use llmk_consts::engine::io::{EARLY_SLOTS, SPLIT_FROM};
 
 pub use catalog::ExpertCatalog;
 
@@ -14,13 +18,17 @@ pub use error::SessionError;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex, OnceLock};
 
-use crate::cache::{ExpertCache, ExpertKey, RowCache, gather_rows_cached_by};
+use crate::cache::{CacheError, ExpertCache, ExpertKey, RowCache, gather_rows_cached_by};
 use crate::gguf::{GgufIndex, TensorClass, TensorInfo, open};
 use crate::hot_pool::HotPool;
 use crate::io::FileReader;
 use crate::plan::{ExpertMode, FilePlan, plan_file};
 
+mod early;
+mod early_stream;
 mod experts;
+use early::EarlyReads;
+pub use early_stream::ReadEarly;
 mod preload;
 pub use preload::{ExpertLoad, ShareRam};
 mod row_wait;
@@ -82,6 +90,8 @@ pub struct ExpertStream<'a> {
     cells: &'a [OnceLock<Vec<u8>>],
     order: Vec<usize>,
     sync: &'a StreamSync,
+    /// Expert trượt do `EarlyReads` đọc, và nơi cộng thời gian đợi (ns).
+    pending: Option<(early_stream::Pending<'a>, &'a AtomicU64)>,
 }
 
 impl<'a> ExpertStream<'a> {
@@ -92,7 +102,21 @@ impl<'a> ExpertStream<'a> {
             cells: &[],
             order: (0..blobs.len()).collect(),
             sync: &READY,
+            pending: None,
         }
+    }
+
+    /// Đợi expert trượt thứ `m` và đưa nó vào ô, khi `EarlyReads` đọc nó.
+    fn arrive(&self, m: usize) -> Result<&'a [u8], SessionError> {
+        let cell = &self.cells[m];
+        if let (None, Some((pending, waited))) = (cell.get(), &self.pending) {
+            let start = std::time::Instant::now();
+            let data = pending.early.wait(pending.keys[m]);
+            waited.fetch_add(start.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            let _ = cell.set(data.map_err(CacheError::Io)?);
+        }
+        let gone = || SessionError::ExpertLayout("expert chưa đọc".into());
+        cell.get().map(Vec::as_slice).ok_or_else(gone)
     }
 
     pub fn len(&self) -> usize {
@@ -108,6 +132,21 @@ impl<'a> ExpertStream<'a> {
         &self.order
     }
 
+    /// Expert thứ `i` lấy được ngay, không phải đợi đọc.
+    pub fn ready_now(&self, i: usize) -> bool {
+        match self.miss.get(i).copied().flatten() {
+            Some(m) if self.cells[m].get().is_some() => true,
+            Some(m) => self.pending.as_ref().is_some_and(|(pending, _)| {
+                // Lỗi đọc để `get` báo.
+                match pending.early.take(pending.keys[m]) {
+                    Some(Ok(data)) => self.cells[m].set(data).is_ok(),
+                    _ => false,
+                }
+            }),
+            None => true,
+        }
+    }
+
     /// Byte của expert thứ `i` (theo thứ tự khóa), đợi nếu còn đang đọc.
     pub fn get(&self, i: usize) -> Result<&'a [u8], SessionError> {
         match self.direct.get(i) {
@@ -121,6 +160,9 @@ impl<'a> ExpertStream<'a> {
             .copied()
             .flatten()
             .ok_or_else(|| SessionError::ExpertLayout("chỉ số expert lệch".into()))?;
+        if self.pending.is_some() {
+            return self.arrive(m);
+        }
         let cell = &self.cells[m];
         if let Some(data) = cell.get() {
             return Ok(data);
@@ -131,9 +173,7 @@ impl<'a> ExpertStream<'a> {
                 return Ok(data);
             }
             if let Some(why) = &*failed {
-                return Err(SessionError::Cache(crate::cache::CacheError::Io(
-                    why.clone(),
-                )));
+                return Err(SessionError::Cache(CacheError::Io(why.clone())));
             }
             failed = self.sync.cv.wait(failed).unwrap_or_else(|e| e.into_inner());
         }
@@ -161,7 +201,6 @@ fn read_batch(
     len: usize,
     par: usize,
 ) -> Result<(), crate::cache::CacheError> {
-    use crate::cache::CacheError;
     let _ = len;
     let (gap, run) = read_gap_run();
     // Xếp theo (lớp, ID) để expert kề nhau trong file gộp thành một lần đọc lớn.
@@ -279,6 +318,8 @@ pub struct Session {
     /// Luồng đọc hàng gather, tạo lần đầu cần (`read_rows`).
     row_pool: Option<row_pool::RowPool>,
     hot_pool: HotPool,
+    /// Luồng đọc expert lớn, khi expert xếp theo `spread.rs`.
+    early: Option<EarlyReads>,
 }
 
 impl Session {
@@ -302,7 +343,7 @@ impl Session {
                 expert_shortfall_bytes: file.decision.expert_shortfall_bytes,
             });
         }
-        let catalog = if file.expert_read_if_all_miss.is_some() {
+        let mut catalog = if file.expert_read_if_all_miss.is_some() {
             Some(ExpertCatalog::build(&index, &file)?)
         } else {
             None
@@ -318,8 +359,23 @@ impl Session {
         // LRU đọc expert từ đĩa trong lúc decode: đọc không đệm để page cache của hệ điều
         // hành không giữ thêm một bản expert ngoài ngân sách `--ram`. Preload đọc một lần
         // rồi giữ trong RAM nên vẫn đọc qua page cache.
+        let (mut early, mut slots) = (None, slots);
         if file.decision.mode == ExpertMode::Lru && reader.enable_direct(path)? {
             eprintln!("llmk: cache expert LRU đọc không đệm");
+            if let Some(catalog) = catalog
+                .as_mut()
+                .filter(|c| c.per_expert_bytes >= SPLIT_FROM)
+            {
+                catalog.spread_out();
+                if catalog.spread() {
+                    // Chỗ cho expert đọc sớm lấy từ cache, để không vượt mức RAM đã cho.
+                    let aside = EARLY_SLOTS.min(slots / 16);
+                    slots -= aside;
+                    let spare = vec![Vec::new(); aside];
+                    let reads = EarlyReads::start(&reader, spare);
+                    early = Some(reads.map_err(|err| CacheError::Io(err.to_string()))?);
+                }
+            }
         }
         let expert_cache = ExpertCache::new(reader, slots);
         let row_cache = RowCache::new(file.decision.ngram_cache_bytes);
@@ -335,6 +391,7 @@ impl Session {
             row_cache,
             row_pool: None,
             hot_pool,
+            early,
         })
     }
 

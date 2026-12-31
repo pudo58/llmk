@@ -276,8 +276,12 @@ pub(crate) fn flow_delta(job: &DeltaJob<'_>) -> Result<Option<u64>, GemvError> {
 }
 
 #[cfg_attr(not(any(windows, target_os = "linux")), allow(unused_variables))]
-pub(crate) fn flow_combine(src: u64, hidden: usize) -> Result<(), GemvError> {
-    on_card!(rt::flow_combine(src, hidden), Ok(()))
+pub(crate) fn flow_combine(
+    src: u64,
+    extra: Option<&[f32]>,
+    hidden: usize,
+) -> Result<(), GemvError> {
+    on_card!(rt::flow_combine(src, extra, hidden), Ok(()))
 }
 
 #[cfg_attr(not(any(windows, target_os = "linux")), allow(unused_variables))]

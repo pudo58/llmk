@@ -20,6 +20,7 @@ pub enum GgmlType {
     I64,
     F64,
     BF16,
+    Mxfp4,
 }
 
 impl GgmlType {
@@ -45,6 +46,7 @@ impl GgmlType {
             27 => Self::I64,
             28 => Self::F64,
             30 => Self::BF16,
+            39 => Self::Mxfp4,
             _ => return None,
         })
     }
@@ -71,6 +73,7 @@ impl GgmlType {
             Self::I64 => 27,
             Self::F64 => 28,
             Self::BF16 => 30,
+            Self::Mxfp4 => 39,
         }
     }
 
@@ -79,6 +82,7 @@ impl GgmlType {
         match self {
             Self::F32 => (1, 4),
             Self::F16 | Self::BF16 => (1, 2),
+            Self::Mxfp4 => (32, 17),
             Self::Q4_0 => (32, 18),
             Self::Q4_1 => (32, 20),
             Self::Q5_0 => (32, 22),
@@ -120,6 +124,7 @@ impl GgmlType {
             Self::I64 => "i64",
             Self::F64 => "f64",
             Self::BF16 => "bf16",
+            Self::Mxfp4 => "mxfp4",
         }
     }
 }

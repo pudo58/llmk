@@ -233,6 +233,7 @@ fn run_or_bench(mut job: args::Job, prompt: Prompt, bench: bool) -> Result<(), S
         Watch {
             stop: &|| false,
             token: &mut token,
+            mold: None,
         },
     )
     .map_err(|err| Stop::Data(err.to_string()))?;

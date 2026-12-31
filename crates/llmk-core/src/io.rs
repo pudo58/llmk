@@ -136,6 +136,14 @@ impl RandomRead for FileReader {
         }
         .map_err(|err| CacheError::Io(err.to_string()))
     }
+
+    fn read_aligned(&mut self, offset: u64, dst: &mut [u8], need: usize) -> Result<(), CacheError> {
+        match &self.direct {
+            Some(direct) => fill_window(&direct.file, offset, dst, need),
+            None => read_exact_at(&self.file, offset, &mut dst[..need]),
+        }
+        .map_err(|err| CacheError::Io(err.to_string()))
+    }
 }
 
 /// Một handle không đệm cùng buffer căn lề dùng lại giữa các lần đọc.
@@ -168,25 +176,29 @@ impl DirectFile {
         if pad >= DIRECT_ALIGN {
             return Err(io::Error::other("không căn lề được buffer đọc không đệm"));
         }
-        let window = &mut self.buf[pad..pad + span];
-        // Đoạn cuối file có thể ngắn hơn `span`: chỉ cần đủ `need` byte.
-        let mut got = 0;
-        while got < need {
-            let n = read_some(&self.file, start + got as u64, &mut window[got..])?;
-            if n == 0 {
-                return Err(io::Error::new(ErrorKind::UnexpectedEof, "đọc thiếu byte"));
-            }
-            got += n;
-            if got % DIRECT_ALIGN != 0 {
-                // Lần đọc ngắn không căn lề chỉ xảy ra ở cuối file.
-                break;
-            }
-        }
-        if got < need {
-            return Err(io::Error::new(ErrorKind::UnexpectedEof, "đọc thiếu byte"));
-        }
+        fill_window(&self.file, start, &mut self.buf[pad..pad + span], need)?;
         Ok(&self.buf[pad + head..pad + need])
     }
+}
+
+/// Đọc không đệm vào `window` (căn lề) tới khi có `need` byte. Đoạn cuối file có thể ngắn hơn cả `window`.
+fn fill_window(file: &File, start: u64, window: &mut [u8], need: usize) -> io::Result<()> {
+    let mut got = 0;
+    while got < need {
+        let n = read_some(file, start + got as u64, &mut window[got..])?;
+        if n == 0 {
+            return Err(io::Error::new(ErrorKind::UnexpectedEof, "đọc thiếu byte"));
+        }
+        got += n;
+        if !got.is_multiple_of(DIRECT_ALIGN) {
+            // Lần đọc ngắn không căn lề chỉ xảy ra ở cuối file.
+            break;
+        }
+    }
+    if got < need {
+        return Err(io::Error::new(ErrorKind::UnexpectedEof, "đọc thiếu byte"));
+    }
+    Ok(())
 }
 
 #[cfg(windows)]

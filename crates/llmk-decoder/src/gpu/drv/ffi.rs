@@ -388,7 +388,9 @@ fn ptx_text() -> &'static str {
         "\n",
         include_str!("../plain_step.ptx"),
         "\n",
-        include_str!("../hc_int.ptx")
+        include_str!("../hc_int.ptx"),
+        "\n",
+        include_str!("../mxfp4.ptx")
     )
 }
 

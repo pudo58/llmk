@@ -9,7 +9,7 @@ VERSION = "15.0.0"
 
 
 def tables():
-    groups = {"LETTER_MARK": [], "MARK": [], "NUMBER": [], "WHITE": []}
+    groups = {"LETTER_MARK": [], "MARK": [], "LETTER_BOTH": [], "LETTER_TITLE": [], "NUMBER": [], "WHITE": []}
 
     def add(ranges, code):
         if ranges and ranges[-1][1] + 1 == code:
@@ -18,7 +18,13 @@ def tables():
             ranges.append((code, code))
 
     for code in range(0x110000):
-        category = unicodedata.category(chr(code))[0]
+        full = unicodedata.category(chr(code))
+        category = full[0]
+        # `gpt-4o` phân biệt chữ hoa, chữ thường và chữ không phân hoa thường.
+        if full in ("Lm", "Lo"):
+            add(groups["LETTER_BOTH"], code)
+        elif full == "Lt":
+            add(groups["LETTER_TITLE"], code)
         if category in "LM":
             add(groups["LETTER_MARK"], code)
             # `qwen2` không coi dấu tổ hợp là chữ.
