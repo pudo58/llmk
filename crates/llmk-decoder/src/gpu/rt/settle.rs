@@ -31,13 +31,20 @@ pub(crate) fn settle_decode(keep: &[ExpertKey], total: usize) -> Result<usize, G
         rt.prefill_cap = rt.cap;
         rt.cap = rt.decode_cap;
     }
-    let n = keep.len().min(rt.cap);
+    // Bản duy nhất ở lại dù không nằm trong phần giữ: RAM không có để chép lại.
+    let tail: std::collections::HashSet<_> =
+        keep[keep.len().saturating_sub(rt.cap)..].iter().collect();
+    let extra = rt
+        .experts
+        .iter()
+        .filter(|(key, slot)| slot.sole && !tail.contains(key));
+    let n = keep.len().min(rt.cap.saturating_sub(extra.count()));
     let wanted: std::collections::HashSet<ExpertKey> =
         keep[keep.len() - n..].iter().copied().collect();
     let stray: Vec<ExpertKey> = rt
         .experts
         .iter()
-        .filter(|(key, slot)| slot.users == 0 && !wanted.contains(key))
+        .filter(|(key, slot)| slot.users == 0 && !slot.sole && !wanted.contains(key))
         .map(|(key, _)| *key)
         .collect();
     for key in stray {
@@ -49,10 +56,17 @@ pub(crate) fn settle_decode(keep: &[ExpertKey], total: usize) -> Result<usize, G
     // Cấp đủ ô ngay từ đây. Để tới lúc `warm` mới thiếu ô thì mỗi lần nạp lại đẩy đúng expert
     // nóng kế tiếp chưa tới lượt chạm, và cả phần sau của danh sách phải chép lại.
     if rt.arena.is_some() {
-        while rt.expert_places() < n && rt.grow_arena().map_err(err)? {}
-        let fit = n.min(rt.expert_places());
+        let soles = rt
+            .experts
+            .iter()
+            .filter(|(key, slot)| slot.sole && !wanted.contains(key));
+        let soles = soles.count();
+        while rt.expert_places() < n + soles && rt.grow_arena().map_err(err)? {}
+        let fit = n.min(rt.expert_places().saturating_sub(soles));
         for key in &keep[keep.len() - n..keep.len() - fit] {
-            rt.evict_key(*key).map_err(err)?;
+            if rt.experts.get(key).is_some_and(|slot| !slot.sole) {
+                rt.evict_key(*key).map_err(err)?;
+            }
         }
         return Ok(fit);
     }

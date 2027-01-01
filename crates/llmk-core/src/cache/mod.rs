@@ -514,6 +514,33 @@ impl<R: RandomRead> ExpertCache<R> {
     }
 }
 
+/// Chọn expert để trả RAM (`ExpertLoad::pick`).
+pub struct GivePlan<'a> {
+    /// Expert card đang giữ bản khác: trả trước, theo thứ tự này, tối đa `most` expert.
+    pub first: &'a [ExpertKey],
+    pub most: usize,
+    /// Chọn tới khi đủ chừng này byte.
+    pub bytes: u64,
+    /// Vùng RAM (địa chỉ, số byte) không ghim với CUDA. Expert đang ghim thì không trả được.
+    pub loose: &'a dyn Fn(usize, usize) -> bool,
+}
+
+/// Các expert sẽ trả RAM.
+#[derive(Debug, Default)]
+pub struct Given {
+    pub(crate) experts: Vec<usize>,
+    /// Phần lấy từ `GivePlan::first`: sau khi trả, bản trên card là bản duy nhất.
+    pub twins: Vec<ExpertKey>,
+    pub bytes: u64,
+}
+
+impl Given {
+    /// Có expert không lấy từ `GivePlan::first`: ai cần nó thì phải đọc đĩa.
+    pub fn cold(&self) -> bool {
+        self.twins.len() < self.experts.len()
+    }
+}
+
 /// Expert preload đang nạp dần (`LazyExperts`).
 pub(crate) trait LazySlots {
     /// Đưa mọi expert của `all` vào cache, dù byte của chúng còn đang nạp.
@@ -531,9 +558,8 @@ pub(crate) trait LazySlots {
     /// Chỗ của expert preload `key`: (khối RAM, số thứ tự, đang có ai giữ không).
     fn place(&self, key: ExpertKey) -> Option<(&Arc<LazyExperts>, usize, bool)>;
 
-    /// Các expert preload đang nằm trong RAM mà không ai giữ, tới khi đủ `bytes` byte: `first` trước,
-    /// rồi từ lâu chưa dùng nhất.
-    fn to_give(&self, first: &[ExpertKey], bytes: u64) -> Vec<usize>;
+    /// Các expert preload đang nằm trong RAM mà không ai giữ, chọn theo `plan`.
+    fn to_give(&self, plan: &GivePlan<'_>) -> Given;
 }
 
 impl<R: RandomRead> LazySlots for ExpertCache<R> {
@@ -569,25 +595,33 @@ impl<R: RandomRead> LazySlots for ExpertCache<R> {
         }
     }
 
-    fn to_give(&self, first: &[ExpertKey], bytes: u64) -> Vec<usize> {
-        let first = first.iter().filter_map(|key| self.index.get(key).copied());
-        let slots = first.chain(self.idle.iter().map(|&(_, slot)| slot));
-        let mut seen = std::collections::HashSet::new();
-        let mut out = Vec::new();
-        let mut sum = 0;
-        for slot in slots {
-            if sum >= bytes {
+    fn to_give(&self, plan: &GivePlan<'_>) -> Given {
+        let first = plan.first.iter().filter_map(|key| self.index.get(key));
+        let first = first.map(|&slot| (slot, true));
+        let slots = first.chain(self.idle.iter().map(|&(_, slot)| (slot, false)));
+        let twin: std::collections::HashSet<_> = plan.first.iter().collect();
+        let mut out = Given::default();
+        for (slot, copied) in slots {
+            if out.bytes >= plan.bytes {
                 break;
             }
             let Some(held) = self.slots[slot].as_ref().filter(|held| held.users == 0) else {
                 continue;
             };
-            if let Blob::Lazy { all, expert } = &held.data
-                && all.held(*expert) > 0
-                && seen.insert(*expert)
-            {
-                sum += all.held(*expert) as u64;
-                out.push(*expert);
+            // Expert card đang giữ chỉ được chọn ở lượt đầu, trong hạn mức `most`.
+            if copied != twin.contains(&held.key) || (copied && out.twins.len() >= plan.most) {
+                continue;
+            }
+            let Blob::Lazy { all, expert } = &held.data else {
+                continue;
+            };
+            let (at, len) = lazy::span(all, *expert);
+            if all.held(*expert) > 0 && (plan.loose)(at, len) {
+                out.bytes += len as u64;
+                out.experts.push(*expert);
+                if copied {
+                    out.twins.push(held.key);
+                }
             }
         }
         out

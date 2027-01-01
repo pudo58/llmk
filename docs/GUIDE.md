@@ -311,7 +311,7 @@ The defaults are the fastest settings measured. The variables below are for expe
 | `LLMK_THREADS` | 3/4 of the threads | CPU threads |
 | `LLMK_TIMING` | off | `1`: print load time, time to first token and per-token percentiles |
 | `LLMK_GPU_VRAM_LIMIT` | off | Most VRAM llmk may use, in MiB |
-| `LLMK_GPU_PIN_RAM` | auto | RAM pinned for direct reads by the card, in GiB. `auto`: up to half of RAM, none when less than 2 GiB is free. `0`: off |
+| `LLMK_GPU_PIN_RAM` | auto | RAM pinned for direct reads by the card, in GiB. `auto`: up to half of RAM, none when less than 2 GiB is free (1.25 GiB for `llmk api`). `0`: off |
 
 ### Reading prompts
 

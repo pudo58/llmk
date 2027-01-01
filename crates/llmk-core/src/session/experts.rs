@@ -161,10 +161,12 @@ impl Session {
     /// M6: như `with_experts`, nhưng gọi `f` ngay sau khi giữ chỗ, trong lúc các luồng đọc
     /// (`LLMK_PAR_READ`) còn đọc expert trượt theo thứ tự (lớp, ID). `ExpertStream::get` đợi
     /// đúng expert cần; `order` là thứ tự nên dùng (trúng trước, rồi trượt theo thứ tự đọc).
-    /// Slot, thứ tự LRU và byte giống hệt `with_experts`.
+    /// Slot, thứ tự LRU và byte giống hệt `with_experts`. Các expert `idle` không được đọc trước, chỉ đọc khi `f` hỏi
+    /// byte: card đang giữ bản duy nhất của chúng.
     pub fn with_experts_stream<R>(
         &mut self,
         keys: &[ExpertKey],
+        idle: &[ExpertKey],
         f: impl FnOnce(&ExpertStream<'_>) -> Result<R, SessionError>,
     ) -> Result<R, SessionError> {
         if self.early.is_some() && !keys.is_empty() {
@@ -175,7 +177,7 @@ impl Session {
             let mut seen = std::collections::HashSet::with_capacity(keys.len());
             keys.iter().all(|k| seen.insert(*k))
         };
-        if par < 2 || keys.len() < 2 || !distinct {
+        if par < 2 || (keys.len() < 2 && idle.is_empty()) || !distinct {
             return self.with_experts(keys, |blobs| f(&ExpertStream::ready(blobs)));
         }
         let catalog = self.catalog.as_ref().ok_or_else(|| {
@@ -183,7 +185,13 @@ impl Session {
         })?;
         let len = catalog.slot_bytes();
         let big = len >= SPLIT_FROM;
-        self.expert_cache.want(keys);
+        if idle.is_empty() {
+            self.expert_cache.want(keys);
+        } else {
+            let idle: std::collections::HashSet<_> = idle.iter().collect();
+            let need: Vec<_> = keys.iter().filter(|k| !idle.contains(k)).copied().collect();
+            self.expert_cache.want(&need);
+        }
         let mut pool = self
             .expert_cache
             .reader_mut()

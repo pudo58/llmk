@@ -33,12 +33,16 @@ impl<'a> Shape<'a> {
         }
     }
 
-    /// Đưa expert lên card nếu chưa có, và giữ ô của nó tới khi bỏ `ExpertHold`.
+    /// Đưa expert lên card nếu chưa có, và giữ ô của nó tới khi bỏ `ExpertHold`. `blob` rỗng: card đang giữ bản
+    /// duy nhất.
     pub(super) fn hold(
         &self,
         key: ExpertKey,
         blob: &[u8],
     ) -> Result<Option<ExpertHold>, GemvError> {
+        if blob.is_empty() {
+            return Ok(crate::gpu::hold_cached(key));
+        }
         crate::gpu::hold_expert(crate::gpu::ExpertJob {
             key,
             blob,
@@ -87,6 +91,35 @@ pub(super) type Queued = (u64, Option<Vec<f32>>);
 impl Picked<'_> {
     pub(super) fn keys(&self) -> Vec<ExpertKey> {
         self.ids.iter().map(|&id| self.shape.key(id)).collect()
+    }
+
+    /// Chạy `f` với byte các expert của token, theo thứ tự `ids`. Expert mà RAM đã trả, card còn giữ thì byte
+    /// rỗng, để không phải đọc đĩa.
+    pub(super) fn with_blobs<R>(
+        &self,
+        session: &mut Session,
+        f: impl FnOnce(&[&[u8]]) -> Result<R, SessionError>,
+    ) -> Result<R, SessionError> {
+        let keys = self.keys();
+        if !session.giving_ram() {
+            return session.with_experts(&keys, f);
+        }
+        let solo = |key: &ExpertKey| !session.in_ram(*key) && crate::gpu::expert_cached(*key);
+        let solo: Vec<bool> = keys.iter().map(solo).collect();
+        let need: Vec<ExpertKey> = (keys.iter().zip(&solo))
+            .filter(|(_, solo)| !**solo)
+            .map(|(key, _)| *key)
+            .collect();
+        session.with_experts(&need, |got| {
+            let mut got = got.iter();
+            let one = |&solo: &bool| if solo { None } else { got.next().copied() };
+            let blobs: Vec<&[u8]> = solo
+                .iter()
+                .map(one)
+                .map(Option::unwrap_or_default)
+                .collect();
+            f(&blobs)
+        })
     }
 
     fn split(&self, blobs: &[&[u8]]) -> Result<OnCard, SessionError> {
@@ -312,7 +345,7 @@ impl Picked<'_> {
     ) -> Result<(), ExpError> {
         let hidden = self.shape.hidden;
         let mut each = vec![0f32; self.ids.len() * hidden];
-        session.with_experts_stream(&self.keys(), |stream| {
+        session.with_experts_stream(&self.keys(), &[], |stream| {
             let mut left = stream.order().to_vec();
             while !left.is_empty() {
                 let (mut now, rest): (Vec<usize>, Vec<usize>) =

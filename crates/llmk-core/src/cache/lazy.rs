@@ -19,6 +19,7 @@ use llmk_consts::engine::io::{LOAD_FAR_SPARSE, LOAD_GROUP, LOAD_GROUP_SPARSE};
 use super::{CacheError, ExpertKey};
 
 mod give;
+pub(crate) use give::span;
 
 /// Phần gate, up, down của một lớp trong file.
 #[derive(Clone, Debug)]

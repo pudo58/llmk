@@ -53,6 +53,7 @@ fn with_experts(n: usize) -> Option<Runtime> {
             last: u64::from(expert),
             users: 0,
             backing,
+            sole: false,
         };
         rt.experts.insert(ExpertKey { layer: 0, expert }, slot);
     }

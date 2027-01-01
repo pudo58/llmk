@@ -169,7 +169,7 @@ pub(crate) fn oss_lot(
     let gone = || SessionError::ExpertLayout(format!("card không nhận expert lớp {layer}"));
     for part in rest.chunks(session.expert_cache().capacity().clamp(1, cfg.experts)) {
         let keys: Vec<ExpertKey> = part.iter().map(|g| shape.key(g.id)).collect();
-        session.with_experts_stream(&keys, |stream| {
+        session.with_experts_stream(&keys, &[], |stream| {
             for &i in stream.order() {
                 let hold = shape.hold(keys[i], stream.get(i)?).map_err(layout_err)?;
                 if hold.is_none() || !run(part[i]).map_err(layout_err)? {

@@ -5,6 +5,8 @@ use std::path::Path;
 use llmk_core::{ExpertLoad, GgmlType, Session, SessionError};
 use llmk_cpu::{GemvDType, GemvError, WorkerPool};
 
+use llmk_consts::decoder::gpu::rt::{PIN_AUTO_MIN_FREE, PIN_SHARED_MIN_FREE};
+
 use crate::block_group::MoeSessionBind;
 use crate::block_group::{
     BlockGroupError, BlockGroupState, block_group_step, merged_hidden_from_branches,
@@ -27,7 +29,7 @@ mod late;
 mod mold;
 mod resume;
 mod sample;
-mod share;
+pub(crate) mod share;
 mod shelf;
 pub(crate) use generate::Draw;
 pub use head::*;
@@ -190,13 +192,21 @@ impl DecoderRuntime {
         let Some(load) = self.load.as_ref().filter(|_| !self.settled) else {
             return Ok(());
         };
+        // Đang nhường RAM: phần đã trả phải ở ngoài, không ghim.
+        if load.giving() {
+            return Ok(());
+        }
+        let least = match self.share {
+            Some(_) => PIN_SHARED_MIN_FREE,
+            None => PIN_AUTO_MIN_FREE,
+        };
         let session = &model.session;
         for count in 1..=load.layers() {
             load.wait_layers(count)?;
             // Lần ghim cuối nằm dưới, sau khi mọi lớp đã vào.
             if let Some(owner) = self.gpu.as_mut().filter(|_| load.left() > 0) {
                 owner
-                    .pin_ram(session, load.left())
+                    .pin_ram(session, load.left(), least)
                     .map_err(DecoderError::Layout)?;
             }
         }
@@ -207,7 +217,9 @@ impl DecoderRuntime {
         );
         let _ = std::io::Write::flush(&mut std::io::stderr());
         if let Some(owner) = &mut self.gpu {
-            owner.pin_ram(session, 0).map_err(DecoderError::Layout)?;
+            owner
+                .pin_ram(session, 0, least)
+                .map_err(DecoderError::Layout)?;
         }
         self.settled = true;
         if self.share.is_none() {
@@ -393,7 +405,7 @@ impl GreedyDecoder {
             drop(watch);
             if load.is_none() {
                 owner
-                    .pin_ram(&dec.session, 0)
+                    .pin_ram(&dec.session, 0, PIN_AUTO_MIN_FREE)
                     .map_err(DecoderError::Layout)?;
             }
             owner.install(|| crate::gpu::mem_report("open"));

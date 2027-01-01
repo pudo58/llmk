@@ -90,6 +90,13 @@ pub(crate) trait PinOps {
     /// Bước cuối của `pin_hosts`: chừa `PIN_HEADROOM` cho các buffer ghim cấp sau.
     fn pin_headroom(&mut self);
 
+    /// Các vùng đang ghim: (địa chỉ, số byte), địa chỉ tăng dần.
+    fn host_spans(&self) -> Vec<(usize, usize)>;
+
+    /// Huỷ vùng ghim sau cùng, sau khi stream chép đã xong. `false` khi không còn vùng nào. Sau đó `pin_hosts`
+    /// ghim lại được.
+    fn loosen_hosts(&mut self) -> bool;
+
     /// Huỷ mọi đăng ký của `pin_hosts`, sau khi stream chép đã xong. Sau đó ghim lại từ đầu được.
     fn unpin_hosts(&mut self);
 }
@@ -209,6 +216,25 @@ impl PinOps for Device {
                 back += len;
             }
         }
+    }
+
+    fn host_spans(&self) -> Vec<(usize, usize)> {
+        self.host_pins.at.iter().map(|(&at, &n)| (at, n)).collect()
+    }
+
+    fn loosen_hosts(&mut self) -> bool {
+        if self.host_pins.order.is_empty() {
+            return false;
+        }
+        let _ = self.bind();
+        let _ = self.copy_sync();
+        self.host_pins.closed = false;
+        if let Some((at, _, _)) = self.host_pins.order.pop() {
+            self.host_pins.at.remove(&at);
+            // SAFETY: địa chỉ do `pin_hosts` đăng ký; không lệnh chép nào còn đọc nó.
+            unsafe { (self.api.host_unregister)(at as *mut c_void) };
+        }
+        true
     }
 
     fn unpin_hosts(&mut self) {

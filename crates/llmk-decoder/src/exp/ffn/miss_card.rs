@@ -5,12 +5,15 @@ use crate::gpu::{ExpertHold, MoeGroup};
 use llmk_core::ExpertStream;
 use std::time::Instant;
 
-/// Chép một expert lên card và giữ nó tới khi bỏ `ExpertHold`.
+/// Chép một expert lên card và giữ nó tới khi bỏ `ExpertHold`. `blob` rỗng: card đang có sẵn.
 pub(super) fn hold_blob(
     job: &MissJob<'_>,
     key: ExpertKey,
     blob: &[u8],
 ) -> Result<Option<ExpertHold>, SessionError> {
+    if blob.is_empty() {
+        return Ok(crate::gpu::hold_cached(key));
+    }
     crate::gpu::hold_expert(crate::gpu::ExpertJob {
         key,
         blob,
@@ -73,7 +76,7 @@ fn upload_rest(
         if cand[index] || card.hosted[index] {
             continue;
         }
-        if let Some(hold) = hold_blob(job, job.unique[index], stream.get(index)?)? {
+        if let Some(hold) = hold_blob(job, job.unique[index], job.blob(stream, index)?)? {
             card.holds.push(hold);
             card.on_card[index] = true;
         }
@@ -137,7 +140,7 @@ fn hot_groups(
             continue;
         }
         let tick = Instant::now();
-        let Some(hold) = hold_blob(job, job.unique[index], stream.get(index)?)? else {
+        let Some(hold) = hold_blob(job, job.unique[index], job.blob(stream, index)?)? else {
             continue;
         };
         card.holds.push(hold);
@@ -221,7 +224,7 @@ pub(super) fn upload_plain(
 ) -> Result<(), SessionError> {
     for &index in stream.order() {
         let k = job.unique[index];
-        let blob = stream.get(index)?;
+        let blob = job.blob(stream, index)?;
         if let Some(hold) = hold_blob(job, k, blob)? {
             card.holds.push(hold);
             card.on_card[index] = true;
@@ -235,7 +238,7 @@ pub(super) fn upload_plain(
 #[allow(clippy::too_many_arguments)]
 pub(super) fn token_outs(
     job: &MissJob<'_>,
-    blobs: &[&[u8]],
+    stream: &ExpertStream<'_>,
     card: &CardState,
     (gpu_miss, overlap): (bool, bool),
     computed: &mut u64,
@@ -285,7 +288,8 @@ pub(super) fn token_outs(
                 continue;
             }
         }
-        let mine: Vec<&[u8]> = at.iter().map(|&index| blobs[index]).collect();
+        let mine = at.iter().map(|&index| stream.get(index));
+        let mine: Vec<&[u8]> = mine.collect::<Result<_, _>>()?;
         let mut out = vec![0f32; hidden];
         let mut fallback = Vec::new();
         let input = if tok.x.is_empty() && tok.xd != 0 {

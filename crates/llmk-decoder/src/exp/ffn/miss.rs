@@ -27,6 +27,52 @@ pub(super) struct MissJob<'a> {
     pub(super) gbuf: u64,
     /// Vùng tạm trên card cho expert nguội tính ở CPU (`cold_host.rs`). 0: mọi expert tính trên card.
     pub(super) side: u64,
+    /// Expert chỉ còn bản trên card (`Solo`): không hỏi byte.
+    pub(super) solo: &'a [bool],
+}
+
+impl MissJob<'_> {
+    /// Byte của expert thứ `index`; rỗng khi RAM đã trả nó và card đang giữ.
+    pub(super) fn blob<'s>(
+        &self,
+        stream: &ExpertStream<'s>,
+        index: usize,
+    ) -> Result<&'s [u8], SessionError> {
+        if self.solo[index] {
+            return Ok(&[]);
+        }
+        stream.get(index)
+    }
+}
+
+/// Expert của lô mà RAM đã trả, card còn giữ. Giữ chúng suốt pha trượt để không phải đọc đĩa.
+struct Solo {
+    at: Vec<bool>,
+    keys: Vec<ExpertKey>,
+    _holds: Vec<ExpertHold>,
+}
+
+impl Solo {
+    fn hold(session: &Session, unique: &[ExpertKey], on_card: bool) -> Self {
+        let mut solo = Self {
+            at: vec![false; unique.len()],
+            keys: Vec::new(),
+            _holds: Vec::new(),
+        };
+        if !on_card || !session.giving_ram() {
+            return solo;
+        }
+        for (at, &key) in solo.at.iter_mut().zip(unique) {
+            if !session.in_ram(key)
+                && let Some(hold) = crate::gpu::hold_cached(key)
+            {
+                *at = true;
+                solo.keys.push(key);
+                solo._holds.push(hold);
+            }
+        }
+        solo
+    }
 }
 
 /// Expert của lớp đang giữ trên card và cờ theo expert/token trong pha trượt.
@@ -98,6 +144,7 @@ pub(crate) fn chunk_cpu(
         return Ok((vec![None; toks.len()], 0));
     }
     let budget = insert_budget();
+    let solo = Solo::hold(session, &unique, gbuf != 0);
     let job = MissJob {
         toks,
         plans: &plans,
@@ -109,9 +156,10 @@ pub(crate) fn chunk_cpu(
         top_k: cfg.top_k,
         gbuf,
         side,
+        solo: &solo.at,
     };
     // M6: expert trượt RAM đọc song song trong lúc expert đã có được chép lên card.
-    let outs = session.with_experts_stream(&unique, |stream| {
+    let outs = session.with_experts_stream(&unique, &solo.keys, |stream| {
         miss_layer(
             &job,
             stream,
@@ -253,7 +301,7 @@ fn miss_layer(
     }
     PCIE_US.fetch_add(pcie_tick.elapsed().as_micros() as u64, Ordering::Relaxed);
     let blobs: Vec<&[u8]> = (0..unique.len())
-        .map(|i| stream.get(i))
+        .map(|i| job.blob(stream, i))
         .collect::<Result<_, _>>()?;
     if guard.0 {
         crate::gpu::copy_fence(false).map_err(layout_err)?;
@@ -275,7 +323,7 @@ fn miss_layer(
         let none = vec![false; toks.len()];
         card.grouped = cold_batch(job, &card.hot, &card.on_card, &none)?;
     }
-    let outs = token_outs(job, &blobs, &card, (gpu_miss, overlap), &mut computed)?;
+    let outs = token_outs(job, stream, &card, (gpu_miss, overlap), &mut computed)?;
     if !hot_jobs.is_empty() {
         let ran = crate::gpu::moe_mma(&hot_jobs, xbase, gbuf, hidden, intermediate)
             .map_err(layout_err)?;

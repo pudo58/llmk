@@ -8,8 +8,10 @@ mod pack;
 
 mod fp4_api;
 mod moe_api;
+mod ram_api;
 pub(crate) use fp4_api::*;
 pub(crate) use moe_api::*;
+pub(crate) use ram_api::*;
 mod dense_api;
 pub(crate) use dense_api::*;
 mod dev_api;

@@ -14,7 +14,7 @@ mod spec;
 mod transfer;
 
 pub use cache::{
-    CacheError, CacheStats, ExpertCache, ExpertKey, RandomRead, RowCache, RowKey,
+    CacheError, CacheStats, ExpertCache, ExpertKey, GivePlan, Given, RandomRead, RowCache, RowKey,
     gather_rows_cached, sum_in_id_order,
 };
 pub use gguf::{

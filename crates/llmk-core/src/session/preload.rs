@@ -10,7 +10,7 @@ use std::sync::Arc;
 use llmk_consts::engine::io::LOAD_NEAR_THREADS;
 
 use super::*;
-use crate::cache::{CacheError, LazyExperts, LazySlots, LoadJob, RandomRead};
+use crate::cache::{CacheError, GivePlan, Given, LazyExperts, LazySlots, LoadJob, RandomRead};
 use crate::io::{Piece, load_reads, read_pieces};
 
 /// Lượt nạp đang chạy. Bỏ nó giữa chừng thì các luồng dừng, và expert chưa nạp báo lỗi khi dùng.
@@ -152,24 +152,27 @@ impl ExpertLoad {
         Ok(())
     }
 
-    /// Trả cho hệ điều hành ít nhất `bytes` byte RAM nếu còn chừng ấy: các expert `first` trước (card
-    /// đang giữ bản khác), rồi expert lâu chưa dùng nhất. Từ đây expert chỉ được đọc khi có người cần,
-    /// tới khi `take_back`. Trả số byte đã nhường.
+    /// Chọn expert để `give`: `plan.first` trước, rồi expert lâu chưa dùng nhất.
+    pub fn pick(&self, session: &Session, plan: &GivePlan<'_>) -> Given {
+        session.expert_cache.to_give(plan)
+    }
+
+    /// Trả RAM của `given` cho hệ điều hành. Từ đây expert chỉ được đọc khi có người cần, tới khi
+    /// `take_back`. Trả số byte đã nhường.
     ///
     /// # Safety
-    /// Không vùng RAM nào của expert còn ghim với CUDA, và card không còn lệnh chép nào đọc chúng.
+    /// `given` vừa do `pick` trên chính `session` này chọn, không vùng nào của nó còn ghim với CUDA, và card
+    /// không còn lệnh chép nào đọc chúng.
     pub unsafe fn give(
         &mut self,
         session: &mut Session,
-        first: &[ExpertKey],
-        bytes: u64,
+        given: Given,
     ) -> Result<u64, SessionError> {
-        let experts = session.expert_cache.to_give(first, bytes);
-        if experts.is_empty() {
+        if given.experts.is_empty() {
             return Ok(0);
         }
         // SAFETY: `&mut Session` nên không ai mượn byte của expert; phần card do caller bảo đảm.
-        let given = unsafe { self.all.forget(experts) };
+        let given = unsafe { self.all.forget(given.experts) };
         self.start_readers(session)?;
         Ok(given)
     }
@@ -325,7 +328,7 @@ mod tests {
         check(&session, &path, [key(4, 39), key(2, 7)].into_iter());
         let batch: Vec<ExpertKey> = (0..EXPERTS as u32).map(|e| key(3, e)).collect();
         session
-            .with_experts_stream(&batch, |stream| {
+            .with_experts_stream(&batch, &[], |stream| {
                 for &i in stream.order() {
                     assert_eq!(stream.get(i)?.len(), 24_000 / EXPERTS);
                 }
@@ -359,18 +362,28 @@ mod tests {
         // Expert dùng gần nhất ở lại; expert card đang giữ đi trước dù vừa dùng.
         let hot: Vec<ExpertKey> = (0..20).map(|e| key(4, e)).collect();
         session.with_experts(&hot, |_| Ok(())).unwrap();
+        let first = &hot[..5];
+        let all = |_, _| true;
+        let plan = |first, most, bytes, loose| GivePlan {
+            first,
+            most,
+            bytes,
+            loose,
+        };
+        // Hết hạn mức thì expert card đang giữ ở lại; vùng đang ghim cũng vậy.
+        let few = load.pick(&session, &plan(first, 2, u64::MAX, &all));
+        assert_eq!((few.twins.len(), few.bytes), (2, one * 197));
+        assert_eq!(
+            load.pick(&session, &plan(first, 5, 1, &|_, _| false)).bytes,
+            0
+        );
+        let pick = load.pick(&session, &plan(first, 5, one * 180, &all));
+        assert_eq!(pick.twins, hot[..5]);
         // SAFETY: không có card trong test này.
-        let given = unsafe { load.give(&mut session, &hot[..5], one * 180) }.unwrap();
+        let given = unsafe { load.give(&mut session, pick) }.unwrap();
         assert_eq!((given, load.left()), (one * 180, one * 180));
         assert!(load.giving());
-        let held = |session: &Session, key| {
-            let cache = &session.expert_cache;
-            cache.to_give(&[key], 1).len() == 1
-                && cache.to_give(&[key], 1)[0] == {
-                    key.layer as usize * EXPERTS + key.expert as usize
-                }
-        };
-        assert!(!held(&session, hot[0]) && held(&session, hot[19]));
+        assert!(!session.in_ram(hot[0]) && session.in_ram(hot[19]));
         // Đang nhường thì cần expert nào đọc expert đó, kể cả khi cần cả lớp.
         check(&session, &path, [key(0, 3), key(4, 0)].into_iter());
         assert_eq!(load.left(), one * 178);
@@ -391,7 +404,11 @@ mod tests {
         assert!(load.left() == 0 && !load.giving());
         check(&session, &path, every());
         // SAFETY: như trên.
-        let given = unsafe { load.give(&mut session, &[], u64::MAX) }.unwrap();
+        let given = unsafe {
+            let pick = load.pick(&session, &plan(&[], 0, u64::MAX, &all));
+            load.give(&mut session, pick)
+        }
+        .unwrap();
         assert_eq!(given, one * 200);
         check(&session, &path, every());
         drop(load);

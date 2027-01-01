@@ -22,8 +22,8 @@ mod arena;
 
 use arena::{Arena, Backing};
 use llmk_consts::decoder::gpu::rt::{
-    DECODE_CAP_STEP, DECODE_WORK, ETAB_EXPERTS, ETAB_LAYERS, PIN_AUTO_MIN_FREE, PIN_AUTO_SHARE,
-    REGROW_BYTES, SSM_BUDGET, VICTIM_QUEUE,
+    DECODE_CAP_STEP, DECODE_WORK, ETAB_EXPERTS, ETAB_LAYERS, PIN_AUTO_SHARE, REGROW_BYTES,
+    SSM_BUDGET, VICTIM_QUEUE,
 };
 
 mod attn_full;
@@ -58,9 +58,13 @@ mod settle;
 mod share;
 pub(crate) use long::{long_box, long_load, long_ready, scan_part, scan_start, scan_wait};
 mod sketch;
-pub(crate) use share::{card_id, give_vram, held_vram, regain_vram, release_ram};
+pub(crate) use share::{card_id, give_vram, held_vram, regain_vram};
+mod sole;
 use sketch::SketchRuntime;
 pub(crate) use sketch::{lm_plan, mix_ahead};
+pub(crate) use sole::{
+    cached_by_heat, forget_sole, hold_cached, keep_sole, loosen_ram, pinned_spans,
+};
 #[cfg(test)]
 mod sketch_tests;
 pub(crate) use settle::settle_decode;
@@ -221,6 +225,8 @@ struct Slot {
     users: u32,
     /// R8: cấp riêng hay ô trong khối arena. Quyết định cách trả bộ nhớ, không đổi LRU.
     backing: Backing,
+    /// RAM không còn bản nào (`rt/sole.rs`).
+    sole: bool,
 }
 
 pub(crate) struct Runtime {

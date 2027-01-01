@@ -103,7 +103,10 @@ pub(crate) fn fp4_trade(score: impl Fn(ExpertKey) -> f32, beats: impl FnOnce(f32
     if !rt.full && rt.experts.len() < rt.cap {
         return true;
     }
-    let idle = rt.experts.iter().filter(|(_, slot)| slot.users == 0);
+    let idle = rt
+        .experts
+        .iter()
+        .filter(|(_, slot)| slot.users == 0 && !slot.sole);
     let coldest = idle
         .map(|(key, _)| (score(*key), *key))
         .min_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));

@@ -58,8 +58,11 @@ pub(crate) fn cold_layers(
 }
 
 pub(crate) fn drop_cold(session: &mut Session, keys: &[ExpertKey]) {
+    if !keys.iter().any(|key| session.in_ram(*key)) {
+        return;
+    }
     crate::gpu::dev_settle();
-    // SAFETY: đang nhường RAM nên không vùng nào còn ghim: lệnh chép đọc từ buffer ghim trung gian, và
+    // SAFETY: expert đã trả RAM luôn nằm ngoài vùng ghim (`GiveRam`): lệnh chép đọc từ buffer ghim trung gian, và
     // `dev_settle` vừa đợi chúng xong. Slot còn người giữ thì `drop_ram` bỏ qua.
     unsafe { session.drop_ram(keys) };
 }

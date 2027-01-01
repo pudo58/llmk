@@ -18,8 +18,14 @@ impl Runtime {
     ///   nhất `PIN_AUTO_MIN_FREE`. Phần không ghim Windows vẫn đẩy ra đĩa được khi ứng dụng khác cần.
     ///
     /// Gọi sau mỗi lớp nạp xong với `left` là số byte expert còn phải nạp, lần cuối với 0. Ghim
-    /// sớm khi RAM trống trừ `left` đủ mức; lần cuối xét lại bằng RAM trống thật, thiếu thì huỷ hết.
-    pub(in crate::gpu) fn pin_ram(&mut self, session: &Session, left: u64) -> Result<(), GpuError> {
+    /// sớm khi RAM trống trừ `left` đủ mức; lần cuối xét lại bằng RAM trống thật, thiếu thì huỷ hết. `least`
+    /// thay cho `PIN_AUTO_MIN_FREE` khi bỏ ghim được lúc máy thiếu RAM.
+    pub(in crate::gpu) fn pin_ram(
+        &mut self,
+        session: &Session,
+        left: u64,
+        least: u64,
+    ) -> Result<(), GpuError> {
         let fixed = llmk_env::GPU_PIN_RAM.parse::<u64>();
         if fixed == Some(0) {
             return Ok(());
@@ -38,7 +44,7 @@ impl Runtime {
                 let Ok(mem) = llmk_core::memory_status() else {
                     return Ok(());
                 };
-                if mem.available_bytes.saturating_sub(left) < PIN_AUTO_MIN_FREE {
+                if mem.available_bytes.saturating_sub(left) < least {
                     if last {
                         self.dev.unpin_hosts();
                         eprintln!(

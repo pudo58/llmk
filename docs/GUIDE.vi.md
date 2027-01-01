@@ -311,7 +311,7 @@ Mặc định là cấu hình nhanh nhất đã đo. Các biến dưới đây �
 | `LLMK_THREADS` | 3/4 số luồng | Số luồng CPU |
 | `LLMK_TIMING` | tắt | `1`: in thời gian nạp, tới token đầu và phân vị mỗi token |
 | `LLMK_GPU_VRAM_LIMIT` | tắt | Trần VRAM llmk được dùng, MiB |
-| `LLMK_GPU_PIN_RAM` | auto | RAM ghim cho card đọc thẳng, GiB. `auto`: tối đa nửa RAM, không ghim khi trống dưới 2 GiB. `0`: tắt |
+| `LLMK_GPU_PIN_RAM` | auto | RAM ghim cho card đọc thẳng, GiB. `auto`: tối đa nửa RAM, không ghim khi trống dưới 2 GiB (`llmk api`: 1,25 GiB). `0`: tắt |
 
 ### Đọc prompt
 

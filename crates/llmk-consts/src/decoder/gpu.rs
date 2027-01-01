@@ -282,6 +282,10 @@ pub mod rt {
     /// `LLMK_GPU_PIN_RAM=auto`: RAM trống dưới mức này lúc nạp xong thì không ghim gì.
     pub const PIN_AUTO_MIN_FREE: u64 = 2 << 30;
 
+    /// Như trên, khi llmk nhường RAM được (`decoder/share/ram.rs`): thiếu thì bỏ ghim dần. Còn phải đủ cho lần
+    /// cấp thử 1 GiB ở cuối.
+    pub const PIN_SHARED_MIN_FREE: u64 = 1280 << 20;
+
     /// Vùng tạm từ cỡ này trở lên đủ chỗ cho ít nhất một expert của model thử (1,9 MiB).
     pub const REGROW_BYTES: usize = 1 << 20;
 

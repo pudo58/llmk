@@ -125,6 +125,7 @@ pub(super) fn insert_with<'a>(
             last,
             users: 1,
             backing,
+            sole: false,
         },
     );
     rt.etab_note(key, Some((ptr, parts)));
@@ -139,36 +140,39 @@ pub(super) struct LruEntry {
     pub(super) bytes: usize,
     pub(super) last: u64,
     pub(super) backing: Backing,
+    pub(super) sole: bool,
 }
 
-/// Nạn nhân LRU: không ai giữ, ít nhất `bytes` byte, `last` nhỏ nhất; hoà thì phần tử gặp trước.
+/// Nạn nhân LRU: không ai giữ, ít nhất `bytes` byte, `last` nhỏ nhất; hoà thì phần tử gặp trước. Bản duy
+/// nhất chỉ bị chọn khi hết expert khác.
 pub(super) fn lru_victim<K: Copy>(
     slots: impl Iterator<Item = (K, LruEntry)>,
     bytes: usize,
 ) -> Option<K> {
     slots
         .filter(|(_, e)| e.users == 0 && e.bytes >= bytes)
-        .min_by_key(|(_, e)| e.last)
+        .min_by_key(|(_, e)| (e.sole, e.last))
         .map(|(k, _)| k)
 }
 
 /// R8: khối arena nên trả driver khi thiếu VRAM: mọi expert trong khối đều rảnh, và lần dùng gần
-/// nhất của cả khối cũ nhất; hoà thì ít expert hơn, rồi chỉ số khối nhỏ hơn.
+/// nhất của cả khối cũ nhất (khối ít bản duy nhất trước); hoà thì ít expert hơn, rồi chỉ số khối nhỏ hơn.
 pub(super) fn reclaim_pick(slots: impl Iterator<Item = LruEntry>) -> Option<u32> {
-    // Khối -> (lần dùng mới nhất, số expert, có expert đang được giữ).
-    let mut blocks: HashMap<u32, (u64, usize, bool)> = HashMap::new();
+    // Khối -> (số bản duy nhất, lần dùng mới nhất, số expert, có expert đang được giữ).
+    let mut blocks: HashMap<u32, (usize, u64, usize, bool)> = HashMap::new();
     for e in slots {
         if let Backing::Arena { block, .. } = e.backing {
-            let b = blocks.entry(block).or_insert((0, 0, false));
-            b.0 = b.0.max(e.last);
-            b.1 += 1;
-            b.2 |= e.users > 0;
+            let b = blocks.entry(block).or_default();
+            b.0 += usize::from(e.sole);
+            b.1 = b.1.max(e.last);
+            b.2 += 1;
+            b.3 |= e.users > 0;
         }
     }
     blocks
         .into_iter()
-        .filter(|(_, b)| !b.2)
-        .min_by_key(|&(at, b)| (b.0, b.1, at))
+        .filter(|(_, b)| !b.3)
+        .min_by_key(|&(at, b)| (b.0, b.1, b.2, at))
         .map(|(at, _)| at)
 }
 

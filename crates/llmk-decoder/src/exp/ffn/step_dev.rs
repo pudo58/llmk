@@ -70,7 +70,7 @@ pub(crate) fn step_dev(
     if let Some(oss) = &w.oss {
         return oss::token_dev(session, &token, oss, x_dev, (cfg, layers), admission);
     }
-    let queued = session.with_experts(&token.keys(), |blobs| {
+    let queued = token.with_blobs(session, |blobs| {
         token.queue(blobs, x_dev, shared, admission, &mut since)
     })?;
     Ok(match queued {

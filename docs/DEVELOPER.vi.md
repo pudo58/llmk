@@ -155,7 +155,18 @@ Tiếp sức cần mọi expert trong RAM và router 256/8. Không đủ thì ca
 
 **Tài liệu dài.** Quá 16.384 token, K/V chuyển sang 8 bit trong RAM (khoảng 10,7 KB mỗi token), card chỉ giữ 8.704 hàng mỗi lớp mà attention đang nhìn. Khi đọc, kernel `pick_scan` chấm khối bằng số nguyên nên trùng bit với CPU. Lô lớn hơn (8.192 hoặc 12.288 token) để chia chi phí chép expert. Sai số thêm do 8 bit ở cùng mức với prefill FP16 mặc định. Tài liệu từ 32.768 token được ghi xuống đĩa, mỗi khối 4 MB có mã kiểm (`decoder/books.rs`). Đọc 400.000 token trong một phút là không thể trên RTX 4060: riêng phép nhân đã cần 77 giây ở đỉnh lý thuyết.
 
-**Nhường máy** (`decoder/share.rs`). Windows cho xin quá VRAM thật rồi lặng lẽ đẩy sang RAM. llmk đọc bộ đếm hiệu năng mỗi nửa giây để biết ai đang thiếu, gỡ expert cũ nhất giữa hai token, và lấy lại sau 5 giây yên. RAM còn dưới 1,5 GB thì trả expert cho Windows tới khi còn 2,25 GB, hoặc 4 GB nếu đã dưới 0,75 GB. Đừng trả nhiều hơn mức cần: phần đã trả phải đọc lại từ SSD ở mỗi lượt đọc prompt, RAM lại đầy và lại phải trả.
+**Nhường máy** (`decoder/share.rs`). Windows cho xin quá VRAM thật rồi lặng lẽ đẩy sang RAM. llmk đọc bộ đếm hiệu năng mỗi nửa giây để biết ai đang thiếu, gỡ expert cũ nhất giữa hai token, và lấy lại sau 5 giây yên. RAM còn dưới 1,5 GB thì trả expert cho Windows tới khi còn 2,25 GB, hoặc 4 GB nếu đã dưới 0,75 GB. Đừng trả nhiều hơn mức cần.
+
+**Trả RAM mà không phải đọc lại** (`decoder/share/ram.rs`, `gpu/rt/sole.rs`). Trả trước là các expert card đang giữ, nóng nhất trước, tối đa ba phần tư cache card. Bản trên card thành bản duy nhất: nó bị đẩy sau mọi expert khác, và lô dùng nó mà không hỏi byte (`MissJob::solo`). RAM đang ghim thì không trả được, nên llmk bỏ ghim từng vùng từ các lớp cuối, phần còn lại vẫn ghim. Nếu thiếu RAM trước khi kịp ghim thì expert trả đi được dồn vào các lớp cuối, rồi ghim ngay các lớp còn đủ. Phần đã trả giữ nguyên cỡ tới khi máy dư RAM: expert bị prompt dài đọc lại sẽ được trả tiếp khi phần vào lại quá 256 MB. Ba vòng đọc nối (khoảng 45, 140, 500 và 720 token) mất chừng này, theo RAM trống trước khi mở model 19 GB:
+
+| RAM trống | Trước | Sau |
+|---:|---:|---:|
+| 19 GB | 36,7 giây, trả RAM 11 lần | 17,0 giây, 2 lần |
+| 18 GB | 37,8 giây, 7 lần | 17,7 giây, 3 lần |
+| 17 GB | 32,7 giây cho một vòng, RAM trống về 0 | 6,3 giây cho một vòng, không dưới 2,1 GB |
+| Đủ | 13,7 giây | 13,4 giây |
+
+Để 2 GB nằm ngoài RAM ở cả 12 đoạn văn, cổng KL cho 49,25 / 2,25 / 7 (cho phép 60 / 4 / 8). Đủ RAM thì logits không đổi.
 
 **Nhớ thói quen** (`exp/habit.rs`). Dấu vết của câu hỏi là số lần từng expert được chọn. Câu mới giống một note cũ (cosine, expert hiếm nặng cân hơn) thì expert của câu trả lời cũ được chép lên trước. Số expert trượt mỗi token giảm từ 47,6 xuống 37,4 trong mô phỏng.
 
@@ -405,6 +416,7 @@ Expert được đọc bởi sáu luồng giữ sẵn (`session/early.rs`), mỗ
 ## Việc còn mở
 
 - Đoán trước nhiều token chưa chạy cho hội thoại quá 16.384 token.
+- Lúc trả RAM, câu trả lời dừng 1 tới 3 giây, phần lớn là `DiscardVirtualMemory` và bỏ ghim.
 - `LLMK_PROFILE` ở đường tiếp sức chỉ in `relay_ms`, nên `ref/decode_cache_check.py --profile` có thể không đọc được. Suy từ code, chưa chạy.
 - Các hằng chỉnh theo RTX 4060 (số luồng đọc PLE, cỡ cửa sổ, số expert chép trước) chưa đo trên card lớn.
 - Chưa đo: đọc prompt bản mới trên Linux, đọc không đệm khi mở model trên ổ quay, Qwen3.6 sau 17/12.

@@ -311,7 +311,7 @@ quit                         -> 退出
 | `LLMK_THREADS` | 线程数的 3/4 | CPU 线程数 |
 | `LLMK_TIMING` | 关 | `1`：打印加载时间、首 token 时间和每 token 分位数 |
 | `LLMK_GPU_VRAM_LIMIT` | 关 | llmk 最多可用的显存，单位 MiB |
-| `LLMK_GPU_PIN_RAM` | auto | 锁定供显卡直接读取的内存，单位 GiB。`auto`：最多一半内存，空闲不足 2 GiB 时不锁定。`0`：关闭 |
+| `LLMK_GPU_PIN_RAM` | auto | 锁定供显卡直接读取的内存，单位 GiB。`auto`：最多一半内存，空闲不足 2 GiB 时不锁定（`llmk api` 为 1.25 GiB）。`0`：关闭 |
 
 ### 读取提示词
 

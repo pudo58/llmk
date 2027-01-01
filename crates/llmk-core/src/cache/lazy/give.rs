@@ -53,6 +53,12 @@ impl LazyExperts {
     }
 }
 
+/// (địa chỉ, số byte) chỗ của `expert` trong RAM, dù byte đang có hay không.
+pub(crate) fn span(all: &LazyExperts, expert: usize) -> (usize, usize) {
+    let (place, start) = all.place(expert);
+    (place.block.ptr as usize + start, place.len)
+}
+
 /// Trả các trang nằm trọn trong `[ptr, ptr + len)`. Hệ điều hành từ chối thì RAM vẫn bị giữ, không hỏng gì.
 ///
 /// # Safety

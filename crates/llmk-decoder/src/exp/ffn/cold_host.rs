@@ -2,7 +2,7 @@
 //!
 //! Lô ngắn đụng tới gần hết expert, nhưng khoảng một phần tư chỉ có vài token dùng: chép cả expert qua PCIe lâu
 //! hơn CPU nhân thẳng từ RAM. CPU dùng activation 16 bit: 8 bit như lúc viết thì cả lô lệch quá cổng KL. Chọn chỉ theo số token, không theo expert đang nằm ở đâu, nên kết quả không phụ
-//! thuộc cache.
+//! thuộc cache, trừ khi đang nhường RAM.
 
 use super::*;
 use llmk_consts::decoder::exp::ffn::COLD_PER_COPY;
@@ -26,15 +26,16 @@ pub(crate) fn side_len(n: usize, hidden: usize) -> usize {
 }
 
 /// Chia expert theo số token dùng: CPU nhận dần expert ít token nhất, tới khi số lượt nhân của nó quá
-/// `COLD_PER_COPY` lần số expert còn phải chép.
-fn share(counts: &[usize]) -> Vec<bool> {
-    let mut order: Vec<usize> = (0..counts.len()).collect();
+/// `COLD_PER_COPY` lần số expert còn phải chép. Expert `solo` không có trong RAM nên luôn ở lại card.
+fn share(counts: &[usize], solo: &[bool]) -> Vec<bool> {
+    let mut order: Vec<usize> = (0..counts.len()).filter(|&index| !solo[index]).collect();
+    let all = order.len();
     order.sort_by_key(|&index| counts[index]);
     let mut hosted = vec![false; counts.len()];
     let mut work = 0;
     for (taken, index) in order.into_iter().enumerate() {
         work += counts[index];
-        if work > (counts.len() - taken - 1) * COLD_PER_COPY {
+        if work > (all - taken - 1) * COLD_PER_COPY {
             break;
         }
         hosted[index] = true;
@@ -52,7 +53,7 @@ impl ColdHost {
             return Ok(None);
         }
         let counts: Vec<usize> = lists.iter().map(|(list, _)| list.len()).collect();
-        let hosted = share(&counts);
+        let hosted = share(&counts, job.solo);
         let used = |plan: &Option<MissPlan>| {
             plan.as_ref()
                 .is_some_and(|(at, ..)| at.iter().any(|&index| hosted[index]))
@@ -146,9 +147,19 @@ mod tests {
     fn the_cpu_takes_the_least_used_experts_until_the_work_is_even() {
         // Hai expert một token, còn 4 expert phải chép. Thêm expert 2 token thì 4 lượt nhân so với 3 lần chép.
         let counts = [40, 1, 2, 9, 1, 5];
-        assert_eq!(share(&counts), [false, true, false, false, true, false]);
+        let all = [false; 6];
+        assert_eq!(
+            share(&counts, &all),
+            [false, true, false, false, true, false]
+        );
+        // Expert 1 chỉ còn bản trên card.
+        let solo = [false, true, false, false, false, false];
+        assert_eq!(
+            share(&counts, &solo),
+            [false, false, true, false, true, false]
+        );
         // Mọi expert đều nhiều token dùng: card làm hết.
-        assert_eq!(share(&[30, 20, 25]), [false; 3]);
-        assert_eq!(share(&[]), [false; 0]);
+        assert_eq!(share(&[30, 20, 25], &all[..3]), [false; 3]);
+        assert_eq!(share(&[], &[]), [false; 0]);
     }
 }

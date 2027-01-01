@@ -362,6 +362,7 @@ mod tests {
                     bytes: SLOT,
                     last: self.clock,
                     backing,
+                    sole: false,
                 };
                 self.experts.insert(key, entry);
                 true
@@ -413,18 +414,20 @@ mod tests {
     /// dùng gần nhất của cả khối, và trả `None` khi khối nào cũng có expert đang giữ.
     #[test]
     fn expert_arena_reclaim_skips_held_blocks() {
-        use super::super::{LruEntry, reclaim_pick};
+        use super::super::{LruEntry, lru_victim, reclaim_pick};
         let e = |block: u32, index: u32, last: u64, users: u32| LruEntry {
             users,
             bytes: SLOT,
             last,
             backing: Backing::Arena { block, index },
+            sole: false,
         };
         let own = LruEntry {
             users: 0,
             bytes: SLOT,
             last: 0,
             backing: Backing::Own,
+            sole: false,
         };
         // Khối 0 chứa expert cũ nhất nhưng có một expert đang giữ.
         let mut slots = vec![e(0, 0, 1, 0), e(0, 1, 2, 1), e(1, 0, 9, 0), e(1, 1, 5, 0)];
@@ -433,6 +436,15 @@ mod tests {
         // Hoà lần dùng mới nhất: khối ít expert hơn.
         let tie = [e(3, 0, 4, 0), e(3, 1, 4, 0), e(4, 0, 4, 0)];
         assert_eq!(reclaim_pick(tie.iter().copied()), Some(4));
+        // Bản duy nhất: khối của nó đi sau, và chính nó chỉ bị đẩy khi hết expert khác.
+        let only = LruEntry {
+            sole: true,
+            ..e(5, 0, 1, 0)
+        };
+        assert_eq!(reclaim_pick([only, e(6, 0, 9, 0)].into_iter()), Some(6));
+        let lone = |rest: &[(u32, LruEntry)]| lru_victim(rest.iter().copied(), SLOT);
+        assert_eq!(lone(&[(1, only), (2, e(6, 0, 9, 0))]), Some(2));
+        assert_eq!(lone(&[(1, only), (2, e(6, 0, 9, 1))]), Some(1));
         let held = [e(0, 0, 1, 1), e(1, 0, 2, 2), own];
         assert_eq!(reclaim_pick(held.iter().copied()), None);
     }

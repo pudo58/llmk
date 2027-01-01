@@ -29,7 +29,7 @@ pub fn step(
     if crate::gpu::gpu_on()
         && w.oss.is_none()
         && !ids.is_empty()
-        && session.with_experts(&token.keys(), |blobs| {
+        && token.with_blobs(session, |blobs| {
             token.run(blobs, shared.flatten(), &mut out)
         })?
     {

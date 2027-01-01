@@ -6,9 +6,11 @@ use std::time::Duration;
 
 use llmk_core::{ExpertKey, VramDemand, VramRivals, memory_status, process_name};
 
-use llmk_consts::decoder::decode::{RAM_DIRE, RAM_LOW};
-
 use super::{DecoderError, DecoderRuntime, GreedyDecoder};
+
+mod ram;
+pub(crate) use ram::GiveRam;
+use ram::RamPolicy;
 
 /// Số đo gần nhất của luồng theo dõi.
 #[derive(Clone, Copy, Default)]
@@ -99,39 +101,6 @@ impl Policy {
     }
 }
 
-/// Nhường RAM khi máy sắp hết. Ít hơn `RAM_LOW` thì Windows bắt đầu đẩy ứng dụng ra đĩa.
-#[derive(Default)]
-struct RamPolicy {
-    calm: u32,
-}
-
-impl RamPolicy {
-    /// `free` là RAM trống của máy. `gone` là số byte expert không nằm trong RAM khi đang nhường, `None`
-    /// khi không nhường.
-    fn next(&mut self, free: u64, gone: Option<u64>) -> Step {
-        /// Hụt chút ít thì trả vừa đủ: phần trả đi phải đọc lại từ đĩa ở mỗi lượt đọc prompt.
-        const GOAL: u64 = RAM_LOW + (768 << 20);
-        const DIRE_GOAL: u64 = 4 << 30;
-        /// Lấy lại xong vẫn phải còn chừng này.
-        const SPARE: u64 = 3 << 30;
-        const CALM: u32 = 20;
-        if free < RAM_LOW {
-            self.calm = 0;
-            let goal = if free < RAM_DIRE { DIRE_GOAL } else { GOAL };
-            return Step::Give(goal - free);
-        }
-        match gone {
-            Some(gone) if free >= gone + SPARE => self.calm += 1,
-            _ => self.calm = 0,
-        }
-        if self.calm < CALM {
-            return Step::Keep;
-        }
-        self.calm = 0;
-        Step::Regain(gone.unwrap_or(0))
-    }
-}
-
 fn watch(luid: [u8; 8], total: u64, news: &Weak<Mutex<News>>) {
     const EVERY: Duration = Duration::from_millis(500);
     let Some(mut rivals) = VramRivals::open(luid, total) else {
@@ -199,12 +168,10 @@ impl DecoderRuntime {
 /// Nhường máy giữa hai token, hai lô prefill, và lúc rảnh.
 pub(crate) trait MakeWay {
     /// Nhường hoặc lấy lại theo số đo mới nhất. Chưa có số đo mới thì gần như không tốn gì. Trả RAM xong thì
-    /// RAM không còn ghim: lúc rảnh, `finish_load` ghim lại khi đã nạp đủ.
+    /// một phần RAM không còn ghim: `finish_load` ghim lại khi đã lấy lại và nạp đủ.
     fn make_way(&mut self) -> Result<(), DecoderError>;
 
     fn share_vram(&mut self, seen: &VramDemand) -> Result<(), DecoderError>;
-
-    fn share_ram(&mut self, free: u64) -> Result<(), DecoderError>;
 
     /// Chép lại lên card một phần các expert đã gỡ, nóng nhất trước. Xong hoặc hết chỗ thì thôi.
     fn take_back(&mut self) -> Result<(), DecoderError>;
@@ -212,6 +179,7 @@ pub(crate) trait MakeWay {
 
 impl MakeWay for GreedyDecoder {
     fn make_way(&mut self) -> Result<(), DecoderError> {
+        self.settle_out()?;
         let Some(share) = &mut self.runtime.share else {
             return Ok(());
         };
@@ -223,46 +191,6 @@ impl MakeWay for GreedyDecoder {
         };
         self.share_vram(&news.demand)?;
         self.share_ram(news.free_ram)
-    }
-
-    fn share_ram(&mut self, free: u64) -> Result<(), DecoderError> {
-        // Cuộc chat cũ trả được ngay, nên bỏ trước expert, trừ cuộc phải đọc lại quá lâu.
-        if free < RAM_LOW && self.shelf.clear(free < RAM_DIRE) > 0 {
-            return Ok(());
-        }
-        let runtime = &mut self.runtime;
-        let (Some(share), Some(gpu), Some(load)) =
-            (&mut runtime.share, &mut runtime.gpu, &mut runtime.load)
-        else {
-            return Ok(());
-        };
-        let gone = load.giving().then(|| load.left());
-        // Đang nạp lần đầu, hoặc đang nạp lại: xong đã.
-        if gone.is_none() && load.left() > 0 {
-            return Ok(());
-        }
-        let gib = |bytes: u64| bytes as f64 / (1u64 << 30) as f64;
-        match share.ram.next(free, gone) {
-            Step::Keep => {}
-            Step::Give(bytes) => {
-                let on_card = gpu.install(crate::gpu::release_ram)?;
-                // SAFETY: `release_ram` vừa đợi card xong mọi lệnh chép và bỏ ghim mọi vùng.
-                let given = unsafe { load.give(&mut self.model.session, &on_card, bytes)? };
-                runtime.settled = false;
-                if given > 0 {
-                    eprintln!(
-                        "llmk: trả {:.1} GB RAM, máy chỉ còn {:.1} GB trống",
-                        gib(given),
-                        gib(free)
-                    );
-                }
-            }
-            Step::Regain(bytes) => {
-                load.take_back();
-                eprintln!("llmk: nạp lại {:.1} GB expert vào RAM", gib(bytes));
-            }
-        }
-        Ok(())
     }
 
     fn share_vram(&mut self, seen: &VramDemand) -> Result<(), DecoderError> {
@@ -394,26 +322,5 @@ mod tests {
         };
         assert_eq!(policy.next(&seen, mib(4480), total), Step::Keep);
         assert_eq!(policy.next(&seen, mib(6434), total), Step::Give(mib(2256)));
-    }
-
-    #[test]
-    fn ram_is_given_when_low_and_regained_when_it_fits() {
-        let mut ram = RamPolicy::default();
-        assert_eq!(ram.next(mib(5000), None), Step::Keep);
-        assert_eq!(ram.next(mib(1000), None), Step::Give(mib(1304)));
-        assert_eq!(ram.next(mib(700), None), Step::Give(mib(3396)));
-        // Đủ chỗ cho phần đã trả cộng 3 GB, và yên 20 lần đo.
-        let gone = Some(mib(4000));
-        for _ in 0..40 {
-            assert_eq!(ram.next(mib(7000), gone), Step::Keep);
-        }
-        for _ in 0..19 {
-            assert_eq!(ram.next(mib(7100), gone), Step::Keep);
-        }
-        assert_eq!(ram.next(mib(7100), gone), Step::Regain(mib(4000)));
-        // Không nhường thì không có gì để lấy lại, dù RAM trống nhiều.
-        for _ in 0..40 {
-            assert_eq!(ram.next(mib(20_000), None), Step::Keep);
-        }
     }
 }

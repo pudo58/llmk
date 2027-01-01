@@ -290,7 +290,7 @@ fn early_pair(name: &str) -> (Session, Session, std::path::PathBuf) {
 /// Byte của các expert `keys`, đọc qua `with_experts_stream`.
 fn read_parts(session: &mut Session, keys: &[ExpertKey]) -> Vec<Vec<u8>> {
     let lens = PART_SIZES.map(|(_, size)| size);
-    let all = session.with_experts_stream(keys, |stream| {
+    let all = session.with_experts_stream(keys, &[], |stream| {
         let mut out = vec![Vec::new(); keys.len()];
         for &i in stream.order() {
             let _ = stream.ready_now(i);
@@ -368,7 +368,7 @@ fn early_reads_give_the_same_experts() {
     }
     // Lấy dở rồi bỏ: phần còn lại vẫn vào cache, lần sau vẫn đọc đúng.
     let two = [key(1, 4), key(1, 5)];
-    let stop = early.with_experts_stream(&two, |_| -> Result<(), SessionError> {
+    let stop = early.with_experts_stream(&two, &[], |_| -> Result<(), SessionError> {
         Err(SessionError::ForwardPending)
     });
     assert!(stop.is_err());
@@ -376,7 +376,7 @@ fn early_reads_give_the_same_experts() {
     let odd = [key(1, 99)];
     assert!(
         early
-            .with_experts_stream(&odd, |stream| stream.get(0).map(drop))
+            .with_experts_stream(&odd, &[], |stream| stream.get(0).map(drop))
             .is_err()
     );
     assert_eq!(read_parts(&mut early, &two), read_parts(&mut plain, &two));

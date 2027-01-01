@@ -447,6 +447,7 @@ impl ExpertCache for Runtime {
                     bytes: s.bytes,
                     last: s.last,
                     backing: s.backing,
+                    sole: s.sole,
                 },
             )
         })
@@ -462,7 +463,8 @@ impl ExpertCache for Runtime {
     fn queued_victim(&mut self, bytes: usize) -> Option<ExpertKey> {
         for fresh in [false, true] {
             if fresh {
-                let mut all: Vec<_> = self.lru_view().map(|(k, e)| (k, e.last)).collect();
+                let free = self.lru_view().filter(|(_, e)| !e.sole);
+                let mut all: Vec<_> = free.map(|(k, e)| (k, e.last)).collect();
                 if all.len() > VICTIM_QUEUE {
                     all.select_nth_unstable_by_key(VICTIM_QUEUE, |&(_, last)| last);
                     all.truncate(VICTIM_QUEUE);

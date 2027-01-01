@@ -155,7 +155,18 @@ The relay needs all experts in RAM and a 256/8 router. Without them the card wai
 
 **Long documents.** Past 16,384 tokens the KV cache moves to 8 bits in RAM (about 10.7 KB per token) and the card keeps only the 8,704 rows per layer that attention is looking at. While reading, the `pick_scan` kernel scores blocks with integers, so it matches the CPU bit for bit. Batches are larger (8,192 or 12,288 tokens) to spread the cost of copying experts. The extra error from 8 bits is on the same level as the default FP16 prefill. Documents of 32,768 tokens or more are written to disk in checksummed 4 MB blocks (`decoder/books.rs`). Reading 400,000 tokens in one minute is impossible on an RTX 4060: the multiplications alone need 77 seconds at the theoretical peak.
 
-**Sharing the machine** (`decoder/share.rs`). Windows lets programs allocate more VRAM than exists and silently moves some of it to RAM. llmk reads performance counters every half second to see who is short, evicts its oldest experts between two tokens, and takes them back after 5 quiet seconds. When less than 1.5 GB of RAM is free it gives experts back to Windows until 2.25 GB is free, or 4 GB if less than 0.75 GB was left. Do not give more than needed: every prompt read has to fetch the missing experts from the SSD again, which fills the RAM and starts the cycle over.
+**Sharing the machine** (`decoder/share.rs`). Windows lets programs allocate more VRAM than exists and silently moves some of it to RAM. llmk reads performance counters every half second to see who is short, evicts its oldest experts between two tokens, and takes them back after 5 quiet seconds. When less than 1.5 GB of RAM is free it gives experts back to Windows until 2.25 GB is free, or 4 GB if less than 0.75 GB was left. Do not give more than needed.
+
+**Giving RAM without rereading** (`decoder/share/ram.rs`, `gpu/rt/sole.rs`). The experts given back first are those the card already holds, hottest first, up to three quarters of its cache. The copy on the card becomes the only one: it is evicted after every other expert, and a batch uses it without asking for its bytes (`MissJob::solo`). Pinned RAM cannot be given back, so pins are released one region at a time from the last layers, and the rest stays pinned. If RAM runs short before anything is pinned, the experts given back are gathered in the last layers and the full layers are pinned right after. The amount given back stays the same until there is RAM to spare: experts that a long prompt reread are given back again once more than 256 MB has crept in. Three follow-up rounds (about 45, 140, 500 and 720 tokens) took this long, by free RAM before opening a 19 GB model:
+
+| Free RAM | Before | After |
+|---:|---:|---:|
+| 19 GB | 36.7 s, gave RAM 11 times | 17.0 s, twice |
+| 18 GB | 37.8 s, 7 times | 17.7 s, 3 times |
+| 17 GB | 32.7 s for one round, free RAM fell to 0 | 6.3 s for one round, never below 2.1 GB |
+| Enough | 13.7 s | 13.4 s |
+
+With 2 GB left out for all 12 passages the KL gate gives 49.25 / 2.25 / 7 (allowed 60 / 4 / 8); with enough RAM logits do not change.
 
 **Learning habits** (`exp/habit.rs`). The trace of a question is how often each expert was chosen. If a new question resembles an old note (cosine similarity, rarer experts weigh more), the experts of the old answer are copied first. In simulation, missing experts per token fell from 47.6 to 37.4.
 
@@ -405,6 +416,7 @@ Read this before trying a new idea. Numbers are tokens/s unless noted.
 ## Open work
 
 - Several tokens are not guessed at once in conversations over 16,384 tokens.
+- Giving back RAM pauses the answer for 1 to 3 seconds, mostly in `DiscardVirtualMemory` and unpinning.
 - On the relay path `LLMK_PROFILE` prints only `relay_ms`, so `ref/decode_cache_check.py --profile` may fail to parse it. Inferred from the code, not run.
 - Constants tuned on the RTX 4060 (PLE reader threads, window size, experts copied ahead) have not been measured on larger cards.
 - Not measured: the current prompt reader on Linux, unbuffered opening on a spinning disk, Qwen3.6 after 17 December.
