@@ -380,6 +380,7 @@ The defaults are the fastest settings measured. The variables below are for expe
 | Symptom | Cause and fix |
 | --- | --- |
 | Reading and writing become very slow and the machine lags | Free RAM ran out and Windows is paging to disk. Close some apps, or set a lower `--ram` to read from the SSD |
+| Prints `ổ đĩa đang đọc rất chậm` (the drive is reading very slowly) or `nạp trọng số đã quá 8 giây` (loading weights took over 8 seconds) | The drive holding the model reads below 100 MB/s and llmk is only waiting for it. Some SSDs stall for a few minutes after heavy reading and then recover; llmk says so when the drive is fast again. If it happens often, check the drive's temperature and firmware, or move the model to another drive |
 | llmk says it runs on the CPU although you have a card | The card is older than Ampere, the driver is missing, or less than about 1.6 GiB of VRAM is free. The reason is printed on the same line |
 | `context_length_exceeded`, or an error that the prompt is longer than ctx | Raise `--ctx` |
 | Repeatable mode reports that it needs more VRAM | The card does not have enough free. Close apps that use it, or set `LLMK_GPU_VRAM_LIMIT` to the value it prints |

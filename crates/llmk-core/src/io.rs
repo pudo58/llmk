@@ -6,6 +6,8 @@ use crate::cache::{CacheError, RandomRead};
 pub use llmk_consts::engine::io::DIRECT_ALIGN;
 use llmk_consts::engine::io::{DIRECT_CHUNK, LOAD_CHUNK, PIECE_GAP};
 
+mod pace;
+pub use pace::LoadWatch;
 mod pieces;
 pub(crate) use pieces::{Piece, load_reads, read_pieces};
 
@@ -231,20 +233,26 @@ fn read_exact_at(file: &File, mut offset: u64, dst: &mut [u8]) -> io::Result<()>
     Ok(())
 }
 
-#[cfg(unix)]
+/// Một lần đọc của hệ điều hành, có thể ngắn hơn `dst`.
 fn read_some(file: &File, offset: u64, dst: &mut [u8]) -> io::Result<usize> {
+    let got = |read: &io::Result<usize>| read.as_ref().map_or(0, |n| *n);
+    pace::timed(dst.len(), got, || read_once(file, offset, dst))
+}
+
+#[cfg(unix)]
+fn read_once(file: &File, offset: u64, dst: &mut [u8]) -> io::Result<usize> {
     use std::os::unix::fs::FileExt;
     file.read_at(dst, offset)
 }
 
 #[cfg(windows)]
-fn read_some(file: &File, offset: u64, dst: &mut [u8]) -> io::Result<usize> {
+fn read_once(file: &File, offset: u64, dst: &mut [u8]) -> io::Result<usize> {
     use std::os::windows::fs::FileExt;
     file.seek_read(dst, offset)
 }
 
 #[cfg(not(any(unix, windows)))]
-fn read_some(_file: &File, _offset: u64, _dst: &mut [u8]) -> io::Result<usize> {
+fn read_once(_file: &File, _offset: u64, _dst: &mut [u8]) -> io::Result<usize> {
     Err(io::Error::new(
         ErrorKind::Unsupported,
         "hệ điều hành này chưa có đọc theo offset",

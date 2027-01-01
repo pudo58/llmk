@@ -22,7 +22,7 @@ pub use gguf::{
     block_layer, classify, open, open_with_strings, write_gguf,
 };
 pub use hot_pool::{HotPool, ResidentId};
-pub use io::FileReader;
+pub use io::{FileReader, LoadWatch};
 pub use plan::{
     AutoRam, Bandwidths, Decision, ExpertMode, ExpertUnit, FilePlan, HierarchyTransfer, Machine,
     MemoryNeed, PinLayout, PlanError, PlanTokenEstimate, PreloadRank, RamNeed, RoutedLoad,

@@ -49,3 +49,22 @@ pub const LOAD_FAR_SPARSE: usize = 2;
 
 /// Số luồng đọc expert đang có người đợi.
 pub const LOAD_NEAR_THREADS: usize = 8;
+
+/// Báo ổ đĩa đứng (`io/pace.rs`).
+pub mod pace {
+    use std::time::Duration;
+
+    /// Chỉ tính lần đọc từ chừng này byte: lần nhỏ hơn thì độ trễ quyết định, không phải tốc độ.
+    pub const LEAST: usize = 1 << 20;
+
+    /// Mỗi cửa sổ đo dài ít nhất chừng này.
+    pub const SPAN: Duration = Duration::from_secs(3);
+
+    /// Dưới mức này (byte mỗi giây) là chậm, trên `BACK` là đã hồi. Ổ BIWIN NV7200 lúc đứng còn 60 MB/s; ổ quay đọc
+    /// lẻ tẻ cũng cỡ đó, và khi ấy cũng nên báo.
+    pub const SLOW: f64 = 100e6;
+    pub const BACK: f64 = 400e6;
+
+    /// Nạp trọng số cố định lâu hơn chừng này thì nhắc. Bình thường mất 1–3 giây.
+    pub const PATIENCE: Duration = Duration::from_secs(8);
+}

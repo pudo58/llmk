@@ -388,7 +388,9 @@ impl GreedyDecoder {
         // vì card còn ghim trang nhớ của nó.
         let mut gpu = gpu;
         if let Some(owner) = &mut gpu {
+            let watch = llmk_core::LoadWatch::start();
             owner.attach(&dec.session).map_err(DecoderError::Layout)?;
+            drop(watch);
             if load.is_none() {
                 owner
                     .pin_ram(&dec.session, 0)

@@ -380,6 +380,7 @@ Mặc định là cấu hình nhanh nhất đã đo. Các biến dưới đây �
 | Hiện tượng | Nguyên nhân và cách xử lý |
 | --- | --- |
 | Đọc và viết chậm hẳn, máy ì | RAM trống không đủ nên Windows đẩy bộ nhớ ra đĩa. Đóng bớt ứng dụng, hoặc đặt `--ram` thấp hơn để đọc từ SSD |
+| In `ổ đĩa đang đọc rất chậm` hoặc `nạp trọng số đã quá 8 giây` | Ổ chứa model đang đọc dưới 100 MB/s, llmk chỉ đang đợi nó. Có ổ SSD tự đứng vài phút sau khi đọc nhiều rồi hồi, và llmk báo khi nó nhanh lại. Hay gặp thì xem nhiệt độ và firmware của ổ, hoặc chép model sang ổ khác |
 | In "chạy CPU" dù có card | Card trước đời Ampere, thiếu driver, hoặc VRAM trống dưới khoảng 1,6 GiB. Lý do in ngay ở dòng đó |
 | `context_length_exceeded`, hoặc "prompt dài hơn ctx" | Tăng `--ctx` |
 | Chế độ lặp lại được báo cần thêm VRAM | Card không còn đủ. Đóng ứng dụng dùng card hoặc đặt `LLMK_GPU_VRAM_LIMIT` theo mức in ra |
