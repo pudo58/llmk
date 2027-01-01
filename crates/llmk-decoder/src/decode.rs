@@ -3,11 +3,12 @@ use std::fs::File;
 use std::path::Path;
 
 use crate::decoder::{
-    DecoderError, Dice, Draw, GreedyDecoder, MakeWay, Resume, Sampling, Swap, WriteSure, again,
+    DecoderError, Dice, Draw, GreedyDecoder, MakeWay, ReadKnown, Resume, Sampling, Swap, WriteSure,
+    again,
 };
 use llmk_consts::decoder::decode::{
-    LONG_GAP, MARK_GAP, MUST_MAX, PREFIX_MIN, STEP_MAX, VERIFY_AUTO, VERIFY_MAX, VERIFY_MIN_MATCH,
-    VERIFY_MIN_STREAK,
+    FEW_LOT, FEW_LOT_MIN, LONG_GAP, MARK_GAP, MUST_MAX, PREFIX_MIN, STEP_MAX, VERIFY_AUTO,
+    VERIFY_MAX, VERIFY_MIN_MATCH, VERIFY_MIN_STREAK,
 };
 pub use llmk_consts::decoder::decode::{
     PREFILL_BATCH_DEFAULT, PREFILL_TAIL_DEFAULT, PREFILL_TAIL_SMALL_RAM,
@@ -289,7 +290,8 @@ fn step_max(dec: &GreedyDecoder) -> usize {
 }
 
 /// Nạp phần `prompt` mà chuỗi chưa có. `single`: từng token một, không đụng tới expert đang nằm trên
-/// card; nối tiếp vài token (`step_max`) cũng vậy. Trả `false` khi `stop` yêu cầu dừng.
+/// card. Nối tiếp vài token (`step_max`) cũng không đụng tới: đi theo lô tiếp sức `FEW_LOT` token khi
+/// card có đường đó, còn lại từng token. Trả `false` khi `stop` yêu cầu dừng.
 fn feed(
     dec: &mut GreedyDecoder,
     prompt: &[u32],
@@ -324,6 +326,7 @@ fn feed(
         }
     }
     let mut last_batched = false;
+    let mut lots = few && !single;
     while at < prompt.len() {
         if stop() {
             *dec.cold() |= last_batched;
@@ -356,6 +359,17 @@ fn feed(
             }
             // Đường lô không chạy được (CPU, model khác): từng token như cũ.
             batch = 1;
+        }
+        let lot = FEW_LOT.min(prompt.len() - at).min(room);
+        if lots && lot >= FEW_LOT_MIN {
+            // Lô tiếp sức trùng bit với từng token. Không chạy được một lần thì thôi hẳn.
+            lots = dec.read_lot(&prompt[at..at + lot])?;
+            if lots {
+                timing.prefill_tokens += lot as u32;
+                at += lot;
+                last_batched = false;
+                continue;
+            }
         }
         dec.step_token(prompt[at], false)?;
         timing.prefill_tokens += 1;

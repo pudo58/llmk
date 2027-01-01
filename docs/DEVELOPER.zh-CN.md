@@ -31,6 +31,7 @@
 | API 与聊天页面 | `llmk-cli/src/api.rs`、`api/answer.rs`、`api/page/` |
 | 批量读取提示词 | `llmk-decoder/src/exp/forward/chunk.rs`，然后 `chunk_layer.rs` |
 | 输出单个 token | `llmk-decoder/src/exp/forward/step.rs`、`relay.rs` |
+| 续读少量 token、必须写的部分 | `llmk-decoder/src/decoder/known.rs`、`exp/forward/lot.rs` |
 | 哪些专家放在显卡上 | `llmk-decoder/src/exp/copy_plan/`、`gpu/rt/cache.rs` |
 | GPU 内核 | `llmk-decoder/src/gpu/gen_*.py`、`gpu/drv/` |
 | 张量放在内存、显存还是 SSD | `llmk-core/src/plan/` |
@@ -126,6 +127,8 @@ CI 检查的代码规则见 [CLAUDE.md](../CLAUDE.md)（越南语）。在宣布
 
 - 显卡复制并计算其余专家时，由 CPU 计算冷专家（`ffn/cold_host.rs`）。token 最少的专家优先，直到 CPU 的乘法次数等于剩余待复制的专家数。选择只取决于 token 数，因此结果与显卡上已有哪些专家无关。激活值拆成粗略部分和余量，各 8 位，因为只用粗略部分（输出时的做法）无法通过 KL 检查（95.5 步超过上限）。第二次乘法时权重已在缓存中，几乎不增加时间。
 - 先淘汰已完成层的专家（`keep_later`）。普通 LRU 会在轮到之前就丢掉后面各层的专家：500 token 的批只能复用显卡上 2,750 个专家中的 400 个，现在约为 2,000 个。
+
+**不超过 32 个 token 的续读**（`STEP_MAX`），例如一次简短工具调用的结果，不走上面的批路径：短批的开销接近长批，还会换掉显卡上现有的专家。这些 token 按每 7 个一组走接力（`FEW_LOT`，`decoder/known.rs`）。这就是检验所猜 token 的路径，只是不计算输出：显卡计算整组，CPU 计算未命中的专家。只要显卡上的专家不变，结果与逐个 token 送入逐位相同（测试 `a_short_follow_up_reads_in_lots`）。一组约需 10 毫秒加每个 token 11 毫秒，并把约 5 毫秒的专家复制推到下一步，而单步约 17.5 毫秒，所以不足 4 个 token 的零头（`FEW_LOT_MIN`）仍逐个送入。更长的组没有额外好处，因为每个 token 都带来自己未命中的专家：新增 22–32 个 token 时，逐个读取用 0.50 秒，每组 5 个用 0.41 秒，7 个 0.38 秒，9 个 0.41 秒，11 个 0.43 秒，15 个 0.77 秒。工具调用中必须写的部分使用同一函数：5 个 token 的一段从 92 毫秒降到 64 毫秒，未计推到下一步的约 5 毫秒。
 
 **批次结束。** 显卡缓存缩小到输出阶段使用的容量，然后载入最后 128 个 token 中最常用的专家。
 
@@ -261,7 +264,7 @@ python -X utf8 ref/check.py
 - Qwen3.6 会丢弃最后一个问题之前的思考内容，并且只接受开头的 `system`。
 - 对 Mistral，`system` 放在第一个问题之前，与 llama.cpp 相同；文件内的模板会拒绝它。
 - gpt-oss 把回答写成多个回合：`analysis` 是思考，`final` 是回答，收件人为 `functions.名称` 的回合是工具调用。`text/turns.rs` 读取这些回合；`form/turns.rs` 先约束回合开头的工具名，再约束参数。工具用 TypeScript 声明（`tools/typescript.rs`），连模板中奇怪的空白也保留。关闭思考且有工具时，提示词自带一句简短的思考（`OSS_DECIDE`）：若留空，20b 会对一半以上的普通问题调用工具。
-- 回答模具（`api/form.rs`）用于 `response_format`，以及 Qwen 系列模型和 gpt-oss 的工具调用。`form/schema.rs` 与 `form/call.rs` 构造基于字节的文法，`form/grammar.rs` 用一组栈逐字节跟踪。解码器只看到 `Mold` trait：哪些 token 允许，哪些必须写。最高分 token 被禁止时，先在前 32 个中找，再看整个词表。必须写的部分直接写出，不运行 LM head，但只写到可能与自由文本合并的 token 之前：预先写出字符串开头的 `"`，会让 Qwen3-4B 写错文件内容的第一个字符（20 个中对 9 个，而不是 17 个），因为它习惯把 `"@` 写成一个 token。`Format::tell` 告诉模型需要单行 JSON；去掉这句话，Qwen4 会先写代码块，被阻止后选出无意义的 token。
+- 回答模具（`api/form.rs`）用于 `response_format`，以及 Qwen 系列模型和 gpt-oss 的工具调用。`form/schema.rs` 与 `form/call.rs` 构造基于字节的文法，`form/grammar.rs` 用一组栈逐字节跟踪。解码器只看到 `Mold` trait：哪些 token 允许，哪些必须写。最高分 token 被禁止时，先在前 32 个中找，再看整个词表。必须写的部分直接写出，不运行 LM head（4 个 token 起按接力组送入，与简短续读相同），但只写到可能与自由文本合并的 token 之前：预先写出字符串开头的 `"`，会让 Qwen3-4B 写错文件内容的第一个字符（20 个中对 9 个，而不是 17 个），因为它习惯把 `"@` 写成一个 token。`Format::tell` 告诉模型需要单行 JSON；去掉这句话，Qwen4 会先写代码块，被阻止后选出无意义的 token。
 - 工具调用有两种形式。Qwen4、3.6 和 3.5 使用 XML 标签（`api/tools.rs` 中的 `TagCall`）；其他模型使用 JSON（`api/tools/json_call.rs`）。`Tokenizer::call_shape` 说明模型如何开始和结束一次调用。参数边写边发送；类型与声明一致的合法 JSON 会逐字节原样输出。Llama 可能不写开始标签：以 `{` 开头的回答会先保留，确认它调用的是已声明的工具后才作为调用发送，否则作为普通文字发送。Mistral 文件中的模板没有工具部分，因此按 `mistral-common` 实现。参考提示词位于 `ref/fixtures/chat/tools_dense.json`；`dense_tool_prompts_match_the_reference` 用 `LLMK_GGUF` 指定的模型逐 token 比较。
 - 尚不支持 NFC 规范化和图片。
 - 115 个切分样例在 CI 中运行。取自 `llama-tokenize` 的 498 个样例需要模型文件。
@@ -331,7 +334,7 @@ python -X utf8 ref/check.py
 | llmk，`Q4_K_M` | 424 秒 | 6/6 | 2.4 秒 | 45 token/s |
 | llama.cpp b13171，自动分层 | 532 秒 | 6/6 | 1.5 秒 | 31 token/s |
 
-各服务器输出的 token 数不同（8,400 到 12,400），因此总时间只有差距很大时才有意义。`Q4_K_M` 较慢是因为中途内存不足。未通过的一次是模型漏掉了任务中的一个条件；llama.cpp 在一次试运行中也漏掉了同一条件。每次工具调用后续读几百个 token 时，llmk 仍慢于 Strata。 2027 年 1 月 1 日，在 CPU 分担短批之后重新测量，仅修复错误的任务，使用 `shrink` 文件：平均等待从 1.51 秒降到 1.27 秒；读取约 460 token 从 2.01 秒降到 1.60 秒（Strata 1.52），约 700 token 从 2.27 秒降到 1.85 秒（Strata 1.60），22 token 仍为 0.6 秒（Strata 0.4）。
+各服务器输出的 token 数不同（8,400 到 12,400），因此总时间只有差距很大时才有意义。`Q4_K_M` 较慢是因为中途内存不足。未通过的一次是模型漏掉了任务中的一个条件；llama.cpp 在一次试运行中也漏掉了同一条件。每次工具调用后续读几百个 token 时，llmk 仍慢于 Strata。 2027 年 1 月 1 日，在 CPU 分担短批之后重新测量，仅修复错误的任务，使用 `shrink` 文件：平均等待从 1.51 秒降到 1.27 秒；读取约 460 token 从 2.01 秒降到 1.60 秒（Strata 1.52），约 700 token 从 2.27 秒降到 1.85 秒（Strata 1.60），22 token 仍为 0.6 秒（Strata 0.4）。同一天，简短续读改走接力组之后：重放一次 OpenCode 会话中记录的 8 个请求，再追加 8 次简短续读，与 0.1.1 交替运行三轮，每个版本有 30 次 22–32 个 token 的读取。读取从 0.52 秒降到 0.39 秒，等待第一段回答从 0.62 秒降到 0.49 秒（仅 22–23 个 token 的请求：0.64 → 0.50）。输出速度和更长的读取没有变化。
 
 **内存不足时的同一任务**（2027-01-01）。由另一个进程占用内存，使每个服务器启动前只有 19 GB 空闲。OpenCode 对每个服务器执行修复错误的任务 6 次，轮换两轮，每次限时 5 分钟。
 
@@ -386,7 +389,7 @@ python -X utf8 ref/check.py
 | 更宽松的猜测规则 | 普通文本 ×0.64–0.92 | 猜错的代价高于猜对的收益 |
 | 检验时所有专家都用 CPU 计算 | 22 对 49 | |
 | 检验时按专家合并 token | 41.5 → 41.2 毫秒 | 未命中的专家通常只有一个 token 使用 |
-| 把 JSON 中必须写的部分成批送入 | 14 个 token：194 → 546 毫秒 | 即使确定后面的 token 也没有帮助：每个 token 都有自己未命中的专家 |
+| 把 JSON 中必须写的整段作为一组送入 | 14 个 token：194 → 546 毫秒 | 每个 token 都有自己未命中的专家，CPU 来不及应答。每组最多 7 个 token 则比逐个送入更快 |
 
 **内核与调度**
 

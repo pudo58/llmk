@@ -114,6 +114,28 @@ impl ExpModel {
         self.chunk_decode(seq, session, embeds, tokens, None)
     }
 
+    /// Nạp `tokens` đã biết trong một lô tiếp sức: trùng bit với chạy từng token khi expert trên card
+    /// không đổi, và không tính đầu ra. `false`: đường này không chạy được, chưa đổi trạng thái nào.
+    pub(crate) fn read_lot(
+        &self,
+        seq: &mut ExpSequence,
+        session: &mut Session,
+        embeds: &[Vec<f32>],
+        tokens: &[u32],
+    ) -> Result<bool, ExpError> {
+        if tokens.len() < 2 || !crate::gpu::gpu_on() || !self.plan.card_router() {
+            return Ok(false);
+        }
+        if self.lengthen(seq, tokens.len())? {
+            return Ok(false);
+        }
+        let Some((mark, _)) = self.verify_lot(seq, session, embeds, tokens)? else {
+            return Ok(false);
+        };
+        self.lot_settle(seq, session, mark.n, mark.n)?;
+        Ok(true)
+    }
+
     /// Lô nhỏ trên cache expert đã nóng: MoE như decode (trúng trên card, trượt về CPU).
     pub(super) fn chunk_decode(
         &self,

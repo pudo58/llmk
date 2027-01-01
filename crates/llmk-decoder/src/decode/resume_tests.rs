@@ -271,6 +271,46 @@ fn a_stalled_answer_recovers() {
     }
 }
 
+/// Vài token nối tiếp đi theo lô tiếp sức (`FEW_LOT`) phải cho đúng logits của nạp từng token. Lúc nào
+/// cũng đòi đường lô chạy thật; chỉ so từng bit khi expert trên card không đổi.
+#[test]
+#[ignore = "LLMK_GGUF, LLMK_TEST_GPU"]
+fn a_short_follow_up_reads_in_lots() {
+    if !llmk_env::TEST_GPU.on() || llmk_env::LONG_CTX.is_set() {
+        return;
+    }
+    let base = prompt(80);
+    let (first, more) = base.split_at(60);
+    let mut case = Case::open();
+    let relays = |case: &Case| crate::decoder::relay_state(&case.session.dec).unwrap().1;
+    let (answer, _) = case.ask(first, first.len() - 2, 8);
+    let next = [first, &answer[..], more].concat();
+    // 20 token nối tiếp là ba lô, rồi một bước sinh token.
+    let before = relays(&case);
+    let (_, kept) = case.ask(&next, next.len() - 1, 1);
+    assert_eq!(kept as usize, first.len() + answer.len() - 1);
+    let ran = relays(&case) - before;
+    assert!(
+        (1..=4).contains(&ran),
+        "nối tiếp không đi theo lô: {ran} lượt"
+    );
+    let lots = case.logits(7);
+
+    case.session.dec.shelf.clear(true);
+    case.forget();
+    let (again, _) = case.ask(first, first.len() - 2, 8);
+    let seen = case.session.dec.tokens_seen() as usize;
+    for &id in &next[seen..] {
+        case.session.dec.step_token(id, false).unwrap();
+    }
+    let steps = case.logits(7);
+    case.forget();
+    if case.exact() {
+        assert_eq!(again, answer);
+        assert!(lots == steps, "lô lệch với từng token");
+    }
+}
+
 fn check(len: usize) {
     let base = prompt(len + 20);
     let (first, more) = base.split_at(len);

@@ -31,6 +31,7 @@ Trừ khi ghi khác, số đo lấy trên RTX 4060 8 GB, i5-13400F, 32 GB DDR4-2
 | API và trang chat | `llmk-cli/src/api.rs`, `api/answer.rs`, `api/page/` |
 | Đọc prompt theo lô | `llmk-decoder/src/exp/forward/chunk.rs` rồi `chunk_layer.rs` |
 | Một token khi viết | `llmk-decoder/src/exp/forward/step.rs`, `relay.rs` |
+| Vài token nối tiếp, đoạn khuôn bắt buộc | `llmk-decoder/src/decoder/known.rs`, `exp/forward/lot.rs` |
 | Expert nào nằm trên card | `llmk-decoder/src/exp/copy_plan/`, `gpu/rt/cache.rs` |
 | Kernel card | `llmk-decoder/src/gpu/gen_*.py`, `gpu/drv/` |
 | Tensor nằm ở RAM, VRAM hay SSD | `llmk-core/src/plan/` |
@@ -126,6 +127,8 @@ Cả lô (4.096 token; Qwen4 đọc quá 8.192 token mà đủ VRAM thì 8.192 h
 
 - CPU tính expert nguội (`ffn/cold_host.rs`) trong lúc card chép và tính phần còn lại. Expert ít token nhất đi trước, tới khi số lượt nhân trên CPU bằng số expert còn phải chép. Chọn chỉ theo số token, nên kết quả không phụ thuộc expert nào đang nằm trên card. Activation tách thành phần thô và phần dư, mỗi phần 8 bit, vì chỉ phần thô như lúc viết thì trượt cổng KL (95,5 bước vượt trần). Lượt nhân thứ hai lấy trọng số từ cache nên gần như không chậm thêm.
 - Expert của lớp đã xong bị đẩy trước (`keep_later`). Đẩy theo LRU thường thì expert của các lớp sau bị mất ngay trước khi tới lượt: lô 500 token chỉ dùng lại được 400 trong 2.750 expert đang có trên card, giờ là khoảng 2.000.
+
+**Nối tiếp từ 32 token trở xuống** (`STEP_MAX`), như kết quả của một lần gọi tool ngắn, không đi đường lô ở trên: lô ngắn tốn gần bằng lô dài và đổi expert đang nằm trên card. Các token này đi theo lô tiếp sức 7 token (`FEW_LOT`, `decoder/known.rs`). Đó là đường của lượt kiểm token đoán, nhưng không tính đầu ra: card tính cả lô, CPU tính expert trượt. Kết quả trùng bit với đi từng token khi expert trên card không đổi (test `a_short_follow_up_reads_in_lots`). Một lô tốn khoảng 10 ms cộng 11 ms mỗi token và dồn khoảng 5 ms chép expert sang bước kế, còn một bước tốn 17,5 ms, nên phần lẻ dưới 4 token (`FEW_LOT_MIN`) vẫn đi từng token. Lô dài hơn không lợi thêm vì mỗi token mang theo expert trượt riêng: với 22–32 token mới, đọc mất 0,50 giây khi đi từng token, 0,41 với lô 5, 0,38 với lô 7, 0,41 với lô 9, 0,43 với lô 11 và 0,77 với lô 15. Đoạn khuôn bắt buộc của lời gọi tool dùng cùng hàm: đoạn 5 token 92 → 64 ms, chưa kể khoảng 5 ms dồn sang bước kế.
 
 **Cuối lô.** Cache card hạ về sức chứa dùng khi viết, rồi nạp các expert hay dùng trong 128 token cuối.
 
@@ -261,7 +264,7 @@ Test cần model thật đều `#[ignore]`; dòng `ignore` ghi biến cần đ�
 - Qwen3.6 bỏ phần suy nghĩ trước câu hỏi cuối và chỉ nhận `system` ở đầu.
 - Với Mistral, `system` đứng trước câu hỏi đầu như llama.cpp; template trong file thì từ chối nó.
 - gpt-oss viết câu trả lời thành nhiều lượt: `analysis` là phần suy nghĩ, `final` là câu trả lời, và lượt có người nhận `to=functions.tên` là lời gọi tool. `text/turns.rs` đọc các lượt đó, `form/turns.rs` ép tên tool ở đầu lượt rồi ép tham số. Khai báo tool viết bằng TypeScript (`tools/typescript.rs`), giữ cả khoảng trắng lạ của template. Lúc tắt suy nghĩ mà có tool, prompt mang sẵn một câu suy nghĩ ngắn (`OSS_DECIDE`): để trống thì bản 20b gọi tool cho hơn nửa số câu hỏi thường.
-- Khuôn câu trả lời (`api/form.rs`) dùng cho `response_format` và lời gọi tool của các model Qwen và gpt-oss. `form/schema.rs` và `form/call.rs` dựng một văn phạm trên byte, `form/grammar.rs` đi theo từng byte bằng một tập ngăn xếp. Decoder chỉ thấy trait `Mold`: token nào được phép, và đoạn nào bắt buộc. Khi token điểm cao nhất bị cấm thì thử tiếp trong 32 token đứng đầu, không có mới xét cả từ vựng. Đoạn bắt buộc được viết thẳng, không chạy LM head, nhưng chỉ tới trước token có thể dính với chữ tự do: viết sẵn dấu `"` mở chuỗi làm Qwen3-4B sai ký tự đầu của nội dung file (đúng 9/20 so với 17/20), vì nó quen viết `"@` thành một token. `Format::tell` báo cho model cần JSON một dòng; bỏ câu đó thì Qwen4 mở khối mã, bị chặn, rồi nhặt token vô nghĩa.
+- Khuôn câu trả lời (`api/form.rs`) dùng cho `response_format` và lời gọi tool của các model Qwen và gpt-oss. `form/schema.rs` và `form/call.rs` dựng một văn phạm trên byte, `form/grammar.rs` đi theo từng byte bằng một tập ngăn xếp. Decoder chỉ thấy trait `Mold`: token nào được phép, và đoạn nào bắt buộc. Khi token điểm cao nhất bị cấm thì thử tiếp trong 32 token đứng đầu, không có mới xét cả từ vựng. Đoạn bắt buộc được viết thẳng, không chạy LM head (từ 4 token thì theo lô tiếp sức, như phần nối tiếp ngắn), nhưng chỉ tới trước token có thể dính với chữ tự do: viết sẵn dấu `"` mở chuỗi làm Qwen3-4B sai ký tự đầu của nội dung file (đúng 9/20 so với 17/20), vì nó quen viết `"@` thành một token. `Format::tell` báo cho model cần JSON một dòng; bỏ câu đó thì Qwen4 mở khối mã, bị chặn, rồi nhặt token vô nghĩa.
 - Lời gọi tool có hai dạng. Qwen4, 3.6 và 3.5 viết thẻ XML (`TagCall` trong `api/tools.rs`); các model khác viết JSON (`api/tools/json_call.rs`). `Tokenizer::call_shape` cho biết model mở và đóng lời gọi thế nào. Tham số được gửi dần ngay khi model viết; JSON đúng và đúng kiểu đã khai báo thì ra nguyên từng byte. Llama có thể gọi mà không viết thẻ mở: câu trả lời bắt đầu bằng `{` được giữ lại tới khi biết chắc nó gọi một tool đã khai báo, không phải thì gửi đi như chữ thường. Template trong file Mistral không có tool, nên phần này theo `mistral-common`. Prompt mẫu nằm ở `ref/fixtures/chat/tools_dense.json`; `dense_tool_prompts_match_the_reference` so từng token trên model trong `LLMK_GGUF`.
 - Chưa có chuẩn hoá NFC và ảnh.
 - 115 mẫu tách đoạn chạy trong CI. 498 mẫu lấy từ `llama-tokenize` cần file model.
@@ -331,7 +334,7 @@ So với llama.cpp b13171 cùng máy, cùng file, đo ngày 12/12: viết sau pr
 | llmk, `Q4_K_M` | 424 giây | 6/6 | 2,4 giây | 45 token/s |
 | llama.cpp b13171, tự chia lớp | 532 giây | 6/6 | 1,5 giây | 31 token/s |
 
-Số token mỗi bên viết khác nhau (8.400 tới 12.400), nên tổng thời gian chỉ so được ở mức lớn. `Q4_K_M` chậm vì máy hụt RAM giữa chừng. Lượt trật là model quên một điều kiện của đề; llama.cpp cũng quên đúng điều đó ở một lượt thử. llmk còn thua Strata ở đọc nối vài trăm token sau mỗi lần gọi tool. Đo lại ngày 01/01/2027 sau khi lô ngắn được CPU gánh bớt, riêng việc sửa lỗi, llmk với file `shrink`: đợi trung bình 1,51 → 1,27 giây; lượt đọc khoảng 460 token 2,01 → 1,60 giây (Strata 1,52), khoảng 700 token 2,27 → 1,85 (Strata 1,60), 22 token vẫn 0,6 (Strata 0,4).
+Số token mỗi bên viết khác nhau (8.400 tới 12.400), nên tổng thời gian chỉ so được ở mức lớn. `Q4_K_M` chậm vì máy hụt RAM giữa chừng. Lượt trật là model quên một điều kiện của đề; llama.cpp cũng quên đúng điều đó ở một lượt thử. llmk còn thua Strata ở đọc nối vài trăm token sau mỗi lần gọi tool. Đo lại ngày 01/01/2027 sau khi lô ngắn được CPU gánh bớt, riêng việc sửa lỗi, llmk với file `shrink`: đợi trung bình 1,51 → 1,27 giây; lượt đọc khoảng 460 token 2,01 → 1,60 giây (Strata 1,52), khoảng 700 token 2,27 → 1,85 (Strata 1,60), 22 token vẫn 0,6 (Strata 0,4). Cũng ngày đó, sau khi phần nối tiếp ngắn đi theo lô tiếp sức: phát lại 8 yêu cầu đã ghi của một phiên OpenCode rồi thêm 8 lượt nối ngắn, ba vòng xen kẽ với bản 0.1.1, mỗi bản 30 lượt đọc 22–32 token. Đọc 0,52 → 0,39 giây, đợi tới mẩu trả lời đầu 0,62 → 0,49 giây (riêng lượt 22–23 token 0,64 → 0,50). Tốc độ viết và các lượt đọc dài hơn không đổi.
 
 **Cũng việc đó lúc máy hụt RAM** (01/01/2027). Một tiến trình khác giữ bớt RAM để máy còn 19 GB trống trước khi mỗi máy chủ mở. OpenCode làm việc sửa lỗi 6 lượt mỗi máy chủ, hai vòng xoay, mỗi lượt tối đa 5 phút.
 
@@ -386,7 +389,7 @@ Expert được đọc bởi sáu luồng giữ sẵn (`session/early.rs`), mỗ
 | Luật đoán lỏng hơn | ×0,64–0,92 trên văn bản thường | Đoán sai đắt hơn đoán đúng được lợi |
 | Tính mọi expert của lượt kiểm trên CPU | 22 so với 49 | |
 | Gom token theo expert trong lượt kiểm | 41,5 → 41,2 ms | Expert trượt thường chỉ có một token dùng |
-| Nạp đoạn JSON bắt buộc theo lô | 14 token: 194 → 546 ms | Biết chắc token kế vẫn không giúp gì: mỗi token có expert trượt riêng |
+| Nạp cả đoạn JSON bắt buộc thành một lô | 14 token: 194 → 546 ms | Mỗi token có expert trượt riêng, CPU trả lời không kịp. Lô tối đa 7 token thì nhanh hơn đi từng token |
 
 **Kernel và lịch chạy**
 

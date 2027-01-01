@@ -20,6 +20,15 @@ pub const PREFILL_TAIL_SMALL_RAM: usize = 128;
 /// lô ngắn tốn gần bằng lô dài và đổi expert đang nằm trên card.
 pub const STEP_MAX: usize = 32;
 
+/// Số token mỗi lô tiếp sức khi nạp token đã biết: vài token nối tiếp (`STEP_MAX`) và đoạn khuôn bắt buộc.
+/// Bằng lượt kiểm rẻ nhất tính trên mỗi token (`VERIFY_AUTO + 1`); lô dài hơn mang theo nhiều expert trượt
+/// riêng nên CPU trả lời không kịp, lô 15 token còn chậm hơn đi từng token.
+pub const FEW_LOT: usize = 7;
+
+/// Lô ngắn nhất còn lợi rõ so với đi từng token. Trên RTX 4060 một lô tốn khoảng 10 ms cộng 11 ms mỗi
+/// token, và dồn khoảng 5 ms chép expert sang bước kế; một bước khoảng 17,5 ms.
+pub const FEW_LOT_MIN: usize = 4;
+
 /// Số mốc quay về được của một hội thoại (`Resume::mark_turn`), mỗi mốc giữ một bản trạng thái DeltaNet
 /// trong RAM.
 pub const TURN_MARKS: usize = 4;

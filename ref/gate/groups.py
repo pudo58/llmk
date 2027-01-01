@@ -35,6 +35,8 @@ CHAT = [
     ("đổi sang chuỗi dài giữa chừng", dict(TEST_GPU=1, LONG_CTX=2040), ["--lib", "resumed_turns_cross"], 1),
     ("CPU nghẽn giữa câu trả lời", STALL, ["--lib", "a_stalled_answer"], 1),
     ("lô đoán, shared khác kiểu nén", dict(TEST_GPU=1), ["--lib", "mixed_shared_type"], 1),
+    ("nối tiếp ngắn theo lô, trùng bit", dict(TEST_GPU=1, GPU_INSERT=0, PREFILL_GPU=0, PREFILL_WARM=0),
+     ["--lib", "a_short_follow_up"], 1),
 ]
 
 

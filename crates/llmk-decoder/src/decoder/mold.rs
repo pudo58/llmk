@@ -89,7 +89,8 @@ pub(crate) trait WriteSure {
     /// Viết `must` sau `token`, và cả token kế khi còn phải hỏi model. Chuỗi giữ `token` và mọi token trả về
     /// trừ token cuối, trừ khi câu trả lời xong ở đây.
     ///
-    /// Đi từng token, chỉ bỏ LM head: gộp thành lô thì mỗi token kéo theo expert trượt riêng, chậm hơn.
+    /// Đoạn bắt buộc không chạy LM head và đi theo lô tiếp sức ngắn (`ReadKnown::read_known`). Gộp cả
+    /// đoạn thành một lô thì chậm hơn đi từng token: mỗi token kéo theo expert trượt riêng.
     fn write_sure(
         &mut self,
         token: u32,
@@ -115,10 +116,12 @@ impl WriteSure for GreedyDecoder {
             return Ok(out);
         }
         let mut last = token;
+        let mut known = Vec::with_capacity(must.len());
         for &id in must {
-            self.step_token(last, false)?;
+            known.push(last);
             last = id;
         }
+        self.read_known(&known)?;
         // Đoạn bắt buộc còn dài thì để lượt sau viết tiếp.
         if mold.must(1).is_empty() {
             let dice = dice.map(|dice| Dice {
