@@ -196,7 +196,13 @@ fn miss_plans(
         for &i in &miss {
             let id = route.ids()[i];
             if id as usize >= cfg.experts {
-                return Err(ExpError::Layout("moe_route trả ID expert lệch".into()));
+                return Err(ExpError::Layout(
+                    llmk_env::tr!(
+                        "moe_route trả ID expert lệch",
+                        "moe_route returned a bad expert ID"
+                    )
+                    .into(),
+                ));
             }
             weights.push(route.weight(i));
             let k = ExpertKey {
@@ -329,7 +335,11 @@ fn miss_layer(
             .map_err(layout_err)?;
         if !ran {
             return Err(SessionError::ExpertLayout(
-                "moe_mma: expert rời card giữa lô".into(),
+                llmk_env::tr!(
+                    "moe_mma: expert rời card giữa lô",
+                    "moe_mma: expert left the card mid-batch"
+                )
+                .into(),
             ));
         }
     }

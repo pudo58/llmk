@@ -29,6 +29,7 @@
 
 - **Một file một nhóm chức năng.** Đặt tên module theo việc nó làm (`miss_card`, `chunk_layer`), không đặt `utils` hay `misc`.
 - **Doc tiếng Việt, ngắn.** Nói hàm làm gì và bất biến cần giữ (ví dụ "trùng bit với đường cũ", "flush combine trước launch"). Không kể lại lịch sử thay đổi trong doc.
+- **Chữ in ra cho người dùng viết hai thứ tiếng.** Thông báo, câu báo lỗi và trợ giúp đi qua `llmk_env::tr!`, `text!`, `say!`, `show!`, `put!` hay `putln!`: tiếng Việt trước, tiếng Anh sau, cùng placeholder và cùng thứ tự. Câu cho người viết code (`expect`, `assert!`, `panic!`) chỉ cần tiếng Việt. Chuỗi dùng làm khoá lưu xuống file thì không dịch. Chữ của trang chat thêm vào `TEXT` trong `api/page/page.js`. Thư viện mặc định tiếng Việt, `llmk` chọn theo `LLMK_LANG` rồi theo hệ điều hành; test chạy binary gọi `llmk_env::scrub` nên luôn đọc tiếng Việt. `python -X utf8 ref/lang_check.py` liệt kê chuỗi còn thiếu bản tiếng Anh, và `ref/check.py code` chạy nó.
 - **Không đổi logic khi tách.** Một thay đổi tách file và một thay đổi sửa phép tính là hai patch riêng. Patch tách file phải cho dump logits trùng byte ở ba nhóm `prompts`, `loading` và `configs` của `ref/check.py`.
 - **Trước khi báo xong:** chạy `python -X utf8 ref/check.py`, phải in `ĐẠT`. Lệnh này gồm định dạng, giới hạn của repo, clippy, test, biên dịch cho ARM và các phép so logits trên model thật ([cách kiểm](docs/DEVELOPER.vi.md#kiểm-một-thay-đổi)). Máy không có card thì chạy `ref/check.py code` và nói rõ phần card chưa kiểm.
 

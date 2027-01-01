@@ -28,7 +28,7 @@ impl GatherPlan {
     ) -> Result<(u64, R), SessionError> {
         if rows.iter().any(|&row| u64::from(row) >= self.rows) {
             return Err(SessionError::ExpertLayout(
-                "hàng vượt kích thước bảng".into(),
+                llmk_env::tr!("hàng vượt kích thước bảng", "row exceeds the table size").into(),
             ));
         }
         let Ok(mut reader) = session.expert_cache.reader_mut().reopen_buffered() else {
@@ -54,9 +54,11 @@ impl GatherPlan {
                 )
             })?;
             let output = work(session);
-            let bytes = read
-                .join()
-                .map_err(|_| SessionError::ExpertLayout("luồng gom hàng dừng".into()))??;
+            let bytes = read.join().map_err(|_| {
+                SessionError::ExpertLayout(
+                    llmk_env::tr!("luồng gom hàng dừng", "row gather thread stopped").into(),
+                )
+            })??;
             Ok((bytes, output))
         });
         session.row_cache = cache;
@@ -73,7 +75,13 @@ impl Session {
         f: impl FnOnce(&[u8]) -> Result<R, SessionError>,
     ) -> Result<R, SessionError> {
         let catalog = self.catalog.as_ref().ok_or_else(|| {
-            SessionError::ExpertLayout("model không có expert routed để cache".into())
+            SessionError::ExpertLayout(
+                llmk_env::tr!(
+                    "model không có expert routed để cache",
+                    "model has no routed experts to cache"
+                )
+                .into(),
+            )
         })?;
         let len = catalog.slot_bytes();
         let slot = self.expert_cache.acquire_fill(key, len, |reader, buf| {
@@ -100,7 +108,13 @@ impl Session {
         f: impl FnOnce(&[&[u8]]) -> Result<R, SessionError>,
     ) -> Result<R, SessionError> {
         let catalog = self.catalog.as_ref().ok_or_else(|| {
-            SessionError::ExpertLayout("model không có expert routed để cache".into())
+            SessionError::ExpertLayout(
+                llmk_env::tr!(
+                    "model không có expert routed để cache",
+                    "model has no routed experts to cache"
+                )
+                .into(),
+            )
         })?;
         let len = catalog.slot_bytes();
         self.expert_cache.want(keys);
@@ -181,7 +195,13 @@ impl Session {
             return self.with_experts(keys, |blobs| f(&ExpertStream::ready(blobs)));
         }
         let catalog = self.catalog.as_ref().ok_or_else(|| {
-            SessionError::ExpertLayout("model không có expert routed để cache".into())
+            SessionError::ExpertLayout(
+                llmk_env::tr!(
+                    "model không có expert routed để cache",
+                    "model has no routed experts to cache"
+                )
+                .into(),
+            )
         })?;
         let len = catalog.slot_bytes();
         let big = len >= SPLIT_FROM;
@@ -320,14 +340,18 @@ impl Session {
     }
 
     pub fn gather_plan(&self, name: &str) -> Result<GatherPlan, SessionError> {
-        let tensor = self
-            .tensor_named(name)?
-            .ok_or_else(|| SessionError::ExpertLayout(format!("không thấy tensor {name}")))?;
+        let tensor = self.tensor_named(name)?.ok_or_else(|| {
+            SessionError::ExpertLayout(llmk_env::text!(
+                "không thấy tensor {name}",
+                "tensor {name} not found"
+            ))
+        })?;
         match tensor.class {
             TensorClass::Gather | TensorClass::Ngram => {}
             _ => {
-                return Err(SessionError::ExpertLayout(format!(
+                return Err(SessionError::ExpertLayout(llmk_env::text!(
                     "tensor {} không phải gather/ngram",
+                    "tensor {} is not gather/ngram",
                     tensor.name
                 )));
             }
@@ -337,26 +361,45 @@ impl Session {
             .last()
             .copied()
             .filter(|n| *n > 0)
-            .ok_or_else(|| SessionError::ExpertLayout("tensor không có chiều gather".into()))?;
-        let row_bytes = tensor
-            .nbytes
-            .checked_div(axis)
-            .ok_or_else(|| SessionError::ExpertLayout("kích thước hàng không nguyên".into()))?;
+            .ok_or_else(|| {
+                SessionError::ExpertLayout(
+                    llmk_env::tr!(
+                        "tensor không có chiều gather",
+                        "tensor has no gather dimension"
+                    )
+                    .into(),
+                )
+            })?;
+        let row_bytes = tensor.nbytes.checked_div(axis).ok_or_else(|| {
+            SessionError::ExpertLayout(
+                llmk_env::tr!(
+                    "kích thước hàng không nguyên",
+                    "row size is not a whole number"
+                )
+                .into(),
+            )
+        })?;
         let base = self
             .index
             .data_start
             .checked_add(tensor.offset)
-            .ok_or_else(|| SessionError::ExpertLayout("offset tensor tràn".into()))?;
+            .ok_or_else(|| {
+                SessionError::ExpertLayout(
+                    llmk_env::tr!("offset tensor tràn", "tensor offset overflow").into(),
+                )
+            })?;
         if !tensor.nbytes.is_multiple_of(axis) || row_bytes == 0 {
-            return Err(SessionError::ExpertLayout(format!(
-                "kích thước hàng {name} không hợp lệ"
+            return Err(SessionError::ExpertLayout(llmk_env::text!(
+                "kích thước hàng {name} không hợp lệ",
+                "invalid row size for {name}"
             )));
         }
         Ok(GatherPlan {
             base,
             rows: axis,
-            row_bytes: usize::try_from(row_bytes)
-                .map_err(|_| SessionError::ExpertLayout("hàng quá lớn".into()))?,
+            row_bytes: usize::try_from(row_bytes).map_err(|_| {
+                SessionError::ExpertLayout(llmk_env::tr!("hàng quá lớn", "row is too large").into())
+            })?,
             ty: tensor.ty,
         })
     }
@@ -370,7 +413,7 @@ impl Session {
     ) -> Result<u64, SessionError> {
         if row_indices.iter().any(|&row| u64::from(row) >= table.rows) {
             return Err(SessionError::ExpertLayout(
-                "hàng vượt kích thước bảng".into(),
+                llmk_env::tr!("hàng vượt kích thước bảng", "row exceeds the table size").into(),
             ));
         }
         let _hush = self.expert_cache.hush();
@@ -471,7 +514,15 @@ fn read_split(readers: &mut [FileReader], pieces: Vec<(u64, &mut [u8])>) -> Resu
             .iter_mut()
             .map(|reader| scope.spawn(|| work(reader)))
             .collect();
-        let dead = || Err(CacheError::Io("luồng đọc expert dừng bất thường".into()));
+        let dead = || {
+            Err(CacheError::Io(
+                llmk_env::tr!(
+                    "luồng đọc expert dừng bất thường",
+                    "expert reader thread stopped unexpectedly"
+                )
+                .into(),
+            ))
+        };
         let done = threads
             .into_iter()
             .map(|t| t.join().unwrap_or_else(|_| dead()));

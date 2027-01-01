@@ -173,8 +173,9 @@ impl PinOps for Device {
                 } else if len > PIN_MIN && take > 1 {
                     take /= 2;
                 } else {
-                    eprintln!(
+                    llmk_env::say!(
                         "llmk: cuMemHostRegister từ chối ở {:.2} GiB (mã {code}), phần còn lại chép như cũ",
+                        "llmk: cuMemHostRegister refused at {:.2} GiB (code {code}), the rest is copied as before",
                         bytes as f64 / (1u64 << 30) as f64
                     );
                     full = true;

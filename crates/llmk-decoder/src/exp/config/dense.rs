@@ -12,32 +12,52 @@ pub(super) fn load(index: &GgufIndex, arch: &str) -> Result<ExpConfig, String> {
         index
             .meta_f64(&name)
             .map(|v| v as f32)
-            .ok_or_else(|| format!("thiếu {name}"))
+            .ok_or_else(|| llmk_env::text!("thiếu {name}", "missing {name}"))
     };
     let or = |rest: &str, other: usize| match index.meta_u64(&key(rest)) {
-        Some(n) => usize::try_from(n).map_err(|_| format!("{} quá lớn", key(rest))),
+        Some(n) => usize::try_from(n)
+            .map_err(|_| llmk_env::text!("{} quá lớn", "{} is too large", key(rest))),
         None => Ok(other),
     };
     if or("expert_count", 0)? != 0 {
-        return Err(format!("{arch} có expert chưa hỗ trợ"));
+        return Err(llmk_env::text!(
+            "{arch} có expert chưa hỗ trợ",
+            "{arch} with experts is not supported yet"
+        ));
     }
     let n_layers = need("block_count")?;
     let hidden = need("embedding_length")?;
     let n_q = need("attention.head_count")?;
     let n_kv = or("attention.head_count_kv", n_q)?;
     if n_layers == 0 || hidden == 0 {
-        return Err("block_count và embedding_length phải lớn hơn 0".into());
+        return Err(llmk_env::tr!(
+            "block_count và embedding_length phải lớn hơn 0",
+            "block_count and embedding_length must be greater than 0"
+        )
+        .into());
     }
     if n_kv == 0 || n_q == 0 || !n_q.is_multiple_of(n_kv) {
-        return Err("head Q không chia hết cho head KV".into());
+        return Err(llmk_env::tr!(
+            "head Q không chia hết cho head KV",
+            "Q head count is not divisible by KV head count"
+        )
+        .into());
     }
     let head_dim = or("attention.key_length", hidden / n_q)?;
     if or("attention.value_length", head_dim)? != head_dim {
-        return Err("attention.value_length khác key_length".into());
+        return Err(llmk_env::tr!(
+            "attention.value_length khác key_length",
+            "attention.value_length differs from key_length"
+        )
+        .into());
     }
     let rope_dim = or("rope.dimension_count", head_dim)?;
     if head_dim == 0 || rope_dim != head_dim || !rope_dim.is_multiple_of(2) {
-        return Err("rope.dimension_count phải chẵn và bằng key_length".into());
+        return Err(llmk_env::tr!(
+            "rope.dimension_count phải chẵn và bằng key_length",
+            "rope.dimension_count must be even and equal to key_length"
+        )
+        .into());
     }
     qwen3::plain_rope(index, arch)?;
     let cfg = ExpConfig {
@@ -111,7 +131,11 @@ fn check(index: &GgufIndex, cfg: &ExpConfig) -> Result<(), String> {
         ),
     };
     if let Some(odd) = index.tensors.iter().find(|t| !known(&t.name)) {
-        return Err(format!("tensor {} chưa hỗ trợ", odd.name));
+        return Err(llmk_env::text!(
+            "tensor {} chưa hỗ trợ",
+            "tensor {} is not supported yet",
+            odd.name
+        ));
     }
     expect(index, "output_norm.weight", &[h], Kind::F32)?;
     if index.tensors.iter().any(|t| t.name == "rope_freqs.weight") {

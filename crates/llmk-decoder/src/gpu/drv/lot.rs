@@ -185,7 +185,10 @@ impl LotOps for Device {
             || !quant(w.down)
             || !quant(w.up)
         {
-            return Err(GpuError::msg("HC của lô lệch kích thước"));
+            return Err(GpuError::msg(llmk_env::tr!(
+                "HC của lô lệch kích thước",
+                "HC batch size mismatch"
+            )));
         }
         self.bind()?;
         let a = self.lot.at;
@@ -260,7 +263,10 @@ impl LotOps for Device {
             || (l.qkv.rows, l.beta.rows, l.proj.rows, l.proj.cols) != (12_288, 64, hidden, 4096)
             || saves.len() + 1 != n
         {
-            return Err(GpuError::msg("DeltaNet của lô lệch kích thước"));
+            return Err(GpuError::msg(llmk_env::tr!(
+                "DeltaNet của lô lệch kích thước",
+                "DeltaNet batch size mismatch"
+            )));
         }
         self.bind()?;
         let a = self.lot.at;
@@ -312,7 +318,10 @@ impl LotOps for Device {
         let [n, _, hidden, _] = self.lot.shape;
         let [mq, mk, mv, mi] = j.mats;
         let Some(&(kv, cap, have)) = self.attn_kv.get(j.slot) else {
-            return Err(GpuError::msg("KV attention chưa cấp"));
+            return Err(GpuError::msg(llmk_env::tr!(
+                "KV attention chưa cấp",
+                "attention KV is not allocated"
+            )));
         };
         if kv == 0
             || have + n > cap
@@ -321,7 +330,10 @@ impl LotOps for Device {
             || !matches!(mi.rows, 0 | 128)
             || j.pick.is_some_and(|q| q.rows != 512 || mi.rows != 128)
         {
-            return Err(GpuError::msg("attention của lô lệch kích thước"));
+            return Err(GpuError::msg(llmk_env::tr!(
+                "attention của lô lệch kích thước",
+                "attention batch size mismatch"
+            )));
         }
         self.bind()?;
         let a = self.lot.at;
@@ -384,7 +396,10 @@ impl LotOps for Device {
             } else if have + t < DENSE_MAX {
                 cell.head
             } else {
-                return Err(GpuError::msg("chuỗi quá dài để nhìn mọi vị trí"));
+                return Err(GpuError::msg(llmk_env::tr!(
+                    "chuỗi quá dài để nhìn mọi vị trí",
+                    "sequence is too long to attend to all positions"
+                )));
             };
             self.attention_core_rows(
                 1,
@@ -414,7 +429,10 @@ impl LotOps for Device {
             || !same(su.kind, w.kinds[0])
             || !same(sd.kind, w.kinds[1])
         {
-            return Err(GpuError::msg("MoE của lô lệch kích thước"));
+            return Err(GpuError::msg(llmk_env::tr!(
+                "MoE của lô lệch kích thước",
+                "MoE batch size mismatch"
+            )));
         }
         self.bind()?;
         let a = self.lot.at;

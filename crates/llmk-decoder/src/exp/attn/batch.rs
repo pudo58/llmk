@@ -258,9 +258,9 @@ fn select_rows(
         }
     });
     for (dst, src) in selected.iter_mut().zip(results) {
-        *dst = src
-            .into_inner()
-            .ok_or_else(|| ExpError::Layout("thiếu hàng indexer".into()))??;
+        *dst = src.into_inner().ok_or_else(|| {
+            ExpError::Layout(llmk_env::tr!("thiếu hàng indexer", "missing indexer row").into())
+        })??;
     }
     Ok(())
 }

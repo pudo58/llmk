@@ -98,7 +98,7 @@ impl LayerRun<'_> {
         };
         let ple = self.ples[t]
             .as_deref()
-            .ok_or_else(|| ExpError::Layout("thiếu PLE".into()))?;
+            .ok_or_else(|| ExpError::Layout(llmk_env::tr!("thiếu PLE", "missing PLE").into()))?;
         let tick = cx.tick();
         crate::gpu::res_read(&mut seq.state.residual)?;
         super::super::ple::apply(session, &self.model.cfg, &mut seq.state, pw, ple)?;
@@ -157,7 +157,11 @@ impl LayerRun<'_> {
         let cfg = &self.model.cfg;
         let tick = cx.tick();
         let job = deltanet::chunk_job(session, cfg, &seq.state, self.layer, w, cx.d2buf)
-            .ok_or_else(|| ExpError::Layout("thiếu trọng số DeltaNet".into()))?;
+            .ok_or_else(|| {
+                ExpError::Layout(
+                    llmk_env::tr!("thiếu trọng số DeltaNet", "missing DeltaNet weights").into(),
+                )
+            })?;
         let mut all = vec![0.; cx.n * (cx.nba + cx.hcp)];
         let ran = crate::gpu::delta_dense(&mut cx.dense, &job, cx.n, bab, &mut all, cx.ys)?;
         if ran {
@@ -221,12 +225,15 @@ impl LayerRun<'_> {
             let xt = cx.d2buf + (t * cx.hidden * 4) as u64;
             if !hc_done {
                 self.ple_token(cx, seq, session, t)?;
-                let what = format_args!("HC lớp {}", self.layer);
+                let word = llmk_env::tr!("lớp", "layer");
+                let what = format_args!("HC {word} {}", self.layer);
                 let x_dev = cx.hc_one(session, cfg, &self.lw.hc_attn, what)?;
                 crate::gpu::dev_copy(xt, x_dev, cx.hidden * 4)?;
                 let inj = crate::gpu::hc_inject_ptr();
                 if inj == 0 {
-                    return Err(ExpError::Layout("thiếu inject HC".into()));
+                    return Err(ExpError::Layout(
+                        llmk_env::tr!("thiếu inject HC", "missing HC inject").into(),
+                    ));
                 }
                 crate::gpu::dev_copy(ib + (t * cx.hcp * 4) as u64, inj, cx.hc * 4)?;
             }

@@ -115,7 +115,11 @@ impl<'a> ExpertStream<'a> {
             waited.fetch_add(start.elapsed().as_nanos() as u64, Ordering::Relaxed);
             let _ = cell.set(data.map_err(CacheError::Io)?);
         }
-        let gone = || SessionError::ExpertLayout("expert chưa đọc".into());
+        let gone = || {
+            SessionError::ExpertLayout(
+                llmk_env::tr!("expert chưa đọc", "expert has not been read").into(),
+            )
+        };
         cell.get().map(Vec::as_slice).ok_or_else(gone)
     }
 
@@ -154,12 +158,11 @@ impl<'a> ExpertStream<'a> {
             Some(Some(Held::Slot(blob))) => return Ok(blob.bytes()?),
             _ => {}
         }
-        let m = self
-            .miss
-            .get(i)
-            .copied()
-            .flatten()
-            .ok_or_else(|| SessionError::ExpertLayout("chỉ số expert lệch".into()))?;
+        let m = self.miss.get(i).copied().flatten().ok_or_else(|| {
+            SessionError::ExpertLayout(
+                llmk_env::tr!("chỉ số expert lệch", "expert index mismatch").into(),
+            )
+        })?;
         if self.pending.is_some() {
             return self.arrive(m);
         }
@@ -225,9 +228,15 @@ fn read_batch(
             .collect();
         let mut out = Ok(());
         for handle in handles {
-            let got = handle
-                .join()
-                .unwrap_or_else(|_| Err(CacheError::Io("luồng đọc expert dừng bất thường".into())));
+            let got = handle.join().unwrap_or_else(|_| {
+                Err(CacheError::Io(
+                    llmk_env::tr!(
+                        "luồng đọc expert dừng bất thường",
+                        "expert reader thread stopped unexpectedly"
+                    )
+                    .into(),
+                ))
+            });
             if out.is_ok() {
                 out = got;
             }
@@ -348,8 +357,11 @@ impl Session {
         } else {
             None
         };
-        let slots = usize::try_from(file.decision.slots)
-            .map_err(|_| SessionError::ExpertLayout("quá nhiều slot cache expert".into()))?;
+        let slots = usize::try_from(file.decision.slots).map_err(|_| {
+            SessionError::ExpertLayout(
+                llmk_env::tr!("quá nhiều slot cache expert", "too many expert cache slots").into(),
+            )
+        })?;
         let mut reader = FileReader::open(path)?;
         let hot_pool = if mapped {
             HotPool::map(std::fs::File::open(path)?, &index)?
@@ -361,7 +373,10 @@ impl Session {
         // rồi giữ trong RAM nên vẫn đọc qua page cache.
         let (mut early, mut slots) = (None, slots);
         if file.decision.mode == ExpertMode::Lru && reader.enable_direct(path)? {
-            eprintln!("llmk: cache expert LRU đọc không đệm");
+            llmk_env::say!(
+                "llmk: cache expert LRU đọc không đệm",
+                "llmk: LRU expert cache uses unbuffered reads"
+            );
             if let Some(catalog) = catalog
                 .as_mut()
                 .filter(|c| c.per_expert_bytes >= SPLIT_FROM)
@@ -440,7 +455,10 @@ impl Session {
     /// Tra tên một lần; đọc lại bằng `resident` không cần băm tên.
     pub fn resident_id(&self, name: &str) -> Result<crate::ResidentId, SessionError> {
         self.hot_pool.id(name).ok_or_else(|| {
-            SessionError::ExpertLayout(format!("tensor resident không có trong HotPool: {name}"))
+            SessionError::ExpertLayout(llmk_env::text!(
+                "tensor resident không có trong HotPool: {name}",
+                "resident tensor not in HotPool: {name}"
+            ))
         })
     }
 
@@ -450,7 +468,10 @@ impl Session {
 
     pub fn resident_tensor(&self, name: &str) -> Result<&[u8], SessionError> {
         self.hot_pool.tensor(name).ok_or_else(|| {
-            SessionError::ExpertLayout(format!("tensor resident không có trong HotPool: {name}"))
+            SessionError::ExpertLayout(llmk_env::text!(
+                "tensor resident không có trong HotPool: {name}",
+                "resident tensor not in HotPool: {name}"
+            ))
         })
     }
 
@@ -468,7 +489,13 @@ impl Session {
 
     pub fn catalog(&self) -> Result<&ExpertCatalog, SessionError> {
         self.catalog.as_ref().ok_or_else(|| {
-            SessionError::ExpertLayout("model không có expert routed để cache".into())
+            SessionError::ExpertLayout(
+                llmk_env::tr!(
+                    "model không có expert routed để cache",
+                    "model has no routed experts to cache"
+                )
+                .into(),
+            )
         })
     }
 

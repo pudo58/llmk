@@ -73,7 +73,7 @@ llmk api --model Qwen4-35B-A3B-Q4_K_M.gguf
 llmk run --chat --model Qwen4-35B-A3B-Q4_K_M.gguf --prompt "你好"
 ```
 
-llmk 会为你的电脑选择显卡、内存和上下文，并打印出来。所有命令和设置见[使用指南](docs/GUIDE.zh-CN.md)。
+llmk 会为你的电脑选择显卡、内存和上下文，并打印出来。所有命令和设置见[使用指南](docs/GUIDE.zh-CN.md)。提示信息为英语，系统语言为越南语时为越南语；可用 `LLMK_LANG=en` 或 `vi` 指定。
 
 如需从源码构建，需要 Rust 1.98.1（已固定在 `rust-toolchain.toml`）。可执行文件位于 `target/release/llmk`：
 

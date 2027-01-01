@@ -181,7 +181,13 @@ impl ExpModel {
         token: u32,
     ) -> Result<Vec<f32>, ExpError> {
         if embed.len() != self.cfg.hidden {
-            return Err(ExpError::Layout("embedding không khớp hidden".into()));
+            return Err(ExpError::Layout(
+                llmk_env::tr!(
+                    "embedding không khớp hidden",
+                    "embedding does not match hidden"
+                )
+                .into(),
+            ));
         }
         let ple = self
             .ple_table
@@ -226,7 +232,9 @@ impl ExpModel {
         for (layer, lw) in self.weights.layers.iter().enumerate() {
             if let Some(pw) = &lw.ple {
                 let ple = ple
-                    .ok_or_else(|| ExpError::Layout("thiếu PLE".into()))?
+                    .ok_or_else(|| {
+                        ExpError::Layout(llmk_env::tr!("thiếu PLE", "missing PLE").into())
+                    })?
                     .get(session, cfg)?;
                 let tick = profile.then(std::time::Instant::now);
                 super::ple::apply(session, cfg, &mut seq.state, pw, ple)?;

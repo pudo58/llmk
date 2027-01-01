@@ -34,7 +34,10 @@ impl Runtime {
         let blobs = session.preloaded_experts();
         if blobs.is_empty() {
             if last && fixed.is_some() {
-                eprintln!("llmk: LLMK_GPU_PIN_RAM bỏ qua, expert không preload vào RAM");
+                llmk_env::say!(
+                    "llmk: LLMK_GPU_PIN_RAM bỏ qua, expert không preload vào RAM",
+                    "llmk: LLMK_GPU_PIN_RAM ignored, experts are not preloaded into RAM"
+                );
             }
             return Ok(());
         }
@@ -47,8 +50,9 @@ impl Runtime {
                 if mem.available_bytes.saturating_sub(left) < least {
                     if last {
                         self.dev.unpin_hosts();
-                        eprintln!(
+                        llmk_env::say!(
                             "llmk: không ghim RAM: chỉ còn {:.1} GiB trống",
+                            "llmk: not pinning RAM: only {:.1} GiB free",
                             mem.available_bytes as f64 / (1u64 << 30) as f64
                         );
                     }
@@ -64,8 +68,9 @@ impl Runtime {
         unsafe { self.dev.pin_hosts(&blobs, limit, last)? };
         if last {
             let (count, bytes) = self.dev.pinned_hosts();
-            eprintln!(
+            llmk_env::say!(
                 "llmk: ghim {count}/{} expert trong RAM ({:.2} GiB)",
+                "llmk: pinned {count}/{} experts in RAM ({:.2} GiB)",
                 blobs.len(),
                 bytes as f64 / (1u64 << 30) as f64
             );
@@ -142,9 +147,10 @@ impl Runtime {
     /// Giải phóng, thống kê và hủy runtime vẫn đi được.
     pub(super) fn ensure_healthy(&self) -> Result<(), GpuError> {
         if self.broken {
-            return Err(GpuError::msg(
+            return Err(GpuError::msg(llmk_env::tr!(
                 "GPU runtime hỏng sau lỗi đồng bộ, cần mở lại decoder",
-            ));
+                "GPU runtime is broken after a sync error, the decoder needs to be reopened"
+            )));
         }
         Ok(())
     }
@@ -173,7 +179,10 @@ impl Runtime {
     /// trả slot để lần route sau dựng bảng mới, không phát lại con trỏ cũ.
     pub(super) fn clear_experts(&mut self) -> Result<(), GpuError> {
         if self.experts.values().any(|slot| slot.users != 0) {
-            return Err(GpuError::msg("expert còn được giữ khi reset"));
+            return Err(GpuError::msg(llmk_env::tr!(
+                "expert còn được giữ khi reset",
+                "expert is still held at reset"
+            )));
         }
         self.dev.try_free_ptr(self.etab)?;
         self.etab = 0;
@@ -333,7 +342,10 @@ impl Runtime {
             return Ok(0);
         }
         if slot >= slots {
-            return Err(GpuError::msg("slot conv lệch"));
+            return Err(GpuError::msg(llmk_env::tr!(
+                "slot conv lệch",
+                "conv slot mismatch"
+            )));
         }
         let bytes = slots
             .saturating_mul(frames)
@@ -343,7 +355,10 @@ impl Runtime {
             self.conv = self.dev.alloc_zero(bytes)?;
             self.conv_bytes = bytes;
         } else if self.conv_bytes != bytes {
-            return Err(GpuError::msg("conv state đổi kích thước"));
+            return Err(GpuError::msg(llmk_env::tr!(
+                "conv state đổi kích thước",
+                "conv state changed size"
+            )));
         }
         let off = slot
             .saturating_mul(frames)
@@ -500,12 +515,13 @@ impl Runtime {
             };
             if card != *host {
                 let src = if waiting.contains_key(&cell) {
-                    "chờ ghi"
+                    llmk_env::tr!("chờ ghi", "pending write")
                 } else {
                     "card"
                 };
-                return Err(format!(
+                return Err(llmk_env::text!(
                     "bảng expert lệch ở lớp {} expert {}: {src} {card:x?}, host {host:x?}",
+                    "expert table mismatch at layer {} expert {}: {src} {card:x?}, host {host:x?}",
                     cell / ETAB_EXPERTS,
                     cell % ETAB_EXPERTS
                 ));

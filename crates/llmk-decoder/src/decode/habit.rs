@@ -27,7 +27,11 @@ impl DecodeSession {
         };
         let old = std::fs::read(path).ok();
         if !habit::begin(layers, experts, old.as_deref()) {
-            eprintln!("llmk: {} không dùng được, nhớ lại từ đầu", path.display());
+            llmk_env::say!(
+                "llmk: {} không dùng được, nhớ lại từ đầu",
+                "llmk: {} cannot be used, learning again from scratch",
+                path.display()
+            );
         }
         self.habit = Some(HabitFile {
             path: path.into(),
@@ -48,7 +52,11 @@ impl DecodeSession {
         part.push(".part");
         let done = std::fs::write(&part, fresh).and_then(|()| std::fs::rename(&part, &file.path));
         if let Err(err) = done {
-            eprintln!("llmk: không ghi được {} ({err})", file.path.display());
+            llmk_env::say!(
+                "llmk: không ghi được {} ({err})",
+                "llmk: cannot write {} ({err})",
+                file.path.display()
+            );
             self.habit = None;
         }
     }

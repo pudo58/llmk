@@ -64,7 +64,9 @@ impl PleDev {
         #[cfg(not(any(windows, target_os = "linux")))]
         {
             let _ = (xs, m, sigmoid, silu);
-            Err(GemvError::Device("không có GPU".into()))
+            Err(GemvError::Device(
+                llmk_env::tr!("không có GPU", "no GPU").into(),
+            ))
         }
     }
 
@@ -76,7 +78,9 @@ impl PleDev {
         }
         #[cfg(not(any(windows, target_os = "linux")))]
         {
-            Err(GemvError::Device("không có GPU".into()))
+            Err(GemvError::Device(
+                llmk_env::tr!("không có GPU", "no GPU").into(),
+            ))
         }
     }
 }

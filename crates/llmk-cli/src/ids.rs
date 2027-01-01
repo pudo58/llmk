@@ -16,18 +16,21 @@ pub(crate) fn read_text(path: &Path) -> Result<String, Stop> {
 fn decode_text(bytes: Vec<u8>) -> Result<String, &'static str> {
     let wide = |body: &[u8], unit: fn([u8; 2]) -> u16| {
         if !body.len().is_multiple_of(2) {
-            return Err("UTF-16 thiếu byte");
+            return Err(llmk_env::tr!(
+                "UTF-16 thiếu byte",
+                "UTF-16 is missing a byte"
+            ));
         }
         let units: Vec<u16> = body.as_chunks::<2>().0.iter().map(|b| unit(*b)).collect();
-        String::from_utf16(&units).map_err(|_| "không phải UTF-16 hợp lệ")
+        String::from_utf16(&units)
+            .map_err(|_| llmk_env::tr!("không phải UTF-16 hợp lệ", "not valid UTF-16"))
     };
     match bytes.as_slice() {
         [0xff, 0xfe, body @ ..] => wide(body, u16::from_le_bytes),
         [0xfe, 0xff, body @ ..] => wide(body, u16::from_be_bytes),
-        [0xef, 0xbb, 0xbf, body @ ..] => {
-            String::from_utf8(body.to_vec()).map_err(|_| "không phải UTF-8")
-        }
-        _ => String::from_utf8(bytes).map_err(|_| "không phải UTF-8"),
+        [0xef, 0xbb, 0xbf, body @ ..] => String::from_utf8(body.to_vec())
+            .map_err(|_| llmk_env::tr!("không phải UTF-8", "not UTF-8")),
+        _ => String::from_utf8(bytes).map_err(|_| llmk_env::tr!("không phải UTF-8", "not UTF-8")),
     }
 }
 
@@ -53,8 +56,12 @@ fn shell_encodings_give_the_same_ids() {
 fn parse_ids(text: &str) -> Result<Vec<u32>, Stop> {
     text.split_whitespace()
         .map(|word| {
-            word.parse::<u32>()
-                .map_err(|_| Stop::Data(format!("token id không hợp lệ: {word}")))
+            word.parse::<u32>().map_err(|_| {
+                Stop::Data(llmk_env::text!(
+                    "token id không hợp lệ: {word}",
+                    "invalid token ID: {word}"
+                ))
+            })
         })
         .collect()
 }

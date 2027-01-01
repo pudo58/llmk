@@ -9,6 +9,9 @@
 //! `set_tuned` thêm một lớp giá trị do `llmk tune` chọn. Lớp này chỉ có hiệu lực với biến chưa
 //! đặt trong môi trường, nên giá trị người dùng đặt luôn thắng.
 
+mod lang;
+pub use lang::{Lang, choose_lang, lang, set_lang};
+
 use std::ffi::OsString;
 use std::str::FromStr;
 use std::sync::RwLock;
@@ -57,6 +60,17 @@ pub struct Var {
     pub default: &'static str,
 }
 
+/// Mặc định của biến, theo ngôn ngữ đang dùng.
+fn shown(default: &'static str) -> &'static str {
+    match default {
+        "tắt" => tr!("tắt", "off"),
+        "bật" => tr!("bật", "on"),
+        "cạnh model" => tr!("cạnh model", "next to the model"),
+        "3/4 số luồng logic" => tr!("3/4 số luồng logic", "3/4 of the logical threads"),
+        other => other,
+    }
+}
+
 impl Var {
     /// Giá trị đã bỏ khoảng trắng hai đầu. `None` khi chưa đặt hoặc không phải Unicode.
     /// Biến chưa đặt trong môi trường thì lấy giá trị tune nếu có.
@@ -102,8 +116,13 @@ impl Var {
     fn problem(&self, value: &str) -> Option<&'static str> {
         let value = value.trim();
         match self.kind {
-            Kind::On | Kind::Off if !matches!(value, "0" | "1") => Some("cần 0 hoặc 1"),
-            Kind::Int if value.parse::<u64>().is_err() => Some("cần số nguyên không âm"),
+            Kind::On | Kind::Off if !matches!(value, "0" | "1") => {
+                Some(tr!("cần 0 hoặc 1", "needs 0 or 1"))
+            }
+            Kind::Int if value.parse::<u64>().is_err() => Some(tr!(
+                "cần số nguyên không âm",
+                "needs a non-negative integer"
+            )),
             _ => None,
         }
     }
@@ -174,6 +193,8 @@ vars! {
     QWEN36_GGUF = Text, "";
     RAM = Text, "24 GiB";
     TEST_GPU = Off, "tắt";
+    // Ngôn ngữ của chữ in ra, xem `lang.rs`
+    LANG = Text, "auto";
 }
 
 pub fn find(name: &str) -> Option<&'static Var> {
@@ -189,21 +210,26 @@ pub fn check() -> Vec<String> {
             continue;
         };
         let Some(var) = find(name) else {
-            out.push(format!("{name}: biến không tồn tại, bị bỏ qua"));
+            out.push(text!(
+                "{name}: biến không tồn tại, bị bỏ qua",
+                "{name}: no such variable, ignored"
+            ));
             continue;
         };
         match value.to_str() {
             Some(value) => {
                 if let Some(why) = var.problem(value) {
-                    out.push(format!(
+                    out.push(text!(
                         "{name}={value}: {why}, dùng mặc định ({})",
-                        var.default
+                        "{name}={value}: {why}, using the default ({})",
+                        shown(var.default)
                     ));
                 }
             }
-            None if var.kind != Kind::Text => {
-                out.push(format!("{name}: giá trị không phải Unicode"))
-            }
+            None if var.kind != Kind::Text => out.push(text!(
+                "{name}: giá trị không phải Unicode",
+                "{name}: the value is not Unicode"
+            )),
             None => {}
         }
     }
@@ -212,20 +238,26 @@ pub fn check() -> Vec<String> {
 }
 
 /// Xoá mọi biến `LLMK_*` của tiến trình hiện tại khỏi môi trường mà `cmd` truyền cho tiến trình
-/// con. Test chạy binary dùng hàm này để môi trường của người chạy test không lẫn vào.
+/// con, và đặt tiếng Việt cho nó. Test chạy binary dùng hàm này để môi trường và ngôn ngữ của máy chạy
+/// test không lẫn vào.
 pub fn scrub(cmd: &mut std::process::Command) -> &mut std::process::Command {
     for (name, _) in std::env::vars_os() {
         if name.to_str().is_some_and(|n| n.starts_with("LLMK_")) {
             cmd.env_remove(name);
         }
     }
-    cmd
+    cmd.env(LANG.name, "vi")
 }
 
 /// Cấu hình đang có hiệu lực: giá trị đã đặt, hoặc mặc định.
 pub fn describe() -> Vec<(&'static str, String)> {
     VARS.iter()
-        .map(|v| (v.name, v.raw().unwrap_or_else(|| v.default.to_owned())))
+        .map(|v| {
+            (
+                v.name,
+                v.raw().unwrap_or_else(|| shown(v.default).to_owned()),
+            )
+        })
         .collect()
 }
 

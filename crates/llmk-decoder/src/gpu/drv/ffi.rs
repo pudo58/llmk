@@ -157,7 +157,10 @@ impl Api {
         // SAFETY: cuInit đã thành công; count là biến cục bộ hợp lệ để ghi.
         let code = unsafe { (self.device_count)(&mut count) };
         if code != 0 || count <= 0 {
-            return Err(GpuError::unavailable(code, "không có GPU CUDA"));
+            return Err(GpuError::unavailable(
+                code,
+                llmk_env::tr!("không có GPU CUDA", "no CUDA GPU"),
+            ));
         }
         let mut device = 0i32;
         // SAFETY: count > 0 nên thiết bị 0 tồn tại; device là biến cục bộ hợp lệ để ghi.
@@ -174,7 +177,10 @@ impl Api {
         if code != 0 || ctx.is_null() {
             return Err(GpuError::cuda(
                 code,
-                format!("không giữ được primary context ({code})"),
+                llmk_env::text!(
+                    "không giữ được primary context ({code})",
+                    "cannot retain the primary context ({code})"
+                ),
             ));
         }
         // SAFETY: ctx vừa retain thành công và khác null.
@@ -194,7 +200,10 @@ impl Api {
         if code != 0 || stream.is_null() {
             return Err(GpuError::cuda(
                 code,
-                format!("không tạo được stream ({code})"),
+                llmk_env::text!(
+                    "không tạo được stream ({code})",
+                    "cannot create the stream ({code})"
+                ),
             ));
         }
         Ok(stream)
@@ -325,7 +334,11 @@ pub(super) fn kernel(api: &Api, module: *mut c_void, name: &CStr) -> Result<*mut
     if code != 0 || func.is_null() {
         return Err(GpuError::cuda(
             code,
-            format!("không thấy kernel {} ({code})", name.to_string_lossy()),
+            llmk_env::text!(
+                "không thấy kernel {} ({code})",
+                "kernel {} not found ({code})",
+                name.to_string_lossy()
+            ),
         ));
     }
     Ok(func)
@@ -404,7 +417,10 @@ pub(super) fn load_module(api: &Api) -> Result<*mut c_void, GpuError> {
         let detail = ptx_log(&image).unwrap_or_default();
         return Err(GpuError::cuda(
             code,
-            format!("PTX không nạp được ({code}) {detail}"),
+            llmk_env::text!(
+                "PTX không nạp được ({code}) {detail}",
+                "cannot load PTX ({code}) {detail}"
+            ),
         ));
     }
     Ok(module)
@@ -449,7 +465,7 @@ pub(super) fn ptx_log(image: &[u8]) -> Option<String> {
     let n = log.iter().position(|b| *b == 0).unwrap_or(log.len());
     let text = String::from_utf8_lossy(&log[..n]).trim().to_string();
     if text.is_empty() {
-        Some(format!("log rỗng ({code})"))
+        Some(llmk_env::text!("log rỗng ({code})", "empty log ({code})"))
     } else {
         Some(text)
     }
@@ -498,7 +514,7 @@ pub(super) fn load_nvcuda() -> Result<*mut c_void, GpuError> {
     if lib.is_null() {
         Err(GpuError::unavailable(
             0,
-            format!("không thấy {}", super::dl::cuda_lib()),
+            llmk_env::text!("không thấy {}", "{} not found", super::dl::cuda_lib()),
         ))
     } else {
         Ok(lib)
@@ -513,7 +529,11 @@ pub(super) fn sym<T>(lib: *mut c_void, name: &str) -> Result<T, GpuError> {
     if ptr.is_null() {
         return Err(GpuError::unavailable(
             0,
-            format!("{} thiếu {name}", super::dl::cuda_lib()),
+            llmk_env::text!(
+                "{} thiếu {name}",
+                "{} is missing {name}",
+                super::dl::cuda_lib()
+            ),
         ));
     }
     // SAFETY: GetProcAddress/dlsym trả con trỏ hàm cùng kích thước với *mut c_void.

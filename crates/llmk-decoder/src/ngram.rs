@@ -17,7 +17,10 @@ impl std::fmt::Display for NgramError {
         match self {
             Self::Session(err) => write!(f, "ngram: {err}"),
             Self::Residual4(err) => write!(f, "ngram: {err}"),
-            Self::Shape => f.write_str("ngram: kích thước không khớp"),
+            Self::Shape => f.write_str(llmk_env::tr!(
+                "ngram: kích thước không khớp",
+                "ngram: size mismatch"
+            )),
         }
     }
 }

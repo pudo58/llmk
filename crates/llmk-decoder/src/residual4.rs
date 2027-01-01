@@ -8,7 +8,10 @@ pub enum Residual4Error {
 impl std::fmt::Display for Residual4Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Shape => f.write_str("residual4: chiều hidden không khớp"),
+            Self::Shape => f.write_str(llmk_env::tr!(
+                "residual4: chiều hidden không khớp",
+                "residual4: hidden dimension mismatch"
+            )),
         }
     }
 }

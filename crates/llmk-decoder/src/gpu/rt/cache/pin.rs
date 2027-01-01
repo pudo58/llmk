@@ -13,8 +13,9 @@ pub(super) fn upload_mat(
     let bytes = mat.bytes;
     let (kind, ptr) = if mat.form == DevForm::F32 {
         if raw.len() != bytes as usize {
-            return Err(GpuError::msg(format!(
+            return Err(GpuError::msg(llmk_env::text!(
                 "{} không phải f32 đủ hàng",
+                "{} is not f32 with enough rows",
                 mat.name
             )));
         }
@@ -36,8 +37,9 @@ pub(super) fn upload_mat(
             return Err(err);
         }
         if bytes >= 64 * 1024 * 1024 {
-            eprintln!(
+            llmk_env::say!(
                 "llmk: GPU nạp {} ({:.2} GiB)",
+                "llmk: GPU loading {} ({:.2} GiB)",
                 mat.name,
                 bytes as f64 / (1u64 << 30) as f64
             );
@@ -51,7 +53,7 @@ pub(super) fn upload_mat(
         (kind, ptr)
     } else {
         if bytes >= 64 * 1024 * 1024 {
-            eprintln!("llmk: GPU giải {}", mat.name);
+            llmk_env::say!("llmk: GPU giải {}", "llmk: GPU unpacking {}", mat.name);
             let _ = std::io::stderr().flush();
         }
         let packed = pack_f16(mat.ty, raw, mat.rows, mat.cols).map_err(GpuError::msg)?;

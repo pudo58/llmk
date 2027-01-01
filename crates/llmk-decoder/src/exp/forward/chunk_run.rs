@@ -241,7 +241,9 @@ impl<'a> ChunkRun<'a> {
     pub(super) fn mixed_row(&self, t: usize) -> Result<u64, ExpError> {
         let dst = crate::gpu::hc_inject_ptr();
         if dst == 0 {
-            return Err(ExpError::Layout("thiếu chỗ HC trên card".into()));
+            return Err(ExpError::Layout(
+                llmk_env::tr!("thiếu chỗ HC trên card", "no room for HC on the card").into(),
+            ));
         }
         let row = (self.hc + self.hidden) * 4;
         crate::gpu::dev_copy(dst, self.ffbuf + (t * row) as u64, row)?;
@@ -273,8 +275,9 @@ impl<'a> ChunkRun<'a> {
         what: std::fmt::Arguments<'_>,
     ) -> Result<u64, ExpError> {
         let tick = self.tick();
-        let x = hc_dev(session, cfg, w, true)?
-            .ok_or_else(|| ExpError::Layout(format!("{what} rời card")))?;
+        let x = hc_dev(session, cfg, w, true)?.ok_or_else(|| {
+            ExpError::Layout(llmk_env::text!("{what} rời card", "{what} left the card"))
+        })?;
         self.hc_t += since(tick);
         Ok(x)
     }

@@ -44,12 +44,19 @@ pub(crate) fn settle_route(
 ) -> Result<(), ExpError> {
     let route = Routed::new(rb, cfg.top_k);
     if route.ids().iter().any(|&id| id as usize >= cfg.experts) {
-        return Err(ExpError::Layout("moe_route trả ID expert lệch".into()));
+        return Err(ExpError::Layout(
+            llmk_env::tr!(
+                "moe_route trả ID expert lệch",
+                "moe_route returned a bad expert ID"
+            )
+            .into(),
+        ));
     }
     let missed = route.miss_slots().count();
     if missed != 0 {
-        return Err(ExpError::Layout(format!(
-            "LLMK_GPU_FLOW: lớp {layer} có {missed} expert không ở trên card"
+        return Err(ExpError::Layout(llmk_env::text!(
+            "LLMK_GPU_FLOW: lớp {layer} có {missed} expert không ở trên card",
+            "LLMK_GPU_FLOW: layer {layer} has {missed} experts not on the card"
         )));
     }
     trace_route(0, layer, route);
@@ -114,8 +121,9 @@ pub(crate) fn fill_card(
         }
     }
     crate::gpu::copy_wait()?;
-    eprintln!(
+    llmk_env::say!(
         "llmk: card chứa đủ expert, nạp thêm {sent} ({:.2} GiB) trong {:.1}s",
+        "llmk: the card holds every expert, loaded {sent} more ({:.2} GiB) in {:.1}s",
         bytes as f64 / (1u64 << 30) as f64,
         started.elapsed().as_secs_f64()
     );

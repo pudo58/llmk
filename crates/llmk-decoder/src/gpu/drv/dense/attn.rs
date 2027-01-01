@@ -20,14 +20,20 @@ pub(crate) fn attention_metadata(
         } else {
             let off = meta.len();
             if positions.iter().any(|&p| p as usize >= pos) {
-                return Err(GpuError::msg("indexer vượt prefix"));
+                return Err(GpuError::msg(llmk_env::tr!(
+                    "indexer vượt prefix",
+                    "indexer exceeds the prefix"
+                )));
             }
             meta.extend(positions.iter().copied().map(f32::from_bits));
             (positions.len(), off)
         };
         let splits = len.div_ceil(64).clamp(1, 8);
         if len > 8 * 2048 {
-            return Err(GpuError::msg("split-K quá dài"));
+            return Err(GpuError::msg(llmk_env::tr!(
+                "split-K quá dài",
+                "split-K too long"
+            )));
         }
         let chunk = len.div_ceil(splits);
         longest = longest.max(chunk);
@@ -123,7 +129,10 @@ impl DenseAttnOps for Device {
             || j.table.len() > n * 256
             || !j.table.len().is_multiple_of(2 * n)
         {
-            return Err(GpuError::msg("attention batch sai kích thước"));
+            return Err(GpuError::msg(llmk_env::tr!(
+                "attention batch sai kích thước",
+                "batch attention has the wrong size"
+            )));
         }
         let width = j.table.len() / n;
         let mut half = (width / 2) as u32;
@@ -144,7 +153,10 @@ impl DenseAttnOps for Device {
         let sel = tab + tile as u64 * 1024;
         let end = wi + Self::dense_bytes(plan) as u64;
         if !j.from.is_multiple_of(tile) || j.from > n {
-            return Err(GpuError::msg("attention bắt đầu lệch tile"));
+            return Err(GpuError::msg(llmk_env::tr!(
+                "attention bắt đầu lệch tile",
+                "attention start is not tile-aligned"
+            )));
         }
         if j.fresh {
             let mut dst = wi;
@@ -176,7 +188,10 @@ impl DenseAttnOps for Device {
                 AttnRowMode::Base
             };
             if sel + meta.len() as u64 * 4 > end {
-                return Err(GpuError::msg("attention vượt workspace"));
+                return Err(GpuError::msg(llmk_env::tr!(
+                    "attention vượt workspace",
+                    "attention exceeds the workspace"
+                )));
             }
             // htod_bytes sao chép meta vào arena của Device tới lần sync kế tiếp.
             self.htod_bytes(sel, f32_bytes(&meta))?;

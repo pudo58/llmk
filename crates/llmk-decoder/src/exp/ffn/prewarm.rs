@@ -104,7 +104,9 @@ impl Prewarm {
         let slot = session
             .expert_cache_mut()
             .acquire_fill(key, 0, |_, _| {
-                Err(llmk_core::CacheError::Io("expert rời RAM".into()))
+                Err(llmk_core::CacheError::Io(
+                    llmk_env::tr!("expert rời RAM", "expert left RAM").into(),
+                ))
             })
             .map_err(SessionError::from)?;
         self.ram.push((key, slot));

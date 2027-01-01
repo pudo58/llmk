@@ -45,22 +45,30 @@ fn parse_gen(line: &str) -> Result<(u32, Vec<u32>), String> {
     let mut words = line.split_whitespace();
     match words.next() {
         Some(GEN) => {}
-        Some(other) => return Err(format!("lệnh không rõ: {other}")),
-        None => return Err("dòng rỗng".into()),
+        Some(other) => {
+            return Err(llmk_env::text!(
+                "lệnh không rõ: {other}",
+                "unknown command: {other}"
+            ));
+        }
+        None => return Err(llmk_env::tr!("dòng rỗng", "empty line").into()),
     }
     let max_new = words
         .next()
         .and_then(|w| w.parse::<u32>().ok())
         .filter(|n| *n > 0)
-        .ok_or("gen cần MAX_NEW là số nguyên dương")?;
+        .ok_or(llmk_env::tr!(
+            "gen cần MAX_NEW là số nguyên dương",
+            "gen needs MAX_NEW to be a positive integer"
+        ))?;
     let ids = words
         .map(|w| {
             w.parse::<u32>()
-                .map_err(|_| format!("ID không hợp lệ: {w}"))
+                .map_err(|_| llmk_env::text!("ID không hợp lệ: {w}", "invalid ID: {w}"))
         })
         .collect::<Result<Vec<u32>, String>>()?;
     if ids.is_empty() {
-        return Err("gen cần ít nhất một ID".into());
+        return Err(llmk_env::tr!("gen cần ít nhất một ID", "gen needs at least one ID").into());
     }
     Ok((max_new, ids))
 }
@@ -98,7 +106,13 @@ fn answer(
             });
             let ids = text::encode(tok, &cmd.payload, SpecialPolicy::Literal, chat.as_ref())?;
             if ids.is_empty() {
-                return Err(Stop::Data("prompt rỗng sau khi mã hoá".into()));
+                return Err(Stop::Data(
+                    llmk_env::tr!(
+                        "prompt rỗng sau khi mã hoá",
+                        "prompt is empty after encoding"
+                    )
+                    .into(),
+                ));
             }
             (cmd.max_new, ids, Some((tok, chat)))
         }
@@ -146,13 +160,16 @@ fn answer(
 /// Điền phần `job` còn trống rồi mở model. Dùng chung cho `serve` và `api`.
 pub(crate) fn open_session(job: &mut Job) -> Result<DecodeSession, Stop> {
     if !job.model.is_file() {
-        return Err(Stop::Data(format!(
+        return Err(Stop::Data(llmk_env::text!(
             "không thấy model {}",
+            "model {} not found",
             job.model.display()
         )));
     }
     if job.ctx == 0 && !job.auto.ctx {
-        return Err(Stop::Usage("ctx phải lớn hơn 0".into()));
+        return Err(Stop::Usage(
+            llmk_env::tr!("ctx phải lớn hơn 0", "ctx must be greater than 0").into(),
+        ));
     }
     crate::auto::settle(job, None)?;
     crate::auto::apply_tune(job);
@@ -165,7 +182,13 @@ pub(crate) fn open_session(job: &mut Job) -> Result<DecodeSession, Stop> {
     ));
     let plan = plan_file(&index, job.ram, state).map_err(|err| Stop::Data(err.to_string()))?;
     if !plan.decision.can_run() {
-        return Err(Stop::Data("trần RAM không chứa phần resident".into()));
+        return Err(Stop::Data(
+            llmk_env::tr!(
+                "trần RAM không chứa phần resident",
+                "RAM budget cannot hold the resident part"
+            )
+            .into(),
+        ));
     }
     drop(index);
     DecodeSession::open(&job.model, job.ram, state, job.gpu)
@@ -229,10 +252,18 @@ pub(crate) fn serve(mut job: Job) -> Result<(), Stop> {
         let line = match input {
             Input::Line(line) => line,
             Input::NotUtf8 => {
-                say("err dòng không phải UTF-8");
+                say(llmk_env::tr!(
+                    "err dòng không phải UTF-8",
+                    "err line is not UTF-8"
+                ));
                 continue;
             }
-            Input::Failed(why) => return Err(Stop::Data(format!("đọc stdin: {why}"))),
+            Input::Failed(why) => {
+                return Err(Stop::Data(llmk_env::text!(
+                    "đọc stdin: {why}",
+                    "reading stdin: {why}"
+                )));
+            }
         };
         if line.trim() == QUIT {
             break;
@@ -258,7 +289,11 @@ pub(crate) fn serve(mut job: Job) -> Result<(), Stop> {
         }
         if session.needs_reopen() {
             return Err(Stop::Data(
-                "GPU hỏng sau lỗi đồng bộ, hãy chạy lại llmk serve".into(),
+                llmk_env::tr!(
+                    "GPU hỏng sau lỗi đồng bộ, hãy chạy lại llmk serve",
+                    "GPU failed after a sync error, run llmk serve again"
+                )
+                .into(),
             ));
         }
     }

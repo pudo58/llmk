@@ -14,28 +14,29 @@
     <h1>llmk</h1>
     <p id="model"></p>
   </div>
-  <p id="room" title="Số token của hội thoại trên giới hạn ngữ cảnh"></p>
-  <button id="fresh" type="button">Chat mới</button>
+  <p id="room" data-t-title="roomTitle" title="Số token của hội thoại trên giới hạn ngữ cảnh"></p>
+  <button id="lang" type="button"></button>
+  <button id="fresh" type="button" data-t="fresh">Chat mới</button>
 </header>
 <main id="log" aria-live="polite" tabindex="-1">
   <div id="empty">
-    <h2>Bạn muốn hỏi gì?</h2>
-    <p>Model chạy ngay trên máy này, nội dung không gửi đi đâu cả.</p>
+    <h2 data-t="emptyTitle">Bạn muốn hỏi gì?</h2>
+    <p data-t="emptyText">Model chạy ngay trên máy này, nội dung không gửi đi đâu cả.</p>
   </div>
 </main>
 <form id="form">
-  <textarea id="box" rows="1" placeholder="Nhập câu hỏi" aria-label="Câu hỏi" autofocus></textarea>
+  <textarea id="box" rows="1" data-t-placeholder="ask" data-t-aria-label="question" placeholder="Nhập câu hỏi" aria-label="Câu hỏi" autofocus></textarea>
   <div class="tools">
-    <label><input id="think" type="checkbox"> Suy nghĩ trước khi trả lời</label>
-    <label title="Càng sáng tạo thì mỗi lần hỏi càng dễ ra câu trả lời khác nhau">Kiểu trả lời
+    <label><input id="think" type="checkbox"> <span data-t="think">Suy nghĩ trước khi trả lời</span></label>
+    <label data-t-title="toneTitle" title="Càng sáng tạo thì mỗi lần hỏi càng dễ ra câu trả lời khác nhau"><span data-t="tone">Kiểu trả lời</span>
       <select id="tone">
-        <option value="0">Ổn định</option>
-        <option value="0.6" selected>Cân bằng</option>
-        <option value="1">Sáng tạo</option>
+        <option value="0" data-t="steady">Ổn định</option>
+        <option value="0.6" selected data-t="balanced">Cân bằng</option>
+        <option value="1" data-t="creative">Sáng tạo</option>
       </select>
     </label>
-    <span id="hint" class="hint">Enter để gửi, Shift+Enter để xuống dòng</span>
-    <button id="send" type="submit">Gửi</button>
+    <span id="hint" class="hint" data-t="hint">Enter để gửi, Shift+Enter để xuống dòng</span>
+    <button id="send" type="submit" data-t="send">Gửi</button>
   </div>
 </form>
 </body>

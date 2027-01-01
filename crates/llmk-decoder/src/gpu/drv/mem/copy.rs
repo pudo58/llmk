@@ -337,7 +337,10 @@ impl CopyOps for Device {
         const CHUNK: usize = 8 * 1024 * 1024;
         let bytes = rows.first().map_or(0, |row| row.len() * 4);
         if bytes == 0 || rows.iter().any(|row| row.len() * 4 != bytes) {
-            return Err(GpuError::msg("các hàng cần chép dài khác nhau"));
+            return Err(GpuError::msg(llmk_env::tr!(
+                "các hàng cần chép dài khác nhau",
+                "rows to copy have different lengths"
+            )));
         }
         self.bind()?;
         let per = (CHUNK / bytes).max(1);

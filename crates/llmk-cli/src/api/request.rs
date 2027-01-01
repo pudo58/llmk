@@ -48,15 +48,39 @@ impl Choice {
             .map(|n| n.map(|n| n as f32))
         };
         Ok(Self {
-            temperature: within("temperature", "số từ 0 đến 2", 2.0)?,
-            top_p: within("top_p", "số từ 0 đến 1", 1.0)?,
-            top_k: field(json, "top_k", "số nguyên không âm", Json::count)?,
-            seed: field(json, "seed", "số nguyên", |v| {
-                v.num()
-                    .filter(|n| n.fract() == 0.0)
-                    .map(|n| n as i64 as u64)
-            })?,
-            lock: field(json, "language_lock", "true hoặc false", Json::bool)?.unwrap_or(false),
+            temperature: within(
+                "temperature",
+                llmk_env::tr!("số từ 0 đến 2", "a number from 0 to 2"),
+                2.0,
+            )?,
+            top_p: within(
+                "top_p",
+                llmk_env::tr!("số từ 0 đến 1", "a number from 0 to 1"),
+                1.0,
+            )?,
+            top_k: field(
+                json,
+                "top_k",
+                llmk_env::tr!("số nguyên không âm", "a non-negative integer"),
+                Json::count,
+            )?,
+            seed: field(
+                json,
+                "seed",
+                llmk_env::tr!("số nguyên", "an integer"),
+                |v| {
+                    v.num()
+                        .filter(|n| n.fract() == 0.0)
+                        .map(|n| n as i64 as u64)
+                },
+            )?,
+            lock: field(
+                json,
+                "language_lock",
+                llmk_env::tr!("true hoặc false", "true or false"),
+                Json::bool,
+            )?
+            .unwrap_or(false),
         })
     }
 
@@ -136,7 +160,14 @@ fn field<T>(
     read: impl FnOnce(&Json) -> Option<T>,
 ) -> Result<Option<T>, Refusal> {
     json.get(name)
-        .map(|value| read(value).ok_or_else(|| bad(format!("{name} phải là {kind}"))))
+        .map(|value| {
+            read(value).ok_or_else(|| {
+                bad(llmk_env::text!(
+                    "{name} phải là {kind}",
+                    "{name} must be {kind}"
+                ))
+            })
+        })
         .transpose()
 }
 
@@ -144,10 +175,18 @@ impl ChatRequest {
     /// Tham số chọn token ngoài `Choice` (như `presence_penalty`) được bỏ qua. Thứ làm sai nghĩa câu
     /// trả lời nếu bỏ qua (tool, ảnh, `n`) thì báo lỗi.
     pub fn parse(body: &[u8]) -> Result<Self, Refusal> {
-        let text = std::str::from_utf8(body).map_err(|_| bad("nội dung không phải UTF-8"))?;
+        let text = std::str::from_utf8(body).map_err(|_| {
+            bad(llmk_env::tr!(
+                "nội dung không phải UTF-8",
+                "body is not UTF-8"
+            ))
+        })?;
         let json = Json::parse(text).map_err(bad)?;
         if !matches!(json, Json::Obj(_)) {
-            return Err(bad("nội dung phải là một object JSON"));
+            return Err(bad(llmk_env::tr!(
+                "nội dung phải là một object JSON",
+                "body must be a JSON object"
+            )));
         }
         reject_unsupported(&json)?;
         let tools = Tools::read(&json)?;
@@ -155,18 +194,31 @@ impl ChatRequest {
             .get("messages")
             .and_then(Json::items)
             .filter(|list| !list.is_empty())
-            .ok_or_else(|| bad("messages phải là mảng có ít nhất một phần tử"))?;
+            .ok_or_else(|| {
+                bad(llmk_env::tr!(
+                    "messages phải là mảng có ít nhất một phần tử",
+                    "messages must be an array with at least one element"
+                ))
+            })?;
         let mut max_new = None;
         for name in ["max_completion_tokens", "max_tokens"] {
-            max_new = max_new.or(field(&json, name, "số nguyên dương", |v| {
-                v.count().filter(|&n| n > 0)
-            })?);
+            max_new = max_new.or(field(
+                &json,
+                name,
+                llmk_env::tr!("số nguyên dương", "a positive integer"),
+                |v| v.count().filter(|&n| n > 0),
+            )?);
         }
-        let stop = field(&json, "stop", "chuỗi hoặc mảng chuỗi", |v| match v {
-            Json::Str(one) => Some(vec![one.clone()]),
-            Json::Arr(list) => list.iter().map(|s| s.str().map(String::from)).collect(),
-            _ => None,
-        })?;
+        let stop = field(
+            &json,
+            "stop",
+            llmk_env::tr!("chuỗi hoặc mảng chuỗi", "a string or an array of strings"),
+            |v| match v {
+                Json::Str(one) => Some(vec![one.clone()]),
+                Json::Arr(list) => list.iter().map(|s| s.str().map(String::from)).collect(),
+                _ => None,
+            },
+        )?;
         let usage = json
             .get("stream_options")
             .and_then(|o| o.get("include_usage"))
@@ -189,7 +241,13 @@ impl ChatRequest {
             choice: Choice::read(&json)?,
             tools: Arc::new(tools),
             format,
-            stream: field(&json, "stream", "true hoặc false", Json::bool)?.unwrap_or(false),
+            stream: field(
+                &json,
+                "stream",
+                llmk_env::tr!("true hoặc false", "true or false"),
+                Json::bool,
+            )?
+            .unwrap_or(false),
             usage: usage.unwrap_or(false),
         })
     }
@@ -201,13 +259,29 @@ fn reject_unsupported(json: &Json) -> Result<(), Refusal> {
         .and_then(Json::items)
         .is_some_and(|l| !l.is_empty())
     {
-        return Err(bad("functions đã cũ, hãy dùng tools"));
+        return Err(bad(llmk_env::tr!(
+            "functions đã cũ, hãy dùng tools",
+            "functions is deprecated, use tools"
+        )));
     }
-    if field(json, "n", "số nguyên dương", Json::count)?.is_some_and(|n| n != 1) {
-        return Err(bad("chỉ hỗ trợ n = 1"));
+    if field(
+        json,
+        "n",
+        llmk_env::tr!("số nguyên dương", "a positive integer"),
+        Json::count,
+    )?
+    .is_some_and(|n| n != 1)
+    {
+        return Err(bad(llmk_env::tr!(
+            "chỉ hỗ trợ n = 1",
+            "only n = 1 is supported"
+        )));
     }
     if json.get("logprobs").and_then(Json::bool) == Some(true) {
-        return Err(bad("chưa hỗ trợ logprobs"));
+        return Err(bad(llmk_env::tr!(
+            "chưa hỗ trợ logprobs",
+            "logprobs is not supported yet"
+        )));
     }
     Ok(())
 }
@@ -220,23 +294,35 @@ fn thinking(json: &Json) -> Result<Option<Thinking>, Refusal> {
         .or_else(|| json.get("enable_thinking"));
     let switch = switch
         .map(|v| {
-            v.bool()
-                .ok_or_else(|| bad("enable_thinking phải là true hoặc false"))
+            v.bool().ok_or_else(|| {
+                bad(llmk_env::tr!(
+                    "enable_thinking phải là true hoặc false",
+                    "enable_thinking must be true or false"
+                ))
+            })
         })
         .transpose()?;
     if switch == Some(false) {
         return Ok(Some(Thinking::Off));
     }
-    let effort = field(json, "reasoning_effort", "chuỗi", |v| {
-        v.str().map(String::from)
-    })?;
+    let effort = field(
+        json,
+        "reasoning_effort",
+        llmk_env::tr!("chuỗi", "a string"),
+        |v| v.str().map(String::from),
+    )?;
     Ok(match effort.as_deref() {
         None => switch.map(|_| Thinking::default()),
         Some("none" | "off") => Some(Thinking::Off),
         Some("minimal" | "low") => Some(Thinking::On(Effort::Low)),
         Some("medium" | "high") => Some(Thinking::On(Effort::High)),
         Some("xhigh" | "max") => Some(Thinking::On(Effort::XHigh)),
-        Some(other) => return Err(bad(format!("reasoning_effort không rõ: {other}"))),
+        Some(other) => {
+            return Err(bad(llmk_env::text!(
+                "reasoning_effort không rõ: {other}",
+                "unknown reasoning_effort: {other}"
+            )));
+        }
     })
 }
 
@@ -246,8 +332,18 @@ fn message(json: &Json) -> Result<Message, Refusal> {
         Some("user") => Role::User,
         Some("assistant") => Role::Assistant,
         Some("tool") => Role::Tool,
-        Some(other) => return Err(bad(format!("chưa hỗ trợ role {other}"))),
-        None => return Err(bad("mỗi message cần role")),
+        Some(other) => {
+            return Err(bad(llmk_env::text!(
+                "chưa hỗ trợ role {other}",
+                "role {other} is not supported yet"
+            )));
+        }
+        None => {
+            return Err(bad(llmk_env::tr!(
+                "mỗi message cần role",
+                "each message needs a role"
+            )));
+        }
     };
     let list = json.get("tool_calls").and_then(Json::items);
     let calls = match role {
@@ -257,7 +353,12 @@ fn message(json: &Json) -> Result<Message, Refusal> {
     let content = match json.get("content") {
         Some(content) => text(content)?,
         None if matches!(role, Role::Assistant | Role::Tool) => String::new(),
-        None => return Err(bad("message của system và user cần content")),
+        None => {
+            return Err(bad(llmk_env::tr!(
+                "message của system và user cần content",
+                "system and user messages need content"
+            )));
+        }
     };
     let reasoning = json
         .get("reasoning_content")
@@ -293,21 +394,28 @@ fn call(json: &Json) -> Result<ToolCall, Refusal> {
     let name = function
         .and_then(|f| f.get("name"))
         .and_then(Json::str)
-        .ok_or_else(|| bad("tool_calls cần function.name"))?;
+        .ok_or_else(|| {
+            bad(llmk_env::tr!(
+                "tool_calls cần function.name",
+                "tool_calls needs function.name"
+            ))
+        })?;
     let parsed;
     let args = match function.and_then(|f| f.get("arguments")) {
         Some(Json::Str(text)) if text.trim().is_empty() => &[],
         Some(Json::Str(text)) => {
             parsed = Json::parse(text).ok();
             parsed.as_ref().and_then(Json::fields).ok_or_else(|| {
-                bad(format!(
-                    "arguments của lời gọi {name} phải là một object JSON"
+                bad(llmk_env::text!(
+                    "arguments của lời gọi {name} phải là một object JSON",
+                    "arguments of the {name} call must be a JSON object"
                 ))
             })?
         }
         Some(other) => other.fields().ok_or_else(|| {
-            bad(format!(
-                "arguments của lời gọi {name} phải là một object JSON"
+            bad(llmk_env::text!(
+                "arguments của lời gọi {name} phải là một object JSON",
+                "arguments of the {name} call must be a JSON object"
             ))
         })?,
         None => &[],
@@ -353,14 +461,22 @@ fn text(content: &Json) -> Result<String, Refusal> {
         Json::Arr(parts) => parts
             .iter()
             .map(|part| match part.get("type").and_then(Json::str) {
-                Some("text") => part
-                    .get("text")
-                    .map_or(Some(""), Json::str)
-                    .ok_or_else(|| bad("text phải là chuỗi")),
-                Some(other) => Err(bad(format!("chưa hỗ trợ nội dung loại {other}"))),
-                None => Err(bad("mỗi phần của content cần type")),
+                Some("text") => part.get("text").map_or(Some(""), Json::str).ok_or_else(|| {
+                    bad(llmk_env::tr!("text phải là chuỗi", "text must be a string"))
+                }),
+                Some(other) => Err(bad(llmk_env::text!(
+                    "chưa hỗ trợ nội dung loại {other}",
+                    "content of type {other} is not supported yet"
+                ))),
+                None => Err(bad(llmk_env::tr!(
+                    "mỗi phần của content cần type",
+                    "each part of content needs a type"
+                ))),
             })
             .collect(),
-        _ => Err(bad("content phải là chuỗi hoặc mảng")),
+        _ => Err(bad(llmk_env::tr!(
+            "content phải là chuỗi hoặc mảng",
+            "content must be a string or an array"
+        ))),
     }
 }

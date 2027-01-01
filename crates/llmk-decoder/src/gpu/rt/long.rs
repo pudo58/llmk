@@ -55,7 +55,9 @@ pub(crate) fn long_ready(slots: usize, rows: usize) -> Result<Option<u64>, GemvE
 pub(crate) fn long_load(slot: usize, rows: PackedRows<'_>, more: usize) -> Result<(), GemvError> {
     let mut access = access();
     let Some(rt) = access.as_mut() else {
-        return Err(GemvError::Device("GPU đã tắt giữa lô".into()));
+        return Err(GemvError::Device(
+            llmk_env::tr!("GPU đã tắt giữa lô", "GPU shut down mid-batch").into(),
+        ));
     };
     let need = rt.dev.long_short(0, rows.count + more);
     with_room(rt, need, |dev| dev.long_stage(rows.count + more))
@@ -86,7 +88,9 @@ pub(crate) fn scan_start(keys: KeyLanes<'_>) -> Result<bool, GemvError> {
 pub(crate) fn scan_part(part: usize, rows: &[ScanRow]) -> Result<(), GemvError> {
     let mut slot = access();
     let Some(rt) = slot.as_mut() else {
-        return Err(GemvError::Device("GPU đã tắt giữa lô".into()));
+        return Err(GemvError::Device(
+            llmk_env::tr!("GPU đã tắt giữa lô", "GPU shut down mid-batch").into(),
+        ));
     };
     rt.dev.scan_part(part, rows).map_err(failed)
 }
@@ -94,7 +98,9 @@ pub(crate) fn scan_part(part: usize, rows: &[ScanRow]) -> Result<(), GemvError> 
 pub(crate) fn scan_wait(part: usize) -> Result<ScanBox, GemvError> {
     let mut slot = access();
     let Some(rt) = slot.as_mut() else {
-        return Err(GemvError::Device("GPU đã tắt giữa lô".into()));
+        return Err(GemvError::Device(
+            llmk_env::tr!("GPU đã tắt giữa lô", "GPU shut down mid-batch").into(),
+        ));
     };
     rt.dev.scan_wait(part).map_err(failed)
 }

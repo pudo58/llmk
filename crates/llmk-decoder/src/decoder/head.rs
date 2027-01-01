@@ -100,7 +100,11 @@ pub(super) fn lm_head_dims(
         }
     }
     Err(DecoderError::Layout(
-        "output.weight không khớp [vocab, hidden]".into(),
+        llmk_env::tr!(
+            "output.weight không khớp [vocab, hidden]",
+            "output.weight does not match [vocab, hidden]"
+        )
+        .into(),
     ))
 }
 
@@ -132,14 +136,20 @@ pub(super) fn lm_weight_bytes(
         GgmlType::Q4K if cols.is_multiple_of(256) => Ok(rows * (cols / 256 * 144)),
         // `output.weight` của file Q4_K_M thường là Q6_K.
         GgmlType::Q6K if cols.is_multiple_of(256) => Ok(rows * (cols / 256 * 210)),
-        _ => Err(DecoderError::Layout(format!("{ty:?} chưa hỗ trợ LM head"))),
+        _ => Err(DecoderError::Layout(llmk_env::text!(
+            "{ty:?} chưa hỗ trợ LM head",
+            "{ty:?} is not supported for the LM head yet"
+        ))),
     }
 }
 
 pub(super) fn read_f32_tensor(session: &Session, name: &str) -> Result<Vec<f32>, DecoderError> {
     let bytes = session.resident_tensor(name)?;
     if !bytes.len().is_multiple_of(4) {
-        return Err(DecoderError::Layout(format!("{name} không phải F32")));
+        return Err(DecoderError::Layout(llmk_env::text!(
+            "{name} không phải F32",
+            "{name} is not F32"
+        )));
     }
     Ok(bytes
         .as_chunks::<4>()
@@ -175,7 +185,11 @@ pub(super) fn append_logits(path: &Path, logits: &[f32]) -> Result<(), DecoderEr
 pub(super) fn check_logits(logits: &[f32]) -> Result<(), DecoderError> {
     if logits.iter().any(|v| v.is_nan()) {
         return Err(DecoderError::Layout(
-            "logits có NaN: trọng số hỏng hoặc phép tính trước đó bị tràn".into(),
+            llmk_env::tr!(
+                "logits có NaN: trọng số hỏng hoặc phép tính trước đó bị tràn",
+                "logits contain NaN: broken weights or an earlier computation overflowed"
+            )
+            .into(),
         ));
     }
     Ok(())
@@ -189,8 +203,9 @@ impl DecoderModel {
     ) -> Result<u32, DecoderError> {
         let logits = self.lm_head(hidden)?;
         if let Some(mut file) = dump {
-            write_logits(&mut file, &logits)
-                .map_err(|e| DecoderError::Layout(format!("ghi logits: {e}")))?;
+            write_logits(&mut file, &logits).map_err(|e| {
+                DecoderError::Layout(llmk_env::text!("ghi logits: {e}", "writing logits: {e}"))
+            })?;
         } else {
             dump_logits(&logits)?;
         }
@@ -243,8 +258,9 @@ impl DecoderModel {
         token_id: u32,
     ) -> Result<Vec<f32>, DecoderError> {
         if token_id as usize >= self.cfg.vocab {
-            return Err(DecoderError::Layout(format!(
+            return Err(DecoderError::Layout(llmk_env::text!(
                 "token {token_id} vượt vocab {}",
+                "token {token_id} exceeds vocab {}",
                 self.cfg.vocab
             )));
         }

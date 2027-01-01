@@ -29,7 +29,10 @@ pub fn disk_probe_file(path: &Path, max_bytes: usize) -> io::Result<DiskRates> {
     if nbytes == 0 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "file nhỏ hơn 4096 byte, không đo được",
+            llmk_env::tr!(
+                "file nhỏ hơn 4096 byte, không đo được",
+                "file is smaller than 4096 bytes, cannot measure it"
+            ),
         ));
     }
     let block = expert_block(nbytes);
@@ -89,7 +92,7 @@ fn read_sequential(path: &Path, nbytes: usize, block: usize) -> io::Result<f64> 
             if n != len {
                 return Err(io::Error::new(
                     io::ErrorKind::UnexpectedEof,
-                    "đọc thẳng thiếu byte",
+                    llmk_env::tr!("đọc thẳng thiếu byte", "short direct read"),
                 ));
             }
             acc = acc.wrapping_add(buf[0] as u64);
@@ -117,9 +120,12 @@ fn read_random(path: &Path, nbytes: usize, block: usize) -> io::Result<f64> {
         }
         let mut sum = 0.0;
         for join in joins {
-            let rate = join
-                .join()
-                .map_err(|_| io::Error::other("luồng đo SSD"))??;
+            let rate = join.join().map_err(|_| {
+                io::Error::other(llmk_env::tr!(
+                    "luồng đo SSD",
+                    "SSD measurement thread panicked"
+                ))
+            })??;
             sum += rate;
         }
         Ok(sum)
@@ -143,7 +149,7 @@ fn random_worker(path: &Path, nbytes: usize, block: usize, seed: u64) -> io::Res
         if n != block {
             return Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
-                "đọc thẳng thiếu byte",
+                llmk_env::tr!("đọc thẳng thiếu byte", "short direct read"),
             ));
         }
         acc = acc.wrapping_add(buf[0] as u64);
@@ -162,7 +168,7 @@ fn warmup_read(file: &File, offset: u64, backing: &mut [u8], len: usize) -> io::
     if n != len {
         return Err(io::Error::new(
             io::ErrorKind::UnexpectedEof,
-            "đọc thẳng thiếu byte",
+            llmk_env::tr!("đọc thẳng thiếu byte", "short direct read"),
         ));
     }
     std::hint::black_box(buf[0]);
@@ -204,7 +210,10 @@ fn o_direct_flag() -> io::Result<i32> {
 fn o_direct_flag() -> io::Result<i32> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
-        "O_DIRECT chưa có cho kiến trúc này",
+        llmk_env::tr!(
+            "O_DIRECT chưa có cho kiến trúc này",
+            "O_DIRECT is not available for this architecture yet"
+        ),
     ))
 }
 
@@ -228,7 +237,10 @@ fn open_direct(path: &Path) -> io::Result<File> {
 fn open_direct(_path: &Path) -> io::Result<File> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
-        "đọc thẳng chỉ có trên Linux và Windows",
+        llmk_env::tr!(
+            "đọc thẳng chỉ có trên Linux và Windows",
+            "direct reads are only available on Linux and Windows"
+        ),
     ))
 }
 

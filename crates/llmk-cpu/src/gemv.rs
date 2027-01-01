@@ -12,7 +12,10 @@ pub enum GemvError {
 impl fmt::Display for GemvError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Shape => f.write_str("kích thước ma trận không khớp vector"),
+            Self::Shape => f.write_str(llmk_env::tr!(
+                "kích thước ma trận không khớp vector",
+                "matrix size does not match the vector"
+            )),
             Self::Device(msg) => write!(f, "GPU: {msg}"),
         }
     }

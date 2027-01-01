@@ -233,7 +233,10 @@ impl GemvOps for Device {
 
     fn gemv_kind(&mut self, mat: DevMat, x: &[f32], y: &mut [f32]) -> Result<(), GpuError> {
         if x.len() != mat.cols || y.len() != mat.rows {
-            return Err(GpuError::msg("GEMV lệch kích thước"));
+            return Err(GpuError::msg(llmk_env::tr!(
+                "GEMV lệch kích thước",
+                "GEMV size mismatch"
+            )));
         }
         if mat.rows == 0 {
             return Ok(());
@@ -266,7 +269,10 @@ impl GemvOps for Device {
                 .zip(ys.iter())
                 .any(|(m, y)| m.cols != cols || m.rows != y.len())
         {
-            return Err(GpuError::msg("GEMV gộp lệch kích thước"));
+            return Err(GpuError::msg(llmk_env::tr!(
+                "GEMV gộp lệch kích thước",
+                "combined GEMV size mismatch"
+            )));
         }
         let total: usize = mats.iter().map(|m| m.rows).sum();
         if total == 0 {
@@ -300,7 +306,10 @@ impl GemvOps for Device {
 
     fn gemv_enqueue(&mut self, mat: DevMat, x: &[f32]) -> Result<u64, GpuError> {
         if x.len() != mat.cols || mat.rows == 0 {
-            return Err(GpuError::msg("GEMV lệch kích thước"));
+            return Err(GpuError::msg(llmk_env::tr!(
+                "GEMV lệch kích thước",
+                "GEMV size mismatch"
+            )));
         }
         self.bind()?;
         self.grow_x(mat.cols.saturating_mul(4))?;
@@ -316,10 +325,16 @@ impl GemvOps for Device {
                 .set((mat.rows as u32, mat.cols as u32, 1, mat_bytes(&mat)));
         }
         let Some(rows) = u32::try_from(mat.rows).ok() else {
-            return Err(GpuError::msg("quá nhiều hàng cho grid CUDA"));
+            return Err(GpuError::msg(llmk_env::tr!(
+                "quá nhiều hàng cho grid CUDA",
+                "too many rows for the CUDA grid"
+            )));
         };
         let Some(cols) = u32::try_from(mat.cols).ok() else {
-            return Err(GpuError::msg("quá nhiều cột cho GEMV CUDA"));
+            return Err(GpuError::msg(llmk_env::tr!(
+                "quá nhiều cột cho GEMV CUDA",
+                "too many columns for CUDA GEMV"
+            )));
         };
         let mut pw = mat.ptr;
         let mut px = x;
@@ -331,7 +346,10 @@ impl GemvOps for Device {
             }
             DevKind::Q4 | DevKind::Q6 => {
                 if !mat.cols.is_multiple_of(256) {
-                    return Err(GpuError::msg("cột không chia hết 256"));
+                    return Err(GpuError::msg(llmk_env::tr!(
+                        "cột không chia hết 256",
+                        "columns not divisible by 256"
+                    )));
                 }
                 let func = if matches!(mat.kind, DevKind::Q4) {
                     self.kernels[K_Q4]
@@ -343,7 +361,10 @@ impl GemvOps for Device {
             }
             DevKind::Q8 => {
                 if !mat.cols.is_multiple_of(32) {
-                    return Err(GpuError::msg("cột Q8_0 không chia hết 32"));
+                    return Err(GpuError::msg(llmk_env::tr!(
+                        "cột Q8_0 không chia hết 32",
+                        "Q8_0 columns not divisible by 32"
+                    )));
                 }
                 let mut args = args![pw, px, py, pcols];
                 self.enqueue(self.kernels[K_Q8GEMV], rows, BLOCK, &mut args)
@@ -432,7 +453,12 @@ impl GemvOps for Device {
                 }
                 self.htod_bytes(self.at(off), &bytes)?;
             }
-            Some(_) => return Err(GpuError::msg("đầu bảng chồng lên bảng con trỏ")),
+            Some(_) => {
+                return Err(GpuError::msg(llmk_env::tr!(
+                    "đầu bảng chồng lên bảng con trỏ",
+                    "table head overlaps the pointer table"
+                )));
+            }
             None => {
                 if !host.is_empty() {
                     let bytes: Vec<u8> = tab_bytes.collect();

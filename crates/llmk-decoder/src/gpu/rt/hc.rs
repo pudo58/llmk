@@ -67,7 +67,9 @@ pub(crate) fn hc_inject_ptr() -> u64 {
 pub(crate) fn res_read(out: &mut [f32]) -> Result<(), GemvError> {
     let mut slot = access();
     let Some(rt) = slot.as_mut() else {
-        return Err(GemvError::Device("GPU đã tắt giữa token".into()));
+        return Err(GemvError::Device(
+            llmk_env::tr!("GPU đã tắt giữa token", "GPU was shut down mid-token").into(),
+        ));
     };
     rt.dev
         .res_read(out)
@@ -207,7 +209,9 @@ fn plain(job: &super::super::HcResJob<'_>) -> bool {
 pub(crate) fn mix_read(inject: &mut [f32], mixed: Option<&mut [f32]>) -> Result<(), GemvError> {
     let mut slot = access();
     let Some(rt) = slot.as_mut() else {
-        return Err(GemvError::Device("GPU đã tắt giữa token".into()));
+        return Err(GemvError::Device(
+            llmk_env::tr!("GPU đã tắt giữa token", "GPU was shut down mid-token").into(),
+        ));
     };
     rt.dev
         .mix_read(inject, mixed)
@@ -225,7 +229,9 @@ pub(crate) fn combine(
 ) -> Result<(), GemvError> {
     let mut slot = access();
     let Some(rt) = slot.as_mut() else {
-        return Err(GemvError::Device("GPU đã tắt giữa token".into()));
+        return Err(GemvError::Device(
+            llmk_env::tr!("GPU đã tắt giữa token", "GPU was shut down mid-token").into(),
+        ));
     };
     let (host, extra) = match (src, host) {
         (0, None) => (extra, None),
@@ -249,7 +255,9 @@ pub(crate) fn combine_batch(
 ) -> Result<(), GemvError> {
     let mut slot = access();
     let Some(rt) = slot.as_mut() else {
-        return Err(GemvError::Device("GPU đã tắt giữa lô".into()));
+        return Err(GemvError::Device(
+            llmk_env::tr!("GPU đã tắt giữa lô", "GPU was shut down mid-batch").into(),
+        ));
     };
     loop {
         match rt
@@ -272,7 +280,9 @@ pub(crate) fn combine_batch(
 pub(crate) fn res_swap(ptr: u64, cap: usize) -> Result<(u64, usize), GemvError> {
     let mut slot = access();
     let Some(rt) = slot.as_mut() else {
-        return Err(GemvError::Device("GPU đã tắt giữa lô".into()));
+        return Err(GemvError::Device(
+            llmk_env::tr!("GPU đã tắt giữa lô", "GPU was shut down mid-batch").into(),
+        ));
     };
     rt.dev
         .res_swap(ptr, cap)

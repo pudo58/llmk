@@ -81,16 +81,22 @@ fn say(news: &News) -> String {
         }
     };
     match news {
-        News::Slow { rate, best } if *best > 0.0 => format!(
+        News::Slow { rate, best } if *best > 0.0 => llmk_env::text!(
             "llmk: ổ đĩa đang đọc rất chậm, {} (lúc nhanh nhất {}). llmk vẫn chạy, chỉ đang đợi ổ",
+            "llmk: the drive is reading very slowly, {} (fastest so far {}). llmk is still running, it is only waiting for the drive",
             speed(*rate),
             speed(*best)
         ),
-        News::Slow { rate, .. } => format!(
+        News::Slow { rate, .. } => llmk_env::text!(
             "llmk: ổ đĩa đang đọc rất chậm, {}. llmk vẫn chạy, chỉ đang đợi ổ",
+            "llmk: the drive is reading very slowly, {}. llmk is still running, it is only waiting for the drive",
             speed(*rate)
         ),
-        News::Back { rate } => format!("llmk: ổ đĩa đã đọc nhanh lại, {}", speed(*rate)),
+        News::Back { rate } => llmk_env::text!(
+            "llmk: ổ đĩa đã đọc nhanh lại, {}",
+            "llmk: the drive is reading fast again, {}",
+            speed(*rate)
+        ),
     }
 }
 
@@ -128,8 +134,9 @@ pub struct LoadWatch {
 impl LoadWatch {
     pub fn start() -> Self {
         Self::with(PATIENCE, || {
-            eprintln!(
+            llmk_env::say!(
                 "llmk: nạp trọng số đã quá {} giây, ổ đĩa đang đọc chậm. llmk vẫn chạy, chỉ đang đợi ổ",
+                "llmk: loading weights has taken over {} seconds, the drive is reading slowly. llmk is still running, it is only waiting for the drive",
                 PATIENCE.as_secs()
             );
         })

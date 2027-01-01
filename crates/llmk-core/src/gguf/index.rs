@@ -129,9 +129,15 @@ impl GgufIndex {
         // Mỗi chuỗi chiếm ít nhất 8 byte, kể cả chuỗi rỗng.
         let mut strings = Vec::new();
         let capacity = len.min((rest.len() / 8) as u64) as usize;
-        strings
-            .try_reserve_exact(capacity)
-            .map_err(|_| GgufError::Limit("không đủ bộ nhớ cho danh sách chuỗi".into()))?;
+        strings.try_reserve_exact(capacity).map_err(|_| {
+            GgufError::Limit(
+                llmk_env::tr!(
+                    "không đủ bộ nhớ cho danh sách chuỗi",
+                    "not enough memory for the string list"
+                )
+                .into(),
+            )
+        })?;
         for index in 0..len {
             if rest.is_empty() {
                 return Err(GgufError::StringCount {

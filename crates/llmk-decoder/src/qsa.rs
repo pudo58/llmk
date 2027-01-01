@@ -9,8 +9,14 @@ pub enum QsaError {
 impl std::fmt::Display for QsaError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Shape => f.write_str("qsa: kích thước không khớp"),
-            Self::TopK => f.write_str("qsa: top-k không hợp lệ"),
+            Self::Shape => f.write_str(llmk_env::tr!(
+                "qsa: kích thước không khớp",
+                "qsa: size mismatch"
+            )),
+            Self::TopK => f.write_str(llmk_env::tr!(
+                "qsa: top-k không hợp lệ",
+                "qsa: invalid top-k"
+            )),
         }
     }
 }

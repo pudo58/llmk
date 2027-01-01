@@ -50,7 +50,10 @@ impl<R: Read> Track<R> {
     fn string_len(&mut self) -> Result<u64, GgufError> {
         let len = self.u64()?;
         if len > MAX_STRING {
-            return Err(GgufError::Limit(format!("chuỗi dài {len} byte")));
+            return Err(GgufError::Limit(llmk_env::text!(
+                "chuỗi dài {len} byte",
+                "string is {len} bytes long"
+            )));
         }
         Ok(len)
     }
@@ -71,13 +74,24 @@ impl<R: Read> Track<R> {
                 continue;
             }
             let size = 8 + len;
-            self.string_bytes_left = self
-                .string_bytes_left
-                .checked_sub(size)
-                .ok_or_else(|| GgufError::Limit("tổng byte mảng chuỗi giữ lại".into()))?;
-            bytes
-                .try_reserve(size as usize)
-                .map_err(|_| GgufError::Limit("không đủ bộ nhớ cho mảng chuỗi".into()))?;
+            self.string_bytes_left = self.string_bytes_left.checked_sub(size).ok_or_else(|| {
+                GgufError::Limit(
+                    llmk_env::tr!(
+                        "tổng byte mảng chuỗi giữ lại",
+                        "total bytes of kept string arrays"
+                    )
+                    .into(),
+                )
+            })?;
+            bytes.try_reserve(size as usize).map_err(|_| {
+                GgufError::Limit(
+                    llmk_env::tr!(
+                        "không đủ bộ nhớ cho mảng chuỗi",
+                        "not enough memory for the string array"
+                    )
+                    .into(),
+                )
+            })?;
             bytes.extend_from_slice(&len.to_le_bytes());
             let start = bytes.len();
             bytes.resize(start + len as usize, 0);
@@ -98,8 +112,9 @@ impl<R: Read> Track<R> {
 
     fn charge(&mut self, n: u64) -> Result<(), GgufError> {
         if n > self.meta_elems_left {
-            return Err(GgufError::Limit(format!(
-                "metadata vượt ngân sách {MAX_META_ELEMS} phần tử"
+            return Err(GgufError::Limit(llmk_env::text!(
+                "metadata vượt ngân sách {MAX_META_ELEMS} phần tử",
+                "metadata exceeds the budget of {MAX_META_ELEMS} elements"
             )));
         }
         self.meta_elems_left -= n;
@@ -113,14 +128,18 @@ impl<R: Read> Track<R> {
         keep_strings: bool,
     ) -> Result<(u32, u64, Vec<u8>), GgufError> {
         if depth >= MAX_META_DEPTH {
-            return Err(GgufError::Limit(format!(
-                "mảng lồng sâu hơn {MAX_META_DEPTH}"
+            return Err(GgufError::Limit(llmk_env::text!(
+                "mảng lồng sâu hơn {MAX_META_DEPTH}",
+                "arrays nested deeper than {MAX_META_DEPTH}"
             )));
         }
         let elem = self.u32()?;
         let len = self.u64()?;
         if len > MAX_ARRAY {
-            return Err(GgufError::Limit(format!("mảng dài {len}")));
+            return Err(GgufError::Limit(llmk_env::text!(
+                "mảng dài {len}",
+                "array of length {len}"
+            )));
         }
         self.charge(len)?;
         let bytes = if let Some(size) = scalar_bytes(elem) {
@@ -219,7 +238,13 @@ pub(super) fn open_with_limit(
     let n_tensors = reader.u64()?;
     let n_kv = reader.u64()?;
     if n_tensors > MAX_TENSORS || n_kv > MAX_KV {
-        return Err(GgufError::Limit("quá nhiều tensor hoặc metadata".into()));
+        return Err(GgufError::Limit(
+            llmk_env::tr!(
+                "quá nhiều tensor hoặc metadata",
+                "too many tensors or metadata entries"
+            )
+            .into(),
+        ));
     }
     let mut metadata = Vec::with_capacity(n_kv.min(4096) as usize);
     for _ in 0..n_kv {
@@ -236,7 +261,7 @@ pub(super) fn open_with_limit(
         if n_dims > MAX_DIMS {
             return Err(GgufError::BadShape {
                 name,
-                detail: format!("{n_dims} chiều"),
+                detail: llmk_env::text!("{n_dims} chiều", "{n_dims} dimensions"),
             });
         }
         let mut dims = Vec::with_capacity(n_dims);

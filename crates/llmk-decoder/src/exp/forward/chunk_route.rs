@@ -204,7 +204,8 @@ impl LayerRun<'_> {
                 cx.hc_t += since(tick);
                 x
             } else {
-                let what = format_args!("HC ffn lớp {layer}");
+                let word = llmk_env::tr!("lớp", "layer");
+                let what = format_args!("HC ffn {word} {layer}");
                 cx.hc_one(session, cfg, &self.lw.hc_ffn, what)?
             };
             let tick = cx.tick();

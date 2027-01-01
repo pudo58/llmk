@@ -107,7 +107,10 @@ impl KvBackOps for Device {
         let buf = *slot;
         slot.bytes = 0;
         if buf.bytes == 0 || later > 1 {
-            return Err(GpuError::msg("chưa có K/V nào đang đọc về"));
+            return Err(GpuError::msg(llmk_env::tr!(
+                "chưa có K/V nào đang đọc về",
+                "no K/V is being read back"
+            )));
         }
         self.bind()?;
         // SAFETY: event do `kv_back_start` tạo và đã ghi sau hai lệnh chép.

@@ -41,8 +41,9 @@ impl PleToken {
             .chunks(self.table.row_bytes().max(1))
             .zip(vec.chunks_mut(head.max(1)))
         {
-            dequant_row(self.table.ty(), row, out)
-                .map_err(|_| ExpError::Layout("giải nén hàng PLE".into()))?;
+            dequant_row(self.table.ty(), row, out).map_err(|_| {
+                ExpError::Layout(llmk_env::tr!("giải nén hàng PLE", "PLE row decompression").into())
+            })?;
         }
         GATHER_NS.fetch_add(started.elapsed().as_nanos() as u64, Relaxed);
         Ok(self.vec.get_or_init(|| vec))

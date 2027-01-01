@@ -17,8 +17,12 @@ pub fn step_dev_pre(
     pre: Option<(&[f32], &[f32])>,
     flow: bool,
 ) -> Result<Option<u64>, ExpError> {
-    let slot = state.attn_slot[layer]
-        .ok_or_else(|| ExpError::Layout(format!("lớp {layer} không phải attention")))?;
+    let slot = state.attn_slot[layer].ok_or_else(|| {
+        ExpError::Layout(llmk_env::text!(
+            "lớp {layer} không phải attention",
+            "layer {layer} is not attention"
+        ))
+    })?;
     if state.long.is_some() {
         return long_step(session, cfg, state, slot, w, x_dev, inject, flow);
     }
@@ -236,8 +240,13 @@ fn host_core(
     // Đã loại trường hợp indexer cần q, nên lõi không đọc `x`.
     let attn = core(session, cfg, state, w, slot, &[], qg, k, v, &idx_raw)?;
     attn_tick(2, &mut since);
-    let y = crate::gpu::gemv_enqueue(w.out.bytes(session), cfg.hidden, &attn)?
-        .ok_or_else(|| ExpError::Layout(format!("attn_output lớp {layer} rời card")))?;
+    let y =
+        crate::gpu::gemv_enqueue(w.out.bytes(session), cfg.hidden, &attn)?.ok_or_else(|| {
+            ExpError::Layout(llmk_env::text!(
+                "attn_output lớp {layer} rời card",
+                "attn_output of layer {layer} left the card"
+            ))
+        })?;
     attn_tick(3, &mut since);
     Ok(Some(y))
 }

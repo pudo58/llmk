@@ -46,7 +46,10 @@ pub(super) fn build(
         }
     }
     if turns.first().is_none_or(|turn| turn.role != Role::User) {
-        return Err(TokError::Chat("Mistral cần câu hỏi user đứng đầu"));
+        return Err(TokError::Chat(llmk_env::tr!(
+            "Mistral cần câu hỏi user đứng đầu",
+            "Mistral needs a user question first"
+        )));
     }
     if !system.is_empty()
         && let Some(first) = turns.first_mut()

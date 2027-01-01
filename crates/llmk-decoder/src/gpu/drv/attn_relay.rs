@@ -36,7 +36,10 @@ impl AttnRelayOps for Device {
     fn attn_relay(&mut self, j: &AttnRelay<'_>) -> Result<u64, GpuError> {
         let [mq, mk, mv, mi] = j.mats;
         let Some(&(kv, cap, have)) = self.attn_kv.get(j.slot) else {
-            return Err(GpuError::msg("KV attention chưa cấp"));
+            return Err(GpuError::msg(llmk_env::tr!(
+                "KV attention chưa cấp",
+                "attention KV not allocated"
+            )));
         };
         if kv == 0
             || have >= cap
@@ -46,7 +49,10 @@ impl AttnRelayOps for Device {
             || j.table.len() > 256
             || !j.table.len().is_multiple_of(2)
         {
-            return Err(GpuError::msg("attention tiếp sức lệch kích thước"));
+            return Err(GpuError::msg(llmk_env::tr!(
+                "attention tiếp sức lệch kích thước",
+                "relay attention size mismatch"
+            )));
         }
         self.bind()?;
         let (qg, k, v) = (0, 8192, 8192 + 512);
@@ -100,7 +106,10 @@ impl AttnRelayOps for Device {
         } else if have < DENSE_MAX {
             cell.head
         } else {
-            return Err(GpuError::msg("chuỗi quá dài để nhìn mọi vị trí"));
+            return Err(GpuError::msg(llmk_env::tr!(
+                "chuỗi quá dài để nhìn mọi vị trí",
+                "sequence too long to attend to every position"
+            )));
         };
         self.attention_core_rows(
             1,

@@ -79,7 +79,10 @@ pub(super) fn run(
             if layer == 0 {
                 return Ok(None);
             }
-            return Err(ExpError::Layout(format!("HC lớp {layer} rời card")));
+            return Err(ExpError::Layout(llmk_env::text!(
+                "HC lớp {layer} rời card",
+                "HC layer {layer} left the card"
+            )));
         };
         step.hc += since(tick);
         step.block(model, seq, session, &flow, layer, x_dev)?;
@@ -87,8 +90,9 @@ pub(super) fn run(
     }
     seq.state.tokens.push(token);
     let tick = step.tick();
-    hc_dev(session, &model.cfg, &model.weights.head, false)?
-        .ok_or_else(|| ExpError::Layout("HC đầu ra rời card".into()))?;
+    hc_dev(session, &model.cfg, &model.weights.head, false)?.ok_or_else(|| {
+        ExpError::Layout(llmk_env::tr!("HC đầu ra rời card", "output HC left the card").into())
+    })?;
     let mut mixed = vec![0f32; model.cfg.hidden];
     if flow.mode.block {
         crate::gpu::flow_close()?;
@@ -133,7 +137,7 @@ impl Step {
             return Ok(());
         };
         let row = token
-            .ok_or_else(|| ExpError::Layout("thiếu PLE".into()))?
+            .ok_or_else(|| ExpError::Layout(llmk_env::tr!("thiếu PLE", "missing PLE").into()))?
             .get(session, &model.cfg)?;
         let tick = self.tick();
         crate::gpu::res_read(&mut seq.state.residual)?;
@@ -188,8 +192,12 @@ impl Step {
         let (cfg, layers) = (&model.cfg, &model.weights.layers);
         let lw = &layers[layer];
         let tick = self.tick();
-        let x_dev = hc_dev(session, cfg, &lw.hc_ffn, true)?
-            .ok_or_else(|| ExpError::Layout(format!("HC ffn lớp {layer} rời card")))?;
+        let x_dev = hc_dev(session, cfg, &lw.hc_ffn, true)?.ok_or_else(|| {
+            ExpError::Layout(llmk_env::text!(
+                "HC ffn lớp {layer} rời card",
+                "HC ffn layer {layer} left the card"
+            ))
+        })?;
         self.hc += since(tick);
         let tick = self.tick();
         if !model.ffn_flow(flow, session, layer, x_dev)? {

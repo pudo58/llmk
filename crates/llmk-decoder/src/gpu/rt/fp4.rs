@@ -166,7 +166,9 @@ pub(crate) fn rows_add(
 ) -> Result<(), GemvError> {
     let mut slot = access();
     let Some(rt) = slot.as_mut() else {
-        return Err(GemvError::Device("GPU đã tắt giữa lô".into()));
+        return Err(GemvError::Device(
+            llmk_env::tr!("GPU đã tắt giữa lô", "GPU was shut down mid-batch").into(),
+        ));
     };
     rt.dev.rows_add(d, (rows, ones), y, shape).map_err(device)
 }

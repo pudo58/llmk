@@ -158,14 +158,16 @@ impl VramReport {
     pub fn refusal(&self) -> Option<String> {
         let gib = |n: u64| n as f64 / (1u64 << 30) as f64;
         if let Some(arch) = self.arch.filter(|arch| *arch < MIN_ARCH) {
-            return Some(format!(
+            return Some(llmk_env::text!(
                 "{} đời cũ (sm_{arch}), llmk cần từ RTX 30xx (sm_{MIN_ARCH})",
+                "{} is an older generation (sm_{arch}), llmk needs RTX 30xx or newer (sm_{MIN_ARCH})",
                 self.name
             ));
         }
         (!self.pinned_fits() && self.split.is_none()).then(|| {
-            format!(
+            llmk_env::text!(
                 "{} còn trống {:.2} GiB VRAM, model cần hơn {:.2} GiB",
+                "{} has {:.2} GiB of VRAM free, the model needs more than {:.2} GiB",
                 self.name,
                 gib(self.free_bytes),
                 gib(self.pinned_bytes + RESERVE)

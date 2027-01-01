@@ -181,7 +181,12 @@ impl PrefetchOps for Device {
             let thread = std::thread::Builder::new()
                 .name("llmk-prefetch".into())
                 .spawn(move || helper(api, ctx, stream, finish, rx, done_tx, shared))
-                .map_err(|err| GpuError::msg(format!("tạo luồng chép trước: {err}")))?;
+                .map_err(|err| {
+                    GpuError::msg(llmk_env::text!(
+                        "tạo luồng chép trước: {err}",
+                        "creating prefetch thread: {err}"
+                    ))
+                })?;
             self.prefetcher = Some(Prefetcher {
                 jobs: Some(tx),
                 done,
@@ -275,7 +280,10 @@ impl PrefetchOps for Device {
         });
         let sent = p.jobs.as_ref().is_some_and(|tx| tx.send(jobs).is_ok());
         if !sent {
-            return Err(GpuError::msg("luồng chép trước đã dừng"));
+            return Err(GpuError::msg(llmk_env::tr!(
+                "luồng chép trước đã dừng",
+                "prefetch thread has stopped"
+            )));
         }
         p.busy += 1;
         for ((&(tag, src), &off), &k) in srcs.iter().zip(&offsets).zip(&job_of) {
@@ -295,10 +303,18 @@ impl PrefetchOps for Device {
                 Ok(Err(code)) => {
                     failed = Some(GpuError::cuda(
                         code,
-                        format!("chép trước expert lỗi {code}"),
+                        llmk_env::text!(
+                            "chép trước expert lỗi {code}",
+                            "expert prefetch failed with error {code}"
+                        ),
                     ));
                 }
-                Err(_) => failed = Some(GpuError::msg("luồng chép trước dừng")),
+                Err(_) => {
+                    failed = Some(GpuError::msg(llmk_env::tr!(
+                        "luồng chép trước dừng",
+                        "prefetch thread stopped"
+                    )))
+                }
             }
         }
         if let Some(err) = failed {
@@ -330,7 +346,10 @@ impl PrefetchOps for Device {
         };
         if failed {
             self.prefetch_join()?;
-            return Err(GpuError::msg("chép trước dừng giữa lô"));
+            return Err(GpuError::msg(llmk_env::tr!(
+                "chép trước dừng giữa lô",
+                "prefetch stopped mid-batch"
+            )));
         }
         self.bind()?;
         self.prewarm_settle()?;

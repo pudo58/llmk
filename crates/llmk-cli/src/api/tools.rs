@@ -78,7 +78,12 @@ impl Tools {
 
     pub fn read(json: &Json) -> Result<Self, Refusal> {
         let list = match json.get("tools") {
-            Some(tools) => tools.items().ok_or_else(|| bad("tools phải là mảng"))?,
+            Some(tools) => tools.items().ok_or_else(|| {
+                bad(llmk_env::tr!(
+                    "tools phải là mảng",
+                    "tools must be an array"
+                ))
+            })?,
             None => &[],
         };
         let mut tools = Self {
@@ -89,13 +94,23 @@ impl Tools {
             let function = tool
                 .get("function")
                 .filter(|_| tool.get("type").is_none_or(|t| t.str() == Some("function")))
-                .ok_or_else(|| bad(format!("tools[{i}] phải có type function và phần function")))?;
+                .ok_or_else(|| {
+                    bad(llmk_env::text!(
+                        "tools[{i}] phải có type function và phần function",
+                        "tools[{i}] must have type function and a function field"
+                    ))
+                })?;
             let name = function
                 .get("name")
                 .and_then(Json::str)
                 // Tên nằm trong thẻ `<function=tên>`.
                 .filter(|name| !name.is_empty() && !name.contains(['<', '>', '\n', '\r', ' ']))
-                .ok_or_else(|| bad(format!("tools[{i}] thiếu tên hoặc tên có ký tự lạ")))?;
+                .ok_or_else(|| {
+                    bad(llmk_env::text!(
+                        "tools[{i}] thiếu tên hoặc tên có ký tự lạ",
+                        "tools[{i}] is missing a name or its name has invalid characters"
+                    ))
+                })?;
             // Template thêm `type` khi bên gọi bỏ qua.
             tools.lines.push(if tool.get("type").is_some() {
                 tool.dump()
@@ -109,8 +124,12 @@ impl Tools {
                 schema,
             });
         }
-        let wrong =
-            || bad("tool_choice phải là auto, none, required, hoặc tên một tool trong tools");
+        let wrong = || {
+            bad(llmk_env::tr!(
+                "tool_choice phải là auto, none, required, hoặc tên một tool trong tools",
+                "tool_choice must be auto, none, required, or the name of a tool in tools"
+            ))
+        };
         match json.get("tool_choice") {
             None => {}
             Some(Json::Str(word)) => match word.as_str() {
@@ -130,9 +149,12 @@ impl Tools {
             }
         }
         if let Some(many) = json.get("parallel_tool_calls") {
-            tools.many = many
-                .bool()
-                .ok_or_else(|| bad("parallel_tool_calls phải là true hoặc false"))?;
+            tools.many = many.bool().ok_or_else(|| {
+                bad(llmk_env::tr!(
+                    "parallel_tool_calls phải là true hoặc false",
+                    "parallel_tool_calls must be true or false"
+                ))
+            })?;
         }
         // Chỉ định một tool nghĩa là gọi đúng một lần.
         tools.many &= !matches!(tools.pick, Pick::Named(_));

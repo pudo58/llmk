@@ -99,12 +99,20 @@ impl GemvRowsOps for Device {
         n: u32,
     ) -> Result<(), GpuError> {
         let (Ok(rows), Ok(cols)) = (u32::try_from(mat.rows), u32::try_from(mat.cols)) else {
-            return Err(GpuError::msg("GEMV v2 quá lớn"));
+            return Err(GpuError::msg(llmk_env::tr!(
+                "GEMV v2 quá lớn",
+                "GEMV v2 too large"
+            )));
         };
         let func = match mat.kind {
             DevKind::Q4 => self.kernels[K_Q4V2B],
             DevKind::Q6 => self.kernels[K_Q6V2B],
-            _ => return Err(GpuError::msg("GEMV v2 chỉ nhận Q4_K/Q6_K")),
+            _ => {
+                return Err(GpuError::msg(llmk_env::tr!(
+                    "GEMV v2 chỉ nhận Q4_K/Q6_K",
+                    "GEMV v2 only takes Q4_K/Q6_K"
+                )));
+            }
         };
         if self.kprof.is_some() {
             let bytes = mat_bytes(&mat) * u64::from(n);
@@ -133,19 +141,30 @@ impl GemvRowsOps for Device {
         scale: f32,
     ) -> Result<(), GpuError> {
         if !matches!(split, 1 | 2 | 4) || !mat.cols.is_multiple_of(256) || !x.is_multiple_of(16) {
-            return Err(GpuError::msg("GEMV v2: split, cột hoặc căn x không hợp lệ"));
+            return Err(GpuError::msg(llmk_env::tr!(
+                "GEMV v2: split, cột hoặc căn x không hợp lệ",
+                "GEMV v2: invalid split, columns or x alignment"
+            )));
         }
         let (Ok(rows), Ok(cols), Ok(rank)) = (
             u32::try_from(mat.rows),
             u32::try_from(mat.cols),
             u32::try_from(rank),
         ) else {
-            return Err(GpuError::msg("GEMV v2 quá lớn"));
+            return Err(GpuError::msg(llmk_env::tr!(
+                "GEMV v2 quá lớn",
+                "GEMV v2 too large"
+            )));
         };
         let func = match mat.kind {
             DevKind::Q4 => self.kernels[K_Q4V2SS],
             DevKind::Q6 => self.kernels[K_Q6V2SS],
-            _ => return Err(GpuError::msg("GEMV v2 chỉ nhận Q4_K/Q6_K")),
+            _ => {
+                return Err(GpuError::msg(llmk_env::tr!(
+                    "GEMV v2 chỉ nhận Q4_K/Q6_K",
+                    "GEMV v2 only takes Q4_K/Q6_K"
+                )));
+            }
         };
         if self.kprof.is_some() {
             self.kshape.set((rows, cols, 1, mat_bytes(&mat)));
@@ -181,7 +200,10 @@ impl GemvRowsOps for Device {
                 .zip(ys.iter())
                 .any(|(mat, y)| mat.cols != cols || y.len() != m * mat.rows)
         {
-            return Err(GpuError::msg("GEMV theo hàng lệch kích thước"));
+            return Err(GpuError::msg(llmk_env::tr!(
+                "GEMV theo hàng lệch kích thước",
+                "row-wise GEMV size mismatch"
+            )));
         }
         self.bind()?;
         let pad = |n: usize| (n * 4).next_multiple_of(256);
@@ -241,7 +263,10 @@ impl GemvRowsOps for Device {
         if matches!(mat.kind, DevKind::Q8) {
             // Cùng chọn tile/gemv_rows như F16, kernel Q8_0 cùng thứ tự cộng nên trùng bit.
             if !mat.cols.is_multiple_of(32) {
-                return Err(GpuError::msg("cột Q8_0 không chia hết 32"));
+                return Err(GpuError::msg(llmk_env::tr!(
+                    "cột Q8_0 không chia hết 32",
+                    "Q8_0 columns not divisible by 32"
+                )));
             }
             return if cols == 2048 && rows.is_multiple_of(4) && m >= 4 && tile {
                 self.enqueue_2d(
@@ -325,12 +350,18 @@ impl GemvRowsOps for Device {
             return Ok(());
         };
         if cols == 0 || !xs.len().is_multiple_of(cols) || mats.len() != ys.len() {
-            return Err(GpuError::msg("GEMM host lệch kích thước"));
+            return Err(GpuError::msg(llmk_env::tr!(
+                "GEMM host lệch kích thước",
+                "host GEMM size mismatch"
+            )));
         }
         let m = xs.len() / cols;
         for (mat, y) in mats.iter().zip(ys.iter()) {
             if mat.cols != cols || y.len() != m * mat.rows {
-                return Err(GpuError::msg("GEMM host lệch kích thước"));
+                return Err(GpuError::msg(llmk_env::tr!(
+                    "GEMM host lệch kích thước",
+                    "host GEMM size mismatch"
+                )));
             }
         }
         self.bind()?;
@@ -371,14 +402,20 @@ impl GemvRowsOps for Device {
     fn launch_q2_multi(&self, mat: DevMat, x: u64, y: u64, m: usize) -> Result<(), GpuError> {
         let split = split_for(mat.cols);
         if !mat.cols.is_multiple_of(256) || !x.is_multiple_of(16) {
-            return Err(GpuError::msg("GEMM v2: cột hoặc căn x không hợp lệ"));
+            return Err(GpuError::msg(llmk_env::tr!(
+                "GEMM v2: cột hoặc căn x không hợp lệ",
+                "GEMM v2: invalid columns or x alignment"
+            )));
         }
         let (Ok(rows), Ok(cols), Ok(count)) = (
             u32::try_from(mat.rows),
             u32::try_from(mat.cols),
             u32::try_from(m),
         ) else {
-            return Err(GpuError::msg("GEMM v2 quá lớn"));
+            return Err(GpuError::msg(llmk_env::tr!(
+                "GEMM v2 quá lớn",
+                "GEMM v2 too large"
+            )));
         };
         // Mục 3: Q4_K đi `q4gemmr` (mỗi warp 4 hàng).
         // Lô 1–2 vector: khối 2 vector (`q4gemm2`/`q6gemm2`), cùng bit, ít thanh ghi hơn.
@@ -388,7 +425,12 @@ impl GemvRowsOps for Device {
             (DevKind::Q6, true) => (self.kernels[K_Q6M2], 4 / split),
             (DevKind::Q4, false) => (self.kernels[K_Q4R], 4 / split * GEMM_R_ROWS),
             (DevKind::Q6, false) => (self.kernels[K_Q6M], 4 / split),
-            _ => return Err(GpuError::msg("GEMM v2 chỉ nhận Q4_K/Q6_K")),
+            _ => {
+                return Err(GpuError::msg(llmk_env::tr!(
+                    "GEMM v2 chỉ nhận Q4_K/Q6_K",
+                    "GEMM v2 only takes Q4_K/Q6_K"
+                )));
+            }
         };
         let tile = if small { 2 } else { MULTI_TILE };
         if self.kprof.is_some() {
@@ -414,15 +456,26 @@ impl GemvRowsOps for Device {
 
     fn launch_q2(&self, mat: DevMat, x: u64, y: u64, split: u32) -> Result<(), GpuError> {
         if !matches!(split, 1 | 2 | 4) || !mat.cols.is_multiple_of(256) || !x.is_multiple_of(16) {
-            return Err(GpuError::msg("GEMV v2: split, cột hoặc căn x không hợp lệ"));
+            return Err(GpuError::msg(llmk_env::tr!(
+                "GEMV v2: split, cột hoặc căn x không hợp lệ",
+                "GEMV v2: invalid split, columns or x alignment"
+            )));
         }
         let (Ok(rows), Ok(cols)) = (u32::try_from(mat.rows), u32::try_from(mat.cols)) else {
-            return Err(GpuError::msg("GEMV v2 quá lớn"));
+            return Err(GpuError::msg(llmk_env::tr!(
+                "GEMV v2 quá lớn",
+                "GEMV v2 too large"
+            )));
         };
         let func = match mat.kind {
             DevKind::Q4 => self.kernels[K_Q4V2],
             DevKind::Q6 => self.kernels[K_Q6V2],
-            _ => return Err(GpuError::msg("GEMV v2 chỉ nhận Q4_K/Q6_K")),
+            _ => {
+                return Err(GpuError::msg(llmk_env::tr!(
+                    "GEMV v2 chỉ nhận Q4_K/Q6_K",
+                    "GEMV v2 only takes Q4_K/Q6_K"
+                )));
+            }
         };
         if self.kprof.is_some() {
             self.kshape

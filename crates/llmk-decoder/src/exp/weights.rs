@@ -134,16 +134,16 @@ impl AttnWeights {
     /// q, k, v và khoá indexer theo thứ tự các đường card dùng.
     pub fn proj4(&self) -> Result<[Matrix; 4], ExpError> {
         let [q, k, v] = self.proj;
-        let idx = self
-            .idx_k
-            .ok_or_else(|| ExpError::Layout("thiếu khoá indexer".into()))?;
+        let idx = self.idx_k.ok_or_else(|| {
+            ExpError::Layout(llmk_env::tr!("thiếu khoá indexer", "missing indexer key").into())
+        })?;
         Ok([q, k, v, idx])
     }
 
     pub fn indexer(&self) -> Result<&Indexer, ExpError> {
-        self.indexer
-            .as_ref()
-            .ok_or_else(|| ExpError::Layout("thiếu indexer sparse".into()))
+        self.indexer.as_ref().ok_or_else(|| {
+            ExpError::Layout(llmk_env::tr!("thiếu indexer sparse", "missing sparse indexer").into())
+        })
     }
 }
 
@@ -285,7 +285,12 @@ impl Weights {
                 .map(name)
                 .into_iter()
                 .find(|name| has(session, name))
-                .ok_or_else(|| ExpError::Layout(format!("thiếu norm trước MoE lớp {layer}")))?;
+                .ok_or_else(|| {
+                    ExpError::Layout(llmk_env::text!(
+                        "thiếu norm trước MoE lớp {layer}",
+                        "missing pre-MoE norm for layer {layer}"
+                    ))
+                })?;
             layers.push(LayerWeights {
                 ple: None,
                 hc_attn: HcWeights::plain(session, &name("attn_norm.weight"))?,

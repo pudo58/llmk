@@ -124,7 +124,12 @@ impl ColdHost {
         rows: ScopedJoinHandle<'_, Rows>,
     ) -> Result<(), SessionError> {
         let joined = rows.join();
-        let mut out = joined.map_err(|_| layout_err("luồng tính expert nguội hỏng"))??;
+        let mut out = joined.map_err(|_| {
+            layout_err(llmk_env::tr!(
+                "luồng tính expert nguội hỏng",
+                "cold expert compute thread failed"
+            ))
+        })??;
         let (m, hidden) = (self.rows.len(), job.hidden);
         out.resize((m + 1) * hidden, 0.0);
         // `dev_write` chép nguyên byte, nên số hàng đi như bit của f32.

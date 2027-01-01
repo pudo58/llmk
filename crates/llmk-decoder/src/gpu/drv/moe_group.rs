@@ -115,7 +115,10 @@ impl MoeGroupOps for Device {
     ) -> Result<Option<GroupSpace>, GpuError> {
         // R11 review A2: chỉ số token phải nằm trong lô, vì kernel dùng nó làm hàng của `x`/`out`.
         if tokens > u32::MAX as usize || ids.iter().any(|&id| id as usize >= tokens) {
-            return Err(GpuError::msg("MoE nhóm: chỉ số token ngoài lô"));
+            return Err(GpuError::msg(llmk_env::tr!(
+                "MoE nhóm: chỉ số token ngoài lô",
+                "grouped MoE: token index outside the batch"
+            )));
         }
         let (off_wts, bytes) = meta_bytes(ids.len());
         if (hidden, inter) != SHAPE
@@ -156,7 +159,8 @@ impl MoeGroupOps for Device {
         hidden: usize,
         inter: usize,
     ) -> Result<(), GpuError> {
-        let bad = |msg: &str| GpuError::msg(format!("MoE nhóm: {msg}"));
+        let bad =
+            |msg: &str| GpuError::msg(llmk_env::text!("MoE nhóm: {msg}", "grouped MoE: {msg}"));
         let lay = layout(hidden, inter);
         // R11 review A2: mỗi job phải nằm trong metadata đã chép và không quá `GROUP_ROWS` hàng,
         // tính bằng phép cộng có kiểm tra để không tràn trước khi so.
@@ -170,7 +174,12 @@ impl MoeGroupOps for Device {
                     .is_some_and(|end| end <= space.entries);
             rows = match rows.checked_add(job.m.next_multiple_of(16)) {
                 Some(sum) if inside => sum,
-                _ => return Err(bad("job ngoài metadata")),
+                _ => {
+                    return Err(bad(llmk_env::tr!(
+                        "job ngoài metadata",
+                        "job outside metadata"
+                    )));
+                }
             };
         }
         if jobs.is_empty()
@@ -180,10 +189,13 @@ impl MoeGroupOps for Device {
             || out == 0
             || rows > GROUP_ROWS
         {
-            return Err(bad("lệch kích thước"));
+            return Err(bad(llmk_env::tr!("lệch kích thước", "size mismatch")));
         }
         if space.base != self.batch_tmp || self.batch_tmp_cap < lay.need {
-            return Err(bad("vùng tạm đổi giữa lớp"));
+            return Err(bad(llmk_env::tr!(
+                "vùng tạm đổi giữa lớp",
+                "temporary buffer changed mid-layer"
+            )));
         }
         for job in jobs {
             let [g, u, d] = job.mats;
@@ -199,7 +211,10 @@ impl MoeGroupOps for Device {
                     .iter()
                     .all(|m| matches!(m.kind, DevKind::Q4 | DevKind::Q6));
             if !ok {
-                return Err(bad("expert lệch kích thước hoặc kiểu"));
+                return Err(bad(llmk_env::tr!(
+                    "expert lệch kích thước hoặc kiểu",
+                    "expert size or type mismatch"
+                )));
             }
         }
         self.bind().map_err(no_retry)?;

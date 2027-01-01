@@ -40,7 +40,7 @@ pub(crate) fn etab_check() -> Result<usize, String> {
     }
     #[cfg(not(any(windows, target_os = "linux")))]
     {
-        Err("card tắt".into())
+        Err(llmk_env::tr!("card tắt", "card is off").into())
     }
 }
 
@@ -403,7 +403,9 @@ pub(crate) fn moe_routed_finish(src: u64, y: &mut [f32]) -> Result<(), GemvError
     #[cfg(not(any(windows, target_os = "linux")))]
     {
         let _ = (src, y);
-        Err(GemvError::Device("GPU cần Windows".into()))
+        Err(GemvError::Device(
+            llmk_env::tr!("GPU cần Windows", "GPU needs Windows").into(),
+        ))
     }
 }
 
@@ -437,7 +439,9 @@ pub(crate) fn route_slots_read(
     #[cfg(not(any(windows, target_os = "linux")))]
     {
         let _ = (base, rbs, inject, mixed);
-        Err(GemvError::Device("GPU cần Windows".into()))
+        Err(GemvError::Device(
+            llmk_env::tr!("GPU cần Windows", "GPU needs Windows").into(),
+        ))
     }
 }
 

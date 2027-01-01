@@ -88,8 +88,10 @@ impl MoeManyOps for Device {
         (hidden, inter): (usize, usize),
         shared: [u64; 3],
     ) -> Result<(), GpuError> {
-        let mut phid = u32::try_from(hidden).map_err(|_| GpuError::msg("hidden quá lớn"))?;
-        let mut pint = u32::try_from(inter).map_err(|_| GpuError::msg("inter quá lớn"))?;
+        let mut phid = u32::try_from(hidden)
+            .map_err(|_| GpuError::msg(llmk_env::tr!("hidden quá lớn", "hidden is too large")))?;
+        let mut pint = u32::try_from(inter)
+            .map_err(|_| GpuError::msg(llmk_env::tr!("inter quá lớn", "inter is too large")))?;
         let [mut psg, mut psu, mut psd] = shared;
         let [p0, p1, p2, p3, p4, p5, p6, p7, p8, p9, p10, p11] = &mut p;
         let mut args = [
@@ -114,7 +116,8 @@ impl MoeManyOps for Device {
         if n == 1 {
             self.enqueue(self.kernels[K_MOE_ROUTE], 1, 32, &mut args)
         } else {
-            let grid = u32::try_from(n).map_err(|_| GpuError::msg("lô quá lớn"))?;
+            let grid = u32::try_from(n)
+                .map_err(|_| GpuError::msg(llmk_env::tr!("lô quá lớn", "batch is too large")))?;
             self.enqueue(self.kernels[K_MOE_ROUTE_N], grid, 32, &mut args)
         }
     }
@@ -150,7 +153,10 @@ impl MoeManyOps for Device {
             || su.rows != inter
             || sd.rows != hidden
         {
-            return Err(GpuError::msg("MoE GPU theo lô lệch kích thước"));
+            return Err(GpuError::msg(llmk_env::tr!(
+                "MoE GPU theo lô lệch kích thước",
+                "batched GPU MoE size mismatch"
+            )));
         }
         self.bind()?;
         write_entries(self, pending, !pending.is_empty())?;
@@ -243,7 +249,10 @@ impl MoeManyOps for Device {
         let n = rbs.len();
         let slot = self.route_slot_bytes();
         if inject.len() != n * hc || mixed.len() != n * hidden {
-            return Err(GpuError::msg("ô router lệch kích thước"));
+            return Err(GpuError::msg(llmk_env::tr!(
+                "ô router lệch kích thước",
+                "router slot size mismatch"
+            )));
         }
         let mut host = vec![0u8; n * slot];
         self.download_staged(base, &mut host)?;
@@ -274,7 +283,10 @@ impl MoeManyOps for Device {
 
     fn launch_swiglu(&self, gate: u64, up: u64, h: u64, n: usize) -> Result<(), GpuError> {
         let Some(count) = u32::try_from(n).ok() else {
-            return Err(GpuError::msg("SwiGLU quá dài"));
+            return Err(GpuError::msg(llmk_env::tr!(
+                "SwiGLU quá dài",
+                "SwiGLU is too long"
+            )));
         };
         let mut pg = gate;
         let mut pu = up;
@@ -293,10 +305,16 @@ impl MoeManyOps for Device {
         n: usize,
     ) -> Result<(), GpuError> {
         let Some(hid) = u32::try_from(hidden).ok() else {
-            return Err(GpuError::msg("hidden quá dài"));
+            return Err(GpuError::msg(llmk_env::tr!(
+                "hidden quá dài",
+                "hidden is too long"
+            )));
         };
         let Some(count) = u32::try_from(n).ok() else {
-            return Err(GpuError::msg("quá nhiều expert"));
+            return Err(GpuError::msg(llmk_env::tr!(
+                "quá nhiều expert",
+                "too many experts"
+            )));
         };
         let mut pdown = down;
         let mut pa = weights;
@@ -317,7 +335,10 @@ impl MoeManyOps for Device {
         t: usize,
     ) -> Result<(), GpuError> {
         let (Ok(hid), Ok(count)) = (u32::try_from(hidden), u32::try_from(t)) else {
-            return Err(GpuError::msg("expert nguội quá lớn"));
+            return Err(GpuError::msg(llmk_env::tr!(
+                "expert nguội quá lớn",
+                "cold expert is too large"
+            )));
         };
         let mut pdown = down;
         let mut pa = weights;

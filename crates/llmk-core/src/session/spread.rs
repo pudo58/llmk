@@ -16,7 +16,15 @@ pub(crate) fn place<'a>(
     dst: &'a mut [u8],
     parts: [(u64, usize); 3],
 ) -> Result<Vec<Aligned<'a>>, CacheError> {
-    let short = || CacheError::Io("vùng nhận expert quá ngắn".into());
+    let short = || {
+        CacheError::Io(
+            llmk_env::tr!(
+                "vùng nhận expert quá ngắn",
+                "expert receive buffer is too short"
+            )
+            .into(),
+        )
+    };
     let tail = dst.len().checked_sub(4 * 8).ok_or_else(short)?;
     let (mut body, tail) = dst.split_at_mut(tail);
     tail[..8].copy_from_slice(&SPREAD_MARK.to_le_bytes());

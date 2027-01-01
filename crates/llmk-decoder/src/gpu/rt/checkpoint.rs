@@ -51,7 +51,7 @@ pub(crate) fn seq_slot(t: usize, layer: usize, slots: usize) -> Result<(), GemvE
     let mut slot = access();
     let rt = slot
         .as_mut()
-        .ok_or_else(|| GemvError::Device("GPU đã tắt".into()))?;
+        .ok_or_else(|| GemvError::Device(llmk_env::tr!("GPU đã tắt", "GPU is shut down").into()))?;
     let buffers = rt.recurrent();
     for (dst, (src, bytes)) in rt.ckpt[t].into_iter().zip(buffers) {
         let len = bytes / slots;
@@ -66,13 +66,21 @@ pub(crate) fn seq_slot(t: usize, layer: usize, slots: usize) -> Result<(), GemvE
 /// Các slot của mỗi lớp nằm liền nhau nên trả cả S và conv bằng hai lệnh.
 pub(crate) fn seq_restore(row: usize, kv: &[usize]) -> Result<(), GemvError> {
     let mut slot = access();
-    let rt = slot
-        .as_mut()
-        .ok_or_else(|| GemvError::Device("GPU đã tắt giữa lượt kiểm".into()))?;
+    let rt = slot.as_mut().ok_or_else(|| {
+        GemvError::Device(
+            llmk_env::tr!(
+                "GPU đã tắt giữa lượt kiểm",
+                "GPU was shut down during a verify pass"
+            )
+            .into(),
+        )
+    })?;
     for (src, (dst, bytes)) in rt.ckpt[row].into_iter().zip(rt.recurrent()) {
         if bytes != 0 {
             if src == 0 {
-                return Err(GemvError::Device("thiếu bản lưu DeltaNet".into()));
+                return Err(GemvError::Device(
+                    llmk_env::tr!("thiếu bản lưu DeltaNet", "missing DeltaNet snapshot").into(),
+                ));
             }
             rt.dev
                 .dtod(dst, src, bytes)
@@ -182,7 +190,10 @@ trait RecurrentRoom {
 impl RecurrentRoom for Runtime {
     fn recurrent_room(&mut self, sizes: &[usize]) -> Result<(), GpuError> {
         let &[state, conv] = sizes else {
-            return Err(GpuError::msg("bản lưu DeltaNet lệch"));
+            return Err(GpuError::msg(llmk_env::tr!(
+                "bản lưu DeltaNet lệch",
+                "DeltaNet snapshot mismatch"
+            )));
         };
         self.ssm = self.dev.alloc_zero(state)?;
         self.ssm_bytes = state;

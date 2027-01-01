@@ -65,7 +65,9 @@ pub(crate) fn dev_alloc(bytes: usize) -> Result<u64, GemvError> {
     #[cfg(not(any(windows, target_os = "linux")))]
     {
         let _ = bytes;
-        Err(GemvError::Device("GPU cần Windows".into()))
+        Err(GemvError::Device(
+            llmk_env::tr!("GPU cần Windows", "GPU needs Windows").into(),
+        ))
     }
 }
 
@@ -78,7 +80,9 @@ pub(crate) fn dev_zero(ptr: u64, bytes: usize) -> Result<(), GemvError> {
     #[cfg(not(any(windows, target_os = "linux")))]
     {
         let _ = (ptr, bytes);
-        Err(GemvError::Device("GPU cần Windows".into()))
+        Err(GemvError::Device(
+            llmk_env::tr!("GPU cần Windows", "GPU needs Windows").into(),
+        ))
     }
 }
 
@@ -237,7 +241,9 @@ pub(crate) fn seq_restore(row: usize, kv: &[usize]) -> Result<(), GemvError> {
     #[cfg(not(any(windows, target_os = "linux")))]
     {
         let _ = (row, kv);
-        Err(GemvError::Device("GPU cần Windows".into()))
+        Err(GemvError::Device(
+            llmk_env::tr!("GPU cần Windows", "GPU needs Windows").into(),
+        ))
     }
 }
 
@@ -343,7 +349,9 @@ pub(crate) fn res_swap(ptr: u64, cap: usize) -> Result<(u64, usize), GemvError> 
     #[cfg(not(any(windows, target_os = "linux")))]
     {
         let _ = (ptr, cap);
-        Err(GemvError::Device("GPU cần Windows".into()))
+        Err(GemvError::Device(
+            llmk_env::tr!("GPU cần Windows", "GPU needs Windows").into(),
+        ))
     }
 }
 
@@ -366,7 +374,9 @@ pub(crate) fn dev_read(src: u64, out: &mut [f32]) -> Result<(), GemvError> {
     #[cfg(not(any(windows, target_os = "linux")))]
     {
         let _ = (src, out);
-        Err(GemvError::Device("không có GPU".into()))
+        Err(GemvError::Device(
+            llmk_env::tr!("không có GPU", "no GPU").into(),
+        ))
     }
 }
 
@@ -379,7 +389,9 @@ pub(crate) fn dev_write(dst: u64, data: &[f32]) -> Result<(), GemvError> {
     #[cfg(not(any(windows, target_os = "linux")))]
     {
         let _ = (dst, data);
-        Err(GemvError::Device("không có GPU".into()))
+        Err(GemvError::Device(
+            llmk_env::tr!("không có GPU", "no GPU").into(),
+        ))
     }
 }
 
@@ -391,7 +403,9 @@ pub(crate) fn dev_copy(dst: u64, src: u64, bytes: usize) -> Result<(), GemvError
     #[cfg(not(any(windows, target_os = "linux")))]
     {
         let _ = (dst, src, bytes);
-        Err(GemvError::Device("GPU cần Windows".into()))
+        Err(GemvError::Device(
+            llmk_env::tr!("GPU cần Windows", "GPU needs Windows").into(),
+        ))
     }
 }
 
@@ -403,7 +417,9 @@ pub(crate) fn res_read(out: &mut [f32]) -> Result<(), GemvError> {
     #[cfg(not(any(windows, target_os = "linux")))]
     {
         let _ = out;
-        Err(GemvError::Device("GPU cần Windows".into()))
+        Err(GemvError::Device(
+            llmk_env::tr!("GPU cần Windows", "GPU needs Windows").into(),
+        ))
     }
 }
 
@@ -466,7 +482,9 @@ pub(crate) fn mix_read(inject: &mut [f32], mixed: Option<&mut [f32]>) -> Result<
     #[cfg(not(any(windows, target_os = "linux")))]
     {
         let _ = (inject, mixed);
-        Err(GemvError::Device("GPU cần Windows".into()))
+        Err(GemvError::Device(
+            llmk_env::tr!("GPU cần Windows", "GPU needs Windows").into(),
+        ))
     }
 }
 
@@ -484,7 +502,9 @@ pub(crate) fn combine(
     #[cfg(not(any(windows, target_os = "linux")))]
     {
         let _ = (src, host, extra, gains, hidden);
-        Err(GemvError::Device("GPU cần Windows".into()))
+        Err(GemvError::Device(
+            llmk_env::tr!("GPU cần Windows", "GPU needs Windows").into(),
+        ))
     }
 }
 
@@ -506,7 +526,9 @@ pub(crate) fn combine_batch(
     #[cfg(not(any(windows, target_os = "linux")))]
     {
         let _ = (res, src, extra, flags, host, gains, hidden);
-        Err(GemvError::Device("GPU cần Windows".into()))
+        Err(GemvError::Device(
+            llmk_env::tr!("GPU cần Windows", "GPU needs Windows").into(),
+        ))
     }
 }
 

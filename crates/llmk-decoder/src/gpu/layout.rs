@@ -32,7 +32,11 @@ pub(super) fn probe_device() -> Result<(String, u64, u64, Option<u32>), String> 
     }
     #[cfg(not(any(windows, target_os = "linux")))]
     {
-        Err("GPU cần driver NVIDIA trên Windows hoặc Linux".into())
+        Err(llmk_env::tr!(
+            "GPU cần driver NVIDIA trên Windows hoặc Linux",
+            "GPU needs the NVIDIA driver on Windows or Linux"
+        )
+        .into())
     }
 }
 
@@ -45,9 +49,13 @@ pub(crate) struct VramLayout {
 pub(crate) fn vram_layout(index: &GgufIndex) -> Result<VramLayout, String> {
     let mut pinned = 0u64;
     for mat in resident_mats(index)? {
-        pinned = pinned
-            .checked_add(mat.bytes)
-            .ok_or_else(|| "tràn byte resident trên GPU".to_string())?;
+        pinned = pinned.checked_add(mat.bytes).ok_or_else(|| {
+            llmk_env::tr!(
+                "tràn byte resident trên GPU",
+                "resident byte count overflow on GPU"
+            )
+            .to_string()
+        })?;
     }
     let (slot, count) = expert_slot(index)?;
     Ok(VramLayout {
@@ -117,7 +125,8 @@ pub(crate) fn layer_plan(index: &GgufIndex) -> Result<Option<LayerPlan>, String>
     let Some(blocks) = spec.blocks.filter(|_| spec.arch.is_some_and(|a| a.dense())) else {
         return Ok(None);
     };
-    let blocks = usize::try_from(blocks).map_err(|_| "quá nhiều lớp".to_string())?;
+    let blocks = usize::try_from(blocks)
+        .map_err(|_| llmk_env::tr!("quá nhiều lớp", "too many layers").to_string())?;
     let mut plan = LayerPlan {
         fixed: 0,
         layers: vec![[0; 2]; blocks],
@@ -157,13 +166,17 @@ pub(super) fn expert_slot(index: &GgufIndex) -> Result<(u64, u64), String> {
         }
         let bytes = tensor.nbytes / experts;
         if bytes == 0 || bytes.saturating_mul(experts) != tensor.nbytes {
-            return Err(format!("{} không chia hết cho số expert", tensor.name));
+            return Err(llmk_env::text!(
+                "{} không chia hết cho số expert",
+                "{} is not divisible by the number of experts",
+                tensor.name
+            ));
         }
         if let Some(slot) = sums.iter_mut().find(|(id, _)| *id == layer) {
             slot.1 = slot
                 .1
                 .checked_add(bytes)
-                .ok_or_else(|| "tràn expert".to_string())?;
+                .ok_or_else(|| llmk_env::tr!("tràn expert", "expert overflow").to_string())?;
         } else {
             sums.push((layer, bytes));
         }
@@ -173,7 +186,7 @@ pub(super) fn expert_slot(index: &GgufIndex) -> Result<(u64, u64), String> {
     };
     let count = layers
         .checked_mul(experts)
-        .ok_or_else(|| "tràn số expert".to_string())?;
+        .ok_or_else(|| llmk_env::tr!("tràn số expert", "expert count overflow").to_string())?;
     Ok((slot, count))
 }
 

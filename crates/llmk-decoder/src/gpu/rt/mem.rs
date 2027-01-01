@@ -7,7 +7,9 @@ use super::*;
 pub(crate) fn dev_alloc(bytes: usize) -> Result<u64, GemvError> {
     let mut slot = access();
     let Some(rt) = slot.as_mut() else {
-        return Err(GemvError::Device("GPU đã tắt".into()));
+        return Err(GemvError::Device(
+            llmk_env::tr!("GPU đã tắt", "GPU is shut down").into(),
+        ));
     };
     // Bước 2: lô prefill lớn (2k-4k token) cần thêm vài trăm MB activation. Khi card đã đầy
     // expert, tạm gỡ expert LRU không ai giữ cho tới khi cấp được.
@@ -109,7 +111,11 @@ pub(crate) fn batch_tmp_release() -> Result<(), String> {
                 rt.lost.push(ptr);
             }
             rt.broken = true;
-            return Err(format!("trả vùng tạm của lô: {}", err.msg));
+            return Err(llmk_env::text!(
+                "trả vùng tạm của lô: {}",
+                "freeing the batch's temporary buffer: {}",
+                err.msg
+            ));
         }
     };
     if bytes != 0 && (rt.shrunk || bytes >= REGROW_BYTES) {
@@ -127,7 +133,9 @@ pub(crate) fn expert_slots() -> usize {
 pub(crate) fn dev_copy(dst: u64, src: u64, bytes: usize) -> Result<(), GemvError> {
     let mut slot = access();
     let Some(rt) = slot.as_mut() else {
-        return Err(GemvError::Device("GPU đã tắt giữa lô".into()));
+        return Err(GemvError::Device(
+            llmk_env::tr!("GPU đã tắt giữa lô", "GPU shut down mid-batch").into(),
+        ));
     };
     rt.dev
         .dtod(dst, src, bytes)
@@ -137,7 +145,9 @@ pub(crate) fn dev_copy(dst: u64, src: u64, bytes: usize) -> Result<(), GemvError
 pub(crate) fn dev_read(src: u64, out: &mut [f32]) -> Result<(), GemvError> {
     let mut slot = access();
     let Some(rt) = slot.as_mut() else {
-        return Err(GemvError::Device("GPU đã tắt giữa lô".into()));
+        return Err(GemvError::Device(
+            llmk_env::tr!("GPU đã tắt giữa lô", "GPU shut down mid-batch").into(),
+        ));
     };
     rt.dev
         .read_f32(src, out)
@@ -147,7 +157,9 @@ pub(crate) fn dev_read(src: u64, out: &mut [f32]) -> Result<(), GemvError> {
 pub(crate) fn dev_write(dst: u64, data: &[f32]) -> Result<(), GemvError> {
     let mut slot = access();
     let Some(rt) = slot.as_mut() else {
-        return Err(GemvError::Device("GPU đã tắt giữa lô".into()));
+        return Err(GemvError::Device(
+            llmk_env::tr!("GPU đã tắt giữa lô", "GPU shut down mid-batch").into(),
+        ));
     };
     rt.dev
         .write_f32(dst, data)
@@ -158,7 +170,9 @@ pub(crate) fn dev_write(dst: u64, data: &[f32]) -> Result<(), GemvError> {
 pub(crate) fn dev_zero(ptr: u64, bytes: usize) -> Result<(), GemvError> {
     let mut slot = access();
     let Some(rt) = slot.as_mut() else {
-        return Err(GemvError::Device("GPU đã tắt giữa lô".into()));
+        return Err(GemvError::Device(
+            llmk_env::tr!("GPU đã tắt giữa lô", "GPU shut down mid-batch").into(),
+        ));
     };
     rt.dev
         .zero_dev(ptr, bytes)
@@ -188,7 +202,9 @@ pub(crate) fn attention_kv_take(
 ) -> Result<(), GemvError> {
     let mut slot = access();
     let Some(rt) = slot.as_mut() else {
-        return Err(GemvError::Device("GPU đã tắt giữa lô".into()));
+        return Err(GemvError::Device(
+            llmk_env::tr!("GPU đã tắt giữa lô", "GPU shut down mid-batch").into(),
+        ));
     };
     rt.dev
         .kv_back_take([k, v], later)
@@ -203,7 +219,9 @@ pub(crate) fn residual_start(
 ) -> Result<(), GemvError> {
     let mut slot = access();
     let Some(rt) = slot.as_mut() else {
-        return Err(GemvError::Device("GPU đã tắt giữa lô".into()));
+        return Err(GemvError::Device(
+            llmk_env::tr!("GPU đã tắt giữa lô", "GPU shut down mid-batch").into(),
+        ));
     };
     let hidden = embeds.first().map_or(0, Vec::len);
     rt.dev
@@ -225,6 +243,9 @@ pub(super) fn note_oom() {
     use std::sync::Once;
     static ONCE: Once = Once::new();
     ONCE.call_once(|| {
-        eprintln!("llmk: VRAM hết chỗ cho expert, phần tràn chạy trên CPU");
+        llmk_env::say!(
+            "llmk: VRAM hết chỗ cho expert, phần tràn chạy trên CPU",
+            "llmk: VRAM has no room left for experts, the overflow runs on the CPU"
+        );
     });
 }

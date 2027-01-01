@@ -11,7 +11,10 @@ pub enum DeltaNetError {
 impl std::fmt::Display for DeltaNetError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Shape => f.write_str("deltanet: kích thước không khớp"),
+            Self::Shape => f.write_str(llmk_env::tr!(
+                "deltanet: kích thước không khớp",
+                "deltanet: size mismatch"
+            )),
             Self::Norm(err) => write!(f, "deltanet: {err}"),
         }
     }

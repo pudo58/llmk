@@ -14,7 +14,10 @@ impl std::fmt::Display for EmbedError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Session(err) => write!(f, "embedding: {err}"),
-            Self::Shape => f.write_str("embedding: hidden không khớp tensor"),
+            Self::Shape => f.write_str(llmk_env::tr!(
+                "embedding: hidden không khớp tensor",
+                "embedding: hidden does not match the tensor"
+            )),
         }
     }
 }

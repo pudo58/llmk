@@ -219,7 +219,11 @@ pub(super) fn held_expert(rt: &Runtime, key: &ExpertKey) -> Result<bool, GemvErr
     match rt.experts.get(key) {
         None => Ok(false),
         Some(expert) if expert.users == 0 => Err(GemvError::Device(
-            "expert chạy trên card mà không được giữ".into(),
+            llmk_env::tr!(
+                "expert chạy trên card mà không được giữ",
+                "expert runs on the card without being held"
+            )
+            .into(),
         )),
         Some(_) => Ok(true),
     }

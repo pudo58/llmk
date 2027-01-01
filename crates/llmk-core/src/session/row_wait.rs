@@ -21,7 +21,12 @@ impl RowWait {
             let pool = session.row_pool.as_ref();
             pool.map_or(Err(None), |pool| pool.receive(&sent, &mut self.buf))
                 .map_err(|err| {
-                    err.unwrap_or_else(|| CacheError::Io("nhóm đọc hàng đã dừng".into()))
+                    err.unwrap_or_else(|| {
+                        CacheError::Io(
+                            llmk_env::tr!("nhóm đọc hàng đã dừng", "row reader group has stopped")
+                                .into(),
+                        )
+                    })
                 })?;
             self.want.place(&self.buf, &mut self.dst);
         }
@@ -39,7 +44,7 @@ impl GatherPlan {
     ) -> Result<RowWait, SessionError> {
         if rows.iter().any(|&row| u64::from(row) >= self.rows) {
             return Err(SessionError::ExpertLayout(
-                "hàng vượt kích thước bảng".into(),
+                llmk_env::tr!("hàng vượt kích thước bảng", "row exceeds the table size").into(),
             ));
         }
         let mut dst = vec![0u8; rows.len() * self.row_bytes];

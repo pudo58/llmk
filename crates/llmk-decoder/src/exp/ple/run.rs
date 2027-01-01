@@ -37,7 +37,13 @@ impl PleRun {
         let hist = kernel.saturating_sub(1) * cfg.ple.ngram.max(1);
         let init = state.ple_hist[weights.slot].clone();
         if kernel == 0 || init.len() != hist * width || weights.conv.len() < kernel * width {
-            return Err(ExpError::Layout("PLE conv lô lệch kích thước".into()));
+            return Err(ExpError::Layout(
+                llmk_env::tr!(
+                    "PLE conv lô lệch kích thước",
+                    "batched PLE conv size mismatch"
+                )
+                .into(),
+            ));
         }
         {
             let spec = crate::gpu::PleSpec {
@@ -96,13 +102,21 @@ impl PleRun {
         let width = cfg.hc * hidden;
         let (a, b) = (self.done, self.done + m);
         if self.dev.is_none() && b * width > self.residuals.len() {
-            return Err(ExpError::Layout("đoạn PLE vượt lô".into()));
+            return Err(ExpError::Layout(
+                llmk_env::tr!("đoạn PLE vượt lô", "PLE segment exceeds the batch").into(),
+            ));
         }
         let mut xs = Vec::with_capacity(m * cols);
         for p in ples {
             if p.len() != cols {
                 if self.dev.is_some() && self.done > 0 {
-                    return Err(ExpError::Layout("vector PLE lệch cỡ giữa lô".into()));
+                    return Err(ExpError::Layout(
+                        llmk_env::tr!(
+                            "vector PLE lệch cỡ giữa lô",
+                            "PLE vector size changed mid-batch"
+                        )
+                        .into(),
+                    ));
                 }
                 return Ok(false);
             }
@@ -155,7 +169,9 @@ impl PleRun {
             }
         });
         if failed.load(std::sync::atomic::Ordering::Relaxed) {
-            return Err(ExpError::Layout("PLE lô lỗi norm".into()));
+            return Err(ExpError::Layout(
+                llmk_env::tr!("PLE lô lỗi norm", "batched PLE norm failed").into(),
+            ));
         }
         // Conv nhân quả: token `t` đọc `normed` của token cũ hơn (đoạn trước hoặc đoạn này,
         // đã tính xong) hoặc lịch sử trước lô; cùng thứ tự cộng với `apply_batch`.
@@ -206,14 +222,26 @@ impl PleRun {
             let hist = cfg.ple.conv_k.saturating_sub(1) * cfg.ple.ngram.max(1);
             let next = dev.finish()?;
             if next.len() != hist * width {
-                return Err(ExpError::Layout("lịch sử PLE trên card lệch cỡ".into()));
+                return Err(ExpError::Layout(
+                    llmk_env::tr!(
+                        "lịch sử PLE trên card lệch cỡ",
+                        "PLE history size on the card mismatch"
+                    )
+                    .into(),
+                ));
             }
             state.ple_hist[weights.slot] = next;
             return Ok(());
         }
         let n = self.done;
         if n * width != self.residuals.len() {
-            return Err(ExpError::Layout("PLE theo đoạn chưa đủ lô".into()));
+            return Err(ExpError::Layout(
+                llmk_env::tr!(
+                    "PLE theo đoạn chưa đủ lô",
+                    "segmented PLE has not covered the whole batch"
+                )
+                .into(),
+            ));
         }
         crate::gpu::dev_write(base, &self.residuals)?;
         let hist = cfg.ple.conv_k.saturating_sub(1) * cfg.ple.ngram.max(1);

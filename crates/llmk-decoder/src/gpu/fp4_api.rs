@@ -92,6 +92,8 @@ pub(crate) fn rows_add(
     #[cfg(not(any(windows, target_os = "linux")))]
     {
         let _ = (d, to, y, shape);
-        Err(GemvError::Device("không có card".into()))
+        Err(GemvError::Device(
+            llmk_env::tr!("không có card", "no card").into(),
+        ))
     }
 }

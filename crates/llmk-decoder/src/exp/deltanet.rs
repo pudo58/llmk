@@ -15,8 +15,7 @@ pub fn step(
     w: &DeltaWeights,
     x: &[f32],
 ) -> Result<Vec<f32>, ExpError> {
-    let slot = state.linear_slot[layer]
-        .ok_or_else(|| ExpError::Layout(format!("lớp {layer} không phải DeltaNet")))?;
+    let slot = state.linear_slot[layer].ok_or_else(|| not_delta(layer))?;
     let d = cfg.ssm_d;
     let qkv_dim = cfg.qkv_dim();
     let z_dim = cfg.z_dim();
@@ -71,7 +70,10 @@ pub fn step(
         ..
     } = w;
     if ssm_a.len() != cfg.n_v || dt.len() != cfg.n_v {
-        return Err(ExpError::Layout(format!("ssm_a/dt lớp {layer}")));
+        return Err(ExpError::Layout(llmk_env::text!(
+            "ssm_a/dt lớp {layer}",
+            "ssm_a/dt layer {layer}"
+        )));
     }
     let mut qkv = qkvz[..qkv_dim].to_vec();
     causal_conv(&w.conv, &mut state.ssm_conv[slot], &mut qkv, cfg.ssm_k, 1)?;
@@ -83,13 +85,19 @@ pub fn step(
         l2_norm(&mut qkv[q_end + h * d..q_end + (h + 1) * d], cfg.eps);
     }
     if norm_w.len() != d {
-        return Err(ExpError::Layout(format!("ssm_norm lớp {layer}")));
+        return Err(ExpError::Layout(llmk_env::text!(
+            "ssm_norm lớp {layer}",
+            "ssm_norm layer {layer}"
+        )));
     }
     let z = &qkvz[qkv_dim..];
     let n_v = cfg.n_v;
     let n_qk = cfg.n_qk;
     if n_qk == 0 {
-        return Err(ExpError::Layout(format!("n_qk lớp {layer}")));
+        return Err(ExpError::Layout(llmk_env::text!(
+            "n_qk lớp {layer}",
+            "n_qk layer {layer}"
+        )));
     }
     let eps = cfg.eps;
     let mut core = vec![0f32; z_dim];
@@ -157,8 +165,7 @@ pub fn step_dev(
     x_dev: u64,
     inject: &mut [f32],
 ) -> Result<Option<u64>, ExpError> {
-    let slot = state.linear_slot[layer]
-        .ok_or_else(|| ExpError::Layout(format!("lớp {layer} không phải DeltaNet")))?;
+    let slot = state.linear_slot[layer].ok_or_else(|| not_delta(layer))?;
     let d = cfg.ssm_d;
     let qkv_dim = cfg.qkv_dim();
     let z_dim = cfg.z_dim();
@@ -256,11 +263,16 @@ pub fn chunk_ba(
     x_dev: u64,
     out: u64,
 ) -> Result<(), ExpError> {
-    let job = chunk_job(session, cfg, state, layer, w, x_dev)
-        .ok_or_else(|| ExpError::Layout(format!("lớp {layer} không chạy được DeltaNet lô")))?;
+    let job = chunk_job(session, cfg, state, layer, w, x_dev).ok_or_else(|| {
+        ExpError::Layout(llmk_env::text!(
+            "lớp {layer} không chạy được DeltaNet lô",
+            "layer {layer} cannot run batched DeltaNet"
+        ))
+    })?;
     if !crate::gpu::delta_ba(&job, out)? {
-        return Err(ExpError::Layout(format!(
-            "DeltaNet lô lớp {layer} rời card"
+        return Err(ExpError::Layout(llmk_env::text!(
+            "DeltaNet lô lớp {layer} rời card",
+            "DeltaNet batch layer {layer} left the card"
         )));
     }
     Ok(())
@@ -300,10 +312,18 @@ pub fn chunk_tail(
     ba: &[f32],
     qkv_pre: u64,
 ) -> Result<u64, ExpError> {
-    let job = chunk_job(session, cfg, state, layer, w, x_dev)
-        .ok_or_else(|| ExpError::Layout(format!("lớp {layer} không chạy được DeltaNet lô")))?;
-    crate::gpu::delta_tail(&job, ba, qkv_pre)?
-        .ok_or_else(|| ExpError::Layout(format!("DeltaNet lô lớp {layer} rời card")))
+    let job = chunk_job(session, cfg, state, layer, w, x_dev).ok_or_else(|| {
+        ExpError::Layout(llmk_env::text!(
+            "lớp {layer} không chạy được DeltaNet lô",
+            "layer {layer} cannot run batched DeltaNet"
+        ))
+    })?;
+    crate::gpu::delta_tail(&job, ba, qkv_pre)?.ok_or_else(|| {
+        ExpError::Layout(llmk_env::text!(
+            "DeltaNet lô lớp {layer} rời card",
+            "DeltaNet batch layer {layer} left the card"
+        ))
+    })
 }
 
 /// Chạy conv và GDN theo thứ tự hàng, lưu từng tiền tố nếu `save`, hoãn `proj`.
@@ -323,8 +343,9 @@ pub fn chunk_tails(
         .map(|job| crate::gpu::delta_tails(&job, ba, n, qkv_pre, o, save))
         .transpose()?;
     if run != Some(true) {
-        return Err(ExpError::Layout(format!(
-            "DeltaNet lô lớp {layer} rời card"
+        return Err(ExpError::Layout(llmk_env::text!(
+            "DeltaNet lô lớp {layer} rời card",
+            "DeltaNet batch layer {layer} left the card"
         )));
     }
     Ok(())
@@ -357,8 +378,9 @@ pub fn chunk_proj(
         .map(|job| crate::gpu::delta_proj(&job, n, o, ys))
         .transpose()?;
     if run != Some(true) {
-        return Err(ExpError::Layout(format!(
-            "proj DeltaNet lô lớp {layer} rời card"
+        return Err(ExpError::Layout(llmk_env::text!(
+            "proj DeltaNet lô lớp {layer} rời card",
+            "DeltaNet batch proj layer {layer} left the card"
         )));
     }
     Ok(())
@@ -515,7 +537,9 @@ pub fn causal_conv(
         return Err(ExpError::Layout("state conv".into()));
     }
     if weight.len() < kernel * channels {
-        return Err(ExpError::Layout("conv ngắn hơn kernel".into()));
+        return Err(ExpError::Layout(
+            llmk_env::tr!("conv ngắn hơn kernel", "conv is shorter than the kernel").into(),
+        ));
     }
     let mut out = vec![0f32; channels];
     for c in 0..channels {
@@ -542,3 +566,11 @@ pub fn causal_conv(
 
 #[cfg(test)]
 mod tests;
+
+/// Lớp `layer` không có trạng thái DeltaNet.
+fn not_delta(layer: usize) -> ExpError {
+    ExpError::Layout(llmk_env::text!(
+        "lớp {layer} không phải DeltaNet",
+        "layer {layer} is not DeltaNet"
+    ))
+}

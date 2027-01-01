@@ -100,13 +100,23 @@ pub(super) fn insert_with<'a>(
             rt.broken = true;
             return Err(GpuError::cuda(
                 err.code,
-                format!("{}; đợi card để phục hồi cũng lỗi: {}", err.msg, sync.msg),
+                llmk_env::text!(
+                    "{}; đợi card để phục hồi cũng lỗi: {}",
+                    "{}; waiting for the card to recover also failed: {}",
+                    err.msg,
+                    sync.msg
+                ),
             ));
         }
         if let Err(free) = rt.release_backing(ptr, backing) {
             return Err(GpuError::cuda(
                 err.code,
-                format!("{}; trả chỗ của expert cũng lỗi: {}", err.msg, free.msg),
+                llmk_env::text!(
+                    "{}; trả chỗ của expert cũng lỗi: {}",
+                    "{}; freeing the expert's slot also failed: {}",
+                    err.msg,
+                    free.msg
+                ),
             ));
         }
         return Err(err);
@@ -185,7 +195,7 @@ pub(super) struct ExpertUpload<'a> {
 
 pub(super) fn parts_of<'a>(job: &ExpertJob<'a>) -> Result<Option<ExpertUpload<'a>>, GpuError> {
     if job.hidden == 0 || job.intermediate == 0 || job.part_lens.len() < 3 {
-        return Err(GpuError::msg("expert rỗng"));
+        return Err(GpuError::msg(llmk_env::tr!("expert rỗng", "empty expert")));
     }
     let specs = [
         (job.intermediate, job.hidden, job.types[0], job.part_lens[0]),
@@ -205,13 +215,19 @@ pub(super) fn parts_of<'a>(job: &ExpertJob<'a>) -> Result<Option<ExpertUpload<'a
         };
         let elems = rows
             .checked_mul(cols)
-            .ok_or_else(|| GpuError::msg("tràn expert"))?;
+            .ok_or_else(|| GpuError::msg(llmk_env::tr!("tràn expert", "expert overflow")))?;
         if elems == 0 || !elems.is_multiple_of(256) {
-            return Err(GpuError::msg("expert không chia hết khối 256"));
+            return Err(GpuError::msg(llmk_env::tr!(
+                "expert không chia hết khối 256",
+                "expert is not a multiple of 256-element blocks"
+            )));
         }
         let expect = elems / 256 * block;
         if len != expect {
-            return Err(GpuError::msg("byte expert lệch khối"));
+            return Err(GpuError::msg(llmk_env::tr!(
+                "byte expert lệch khối",
+                "expert bytes do not match the block"
+            )));
         }
         *part = Part {
             offset: at,
@@ -221,7 +237,7 @@ pub(super) fn parts_of<'a>(job: &ExpertJob<'a>) -> Result<Option<ExpertUpload<'a
         };
         at = at
             .checked_add(len)
-            .ok_or_else(|| GpuError::msg("tràn expert"))?;
+            .ok_or_else(|| GpuError::msg(llmk_env::tr!("tràn expert", "expert overflow")))?;
     }
     let pieces = split3(job.blob, job.part_lens).map_err(GpuError::msg)?;
     let joined = pieces[0].as_ptr() == job.blob.as_ptr();
@@ -248,7 +264,13 @@ pub(super) fn host_keys(job: &ExpertJob<'_>) -> Result<[HostKey; 3], GpuError> {
 }
 
 pub(super) fn split3<'a>(blob: &'a [u8], lens: &[usize]) -> Result<[&'a [u8]; 3], String> {
-    llmk_core::expert_parts(blob, lens).ok_or_else(|| "expert ngắn hơn catalog".into())
+    llmk_core::expert_parts(blob, lens).ok_or_else(|| {
+        llmk_env::tr!(
+            "expert ngắn hơn catalog",
+            "expert is shorter than in the catalog"
+        )
+        .into()
+    })
 }
 
 pub(super) fn f32_slice_bytes(src: &[f32]) -> &[u8] {

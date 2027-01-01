@@ -12,12 +12,16 @@ pub(crate) fn pack_f16(
 ) -> Result<Vec<u16>, String> {
     let n = rows
         .checked_mul(cols)
-        .ok_or_else(|| "tràn kích thước f16".to_string())?;
+        .ok_or_else(|| llmk_env::tr!("tràn kích thước f16", "f16 size overflow").to_string())?;
     if rows == 0 || cols == 0 {
-        return Err("ma trận rỗng".into());
+        return Err(llmk_env::tr!("ma trận rỗng", "empty matrix").into());
     }
     if !raw.len().is_multiple_of(rows) {
-        return Err("byte không chia hết cho số hàng".into());
+        return Err(llmk_env::tr!(
+            "byte không chia hết cho số hàng",
+            "byte count is not divisible by the number of rows"
+        )
+        .into());
     }
     let row_bytes = raw.len() / rows;
     let mut out = vec![0u16; n];
@@ -98,7 +102,9 @@ fn pack_rows(
 ) -> Result<(), String> {
     let mut tmp = vec![0f32; cols];
     for (raw_row, out_row) in raw.chunks(row_bytes).zip(out.chunks_mut(cols)) {
-        dequant_row(ty, raw_row, &mut tmp).map_err(|_| format!("không giải lượng tử {ty:?}"))?;
+        dequant_row(ty, raw_row, &mut tmp).map_err(|_| {
+            llmk_env::text!("không giải lượng tử {ty:?}", "cannot dequantize {ty:?}")
+        })?;
         for (dst, src) in out_row.iter_mut().zip(tmp.iter()) {
             *dst = llmk_cpu::f32_to_f16(*src);
         }

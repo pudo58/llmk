@@ -186,7 +186,9 @@ pub(crate) fn route_slots_read(
 ) -> Result<(), GemvError> {
     let mut slot = access();
     let Some(rt) = slot.as_mut() else {
-        return Err(GemvError::Device("GPU đã tắt giữa lô".into()));
+        return Err(GemvError::Device(
+            llmk_env::tr!("GPU đã tắt giữa lô", "GPU shut down mid-batch").into(),
+        ));
     };
     let started = std::time::Instant::now();
     let result = rt
@@ -212,7 +214,9 @@ pub(crate) fn copy_fence(freeze: bool) -> Result<(), GemvError> {
 pub(crate) fn moe_routed_finish(src: u64, y: &mut [f32]) -> Result<(), GemvError> {
     let mut slot = access();
     let Some(rt) = slot.as_mut() else {
-        return Err(GemvError::Device("GPU đã tắt giữa MoE".into()));
+        return Err(GemvError::Device(
+            llmk_env::tr!("GPU đã tắt giữa MoE", "GPU shut down during MoE").into(),
+        ));
     };
     let started = std::time::Instant::now();
     rt.dev

@@ -121,7 +121,10 @@ impl HcBatchOps for Device {
             || !matches!(up.kind, DevKind::Q4 | DevKind::Q6)
             || u32::try_from(res.len().saturating_mul(width.max(out.1).max(out.3))).is_err()
         {
-            return Err(GpuError::msg("HC theo lô lệch kích thước"));
+            return Err(GpuError::msg(llmk_env::tr!(
+                "HC theo lô lệch kích thước",
+                "batched HC size mismatch"
+            )));
         }
         // R8: `bind` có thể launch combine treo (L8), nên lỗi của nó không được thử lại.
         self.bind().map_err(no_retry)?;
@@ -287,7 +290,12 @@ impl HcBatchOps for Device {
             let block_bytes = match down.kind {
                 DevKind::Q4 => 144usize,
                 DevKind::Q6 => 210usize,
-                _ => return Err(GpuError::msg("HC MMA down cần Q4_K/Q6_K")),
+                _ => {
+                    return Err(GpuError::msg(llmk_env::tr!(
+                        "HC MMA down cần Q4_K/Q6_K",
+                        "HC MMA down needs Q4_K/Q6_K"
+                    )));
+                }
             };
             let inj_off = rank * (width / 256) * block_bytes;
             Some(DevMat {
@@ -435,7 +443,10 @@ impl HcBatchOps for Device {
             || host.iter().any(|(t, row)| *t >= n || row.len() != hidden)
             || u32::try_from(n.saturating_mul(total)).is_err()
         {
-            return Err(GpuError::msg("combine theo lô lệch kích thước"));
+            return Err(GpuError::msg(llmk_env::tr!(
+                "combine theo lô lệch kích thước",
+                "batched combine size mismatch"
+            )));
         }
         self.bind().map_err(no_retry)?;
         let pad = |b: usize| b.next_multiple_of(256);

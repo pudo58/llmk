@@ -8,7 +8,10 @@ pub enum NormError {
 impl std::fmt::Display for NormError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Shape => f.write_str("rms_norm: hidden không khớp"),
+            Self::Shape => f.write_str(llmk_env::tr!(
+                "rms_norm: hidden không khớp",
+                "rms_norm: hidden size mismatch"
+            )),
         }
     }
 }

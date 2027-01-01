@@ -113,7 +113,13 @@ pub(super) fn gpu_route_rest(
     let key = |id: u32| shape.key(id);
     let route = Routed::new(rb, cfg.top_k);
     if route.ids().iter().any(|&id| id as usize >= cfg.experts) {
-        return Err(ExpError::Layout("moe_route trả ID expert lệch".into()));
+        return Err(ExpError::Layout(
+            llmk_env::tr!(
+                "moe_route trả ID expert lệch",
+                "moe_route returned a bad expert ID"
+            )
+            .into(),
+        ));
     }
     trace_route(0, layer, route);
     let mut hits = [key(0); ROUTE_SLOTS];

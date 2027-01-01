@@ -188,7 +188,10 @@ impl LotSteps for ExpModel {
                 BlockWeights::Delta(w) => {
                     let job = super::super::deltanet::chunk_job(session, cfg, state, layer, w, x)
                         .ok_or_else(|| {
-                        ExpError::Layout(format!("DeltaNet lớp {layer} rời card"))
+                        ExpError::Layout(llmk_env::text!(
+                            "DeltaNet lớp {layer} rời card",
+                            "DeltaNet layer {layer} left the card"
+                        ))
                     })?;
                     crate::gpu::lot_delta(&job, n)?;
                 }
@@ -220,8 +223,12 @@ impl LotSteps for ExpModel {
         let Some(pw) = &lw.ple else {
             return Ok(());
         };
-        let (keys, values) = super::super::ple::batch_kv(session, cfg, pw, ples)?
-            .ok_or_else(|| ExpError::Layout("PLE của lô không ở card".into()))?;
+        let (keys, values) =
+            super::super::ple::batch_kv(session, cfg, pw, ples)?.ok_or_else(|| {
+                ExpError::Layout(
+                    llmk_env::tr!("PLE của lô không ở card", "batch PLE is not on the card").into(),
+                )
+            })?;
         let mut residuals = vec![0f32; ples.len() * cfg.hc * cfg.hidden];
         crate::gpu::dev_read(res, &mut residuals)?;
         super::super::ple::apply_batch(cfg, state, pw, &keys, &values, &mut residuals, marks)?;
@@ -243,9 +250,15 @@ impl LotSteps for ExpModel {
                     cache.begin_token();
                 }
                 for (layer, lw) in self.weights.layers.iter().enumerate() {
-                    let rb = routes
-                        .get(layer * n + t)
-                        .ok_or_else(|| ExpError::Layout("thiếu kết quả router của lượt".into()))?;
+                    let rb = routes.get(layer * n + t).ok_or_else(|| {
+                        ExpError::Layout(
+                            llmk_env::tr!(
+                                "thiếu kết quả router của lượt",
+                                "missing router result for the turn"
+                            )
+                            .into(),
+                        )
+                    })?;
                     super::super::ffn::relay_settle(
                         session,
                         &self.cfg,

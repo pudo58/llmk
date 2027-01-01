@@ -166,7 +166,12 @@ pub(crate) fn oss_lot(
             rest.push(group);
         }
     }
-    let gone = || SessionError::ExpertLayout(format!("card không nhận expert lớp {layer}"));
+    let gone = || {
+        SessionError::ExpertLayout(llmk_env::text!(
+            "card không nhận expert lớp {layer}",
+            "card did not accept an expert of layer {layer}"
+        ))
+    };
     for part in rest.chunks(session.expert_cache().capacity().clamp(1, cfg.experts)) {
         let keys: Vec<ExpertKey> = part.iter().map(|g| shape.key(g.id)).collect();
         session.with_experts_stream(&keys, &[], |stream| {

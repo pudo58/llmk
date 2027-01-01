@@ -133,10 +133,20 @@ fn lot_layer<'a>(
                 expert: id,
             };
             if id as usize >= cfg.experts {
-                return Err(ExpError::Layout("moe_route trả ID expert lệch".into()));
+                return Err(ExpError::Layout(
+                    llmk_env::tr!(
+                        "moe_route trả ID expert lệch",
+                        "moe_route returned a bad expert ID"
+                    )
+                    .into(),
+                ));
             }
-            let blob =
-                ram(key).ok_or_else(|| ExpError::Layout(format!("expert {key:?} không ở RAM")))?;
+            let blob = ram(key).ok_or_else(|| {
+                ExpError::Layout(llmk_env::text!(
+                    "expert {key:?} không ở RAM",
+                    "expert {key:?} is not in RAM"
+                ))
+            })?;
             jobs.push(RowMiss {
                 row,
                 blob,
@@ -198,13 +208,23 @@ fn relay_layer<'a>(
             layer: layer as u32,
             expert: id,
         };
-        let slot = weights
-            .get_mut(id as usize)
-            .ok_or_else(|| ExpError::Layout("moe_route trả ID expert lệch".into()))?;
+        let slot = weights.get_mut(id as usize).ok_or_else(|| {
+            ExpError::Layout(
+                llmk_env::tr!(
+                    "moe_route trả ID expert lệch",
+                    "moe_route returned a bad expert ID"
+                )
+                .into(),
+            )
+        })?;
         *slot = route.weight(i);
         ids.push(id);
-        blobs
-            .push(ram(key).ok_or_else(|| ExpError::Layout(format!("expert {key:?} không ở RAM")))?);
+        blobs.push(ram(key).ok_or_else(|| {
+            ExpError::Layout(llmk_env::text!(
+                "expert {key:?} không ở RAM",
+                "expert {key:?} is not in RAM"
+            ))
+        })?);
     }
     routed_batched(
         &blobs,
@@ -239,7 +259,13 @@ pub(crate) fn relay_settle(
 ) -> Result<(), ExpError> {
     let route = Routed::new(rb, cfg.top_k);
     if route.ids().iter().any(|&id| id as usize >= cfg.experts) {
-        return Err(ExpError::Layout("moe_route trả ID expert lệch".into()));
+        return Err(ExpError::Layout(
+            llmk_env::tr!(
+                "moe_route trả ID expert lệch",
+                "moe_route returned a bad expert ID"
+            )
+            .into(),
+        ));
     }
     trace_route(0, layer, route);
     let hits: Vec<ExpertKey> = route.hit_keys(layer).collect();
@@ -267,10 +293,12 @@ pub(crate) fn relay_settle(
             }
         }
         inserted += 1;
-        let blob = session
-            .expert_cache()
-            .peek(key)
-            .ok_or_else(|| ExpError::Layout(format!("expert {key:?} không ở RAM")))?;
+        let blob = session.expert_cache().peek(key).ok_or_else(|| {
+            ExpError::Layout(llmk_env::text!(
+                "expert {key:?} không ở RAM",
+                "expert {key:?} is not in RAM"
+            ))
+        })?;
         drop(crate::gpu::hold_expert(crate::gpu::ExpertJob {
             key,
             blob,

@@ -10,7 +10,7 @@ fn present(index: &GgufIndex, key: &'static str) -> Result<bool, TokError> {
     let mut found = index.metadata.iter().filter(|(name, _)| name == key);
     let exists = found.next().is_some();
     if found.next().is_some() {
-        return Err(data(key, 1, "lặp khoá"));
+        return Err(data(key, 1, llmk_env::tr!("lặp khoá", "duplicate key")));
     }
     Ok(exists)
 }
@@ -19,7 +19,9 @@ fn flag(index: &GgufIndex, key: &'static str) -> Result<bool, TokError> {
     if !present(index, key)? {
         return Ok(false);
     }
-    index.meta_bool(key).ok_or(data(key, 0, "cần bool"))
+    index
+        .meta_bool(key)
+        .ok_or(data(key, 0, llmk_env::tr!("cần bool", "needs a bool")))
 }
 
 /// Token mở đầu prompt của Llama 3 và SentencePiece, trừ khi file tắt hẳn.
@@ -32,7 +34,11 @@ fn bos(index: &GgufIndex, pre: Pre, types: &[u8]) -> Result<Option<u32>, TokErro
     let id = index.meta_u64(BOS).and_then(|id| u32::try_from(id).ok());
     match id.filter(|&id| types.get(id as usize) == Some(&CONTROL)) {
         Some(id) => Ok(Some(id)),
-        None => Err(data(BOS, 0, "cần ID của token control")),
+        None => Err(data(
+            BOS,
+            0,
+            llmk_env::tr!("cần ID của token control", "needs a control token ID"),
+        )),
     }
 }
 
@@ -46,7 +52,11 @@ fn profile(index: &GgufIndex) -> Result<Profile, TokError> {
         Ok(())
     };
     need(&[MODEL])?;
-    let spm = match index.meta_str(MODEL).ok_or(data(MODEL, 0, "cần chuỗi"))? {
+    let spm = match index.meta_str(MODEL).ok_or(data(
+        MODEL,
+        0,
+        llmk_env::tr!("cần chuỗi", "needs a string"),
+    ))? {
         "gpt2" => false,
         "llama" => true,
         _ => return Err(TokError::Unsupported(MODEL)),
@@ -63,7 +73,11 @@ fn profile(index: &GgufIndex) -> Result<Profile, TokError> {
         });
     }
     need(&[PRE, MERGES])?;
-    let pre = match index.meta_str(PRE).ok_or(data(PRE, 0, "cần chuỗi"))? {
+    let pre = match index.meta_str(PRE).ok_or(data(
+        PRE,
+        0,
+        llmk_env::tr!("cần chuỗi", "needs a string"),
+    ))? {
         "qwen4" => Pre::WholeFirst,
         "qwen35" => Pre::MergeOnly,
         "qwen2" => Pre::MergeNoMarks,
@@ -94,7 +108,10 @@ fn append_symbols(
         let byte = GPT2_BYTE.get(ch as usize).copied().flatten().ok_or(data(
             key,
             i,
-            "ký tự ngoài bảng GPT-2",
+            llmk_env::tr!(
+                "ký tự ngoài bảng GPT-2",
+                "character outside the GPT-2 table"
+            ),
         ))?;
         out.push(byte);
     }
@@ -103,11 +120,20 @@ fn append_symbols(
 
 /// Hạng điểm của từng ID, điểm cao đứng trước; điểm bằng nhau thì cùng hạng.
 fn ranks(index: &GgufIndex, len: usize) -> Result<Vec<u32>, TokError> {
-    let scores = index
-        .meta_f32s(SCORES)
-        .ok_or(data(SCORES, 0, "cần mảng f32"))?;
+    let scores = index.meta_f32s(SCORES).ok_or(data(
+        SCORES,
+        0,
+        llmk_env::tr!("cần mảng f32", "needs an f32 array"),
+    ))?;
     if scores.len() != len || scores.iter().any(|s| s.is_nan()) {
-        return Err(data(SCORES, scores.len().min(len), "số điểm khác số token"));
+        return Err(data(
+            SCORES,
+            scores.len().min(len),
+            llmk_env::tr!(
+                "số điểm khác số token",
+                "score count differs from token count"
+            ),
+        ));
     }
     let mut order: Vec<usize> = (0..len).collect();
     order.sort_by(|&a, &b| scores[b].total_cmp(&scores[a]));
@@ -122,15 +148,20 @@ fn vocab(index: &GgufIndex) -> Result<Tokenizer, TokError> {
     let profile = profile(index)?;
     let spm = profile.pre == Pre::Spm;
     let tokens = index.meta_strings(TOKENS)?;
-    let raw = index
-        .meta_i32s(TOKEN_TYPE)
-        .ok_or(data(TOKEN_TYPE, 0, "cần mảng i32"))?;
+    let raw = index.meta_i32s(TOKEN_TYPE).ok_or(data(
+        TOKEN_TYPE,
+        0,
+        llmk_env::tr!("cần mảng i32", "needs an i32 array"),
+    ))?;
     let len = tokens.len();
     if raw.len() != len {
         return Err(data(
             TOKEN_TYPE,
             raw.len().min(len),
-            "số loại khác số token",
+            llmk_env::tr!(
+                "số loại khác số token",
+                "type count differs from token count"
+            ),
         ));
     }
     let mut types = Vec::new();
@@ -145,12 +176,25 @@ fn vocab(index: &GgufIndex) -> Result<Tokenizer, TokError> {
             // `<unk>` không bao giờ được mã hoá ra, và ẩn khi hiển thị.
             Ok(UNKNOWN) if spm => CONTROL,
             Ok(BYTE) if spm => BYTE,
-            _ => return Err(data(TOKEN_TYPE, i, "loại token lạ")),
+            _ => {
+                return Err(data(
+                    TOKEN_TYPE,
+                    i,
+                    llmk_env::tr!("loại token lạ", "unknown token type"),
+                ));
+            }
         };
         if kind == BYTE {
             let hex = token.strip_prefix("<0x").and_then(|t| t.strip_suffix('>'));
             let byte = hex.and_then(|hex| u8::from_str_radix(hex, 16).ok());
-            pieces.push(byte.ok_or(data(TOKENS, i, "token byte cần dạng <0xNN>"))?);
+            pieces.push(byte.ok_or(data(
+                TOKENS,
+                i,
+                llmk_env::tr!(
+                    "token byte cần dạng <0xNN>",
+                    "byte token needs the form <0xNN>"
+                ),
+            ))?);
         } else if kind == NORMAL && spm {
             pieces.extend_from_slice(token.replace(SPM_SPACE, " ").as_bytes());
         } else if kind == NORMAL {
@@ -160,16 +204,34 @@ fn vocab(index: &GgufIndex) -> Result<Tokenizer, TokError> {
             pieces.extend_from_slice(token.as_bytes());
         }
         types.push(kind);
-        offsets.push(u32::try_from(pieces.len()).map_err(|_| data(TOKENS, i, "offset vượt u32"))?);
+        offsets.push(u32::try_from(pieces.len()).map_err(|_| {
+            data(
+                TOKENS,
+                i,
+                llmk_env::tr!("offset vượt u32", "offset exceeds u32"),
+            )
+        })?);
     }
     let eos = index
         .meta_u64(EOS)
         .and_then(|id| u32::try_from(id).ok())
-        .ok_or(data(EOS, 0, "cần ID u32"))?;
+        .ok_or(data(EOS, 0, llmk_env::tr!("cần ID u32", "needs a u32 ID")))?;
     match types.get(eos as usize) {
         Some(&CONTROL) => {}
-        Some(_) => return Err(data(EOS, eos as usize, "EOS phải là control")),
-        None => return Err(data(EOS, eos as usize, "EOS ngoài vocab")),
+        Some(_) => {
+            return Err(data(
+                EOS,
+                eos as usize,
+                llmk_env::tr!("EOS phải là control", "EOS must be control"),
+            ));
+        }
+        None => {
+            return Err(data(
+                EOS,
+                eos as usize,
+                llmk_env::tr!("EOS ngoài vocab", "EOS is outside the vocab"),
+            ));
+        }
     }
     pieces.shrink_to_fit();
     Ok(Tokenizer {
@@ -201,12 +263,17 @@ pub(super) fn build(index: &GgufIndex) -> Result<Tokenizer, TokError> {
     let mut ends = vec![tok.eos];
     whole.try_reserve_exact(tok.types.iter().filter(|&&k| k == NORMAL).count())?;
     for (i, &kind) in tok.types.iter().enumerate() {
-        let id = u32::try_from(i).map_err(|_| data(TOKENS, i, "ID vượt u32"))?;
+        let id = u32::try_from(i)
+            .map_err(|_| data(TOKENS, i, llmk_env::tr!("ID vượt u32", "ID exceeds u32")))?;
         let bytes = tok.bytes(id);
         if kind == NORMAL {
             max_piece_len = max_piece_len.max(bytes.len());
             if ids.insert(bytes, id).is_some() {
-                return Err(data(TOKENS, i, "trùng mảnh thường"));
+                return Err(data(
+                    TOKENS,
+                    i,
+                    llmk_env::tr!("trùng mảnh thường", "duplicate normal piece"),
+                ));
             }
             whole.push(id);
         } else if matches!(kind, CONTROL | USER_DEFINED)
@@ -227,9 +294,11 @@ pub(super) fn build(index: &GgufIndex) -> Result<Tokenizer, TokError> {
         ids.extend(raw.map(|i| (tok.bytes(i as u32), i as u32)));
     }
     for (byte, id) in byte_id.iter_mut().enumerate() {
-        *id = *ids
-            .get(&[byte as u8][..])
-            .ok_or(data(TOKENS, byte, "thiếu token cho byte này"))?;
+        *id = *ids.get(&[byte as u8][..]).ok_or(data(
+            TOKENS,
+            byte,
+            llmk_env::tr!("thiếu token cho byte này", "missing token for this byte"),
+        ))?;
     }
     let merges = match tok.profile.pre {
         Pre::Spm => Vec::new(),
@@ -257,18 +326,32 @@ fn read_merges(index: &GgufIndex, ids: &HashMap<&[u8], u32>) -> Result<Vec<Merge
     let mut joined = Vec::new();
     for (i, rule) in rules.into_iter().enumerate() {
         let bad = |detail| data(MERGES, i, detail);
-        let (left, right) = rule.split_once(' ').ok_or(bad("thiếu dấu cách"))?;
+        let (left, right) = rule
+            .split_once(' ')
+            .ok_or(bad(llmk_env::tr!("thiếu dấu cách", "missing space")))?;
         if left.is_empty() || right.is_empty() || right.contains(' ') {
-            return Err(bad("cần hai vế cách nhau đúng một dấu cách"));
+            return Err(bad(llmk_env::tr!(
+                "cần hai vế cách nhau đúng một dấu cách",
+                "needs two sides separated by exactly one space"
+            )));
         }
         joined.clear();
         append_symbols(&mut joined, left, MERGES, i)?;
         let mid = joined.len();
         append_symbols(&mut joined, right, MERGES, i)?;
-        let left = *ids.get(&joined[..mid]).ok_or(bad("thiếu token trái"))?;
-        let right = *ids.get(&joined[mid..]).ok_or(bad("thiếu token phải"))?;
-        let out = *ids.get(joined.as_slice()).ok_or(bad("thiếu token đích"))?;
-        let rank = u32::try_from(i).map_err(|_| bad("rank vượt u32"))?;
+        let left = *ids
+            .get(&joined[..mid])
+            .ok_or(bad(llmk_env::tr!("thiếu token trái", "missing left token")))?;
+        let right = *ids.get(&joined[mid..]).ok_or(bad(llmk_env::tr!(
+            "thiếu token phải",
+            "missing right token"
+        )))?;
+        let out = *ids.get(joined.as_slice()).ok_or(bad(llmk_env::tr!(
+            "thiếu token đích",
+            "missing target token"
+        )))?;
+        let rank = u32::try_from(i)
+            .map_err(|_| bad(llmk_env::tr!("rank vượt u32", "rank exceeds u32")))?;
         merges.push(Merge {
             pair: (left, right),
             rank,
@@ -279,7 +362,11 @@ fn read_merges(index: &GgufIndex, ids: &HashMap<&[u8], u32>) -> Result<Vec<Merge
     merges.sort_unstable_by_key(|m| (m.pair, m.rank));
     for pair in merges.windows(2) {
         if pair[0].pair == pair[1].pair {
-            return Err(data(MERGES, pair[1].rank as usize, "trùng cặp merge"));
+            return Err(data(
+                MERGES,
+                pair[1].rank as usize,
+                llmk_env::tr!("trùng cặp merge", "duplicate merge pair"),
+            ));
         }
     }
     Ok(merges)

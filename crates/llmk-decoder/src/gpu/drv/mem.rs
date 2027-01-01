@@ -143,14 +143,21 @@ impl MemOps for Device {
     fn alloc(&mut self, bytes: usize) -> Result<u64, GpuError> {
         self.bind()?;
         if bytes == 0 {
-            return Err(GpuError::msg("cấp phát 0 byte"));
+            return Err(GpuError::msg(llmk_env::tr!(
+                "cấp phát 0 byte",
+                "allocation of 0 bytes"
+            )));
         }
         let m = &self.mem;
         if m.limit != 0 && m.charge(bytes) > m.room() {
             // Cùng mã lỗi với driver để mọi đường thiếu VRAM xử lý như thật.
             return Err(GpuError::cuda(
                 CUDA_OOM,
-                format!("vượt LLMK_GPU_VRAM_LIMIT ({} MiB)", m.limit >> 20),
+                llmk_env::text!(
+                    "vượt LLMK_GPU_VRAM_LIMIT ({} MiB)",
+                    "exceeds LLMK_GPU_VRAM_LIMIT ({} MiB)",
+                    m.limit >> 20
+                ),
             ));
         }
         let mut ptr = 0u64;
@@ -246,7 +253,10 @@ impl MemOps for Device {
 
     fn res_read(&mut self, out: &mut [f32]) -> Result<(), GpuError> {
         if out.len().saturating_mul(4) > self.res_cap {
-            return Err(GpuError::msg("residual trên card chưa có"));
+            return Err(GpuError::msg(llmk_env::tr!(
+                "residual trên card chưa có",
+                "residual on the card is not available yet"
+            )));
         }
         self.bind()?;
         self.stream_sync()?;

@@ -37,9 +37,11 @@ pub(in crate::gpu::drv) fn fix_budget(dev: &mut Device) -> Result<(), GpuError> 
     };
     if budget == 0 || free < budget {
         let fit = free.saturating_sub(BUDGET_STEP) / BUDGET_STEP * BUDGET_STEP;
-        return Err(GpuError::msg(format!(
+        return Err(GpuError::msg(llmk_env::text!(
             "LLMK_DETERMINISTIC cần {} MiB VRAM, card chỉ còn trống {} MiB. Đóng bớt ứng dụng \
              dùng card, hoặc đặt LLMK_GPU_VRAM_LIMIT={} cho mọi lượt cần so với nhau",
+            "LLMK_DETERMINISTIC needs {} MiB of VRAM, but the card has only {} MiB free. Close some apps \
+             that use the card, or set LLMK_GPU_VRAM_LIMIT={} for every run you want to compare",
             budget >> 20,
             free >> 20,
             fit >> 20
@@ -72,9 +74,11 @@ impl Ledger {
         if self.fixed == 0 || err.code != CUDA_OOM {
             return err;
         }
-        GpuError::msg(format!(
+        GpuError::msg(llmk_env::text!(
             "LLMK_DETERMINISTIC: card hết VRAM thật khi cấp {} MiB dù ngân sách {} MiB còn {} \
              MiB; ứng dụng khác vừa chiếm VRAM. Đặt LLMK_GPU_VRAM_LIMIT thấp hơn",
+            "LLMK_DETERMINISTIC: the card ran out of real VRAM allocating {} MiB although the {} MiB budget still has {} \
+             MiB; another app just took VRAM. Set LLMK_GPU_VRAM_LIMIT lower",
             bytes >> 20,
             self.limit >> 20,
             self.room() >> 20

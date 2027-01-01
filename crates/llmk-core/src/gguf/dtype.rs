@@ -133,19 +133,22 @@ pub fn tensor_nbytes(ty: GgmlType, dims: &[u64]) -> Result<u64, String> {
     let mut n = 1u64;
     for dim in dims {
         if *dim == 0 {
-            return Err("chiều bằng 0".into());
+            return Err(llmk_env::tr!("chiều bằng 0", "a dimension is 0").into());
         }
-        n = n
-            .checked_mul(*dim)
-            .ok_or_else(|| "tràn số phần tử".to_string())?;
+        n = n.checked_mul(*dim).ok_or_else(|| {
+            llmk_env::tr!("tràn số phần tử", "element count overflows").to_string()
+        })?;
     }
     let (block, bytes) = ty.block();
     if !n.is_multiple_of(block) {
-        return Err(format!("{n} phần tử không chia hết cho khối {block}"));
+        return Err(llmk_env::text!(
+            "{n} phần tử không chia hết cho khối {block}",
+            "{n} elements is not a multiple of block size {block}"
+        ));
     }
     (n / block)
         .checked_mul(bytes)
-        .ok_or_else(|| "tràn số byte".to_string())
+        .ok_or_else(|| llmk_env::tr!("tràn số byte", "byte count overflows").to_string())
 }
 
 #[cfg(test)]

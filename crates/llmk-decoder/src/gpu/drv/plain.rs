@@ -39,7 +39,10 @@ impl PlainOps for Device {
         eps: f32,
     ) -> Result<u64, GpuError> {
         if hidden == 0 || norm_dev == 0 || hidden.saturating_mul(4) > self.res_cap {
-            return Err(GpuError::msg("HC một luồng lệch kích thước"));
+            return Err(GpuError::msg(llmk_env::tr!(
+                "HC một luồng lệch kích thước",
+                "single-stream HC size mismatch"
+            )));
         }
         // Combine đang treo gộp vào bước chuẩn hoá nếu khớp hình dạng; không thì `bind` chạy nó trước.
         let fused = match self.comb_pending.get() {
@@ -91,7 +94,10 @@ impl PlainOps for Device {
             || u32::try_from(n.saturating_mul(x_stride.max(inj_stride))).is_err()
             || u32::try_from(n).map_or(true, |n| n > 65535)
         {
-            return Err(GpuError::msg("HC một luồng theo lô lệch kích thước"));
+            return Err(GpuError::msg(llmk_env::tr!(
+                "HC một luồng theo lô lệch kích thước",
+                "batched single-stream HC size mismatch"
+            )));
         }
         self.bind()?;
         // Như `hc_batch`: chỗ HC thường sẵn cho đường từng token đọc sau lô.

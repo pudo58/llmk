@@ -5,7 +5,113 @@ const $ = (id) => document.getElementById(id);
 const [log, empty, form, box, send, think, tone, room, hint] =
   ["log", "empty", "form", "box", "send", "think", "tone", "room", "hint"].map($);
 const SAVED = "llmk-chat";
-const count = new Intl.NumberFormat("vi-VN");
+const SPOKEN = "llmk-lang";
+
+/** Chữ của trang theo ngôn ngữ. Chữ gửi cho model nằm ở `describe`. */
+const TEXT = {
+  vi: {
+    locale: "vi-VN",
+    other: "English",
+    roomTitle: "Số token của hội thoại trên giới hạn ngữ cảnh",
+    fresh: "Chat mới",
+    emptyTitle: "Bạn muốn hỏi gì?",
+    emptyText: "Model chạy ngay trên máy này, nội dung không gửi đi đâu cả.",
+    ask: "Nhập câu hỏi",
+    question: "Câu hỏi",
+    think: "Suy nghĩ trước khi trả lời",
+    toneTitle: "Càng sáng tạo thì mỗi lần hỏi càng dễ ra câu trả lời khác nhau",
+    tone: "Kiểu trả lời",
+    steady: "Ổn định",
+    balanced: "Cân bằng",
+    creative: "Sáng tạo",
+    hint: "Enter để gửi, Shift+Enter để xuống dòng",
+    send: "Gửi",
+    stop: "Dừng",
+    copy: "Chép",
+    copied: "Đã chép",
+    copyFailed: "Không chép được",
+    thinking: "Đang suy nghĩ",
+    thoughts: "Phần suy nghĩ",
+    tokens: "token",
+    speed: "token/s",
+    tooLong: "Hội thoại đã dài hơn giới hạn. Hãy bấm Chat mới, hoặc chạy lại llmk api với --ctx lớn hơn.",
+    readingAhead: "Đang đọc trước...",
+    readAhead: "Đã đọc trước, gửi là trả lời ngay",
+    textTooLong: "Nội dung này dài hơn giới hạn hội thoại",
+    reading: (secs) => `Đang đọc, ${secs} giây`,
+    cutOff: ", dừng vì hết giới hạn hội thoại",
+    stopped: "Đã dừng",
+    lost: "Mất kết nối tới llmk. Xem cửa sổ đang chạy llmk api.",
+    confirmFresh: "Xoá hội thoại này và bắt đầu lại?",
+    offline: "không kết nối được",
+  },
+  en: {
+    locale: "en-US",
+    other: "Tiếng Việt",
+    roomTitle: "Tokens in this conversation, out of the context limit",
+    fresh: "New chat",
+    emptyTitle: "What would you like to ask?",
+    emptyText: "The model runs on this machine. Nothing you type is sent anywhere.",
+    ask: "Type a question",
+    question: "Question",
+    think: "Think before answering",
+    toneTitle: "The more creative, the more the answer changes from one try to the next",
+    tone: "Answer style",
+    steady: "Steady",
+    balanced: "Balanced",
+    creative: "Creative",
+    hint: "Enter to send, Shift+Enter for a new line",
+    send: "Send",
+    stop: "Stop",
+    copy: "Copy",
+    copied: "Copied",
+    copyFailed: "Could not copy",
+    thinking: "Thinking",
+    thoughts: "Thoughts",
+    tokens: "tokens",
+    speed: "tokens/s",
+    tooLong: "This conversation is longer than the limit. Click New chat, or run llmk api again with a larger --ctx.",
+    readingAhead: "Reading ahead...",
+    readAhead: "Already read: the answer starts as soon as you send",
+    textTooLong: "This text is longer than the conversation limit",
+    reading: (secs) => `Reading, ${secs} s`,
+    cutOff: ", stopped at the conversation limit",
+    stopped: "Stopped",
+    lost: "Lost the connection to llmk. Check the window running llmk api.",
+    confirmFresh: "Delete this conversation and start over?",
+    offline: "cannot connect",
+  },
+};
+
+/** Ngôn ngữ đã chọn trên trang này, không thì theo trình duyệt: tiếng Việt khi trình duyệt có tiếng Việt. */
+function spoken() {
+  try {
+    const kept = localStorage.getItem(SPOKEN);
+    if (kept in TEXT) return kept;
+  } catch {
+    // Không đọc được bộ nhớ của trình duyệt thì theo ngôn ngữ của nó.
+  }
+  const wants = navigator.languages ?? [navigator.language ?? ""];
+  return wants.some((name) => name.toLowerCase().startsWith("vi")) ? "vi" : "en";
+}
+
+let lang = spoken();
+let T = TEXT[lang];
+let count = new Intl.NumberFormat(T.locale);
+
+/** Đặt chữ cố định của trang theo `lang`. */
+function speak() {
+  T = TEXT[lang];
+  count = new Intl.NumberFormat(T.locale);
+  document.documentElement.lang = lang;
+  for (const node of document.querySelectorAll("[data-t]")) node.textContent = T[node.dataset.t];
+  for (const name of ["title", "placeholder", "aria-label"]) {
+    for (const node of document.querySelectorAll(`[data-t-${name}]`)) {
+      node.setAttribute(name, T[node.getAttribute(`data-t-${name}`)]);
+    }
+  }
+  $("lang").textContent = T.other;
+}
 
 /** Hội thoại đang mở: [{role, content, reasoning, foot, bad}]. */
 let turns = [];
@@ -157,16 +263,16 @@ const markdown = (text) => blocks(text.replace(/\r\n?/g, "\n").split("\n"), el("
 // ---- Hội thoại ----
 
 function copyButton(read) {
-  const button = el("button", "Chép");
+  const button = el("button", T.copy);
   button.type = "button";
   button.addEventListener("click", async () => {
     try {
       await navigator.clipboard.writeText(read());
-      button.textContent = "Đã chép";
+      button.textContent = T.copied;
     } catch {
-      button.textContent = "Không chép được";
+      button.textContent = T.copyFailed;
     }
-    setTimeout(() => (button.textContent = "Chép"), 1500);
+    setTimeout(() => (button.textContent = T.copy), 1500);
   });
   return button;
 }
@@ -181,7 +287,7 @@ function draw(turn, live) {
   if (turn.reasoning) {
     const more = el("details");
     more.open = live && !turn.content;
-    more.append(el("summary", more.open ? "Đang suy nghĩ" : "Phần suy nghĩ"), el("div", turn.reasoning.trim()));
+    more.append(el("summary", more.open ? T.thinking : T.thoughts), el("div", turn.reasoning.trim()));
     node.append(more);
   }
   if (turn.content) node.append(markdown(turn.content));
@@ -203,7 +309,7 @@ function redraw() {
 }
 
 function showRoom(used) {
-  room.textContent = used && limit ? `${count.format(used)} / ${count.format(limit)} token` : "";
+  room.textContent = used && limit ? `${count.format(used)} / ${count.format(limit)} ${T.tokens}` : "";
   room.classList.toggle("tight", used > limit * 0.85);
 }
 
@@ -243,17 +349,26 @@ async function* events(body) {
 }
 
 function busy(on) {
-  send.textContent = on ? "Dừng" : "Gửi";
+  send.textContent = on ? T.stop : T.send;
   send.classList.toggle("stop", on);
 }
 
-const WHY = {
-  context_length_exceeded: "Hội thoại đã dài hơn giới hạn. Hãy bấm Chat mới, hoặc chạy lại llmk api với --ctx lớn hơn.",
-};
+const why = (code) => ({ context_length_exceeded: T.tooLong })[code];
 
 /** Những điều model không tự biết được: đang chạy ở đâu, và hôm nay là ngày nào. */
 function describe(model) {
-  const today = new Intl.DateTimeFormat("vi-VN", { dateStyle: "full" }).format(new Date());
+  const today = new Intl.DateTimeFormat(T.locale, { dateStyle: "full" }).format(new Date());
+  if (lang === "en") {
+    const device = model.device === "CPU" ? "CPU" : `${model.device} card and CPU`;
+    return [
+      "Information filled in by llmk, not written by the user:",
+      "- The inference software running you is llmk, on the user's own machine, with no outside server. It is not vLLM, llama.cpp or Ollama.",
+      `- Model file: ${model.id}. Hardware: ${device}. Maximum context: ${count.format(limit)} tokens.`,
+      `- Today is ${today}.`,
+      "- You have no network access and no tools.",
+      "Mention these only when the user asks or when the answer needs them.",
+    ].join("\n");
+  }
   const device = model.device === "CPU" ? "CPU" : `card ${model.device} và CPU`;
   return [
     "Thông tin do llmk tự điền, không phải lời người dùng:",
@@ -274,9 +389,13 @@ const BOOK = 60000;
  */
 function bookish(text) {
   const lines = text.split("\n");
-  const day = lines.find((line) => line.startsWith("- Hôm nay là")) ?? "";
-  const rest = lines.filter((line) => line !== day).map((line) => line.replace(/ Ngữ cảnh tối đa: [^\n]*$/, ""));
-  return { system: rest.join("\n"), note: day && `\n\n(llmk ghi thêm: ${day.slice(2)})` };
+  // `text` giữ ngôn ngữ lúc hội thoại bắt đầu, có thể khác ngôn ngữ của trang bây giờ.
+  const english = lines.some((line) => line.startsWith("- Today is"));
+  const day = lines.find((line) => line.startsWith(english ? "- Today is" : "- Hôm nay là")) ?? "";
+  const room = english ? / Maximum context: [^\n]*$/ : / Ngữ cảnh tối đa: [^\n]*$/;
+  const rest = lines.filter((line) => line !== day).map((line) => line.replace(room, ""));
+  const added = english ? "llmk adds" : "llmk ghi thêm";
+  return { system: rest.join("\n"), note: day && `\n\n(${added}: ${day.slice(2)})` };
 }
 
 /**
@@ -312,14 +431,13 @@ async function post(path, body, signal) {
   });
   if (!reply.ok) {
     const { error } = await reply.json();
-    throw Object.assign(new Error(WHY[error.code] ?? error.message), { code: error.code });
+    throw Object.assign(new Error(why(error.code) ?? error.message), { code: error.code });
   }
   return reply;
 }
 
 // ---- Đọc trước câu đang gõ ----
 
-const HINT = hint.textContent;
 /** Đủ dài để người dùng thấy được là llmk đang đọc. */
 const LONG = 1500;
 let reading = null;
@@ -341,7 +459,7 @@ function stopReading() {
 }
 
 function say(text, bad) {
-  hint.textContent = text || HINT;
+  hint.textContent = text || T.hint;
   hint.classList.toggle("bad", Boolean(bad));
 }
 
@@ -357,19 +475,19 @@ async function readAhead() {
   reading?.abort();
   const mine = (reading = new AbortController());
   const long = text.length > LONG;
-  say(long ? "Đang đọc trước..." : "");
+  say(long ? T.readingAhead : "");
   try {
     const body = await conversation([...turns, { role: "user", content: text }]);
     const { usage, read_tokens } = await (await post("/v1/chat/read_ahead", body, mine.signal)).json();
     if (mine !== reading) return;
     showRoom(usage.prompt_tokens);
     const left = usage.prompt_tokens - usage.prompt_tokens_details.cached_tokens - read_tokens;
-    say(long && left < 100 ? "Đã đọc trước, gửi là trả lời ngay" : "");
+    say(long && left < 100 ? T.readAhead : "");
   } catch (err) {
     if (mine !== reading) return;
     seen = null;
     // Lỗi khác thì bấm Gửi sẽ thấy.
-    say(err.code === "context_length_exceeded" ? "Nội dung này dài hơn giới hạn hội thoại" : "", true);
+    say(err.code === "context_length_exceeded" ? T.textTooLong : "", true);
   }
 }
 
@@ -407,7 +525,7 @@ async function ask(question) {
     if (stay) toEnd();
   };
   const clock = setInterval(() => {
-    if (!wrote) turn.foot = `Đang đọc, ${Math.round((performance.now() - began) / 1000)} giây`;
+    if (!wrote) turn.foot = T.reading(Math.round((performance.now() - began) / 1000));
     paint(true);
   }, 1000);
 
@@ -438,16 +556,16 @@ async function ask(question) {
       }
     }
     const secs = (performance.now() - wrote) / 1000;
-    const speed = usage && wrote && secs > 0.2 ? `, ${Math.round((usage.completion_tokens - 1) / secs)} token/s` : "";
-    turn.foot = usage ? `${count.format(usage.completion_tokens)} token${speed}` : "";
-    if (finish === "length") turn.foot += ", dừng vì hết giới hạn hội thoại";
+    const speed = usage && wrote && secs > 0.2 ? `, ${Math.round((usage.completion_tokens - 1) / secs)} ${T.speed}` : "";
+    turn.foot = usage ? `${count.format(usage.completion_tokens)} ${T.tokens}${speed}` : "";
+    if (finish === "length") turn.foot += T.cutOff;
     if (usage) turn.used = usage.total_tokens;
   } catch (err) {
     turn.bad = err.name !== "AbortError";
     turn.foot = !turn.bad
-      ? "Đã dừng"
+      ? T.stopped
       : err instanceof TypeError
-        ? "Mất kết nối tới llmk. Xem cửa sổ đang chạy llmk api."
+        ? T.lost
         : err.message;
   }
   clearInterval(clock);
@@ -508,7 +626,7 @@ think.addEventListener("change", () => {
 });
 tone.addEventListener("change", save);
 $("fresh").addEventListener("click", () => {
-  if (turns.length && !confirm("Xoá hội thoại này và bắt đầu lại?")) return;
+  if (turns.length && !confirm(T.confirmFresh)) return;
   running?.abort();
   stopReading();
   turns = [];
@@ -519,6 +637,21 @@ $("fresh").addEventListener("click", () => {
   box.focus();
 });
 
+$("lang").addEventListener("click", () => {
+  lang = lang === "vi" ? "en" : "vi";
+  try {
+    localStorage.setItem(SPOKEN, lang);
+  } catch {
+    // Không lưu được thì lần tải trang sau lại theo trình duyệt.
+  }
+  speak();
+  busy(Boolean(running));
+  say("");
+  redraw();
+  showRoom(turns.findLast((turn) => turn.used)?.used);
+});
+
+speak();
 restore();
 redraw();
 $("model").title = about;
@@ -531,6 +664,6 @@ const ready = fetch("/v1/models")
     return model;
   })
   .catch(() => {
-    $("model").textContent = "không kết nối được";
+    $("model").textContent = T.offline;
     return null;
   });

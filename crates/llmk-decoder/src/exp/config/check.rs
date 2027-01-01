@@ -65,19 +65,30 @@ pub(super) fn expect(
         .tensors
         .iter()
         .find(|t| t.name == name)
-        .ok_or_else(|| format!("thiếu tensor {name}"))?;
+        .ok_or_else(|| llmk_env::text!("thiếu tensor {name}", "missing tensor {name}"))?;
     if tensor.dims.as_slice() != dims {
-        return Err(format!("{name} shape {:?}, cần {dims:?}", tensor.dims));
+        return Err(llmk_env::text!(
+            "{name} shape {:?}, cần {dims:?}",
+            "{name} shape {:?}, needs {dims:?}",
+            tensor.dims
+        ));
     }
     match kind {
         Kind::F32 if tensor.ty != GgmlType::F32 => {
-            return Err(format!("{name} cần f32"));
+            return Err(llmk_env::text!("{name} cần f32", "{name} needs f32"));
         }
         Kind::Conv if tensor.ty != GgmlType::F32 && tensor.ty != GgmlType::F16 => {
-            return Err(format!("{name} cần f32 hoặc f16"));
+            return Err(llmk_env::text!(
+                "{name} cần f32 hoặc f16",
+                "{name} needs f32 or f16"
+            ));
         }
         Kind::Mat if ggml_gemv_dtype(tensor.ty).is_none() => {
-            return Err(format!("{name} dtype {:?} chưa có GEMV", tensor.ty));
+            return Err(llmk_env::text!(
+                "{name} dtype {:?} chưa có GEMV",
+                "{name} dtype {:?} has no GEMV yet",
+                tensor.ty
+            ));
         }
         _ => {}
     }

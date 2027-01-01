@@ -87,8 +87,9 @@ impl FileReader {
     pub(crate) fn reopen_buffered(&self) -> io::Result<FileReader> {
         let reader = FileReader::open(&self.path)?;
         if reader.file.metadata()?.len() != self.file.metadata()?.len() {
-            return Err(io::Error::other(format!(
+            return Err(io::Error::other(llmk_env::text!(
                 "{} đã đổi kích thước sau khi mở",
+                "{} changed size after it was opened",
                 self.path.display()
             )));
         }
@@ -176,7 +177,10 @@ impl DirectFile {
         }
         let pad = self.buf.as_ptr().align_offset(DIRECT_ALIGN);
         if pad >= DIRECT_ALIGN {
-            return Err(io::Error::other("không căn lề được buffer đọc không đệm"));
+            return Err(io::Error::other(llmk_env::tr!(
+                "không căn lề được buffer đọc không đệm",
+                "cannot align the buffer for unbuffered reads"
+            )));
         }
         fill_window(&self.file, start, &mut self.buf[pad..pad + span], need)?;
         Ok(&self.buf[pad + head..pad + need])
@@ -189,7 +193,10 @@ fn fill_window(file: &File, start: u64, window: &mut [u8], need: usize) -> io::R
     while got < need {
         let n = read_some(file, start + got as u64, &mut window[got..])?;
         if n == 0 {
-            return Err(io::Error::new(ErrorKind::UnexpectedEof, "đọc thiếu byte"));
+            return Err(io::Error::new(
+                ErrorKind::UnexpectedEof,
+                llmk_env::tr!("đọc thiếu byte", "short read"),
+            ));
         }
         got += n;
         if !got.is_multiple_of(DIRECT_ALIGN) {
@@ -198,7 +205,10 @@ fn fill_window(file: &File, start: u64, window: &mut [u8], need: usize) -> io::R
         }
     }
     if got < need {
-        return Err(io::Error::new(ErrorKind::UnexpectedEof, "đọc thiếu byte"));
+        return Err(io::Error::new(
+            ErrorKind::UnexpectedEof,
+            llmk_env::tr!("đọc thiếu byte", "short read"),
+        ));
     }
     Ok(())
 }
@@ -225,7 +235,10 @@ fn read_exact_at(file: &File, mut offset: u64, dst: &mut [u8]) -> io::Result<()>
     while done < dst.len() {
         let n = read_some(file, offset, &mut dst[done..])?;
         if n == 0 {
-            return Err(io::Error::new(ErrorKind::UnexpectedEof, "đọc thiếu byte"));
+            return Err(io::Error::new(
+                ErrorKind::UnexpectedEof,
+                llmk_env::tr!("đọc thiếu byte", "short read"),
+            ));
         }
         done += n;
         offset += n as u64;
@@ -255,7 +268,10 @@ fn read_once(file: &File, offset: u64, dst: &mut [u8]) -> io::Result<usize> {
 fn read_once(_file: &File, _offset: u64, _dst: &mut [u8]) -> io::Result<usize> {
     Err(io::Error::new(
         ErrorKind::Unsupported,
-        "hệ điều hành này chưa có đọc theo offset",
+        llmk_env::tr!(
+            "hệ điều hành này chưa có đọc theo offset",
+            "reading at an offset is not supported on this operating system yet"
+        ),
     ))
 }
 

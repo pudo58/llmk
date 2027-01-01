@@ -21,8 +21,9 @@ impl GreedyDecoder {
             .iter()
             .find(|&&t| t as usize >= self.model.cfg.vocab)
         {
-            return Err(DecoderError::Layout(format!(
+            return Err(DecoderError::Layout(llmk_env::text!(
                 "token {bad} vượt vocab {}",
+                "token {bad} exceeds vocab {}",
                 self.model.cfg.vocab
             )));
         }
@@ -140,8 +141,9 @@ impl Draw for GreedyDecoder {
             .chain(draft.iter().copied())
             .collect();
         if let Some(&bad) = chunk.iter().find(|&&t| t as usize >= self.model.cfg.vocab) {
-            return Err(DecoderError::Layout(format!(
+            return Err(DecoderError::Layout(llmk_env::text!(
                 "token {bad} vượt vocab {}",
+                "token {bad} exceeds vocab {}",
                 self.model.cfg.vocab
             )));
         }

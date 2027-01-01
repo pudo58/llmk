@@ -211,8 +211,9 @@ impl DecoderRuntime {
             }
         }
         let (bytes, secs) = load.progress();
-        eprintln!(
+        llmk_env::say!(
             "llmk: nạp {:.2} GiB expert vào RAM trong {secs:.1}s",
+            "llmk: loaded {:.2} GiB of experts into RAM in {secs:.1}s",
             bytes as f64 / (1u64 << 30) as f64
         );
         let _ = std::io::Write::flush(&mut std::io::stderr());
@@ -300,15 +301,7 @@ impl GreedyDecoder {
         // Chạy trên card thì card giữ bản chính của trọng số resident.
         let session = Session::open_index(path, index, ram_bytes, state_bytes, use_gpu)?;
         let cfg = stack_config_from_index(session.index())?;
-        let output = session
-            .index()
-            .tensors
-            .iter()
-            .find(|t| t.name == cfg.output_tensor)
-            .ok_or_else(|| DecoderError::Layout("output.weight mất khỏi index".into()))?;
-        let output_ty = ggml_gemv_dtype(output.ty).ok_or_else(|| {
-            DecoderError::Layout(format!("LM head dtype {:?} chưa GEMV", output.ty))
-        })?;
+        let (output, output_ty) = output_tensor(session.index(), &cfg)?;
         let (output_rows, output_cols) = lm_head_dims(&cfg, output.dims.as_slice())?;
         validate_output_bytes(output.ty, output.nbytes, output_rows, output_cols)?;
 
@@ -330,8 +323,9 @@ impl GreedyDecoder {
             let model = ExpModel::load(&session, use_gpu)
                 .map_err(|err| DecoderError::Layout(err.to_string()))?;
             if model.vocab() != cfg.vocab {
-                return Err(DecoderError::Layout(format!(
+                return Err(DecoderError::Layout(llmk_env::text!(
                     "vocab embedding {} lệch stack {}",
+                    "embedding vocab {} differs from stack {}",
                     model.vocab(),
                     cfg.vocab
                 )));
@@ -339,8 +333,9 @@ impl GreedyDecoder {
             Some(model)
         } else if let Some(arch) = arch {
             // File thật của kiến trúc khác: báo lỗi thay vì chạy stack thu nhỏ ra token sai.
-            return Err(DecoderError::Layout(format!(
-                "architecture {arch} chưa hỗ trợ (cần qwen4exp, qwen35moe, qwen3moe, gpt-oss, qwen3 hoặc llama)"
+            return Err(DecoderError::Layout(llmk_env::text!(
+                "architecture {arch} chưa hỗ trợ (cần qwen4exp, qwen35moe, qwen3moe, gpt-oss, qwen3 hoặc llama)",
+                "architecture {arch} is not supported (needs qwen4exp, qwen35moe, qwen3moe, gpt-oss, qwen3 or llama)"
             )));
         } else {
             None
@@ -553,6 +548,29 @@ impl GreedyDecoder {
             model.lm_head(&hidden)
         })
     }
+}
+
+/// Tensor LM head của model và kiểu nhân của nó.
+fn output_tensor<'a>(
+    index: &'a llmk_core::GgufIndex,
+    cfg: &QwenStackConfig,
+) -> Result<(&'a llmk_core::TensorInfo, GemvDType), DecoderError> {
+    let found = index.tensors.iter().find(|t| t.name == cfg.output_tensor);
+    let output = found.ok_or_else(|| {
+        let gone = llmk_env::tr!(
+            "output.weight mất khỏi index",
+            "output.weight is gone from the index"
+        );
+        DecoderError::Layout(gone.into())
+    })?;
+    let ty = ggml_gemv_dtype(output.ty).ok_or_else(|| {
+        DecoderError::Layout(llmk_env::text!(
+            "LM head dtype {:?} chưa GEMV",
+            "LM head dtype {:?} has no GEMV yet",
+            output.ty
+        ))
+    })?;
+    Ok((output, ty))
 }
 
 /// Xem `ExpModel::joins_tail`.

@@ -25,7 +25,10 @@ pub enum BlockGroupError {
 impl std::fmt::Display for BlockGroupError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Shape => f.write_str("block_group: kích thước không khớp"),
+            Self::Shape => f.write_str(llmk_env::tr!(
+                "block_group: kích thước không khớp",
+                "block_group: size mismatch"
+            )),
             Self::DeltaNet(err) => write!(f, "block_group: {err}"),
             Self::Qsa(err) => write!(f, "block_group: {err}"),
             Self::Ngram(err) => write!(f, "block_group: {err}"),

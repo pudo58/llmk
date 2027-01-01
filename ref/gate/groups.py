@@ -72,6 +72,7 @@ def code(_):
     wrong = []
     command("định dạng", ["cargo", "fmt", "--all", "--check"], wrong)
     command("giới hạn của repo", [sys.executable, "-X", "utf8", "ref/limits.py"], wrong)
+    command("thông báo có đủ hai thứ tiếng", [sys.executable, "-X", "utf8", "ref/lang_check.py"], wrong)
     since = time.monotonic()
     moved = generated()
     say("HỎNG" if moved else "đạt", "PTX khớp script sinh", since, " ".join(moved))
@@ -219,7 +220,7 @@ def kl(run):
 
 
 GROUPS = {
-    "code": (code, "định dạng, giới hạn của repo, PTX, clippy, ARM"),
+    "code": (code, "định dạng, giới hạn của repo, thông báo hai thứ tiếng, PTX, clippy, ARM"),
     "unit": (unit, "cargo test, có kernel trên card"),
     "chat": (chat, "giữ, lùi, lưu và xen kẽ hội thoại trên model thật"),
     "prompts": (texts, "12 đoạn văn, 32 bước ép token, logits trùng từng byte"),

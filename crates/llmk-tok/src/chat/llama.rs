@@ -36,9 +36,10 @@ pub(super) fn build(
         Some(&format!("{env}{LLAMA3_CUTOFF}{date}\n\n{system}")),
     )?;
     if !tools.is_empty() && rest.first().is_none_or(|m| m.role != Role::User) {
-        return Err(TokError::Chat(
+        return Err(TokError::Chat(llmk_env::tr!(
             "Llama cần câu hỏi user đứng đầu khi có tool",
-        ));
+            "Llama needs a user question first when there are tools"
+        )));
     }
     for (at, message) in rest.iter().enumerate() {
         let content = trim(message.content);
@@ -63,7 +64,10 @@ pub(super) fn build(
                 turn(ASSISTANT, Some(&text))?;
             }
             (Role::Assistant, _) => {
-                return Err(TokError::Chat("Llama chỉ nhận một lời gọi tool mỗi lượt"));
+                return Err(TokError::Chat(llmk_env::tr!(
+                    "Llama chỉ nhận một lời gọi tool mỗi lượt",
+                    "Llama accepts only one tool call per turn"
+                )));
             }
             (Role::Tool, _) => turn(IPYTHON, Some(&quote(message.content)))?,
         }

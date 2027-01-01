@@ -187,8 +187,11 @@ impl ExpModel {
     ) -> Result<(), ExpError> {
         for &slot in slots {
             crate::gpu::res_swap(slot, bytes)?;
-            hc_dev(session, &self.cfg, &self.weights.head, false)?
-                .ok_or_else(|| ExpError::Layout("HC đầu ra rời card".into()))?;
+            hc_dev(session, &self.cfg, &self.weights.head, false)?.ok_or_else(|| {
+                ExpError::Layout(
+                    llmk_env::tr!("HC đầu ra rời card", "output HC left the card").into(),
+                )
+            })?;
             let mut mixed = vec![0f32; self.cfg.hidden];
             crate::gpu::mix_read(&mut [], Some(&mut mixed))?;
             heads.push(mixed);
@@ -220,7 +223,13 @@ impl ExpModel {
             return Ok(false);
         }
         if embeds.iter().any(|e| e.len() != self.cfg.hidden) {
-            return Err(ExpError::Layout("embedding không khớp hidden".into()));
+            return Err(ExpError::Layout(
+                llmk_env::tr!(
+                    "embedding không khớp hidden",
+                    "embedding does not match hidden"
+                )
+                .into(),
+            ));
         }
         // MoE theo lô giữ mọi expert của một lớp trong RAM cùng lúc; đi từng token chỉ giữ k ô.
         // Lịch có đường lùi tự xét ở từng lớp.
@@ -231,7 +240,11 @@ impl ExpModel {
         self.lengthen(seq, n)?;
         let bytes = self.plan.bytes.residual;
         // Đầu ra MoE của cả lô: `hidden` f32 mỗi token.
-        let too_big = || ExpError::Layout("lô prefill quá lớn".into());
+        let too_big = || {
+            ExpError::Layout(
+                llmk_env::tr!("lô prefill quá lớn", "prefill batch is too large").into(),
+            )
+        };
         let ys_bytes = n.checked_mul(self.plan.bytes.hidden).ok_or_else(too_big)?;
         let mut held = DevBufs::default();
         // D3: một khối cho mọi residual và đầu ra MoE. Lát căn 256 byte để kernel đọc theo khối

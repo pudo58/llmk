@@ -180,11 +180,17 @@ impl AttnOps for Device {
         kv_dim: usize,
     ) -> Result<(), GpuError> {
         let Some(&(ptr, cap, have)) = self.attn_kv.get(slot) else {
-            return Err(GpuError::msg("KV attention chưa cấp"));
+            return Err(GpuError::msg(llmk_env::tr!(
+                "KV attention chưa cấp",
+                "attention KV not allocated"
+            )));
         };
         let host_n = k.len() / kv_dim.max(1);
         if ptr == 0 || host_n > cap || v.len() != k.len() {
-            return Err(GpuError::msg("KV attention lệch kích thước"));
+            return Err(GpuError::msg(llmk_env::tr!(
+                "KV attention lệch kích thước",
+                "attention KV size mismatch"
+            )));
         }
         let from = if have > host_n { 0 } else { have };
         if from < host_n {
@@ -206,11 +212,17 @@ impl AttnOps for Device {
         kv_dim: usize,
     ) -> Result<(), GpuError> {
         let Some(&(ptr, cap, have)) = self.attn_kv.get(slot) else {
-            return Err(GpuError::msg("KV attention chưa cấp"));
+            return Err(GpuError::msg(llmk_env::tr!(
+                "KV attention chưa cấp",
+                "attention KV not allocated"
+            )));
         };
         let host_n = k.len() / kv_dim.max(1);
         if ptr == 0 || host_n > cap || v.len() != k.len() {
-            return Err(GpuError::msg("KV attention lệch kích thước"));
+            return Err(GpuError::msg(llmk_env::tr!(
+                "KV attention lệch kích thước",
+                "attention KV size mismatch"
+            )));
         }
         let from = if have > host_n { 0 } else { have };
         if from < host_n {

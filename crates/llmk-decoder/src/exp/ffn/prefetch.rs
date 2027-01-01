@@ -45,7 +45,9 @@ impl Prefetch {
         // Chỉ giữ slot đã có: `fill` không chạy với khóa trúng.
         for &key in &keys {
             let got = session.expert_cache_mut().acquire_fill(key, 0, |_, _| {
-                Err(llmk_core::CacheError::Io("expert rời RAM".into()))
+                Err(llmk_core::CacheError::Io(
+                    llmk_env::tr!("expert rời RAM", "expert left RAM").into(),
+                ))
             });
             match got {
                 Ok(slot) => run.ram.push(slot),

@@ -61,6 +61,7 @@ def metrics(rows):
 
 def bench(args, mode, pair, i):
     env = {k: v for k, v in os.environ.items() if not k.startswith("LLMK_")}
+    env["LLMK_LANG"] = "vi"
     if not args.candidate:
         env["LLMK_GPU_" + args.stage] = str(mode)
     if args.cap:

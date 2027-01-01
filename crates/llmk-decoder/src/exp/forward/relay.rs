@@ -107,7 +107,10 @@ impl RelaySteps for ExpModel {
         // Chế độ tất định: lúc chạy lại phụ thuộc đồng hồ, nên nghỉ tới hết phiên.
         if self.relay.pause.on() && !llmk_env::DETERMINISTIC.on() && self.relay.pause.waited(spent)
         {
-            eprintln!("llmk: CPU đã trôi chảy, bật lại tiếp sức");
+            llmk_env::say!(
+                "llmk: CPU đã trôi chảy, bật lại tiếp sức",
+                "llmk: CPU is keeping up again, relay turned back on"
+            );
         }
     }
 
@@ -197,7 +200,7 @@ impl RelaySteps for ExpModel {
                 self.relay.pause.start();
                 self.relay.late.store(true, Ordering::Relaxed);
                 return Err(ExpError::Layout(
-                    "CPU không kịp trả expert cho card trong 1 giây: máy đang thiếu RAM hoặc quá tải"
+                    llmk_env::tr!("CPU không kịp trả expert cho card trong 1 giây: máy đang thiếu RAM hoặc quá tải", "CPU did not return experts to the card within 1 second: the machine is short of RAM or overloaded")
                         .into(),
                 ));
             }
@@ -222,7 +225,9 @@ impl RelaySteps for ExpModel {
         let mut gains = vec![0f32; cfg.hc];
         for (layer, lw) in self.weights.layers.iter().enumerate() {
             if let Some(pw) = &lw.ple {
-                let ple = ple.ok_or_else(|| ExpError::Layout("thiếu PLE".into()))?;
+                let ple = ple.ok_or_else(|| {
+                    ExpError::Layout(llmk_env::tr!("thiếu PLE", "missing PLE").into())
+                })?;
                 // Card tính các lớp trước trong lúc hàng PLE còn đang đọc.
                 crate::gpu::flow_push()?;
                 let ple = ple.get(session, cfg)?;
@@ -231,24 +236,41 @@ impl RelaySteps for ExpModel {
                 super::super::ple::apply_kv(cfg, &mut seq.state, pw, &key, &value)?;
                 crate::gpu::res_write(&seq.state.residual)?;
             }
-            let x = hc_dev(session, cfg, &lw.hc_attn, true)?
-                .ok_or_else(|| ExpError::Layout(format!("HC lớp {layer} rời card")))?;
+            let x = hc_dev(session, cfg, &lw.hc_attn, true)?.ok_or_else(|| {
+                ExpError::Layout(llmk_env::text!(
+                    "HC lớp {layer} rời card",
+                    "HC layer {layer} left the card"
+                ))
+            })?;
             match self.block_dev(flow, session, &mut seq.state, layer, x, &mut inject)? {
                 Some((y, true)) => crate::gpu::flow_combine(y, lw.block.out_bias(), cfg.hidden)?,
                 Some((y, false)) => {
                     gains_of(&inject, &mut gains);
                     crate::gpu::combine(y, None, lw.block.out_bias(), &gains, cfg.hidden)?;
                 }
-                None => return Err(ExpError::Layout(format!("khối lớp {layer} rời card"))),
+                None => {
+                    return Err(ExpError::Layout(llmk_env::text!(
+                        "khối lớp {layer} rời card",
+                        "block layer {layer} left the card"
+                    )));
+                }
             }
-            let x = hc_dev(session, cfg, &lw.hc_ffn, true)?
-                .ok_or_else(|| ExpError::Layout(format!("HC ffn lớp {layer} rời card")))?;
+            let x = hc_dev(session, cfg, &lw.hc_ffn, true)?.ok_or_else(|| {
+                ExpError::Layout(llmk_env::text!(
+                    "HC ffn lớp {layer} rời card",
+                    "HC ffn layer {layer} left the card"
+                ))
+            })?;
             if !self.ffn_flow(flow, session, layer, x)? {
-                return Err(ExpError::Layout(format!("router lớp {layer} rời card")));
+                return Err(ExpError::Layout(llmk_env::text!(
+                    "router lớp {layer} rời card",
+                    "router layer {layer} left the card"
+                )));
             }
         }
-        hc_dev(session, cfg, &self.weights.head, false)?
-            .ok_or_else(|| ExpError::Layout("HC đầu ra rời card".into()))?;
+        hc_dev(session, cfg, &self.weights.head, false)?.ok_or_else(|| {
+            ExpError::Layout(llmk_env::tr!("HC đầu ra rời card", "output HC left the card").into())
+        })?;
         let mut mixed = vec![0f32; cfg.hidden];
         crate::gpu::flow_close()?;
         crate::gpu::mix_ahead(&mut mixed)?;
@@ -264,9 +286,15 @@ impl RelaySteps for ExpModel {
         seq.admission.clock += 1;
         let routes = self.flow_read(&mut seq.state);
         for &layer in flow.moe_layers() {
-            let rb = routes
-                .get(layer)
-                .ok_or_else(|| ExpError::Layout("thiếu kết quả router của token".into()))?;
+            let rb = routes.get(layer).ok_or_else(|| {
+                ExpError::Layout(
+                    llmk_env::tr!(
+                        "thiếu kết quả router của token",
+                        "missing router result for the token"
+                    )
+                    .into(),
+                )
+            })?;
             super::super::ffn::relay_settle(
                 session,
                 &self.cfg,

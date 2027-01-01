@@ -37,8 +37,9 @@ impl LateRetry for GreedyDecoder {
         };
         let kept = self.salvage()?;
         let lost = &tokens[kept..];
-        eprintln!(
+        llmk_env::say!(
             "llmk: CPU bị nghẽn hơn 1 giây (thiếu RAM hoặc quá tải), nạp lại {} token và tạm tắt tiếp sức",
+            "llmk: CPU stalled for more than 1 second (not enough RAM or overloaded), reloading {} tokens and turning relay off for now",
             lost.len()
         );
         if let Some(exp) = &self.model.exp {

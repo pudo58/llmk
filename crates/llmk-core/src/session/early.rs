@@ -106,7 +106,10 @@ impl Desk {
     fn put(&mut self, key: ExpertKey, mut data: Vec<u8>, jobs: Jobs<'_>, soon: bool, age: u64) {
         let Ok(jobs) = jobs(key, &mut data) else {
             // Khoá lạ: để người đợi nhận lỗi.
-            let failed = Some(format!("không có expert {key:?}"));
+            let failed = Some(llmk_env::text!(
+                "không có expert {key:?}",
+                "no expert {key:?}"
+            ));
             let entry = Entry {
                 data,
                 left: 0,
@@ -276,7 +279,10 @@ impl EarlyReads {
 
     fn claim(desk: &mut Desk, key: ExpertKey) -> Option<Result<Vec<u8>, String>> {
         match desk.entries.get(&key) {
-            None => Some(Err(format!("expert {key:?} chưa được xếp đọc"))),
+            None => Some(Err(llmk_env::text!(
+                "expert {key:?} chưa được xếp đọc",
+                "expert {key:?} has not been queued for reading"
+            ))),
             Some(entry) if entry.left > 0 => None,
             Some(_) => {
                 let entry = desk.entries.remove(&key)?;

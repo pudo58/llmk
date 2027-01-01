@@ -72,8 +72,12 @@ pub fn step(
     w: &AttnWeights,
     x: &[f32],
 ) -> Result<Vec<f32>, ExpError> {
-    let slot = state.attn_slot[layer]
-        .ok_or_else(|| ExpError::Layout(format!("lớp {layer} không phải attention")))?;
+    let slot = state.attn_slot[layer].ok_or_else(|| {
+        ExpError::Layout(llmk_env::text!(
+            "lớp {layer} không phải attention",
+            "layer {layer} is not attention"
+        ))
+    })?;
     let head = cfg.head_dim;
     let kv_dim = cfg.n_kv * head;
     let mut qg = vec![0f32; cfg.q_rows()];
@@ -153,7 +157,13 @@ fn pick_positions(
     key: &[f32],
 ) -> Result<Vec<u32>, ExpError> {
     if raw.len() != (n_pos - 1) * 128 || key.len() != 128 || query.len() != 512 {
-        return Err(ExpError::Layout("indexer decode lệch kích thước".into()));
+        return Err(ExpError::Layout(
+            llmk_env::tr!(
+                "indexer decode lệch kích thước",
+                "decode indexer size mismatch"
+            )
+            .into(),
+        ));
     }
     let compress = w.plan.compress;
     let count = n_pos / compress.max(1);
@@ -265,7 +275,9 @@ fn core(
     idx_raw: &[f32],
 ) -> Result<Vec<f32>, ExpError> {
     if state.long.is_some() {
-        return Err(ExpError::Layout("chuỗi dài cần card".into()));
+        return Err(ExpError::Layout(
+            llmk_env::tr!("chuỗi dài cần card", "long sequences need a card").into(),
+        ));
     }
     let head = cfg.head_dim;
     let kv_dim = cfg.n_kv * head;

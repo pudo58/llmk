@@ -144,7 +144,10 @@ impl FlowOps for Device {
         let mut phc = hc as u32;
         let threads = n_v + hc;
         if inject == 0 || hc == 0 || gain == 0 || threads > 1024 {
-            return Err(GpuError::msg("cổng trên card lệch kích thước"));
+            return Err(GpuError::msg(llmk_env::tr!(
+                "cổng trên card lệch kích thước",
+                "on-card gate size mismatch"
+            )));
         }
         let mut args = args![ba, dt, a, out, inject, gain, pnv, phc];
         let block = threads.next_multiple_of(32) as u32;
@@ -164,7 +167,10 @@ impl FlowOps for Device {
             || l.proj.rows != hidden
             || l.qkv.cols != l.beta.cols
         {
-            return Err(GpuError::msg("DeltaNet chạy liền lệch kích thước"));
+            return Err(GpuError::msg(llmk_env::tr!(
+                "DeltaNet chạy liền lệch kích thước",
+                "chained DeltaNet size mismatch"
+            )));
         }
         self.bind()?;
         let y_need = l.qkv.rows.max(l.proj.rows) * 4;
@@ -215,7 +221,10 @@ impl FlowOps for Device {
         let (_, _, hc, width) = self.hc_shape;
         let total = hc * hidden;
         if src == 0 || hc == 0 || width != hidden || total * 4 > self.res_cap {
-            return Err(GpuError::msg("combine chạy liền lệch kích thước"));
+            return Err(GpuError::msg(llmk_env::tr!(
+                "combine chạy liền lệch kích thước",
+                "chained combine size mismatch"
+            )));
         }
         self.bind()?;
         self.comb_reserve((hc.next_multiple_of(4) + hidden) * 4)?;
@@ -238,7 +247,12 @@ impl FlowOps for Device {
             Some(layer) if layer < self.flow.layers && self.flow.rows != 0 => {
                 self.flow.rows + (layer * ROUTE_ROW * 4) as u64
             }
-            Some(_) => return Err(GpuError::msg("hàng router ngoài bảng")),
+            Some(_) => {
+                return Err(GpuError::msg(llmk_env::tr!(
+                    "hàng router ngoài bảng",
+                    "router row outside the table"
+                )));
+            }
             None => 0,
         };
         self.flow.route.set(row);
@@ -281,7 +295,10 @@ impl FlowOps for Device {
         let at = self.flow.used;
         let end = at + floats * 4;
         if self.flow.host == 0 || end > self.flow.cap {
-            return Err(GpuError::msg("K/V chạy liền vượt buffer ghim"));
+            return Err(GpuError::msg(llmk_env::tr!(
+                "K/V chạy liền vượt buffer ghim",
+                "chained K/V exceeds the pinned buffer"
+            )));
         }
         self.flow.used = end;
         self.flow.kv.push((slot, at, floats, half));

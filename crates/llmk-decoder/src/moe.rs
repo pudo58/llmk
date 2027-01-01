@@ -33,11 +33,23 @@ impl std::fmt::Display for MoeError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Gemv(err) => write!(f, "MoE: {err}"),
-            Self::Shape => f.write_str("MoE: kích thước không khớp"),
-            Self::TopK => f.write_str("MoE: top-k vượt giới hạn"),
+            Self::Shape => f.write_str(llmk_env::tr!(
+                "MoE: kích thước không khớp",
+                "MoE: size mismatch"
+            )),
+            Self::TopK => f.write_str(llmk_env::tr!(
+                "MoE: top-k vượt giới hạn",
+                "MoE: top-k exceeds the limit"
+            )),
             Self::Session(err) => write!(f, "MoE: {err}"),
-            Self::Layout => f.write_str("MoE: bố cục expert không khớp catalog"),
-            Self::Dtype => f.write_str("MoE: kiểu lượng tử chưa có GEMV"),
+            Self::Layout => f.write_str(llmk_env::tr!(
+                "MoE: bố cục expert không khớp catalog",
+                "MoE: expert layout does not match the catalog"
+            )),
+            Self::Dtype => f.write_str(llmk_env::tr!(
+                "MoE: kiểu lượng tử chưa có GEMV",
+                "MoE: no GEMV yet for this quantization type"
+            )),
         }
     }
 }

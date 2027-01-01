@@ -80,7 +80,10 @@ fn wait_direct(dev: &Device, p: &Prefetcher, (end, mark): (usize, usize)) -> Res
     };
     p.direct.waited.set(end);
     if failed {
-        return Err(GpuError::msg("nạp thẳng expert dừng giữa lô"));
+        return Err(GpuError::msg(llmk_env::tr!(
+            "nạp thẳng expert dừng giữa lô",
+            "direct expert load stopped mid-batch"
+        )));
     }
     let cstream = dev.cstream as *mut c_void;
     // SAFETY: ctx là primary context đã retain.
@@ -136,7 +139,10 @@ impl PrewarmOps for Device {
         let count = batch.len();
         let p = self.prefetcher.as_mut().expect("vừa tạo");
         if !p.jobs.as_ref().is_some_and(|tx| tx.send(batch).is_ok()) {
-            return Err(GpuError::msg("luồng chép trước đã dừng"));
+            return Err(GpuError::msg(llmk_env::tr!(
+                "luồng chép trước đã dừng",
+                "prefetch thread has stopped"
+            )));
         }
         p.busy += 1;
         p.direct.last = (p.direct.last.0 + count, events.done);

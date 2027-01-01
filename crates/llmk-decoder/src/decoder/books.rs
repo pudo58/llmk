@@ -227,7 +227,11 @@ impl Books {
         let volume = match read(&book.path, exp) {
             Ok(volume) => volume,
             Err(err) => {
-                eprintln!("llmk: bỏ {} ({err})", book.path.display());
+                llmk_env::say!(
+                    "llmk: bỏ {} ({err})",
+                    "llmk: dropping {} ({err})",
+                    book.path.display()
+                );
                 let gone = self.found.swap_remove(i);
                 let _ = std::fs::remove_file(gone.path);
                 return None;
@@ -242,8 +246,9 @@ impl Books {
             .write(true)
             .open(&book.path)
             .and_then(|file| file.set_modified(book.used));
-        eprintln!(
+        llmk_env::say!(
             "llmk: mở lại {tokens} token đã đọc từ đĩa trong {:.1} giây",
+            "llmk: reopened {tokens} already-read tokens from the drive in {:.1} seconds",
             since.elapsed().as_secs_f64()
         );
         let (seq, marks) = volume.into_sequence(exp);
@@ -267,15 +272,20 @@ impl Books {
         };
         let need = volume.pieces().iter().map(|piece| piece.len() as u64).sum();
         if let Err(err) = std::fs::create_dir_all(&self.dir) {
-            self.tell(&format!("không tạo được {} ({err})", self.dir.display()));
+            self.tell(&llmk_env::text!(
+                "không tạo được {} ({err})",
+                "cannot create {} ({err})",
+                self.dir.display()
+            ));
             return;
         }
         let free = llmk_core::disk_free(&self.dir).unwrap_or(u64::MAX / 2);
         let sizes: Vec<_> = self.found.iter().map(|b| (b.used, b.bytes)).collect();
         let Some(mut gone) = room(&sizes, need, free) else {
             let gib = |bytes: u64| bytes as f64 / (1u64 << 30) as f64;
-            self.tell(&format!(
+            self.tell(&llmk_env::text!(
                 "cần {:.1} GB, ổ đĩa còn {:.1} GB và phải chừa {:.0} GB",
+                "needs {:.1} GB, the drive has {:.1} GB free and {:.0} GB must be left free",
                 gib(need),
                 gib(free),
                 gib(SPARE)
@@ -301,7 +311,10 @@ impl Books {
 
     fn tell(&mut self, why: &str) {
         if !std::mem::replace(&mut self.told, true) {
-            eprintln!("llmk: không lưu được tài liệu đã đọc: {why}");
+            llmk_env::say!(
+                "llmk: không lưu được tài liệu đã đọc: {why}",
+                "llmk: cannot save the documents that were read: {why}"
+            );
         }
     }
 
@@ -329,7 +342,7 @@ impl Books {
                 self.found.push(book);
             }
             Ok(Err(err)) => self.tell(&err.to_string()),
-            Err(_) => self.tell("luồng ghi đã hỏng"),
+            Err(_) => self.tell(llmk_env::tr!("luồng ghi đã hỏng", "writer thread failed")),
         }
     }
 }
@@ -423,8 +436,9 @@ fn write(dir: &Path, model: u64, volume: &Volume) -> io::Result<Book> {
     let bytes = run().inspect_err(|_| {
         let _ = std::fs::remove_file(&part);
     })?;
-    eprintln!(
+    llmk_env::say!(
         "llmk: đã lưu {} token đã đọc xuống đĩa ({:.1} GB, {:.1} giây)",
+        "llmk: saved {} read tokens to the drive ({:.1} GB, {:.1} seconds)",
         volume.tokens().len(),
         bytes as f64 / (1u64 << 30) as f64,
         since.elapsed().as_secs_f64()
@@ -439,7 +453,7 @@ fn write(dir: &Path, model: u64, volume: &Volume) -> io::Result<Book> {
 
 fn read(path: &Path, exp: &ExpModel) -> Result<Volume, String> {
     let open = || llmk_core::FileReader::open(path).map_err(|err| err.to_string());
-    let broken = || "file hỏng".to_string();
+    let broken = || llmk_env::tr!("file hỏng", "corrupt file").to_string();
     let mut file = open()?;
     let mut bytes = vec![0; HEAD];
     file.read_at(0, &mut bytes).map_err(|e| e.to_string())?;

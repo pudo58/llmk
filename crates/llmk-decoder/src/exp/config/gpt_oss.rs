@@ -11,13 +11,17 @@ pub(super) fn load(index: &GgufIndex) -> Result<ExpConfig, String> {
         index
             .meta_f64(&name)
             .map(|v| v as f32)
-            .ok_or_else(|| format!("thiếu {name}"))
+            .ok_or_else(|| llmk_env::text!("thiếu {name}", "missing {name}"))
     };
     let n_layers = need("block_count")?;
     let head_dim = need("attention.key_length")?;
     let window = need("attention.sliding_window")?;
     if index.meta_str(&key("rope.scaling.type")) != Some("yarn") {
-        return Err("gpt-oss.rope.scaling.type phải là yarn".into());
+        return Err(llmk_env::tr!(
+            "gpt-oss.rope.scaling.type phải là yarn",
+            "gpt-oss.rope.scaling.type must be yarn"
+        )
+        .into());
     }
     let (rope_base, factor) = (float("rope.freq_base")?, float("rope.scaling.factor")?);
     let yarn = Yarn {
@@ -68,13 +72,25 @@ pub(super) fn load(index: &GgufIndex) -> Result<ExpConfig, String> {
         ple: PleMeta::none(),
     };
     if n_layers == 0 || cfg.hidden == 0 || window == 0 {
-        return Err("block_count, embedding_length và sliding_window phải lớn hơn 0".into());
+        return Err(llmk_env::tr!(
+            "block_count, embedding_length và sliding_window phải lớn hơn 0",
+            "block_count, embedding_length and sliding_window must be greater than 0"
+        )
+        .into());
     }
     if cfg.top_k == 0 || cfg.top_k > 8 || cfg.top_k > cfg.experts {
-        return Err("expert_used_count phải từ 1 đến 8".into());
+        return Err(llmk_env::tr!(
+            "expert_used_count phải từ 1 đến 8",
+            "expert_used_count must be from 1 to 8"
+        )
+        .into());
     }
     if cfg.n_kv == 0 || cfg.n_q == 0 || !cfg.n_q.is_multiple_of(cfg.n_kv) {
-        return Err("head Q không chia hết cho head KV".into());
+        return Err(llmk_env::tr!(
+            "head Q không chia hết cho head KV",
+            "Q head count is not divisible by KV head count"
+        )
+        .into());
     }
     check(index, &cfg)?;
     Ok(cfg)

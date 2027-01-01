@@ -191,7 +191,9 @@ pub(crate) fn scan_start(keys: KeyLanes<'_>) -> Result<bool, GemvError> {
 pub(crate) fn scan_part(part: usize, rows: &[ScanRow]) -> Result<(), GemvError> {
     on_card!(
         rt::scan_part(part, rows),
-        Err(GemvError::Device("nền này không có card".into()))
+        Err(GemvError::Device(
+            llmk_env::tr!("nền này không có card", "this platform has no card").into()
+        ))
     )
 }
 
@@ -200,7 +202,9 @@ pub(crate) fn scan_part(part: usize, rows: &[ScanRow]) -> Result<(), GemvError> 
 pub(crate) fn scan_wait(part: usize) -> Result<ScanBox, GemvError> {
     on_card!(
         rt::scan_wait(part),
-        Err(GemvError::Device("nền này không có card".into()))
+        Err(GemvError::Device(
+            llmk_env::tr!("nền này không có card", "this platform has no card").into()
+        ))
     )
 }
 
@@ -215,7 +219,9 @@ pub(crate) fn long_ready(slots: usize, rows: usize) -> Result<Option<u64>, GemvE
 pub(crate) fn long_load(slot: usize, rows: PackedRows<'_>, more: usize) -> Result<(), GemvError> {
     on_card!(
         rt::long_load(slot, rows, more),
-        Err(GemvError::Device("nền này không có card".into()))
+        Err(GemvError::Device(
+            llmk_env::tr!("nền này không có card", "this platform has no card").into()
+        ))
     )
 }
 
@@ -249,7 +255,7 @@ macro_rules! lot_api {
         pub(crate) fn $name($($arg: $ty),*) -> Result<$out, GemvError> {
             on_card!(
                 rt::$name($($arg),*),
-                Err(GemvError::Device("nền này không có card".into()))
+                Err(GemvError::Device(llmk_env::tr!("nền này không có card", "this platform has no card").into()))
             )
         }
     )*};
@@ -292,7 +298,9 @@ pub(crate) fn flow_route(layer: Option<usize>) -> Result<(), GemvError> {
 pub(crate) fn mix_ahead(mixed: &mut [f32]) -> Result<(), GemvError> {
     on_card!(
         rt::mix_ahead(mixed),
-        Err(GemvError::Device("GPU cần Windows hoặc Linux".into()))
+        Err(GemvError::Device(
+            llmk_env::tr!("GPU cần Windows hoặc Linux", "GPU needs Windows or Linux").into()
+        ))
     )
 }
 

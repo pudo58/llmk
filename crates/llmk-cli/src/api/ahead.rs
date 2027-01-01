@@ -35,7 +35,12 @@ pub(super) fn draft(
 ) -> Result<(Vec<u32>, usize), TokError> {
     let text = match messages.last() {
         Some(last) if last.role == Role::User => last.content,
-        _ => return Err(TokError::Chat("đọc trước cần câu cuối là của user")),
+        _ => {
+            return Err(TokError::Chat(llmk_env::tr!(
+                "đọc trước cần câu cuối là của user",
+                "read-ahead needs the last message to be from the user"
+            )));
+        }
     };
     let now = tok.chat_messages(&messages, thinking, tools)?;
     // Hai bản chỉ khác nhau từ chỗ còn đổi được, nên phần đầu giống nhau là phần giữ được.
@@ -84,9 +89,11 @@ pub(super) fn read(
         .map_err(|err| Refusal::new(500, err.to_string()))?;
     usage.kept = timing.kept_tokens as usize;
     if timing.prefill_tokens >= AHEAD_REPORT {
-        eprintln!(
+        llmk_env::say!(
             "llmk: đọc trước {} token trong {:.1} giây",
-            timing.prefill_tokens, timing.prefill_secs
+            "llmk: read {} tokens ahead in {:.1} seconds",
+            timing.prefill_tokens,
+            timing.prefill_secs
         );
     }
     Ok(Event::Read(usage, timing.prefill_tokens as usize))

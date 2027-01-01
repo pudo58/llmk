@@ -58,30 +58,86 @@ impl From<io::Error> for GgufError {
 impl fmt::Display for GgufError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Io(err) => write!(f, "đọc GGUF: {err}"),
-            Self::Magic => write!(f, "không phải file GGUF"),
-            Self::Version(v) => write!(f, "chỉ đọc GGUF phiên bản 3, gặp {v}"),
-            Self::Utf8 => write!(f, "chuỗi GGUF không phải UTF-8"),
-            Self::MissingMeta(key) => write!(f, "thiếu khoá {key}"),
-            Self::ExpectedStringArray(key) => write!(f, "{key} không phải mảng chuỗi"),
-            Self::SkippedStringArray(key) => write!(f, "đã bỏ qua mảng {key} khi mở"),
-            Self::StringLength { key, index } => write!(f, "độ dài {key}[{index}] vượt biên"),
-            Self::StringCount { key, expected, got } => {
-                write!(f, "{key} có {got} chuỗi, cần {expected}")
+            Self::Io(err) => llmk_env::put!(f, "đọc GGUF: {err}", "reading GGUF: {err}"),
+            Self::Magic => llmk_env::put!(f, "không phải file GGUF", "not a GGUF file"),
+            Self::Version(v) => llmk_env::put!(
+                f,
+                "chỉ đọc GGUF phiên bản 3, gặp {v}",
+                "only GGUF version 3 can be read, found {v}"
+            ),
+            Self::Utf8 => {
+                llmk_env::put!(f, "chuỗi GGUF không phải UTF-8", "GGUF string is not UTF-8")
             }
-            Self::TrailingBytes { key, extra } => write!(f, "{key} thừa {extra} byte"),
-            Self::Alignment(v) => write!(f, "alignment {v} không dùng được"),
+            Self::MissingMeta(key) => llmk_env::put!(f, "thiếu khoá {key}", "missing key {key}"),
+            Self::ExpectedStringArray(key) => llmk_env::put!(
+                f,
+                "{key} không phải mảng chuỗi",
+                "{key} is not a string array"
+            ),
+            Self::SkippedStringArray(key) => llmk_env::put!(
+                f,
+                "đã bỏ qua mảng {key} khi mở",
+                "array {key} was skipped when the file was opened"
+            ),
+            Self::StringLength { key, index } => llmk_env::put!(
+                f,
+                "độ dài {key}[{index}] vượt biên",
+                "length of {key}[{index}] is out of bounds"
+            ),
+            Self::StringCount { key, expected, got } => {
+                llmk_env::put!(
+                    f,
+                    "{key} có {got} chuỗi, cần {expected}",
+                    "{key} has {got} strings, needs {expected}"
+                )
+            }
+            Self::TrailingBytes { key, extra } => llmk_env::put!(
+                f,
+                "{key} thừa {extra} byte",
+                "{key} has {extra} trailing bytes"
+            ),
+            Self::Alignment(v) => llmk_env::put!(
+                f,
+                "alignment {v} không dùng được",
+                "alignment {v} cannot be used"
+            ),
             Self::UnknownType { name, type_id } => {
-                write!(f, "tensor {name} có dtype {type_id} chưa được kernel đọc")
+                llmk_env::put!(
+                    f,
+                    "tensor {name} có dtype {type_id} chưa được kernel đọc",
+                    "tensor {name} has dtype {type_id}, which no kernel reads yet"
+                )
             }
             Self::BadShape { name, detail } => write!(f, "tensor {name}: {detail}"),
-            Self::Overflow => write!(f, "kích thước tensor bị tràn số"),
-            Self::Overlap { a, b } => write!(f, "tensor {a} và {b} chồng byte"),
-            Self::OutOfFile { name } => write!(f, "tensor {name} nằm ngoài file"),
-            Self::Duplicate(name) => write!(f, "tensor {name} bị lặp tên"),
-            Self::Limit(msg) => write!(f, "file vượt giới hạn đọc: {msg}"),
+            Self::Overflow => {
+                llmk_env::put!(f, "kích thước tensor bị tràn số", "tensor size overflows")
+            }
+            Self::Overlap { a, b } => llmk_env::put!(
+                f,
+                "tensor {a} và {b} chồng byte",
+                "tensors {a} and {b} overlap"
+            ),
+            Self::OutOfFile { name } => llmk_env::put!(
+                f,
+                "tensor {name} nằm ngoài file",
+                "tensor {name} lies outside the file"
+            ),
+            Self::Duplicate(name) => llmk_env::put!(
+                f,
+                "tensor {name} bị lặp tên",
+                "tensor name {name} is duplicated"
+            ),
+            Self::Limit(msg) => llmk_env::put!(
+                f,
+                "file vượt giới hạn đọc: {msg}",
+                "file exceeds a read limit: {msg}"
+            ),
             Self::DataLen { name, got, expect } => {
-                write!(f, "tensor {name} có {got} byte dữ liệu, dtype cần {expect}")
+                llmk_env::put!(
+                    f,
+                    "tensor {name} có {got} byte dữ liệu, dtype cần {expect}",
+                    "tensor {name} has {got} bytes of data, its dtype needs {expect}"
+                )
             }
         }
     }

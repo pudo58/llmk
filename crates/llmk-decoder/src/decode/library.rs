@@ -12,7 +12,11 @@ impl DecodeSession {
         }
         match Books::open(dir, model) {
             Ok(books) => self.books = Some(books),
-            Err(err) => eprintln!("llmk: không dùng được {} ({err})", dir.display()),
+            Err(err) => llmk_env::say!(
+                "llmk: không dùng được {} ({err})",
+                "llmk: cannot use {} ({err})",
+                dir.display()
+            ),
         }
     }
 

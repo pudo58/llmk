@@ -82,12 +82,21 @@ impl LongSteps for ExpModel {
         let (len, compress) = (seq.state.tokens.len(), seq.state.compress);
         if let Some(long) = &mut seq.state.long {
             if !long.holds(len, compress) {
-                return Err(ExpError::Layout("K/V của chuỗi dài lệch số token".into()));
+                return Err(ExpError::Layout(
+                    llmk_env::tr!(
+                        "K/V của chuỗi dài lệch số token",
+                        "long sequence K/V token count mismatch"
+                    )
+                    .into(),
+                ));
             }
             // Đọc theo lô thì cấp vùng tạm cho cả prompt một lần, trước khi các vùng khác chiếm chỗ.
             let rows = if n > 1 { seq.expect.max(len + n) } else { 0 };
-            let era = crate::gpu::long_ready(long.slots.len(), rows)?
-                .ok_or_else(|| ExpError::Layout("chuỗi dài cần card".into()))?;
+            let era = crate::gpu::long_ready(long.slots.len(), rows)?.ok_or_else(|| {
+                ExpError::Layout(
+                    llmk_env::tr!("chuỗi dài cần card", "long sequence needs the card").into(),
+                )
+            })?;
             if long.era != era {
                 long.pools.iter_mut().for_each(|pool| pool.clear());
                 long.era = era;

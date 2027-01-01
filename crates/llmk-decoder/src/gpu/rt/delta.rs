@@ -23,7 +23,13 @@ pub(crate) fn try_gdn(job: &mut GdnJob<'_>) -> Result<bool, GemvError> {
         .saturating_mul(4);
     let off = job.slot.saturating_mul(stride);
     if job.slot >= job.slots || off.saturating_add(stride) > rt.ssm_bytes {
-        return Err(GemvError::Device("state DeltaNet lệch slot".into()));
+        return Err(GemvError::Device(
+            llmk_env::tr!(
+                "state DeltaNet lệch slot",
+                "DeltaNet state does not match slot"
+            )
+            .into(),
+        ));
     }
     let state = rt.ssm + off as u64;
     rt.dev
@@ -101,7 +107,13 @@ pub(super) fn delta_impl(job: &mut DeltaJob<'_>) -> Result<Option<u64>, GemvErro
         .saturating_mul(4);
     let off = job.slot.saturating_mul(stride);
     if job.slot >= job.slots || off.saturating_add(stride) > rt.ssm_bytes {
-        return Err(GemvError::Device("state DeltaNet lệch slot".into()));
+        return Err(GemvError::Device(
+            llmk_env::tr!(
+                "state DeltaNet lệch slot",
+                "DeltaNet state does not match slot"
+            )
+            .into(),
+        ));
     }
     let state = rt.ssm + off as u64;
     let conv_dev = if job.stable {
@@ -338,7 +350,9 @@ pub(crate) fn delta_tail(
         return Ok(None);
     };
     if ba.len() != job.beta_rows {
-        return Err(GemvError::Device("ba lệch kích thước".into()));
+        return Err(GemvError::Device(
+            llmk_env::tr!("ba lệch kích thước", "ba size mismatch").into(),
+        ));
     }
     if !rt
         .ensure_ssm(job.slots, job.n_v, job.d)
@@ -356,7 +370,13 @@ pub(crate) fn delta_tail(
         .saturating_mul(4);
     let off = job.slot.saturating_mul(stride);
     if job.slot >= job.slots || off.saturating_add(stride) > rt.ssm_bytes {
-        return Err(GemvError::Device("state DeltaNet lệch slot".into()));
+        return Err(GemvError::Device(
+            llmk_env::tr!(
+                "state DeltaNet lệch slot",
+                "DeltaNet state does not match slot"
+            )
+            .into(),
+        ));
     }
     let state = rt.ssm + off as u64;
     let conv_dev = rt
@@ -411,7 +431,9 @@ pub(crate) fn delta_tails(
         return Ok(false);
     }
     if ba.len() != n * job.beta_rows {
-        return Err(GemvError::Device("ba lệch kích thước".into()));
+        return Err(GemvError::Device(
+            llmk_env::tr!("ba lệch kích thước", "ba size mismatch").into(),
+        ));
     }
     let err = |e: GpuError| GemvError::Device(e.msg);
     if !rt.ensure_ssm(job.slots, job.n_v, job.d).map_err(err)? {
@@ -427,7 +449,13 @@ pub(crate) fn delta_tails(
         .saturating_mul(4);
     let off = job.slot.saturating_mul(stride);
     if job.slot >= job.slots || off.saturating_add(stride) > rt.ssm_bytes {
-        return Err(GemvError::Device("state DeltaNet lệch slot".into()));
+        return Err(GemvError::Device(
+            llmk_env::tr!(
+                "state DeltaNet lệch slot",
+                "DeltaNet state does not match slot"
+            )
+            .into(),
+        ));
     }
     let state = rt.ssm + off as u64;
     let conv_dev = rt.pinned_vec(f32_slice_bytes(job.conv)).map_err(err)?;

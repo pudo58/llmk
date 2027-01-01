@@ -15,7 +15,9 @@ pub fn gather_rows<R: RandomRead>(
     let row = usize::try_from(row_bytes).map_err(|_| CacheError::Overflow)?;
     let need = indices.len().checked_mul(row).ok_or(CacheError::Overflow)?;
     if dst.len() != need {
-        return Err(CacheError::Io("độ dài gather không khớp".into()));
+        return Err(CacheError::Io(
+            llmk_env::tr!("độ dài gather không khớp", "gather length mismatch").into(),
+        ));
     }
     if row == 0 || indices.is_empty() {
         return Ok(0);

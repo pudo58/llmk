@@ -84,8 +84,9 @@ impl GiveRam for GreedyDecoder {
             Step::Give(bytes) => {
                 let given = self.give_ram(bytes)?;
                 if given > 0 {
-                    eprintln!(
+                    llmk_env::say!(
                         "llmk: trả {:.1} GB RAM, máy chỉ còn {:.1} GB trống",
+                        "llmk: giving back {:.1} GB of RAM, the machine has only {:.1} GB free",
                         gib(given),
                         gib(free)
                     );
@@ -96,7 +97,11 @@ impl GiveRam for GreedyDecoder {
                 gpu.install(crate::gpu::forget_sole);
                 load.take_back();
                 runtime.settled = false;
-                eprintln!("llmk: nạp lại {:.1} GB expert vào RAM", gib(bytes));
+                llmk_env::say!(
+                    "llmk: nạp lại {:.1} GB expert vào RAM",
+                    "llmk: loading {:.1} GB of experts back into RAM",
+                    gib(bytes)
+                );
             }
         }
         Ok(())

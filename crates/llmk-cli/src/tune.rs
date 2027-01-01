@@ -60,7 +60,7 @@ struct Draft {
 impl Draft {
     fn finish(self) -> Result<Entry, String> {
         fn need<T>(value: Option<T>, name: &str) -> Result<T, String> {
-            value.ok_or_else(|| format!("thiếu `{name}`"))
+            value.ok_or_else(|| llmk_env::text!("thiếu `{name}`", "missing `{name}`"))
         }
         Ok(Entry {
             key: Key {
@@ -82,9 +82,13 @@ impl Draft {
 
 /// Kiểm một cặp `TÊN=GIÁ_TRỊ` theo registry `llmk_env`.
 fn check_setting(name: &str, value: &str) -> Result<&'static llmk_env::Var, String> {
-    let var = llmk_env::find(name).ok_or_else(|| format!("{name}: biến không tồn tại"))?;
+    let var = llmk_env::find(name)
+        .ok_or_else(|| llmk_env::text!("{name}: biến không tồn tại", "{name}: no such variable"))?;
     if value.trim().is_empty() {
-        return Err(format!("{name}: thiếu giá trị"));
+        return Err(llmk_env::text!(
+            "{name}: thiếu giá trị",
+            "{name}: missing value"
+        ));
     }
     var.validate(value)
         .map_err(|why| format!("{name}={value}: {why}"))?;
@@ -101,47 +105,86 @@ impl TuneFile {
             .filter(|(_, line)| !line.is_empty() && !line.starts_with('#'));
         match lines.next() {
             Some((_, MAGIC)) => {}
-            Some((at, _)) => return Err(format!("dòng {at}: cần `{MAGIC}`")),
-            None => return Err(format!("file rỗng, cần `{MAGIC}`")),
+            Some((at, _)) => {
+                return Err(llmk_env::text!(
+                    "dòng {at}: cần `{MAGIC}`",
+                    "line {at}: needs `{MAGIC}`"
+                ));
+            }
+            None => {
+                return Err(llmk_env::text!(
+                    "file rỗng, cần `{MAGIC}`",
+                    "empty file, needs `{MAGIC}`"
+                ));
+            }
         }
         let mut entries = Vec::new();
         let mut draft: Option<Draft> = None;
         for (at, line) in lines {
-            let fail = |why: String| format!("dòng {at}: {why}");
+            let fail = |why: String| llmk_env::text!("dòng {at}: {why}", "line {at}: {why}");
             match (line, draft.as_mut()) {
                 ("entry", None) => draft = Some(Draft::default()),
-                ("entry", Some(_)) => return Err(fail("thiếu `end` trước `entry`".into())),
+                ("entry", Some(_)) => {
+                    return Err(fail(
+                        llmk_env::tr!("thiếu `end` trước `entry`", "missing `end` before `entry`")
+                            .into(),
+                    ));
+                }
                 ("end", Some(_)) => {
                     let done = draft.take().expect("đang trong entry");
                     entries.push(done.finish().map_err(fail)?);
                 }
-                (_, None) => return Err(fail(format!("`{line}` nằm ngoài entry"))),
+                (_, None) => {
+                    return Err(fail(llmk_env::text!(
+                        "`{line}` nằm ngoài entry",
+                        "`{line}` is outside an entry"
+                    )));
+                }
                 (_, Some(draft)) => {
-                    let (name, value) = line
-                        .split_once('=')
-                        .ok_or_else(|| fail(format!("cần `tên=giá trị`, nhận `{line}`")))?;
+                    let (name, value) = line.split_once('=').ok_or_else(|| {
+                        fail(llmk_env::text!(
+                            "cần `tên=giá trị`, nhận `{line}`",
+                            "needs `name=value`, got `{line}`"
+                        ))
+                    })?;
                     let number = || {
                         value
                             .parse::<f64>()
                             .ok()
                             .filter(|v| v.is_finite() && *v >= 0.0)
-                            .ok_or_else(|| fail(format!("{name}: `{value}` không phải số")))
+                            .ok_or_else(|| {
+                                fail(llmk_env::text!(
+                                    "{name}: `{value}` không phải số",
+                                    "{name}: `{value}` is not a number"
+                                ))
+                            })
                     };
                     let whole = || {
-                        value
-                            .parse::<u64>()
-                            .map_err(|_| fail(format!("{name}: `{value}` không phải số nguyên")))
+                        value.parse::<u64>().map_err(|_| {
+                            fail(llmk_env::text!(
+                                "{name}: `{value}` không phải số nguyên",
+                                "{name}: `{value}` is not a whole number"
+                            ))
+                        })
                     };
                     let text = || {
                         if value.is_empty() {
-                            Err(fail(format!("{name}: thiếu giá trị")))
+                            Err(fail(llmk_env::text!(
+                                "{name}: thiếu giá trị",
+                                "{name}: missing value"
+                            )))
                         } else {
                             Ok(Some(value.to_string()))
                         }
                     };
                     match name {
                         "backend" if matches!(value, "gpu" | "cpu") => draft.backend = text()?,
-                        "backend" => return Err(fail(format!("backend `{value}` không rõ"))),
+                        "backend" => {
+                            return Err(fail(llmk_env::text!(
+                                "backend `{value}` không rõ",
+                                "unknown backend `{value}`"
+                            )));
+                        }
                         "device" => draft.device = text()?,
                         "driver" => draft.driver = text()?,
                         "model" => draft.model = text()?,
@@ -152,26 +195,40 @@ impl TuneFile {
                         "runs" => draft.runs = Some(whole()? as u32),
                         "prompt_ids" => draft.prompt = Some(whole()? as usize),
                         "set" => {
-                            let (var, setting) = value
-                                .split_once('=')
-                                .ok_or_else(|| fail(format!("set cần `TÊN=GIÁ_TRỊ`: `{value}`")))?;
+                            let (var, setting) = value.split_once('=').ok_or_else(|| {
+                                fail(llmk_env::text!(
+                                    "set cần `TÊN=GIÁ_TRỊ`: `{value}`",
+                                    "set needs `NAME=VALUE`: `{value}`"
+                                ))
+                            })?;
                             check_setting(var, setting).map_err(fail)?;
                             draft.set.push((var.to_string(), setting.to_string()));
                         }
-                        _ => return Err(fail(format!("trường `{name}` không rõ"))),
+                        _ => {
+                            return Err(fail(llmk_env::text!(
+                                "trường `{name}` không rõ",
+                                "unknown field `{name}`"
+                            )));
+                        }
                     }
                 }
             }
         }
         if draft.is_some() {
-            return Err("thiếu `end` ở cuối file".into());
+            return Err(llmk_env::tr!(
+                "thiếu `end` ở cuối file",
+                "missing `end` at the end of the file"
+            )
+            .into());
         }
         Ok(Self { entries })
     }
 
     pub(crate) fn render(&self) -> String {
-        let mut out =
-            format!("{MAGIC}\n# Do `llmk tune` ghi. Xoá file này để về cấu hình mặc định.\n");
+        let mut out = llmk_env::text!(
+            "{MAGIC}\n# Do `llmk tune` ghi. Xoá file này để về cấu hình mặc định.\n",
+            "{MAGIC}\n# Written by `llmk tune`. Delete this file to go back to the default settings.\n"
+        );
         for entry in &self.entries {
             let key = &entry.key;
             out.push_str(&format!(
@@ -199,21 +256,30 @@ impl TuneFile {
             .iter()
             .find(|e| e.key.backend == key.backend && e.key.model == key.model);
         let Some(near) = near else {
-            return Err(format!(
+            return Err(llmk_env::text!(
                 "chưa có cấu hình {} cho {}",
-                key.backend, key.model
+                "no {} settings for {} yet",
+                key.backend,
+                key.model
             ));
         };
         let mut diff = Vec::new();
         let mut note = |name: &str, now: &str, then: &str| {
             if now != then {
-                diff.push(format!("{name} hiện là {now}, lúc tune là {then}"));
+                diff.push(llmk_env::text!(
+                    "{name} hiện là {now}, lúc tune là {then}",
+                    "{name} is now {now}, was {then} when tuned"
+                ));
             }
         };
         note("card", &key.device, &near.key.device);
         note("driver", &key.driver, &near.key.driver);
         note("model", &key.model_id, &near.key.model_id);
-        note("trần RAM", &key.ram.to_string(), &near.key.ram.to_string());
+        note(
+            llmk_env::tr!("trần RAM", "RAM budget"),
+            &key.ram.to_string(),
+            &near.key.ram.to_string(),
+        );
         Err(diff.join("; "))
     }
 
@@ -339,18 +405,37 @@ impl Bench<'_> {
         for (name, value) in set {
             cmd.env(name, value);
         }
-        let out = cmd
-            .output()
-            .map_err(|err| format!("không chạy được {}: {err}", self.exe.display()))?;
+        let out = cmd.output().map_err(|err| {
+            llmk_env::text!(
+                "không chạy được {}: {err}",
+                "cannot run {}: {err}",
+                self.exe.display()
+            )
+        })?;
         let stderr = String::from_utf8_lossy(&out.stderr);
         if !out.status.success() {
-            let last = stderr.lines().last().unwrap_or("không có thông báo");
-            return Err(format!("bench thoát với {}: {last}", out.status));
+            let last = stderr
+                .lines()
+                .last()
+                .unwrap_or(llmk_env::tr!("không có thông báo", "no message"));
+            return Err(llmk_env::text!(
+                "bench thoát với {}: {last}",
+                "bench exited with {}: {last}",
+                out.status
+            ));
         }
-        let ids =
-            token_ids(&String::from_utf8_lossy(&out.stdout)).ok_or("bench không in token_ids")?;
-        let generate = rate(&stderr, "generate:").ok_or("bench không in tốc độ generate")?;
-        let prefill = rate(&stderr, "prefill:").ok_or("bench không in tốc độ prefill")?;
+        let ids = token_ids(&String::from_utf8_lossy(&out.stdout)).ok_or(llmk_env::tr!(
+            "bench không in token_ids",
+            "bench did not print token_ids"
+        ))?;
+        let generate = rate(&stderr, "generate:").ok_or(llmk_env::tr!(
+            "bench không in tốc độ generate",
+            "bench did not print the generate speed"
+        ))?;
+        let prefill = rate(&stderr, "prefill:").ok_or(llmk_env::tr!(
+            "bench không in tốc độ prefill",
+            "bench did not print the prefill speed"
+        ))?;
         Ok(Run {
             ids,
             generate,
@@ -361,7 +446,7 @@ impl Bench<'_> {
 
 fn label(set: &[(String, String)]) -> String {
     if set.is_empty() {
-        return "mặc định".into();
+        return llmk_env::tr!("mặc định", "default").into();
     }
     let parts: Vec<String> = set.iter().map(|(n, v)| format!("{n}={v}")).collect();
     parts.join(" ")
@@ -375,8 +460,13 @@ fn fnv(bytes: &[u8]) -> u64 {
 
 fn key(job: &Job) -> Result<Key, String> {
     use std::io::Read;
-    let mut file = std::fs::File::open(&job.model)
-        .map_err(|err| format!("không mở được {}: {err}", job.model.display()))?;
+    let mut file = std::fs::File::open(&job.model).map_err(|err| {
+        llmk_env::text!(
+            "không mở được {}: {err}",
+            "cannot open {}: {err}",
+            job.model.display()
+        )
+    })?;
     let len = file.metadata().map_err(|err| err.to_string())?.len();
     let mut head = Vec::new();
     file.by_ref()
@@ -423,15 +513,17 @@ pub(crate) fn apply(job: &Job, quiet: bool) {
         Ok(text) => text,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound && quiet => return,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            eprintln!(
+            llmk_env::say!(
                 "llmk: tune: chưa có {}, chạy mặc định (tạo bằng `llmk tune`)",
+                "llmk: tune: {} does not exist yet, running with defaults (create it with `llmk tune`)",
                 path.display()
             );
             return;
         }
         Err(err) => {
-            eprintln!(
+            llmk_env::say!(
                 "llmk: tune: không đọc được {} ({err}), chạy mặc định",
+                "llmk: tune: cannot read {} ({err}), running with defaults",
                 path.display()
             );
             return;
@@ -440,7 +532,11 @@ pub(crate) fn apply(job: &Job, quiet: bool) {
     let file = match TuneFile::parse(&text) {
         Ok(file) => file,
         Err(why) => {
-            eprintln!("llmk: tune: {} hỏng ({why}), chạy mặc định", path.display());
+            llmk_env::say!(
+                "llmk: tune: {} hỏng ({why}), chạy mặc định",
+                "llmk: tune: {} is corrupt ({why}), running with defaults",
+                path.display()
+            );
             return;
         }
     };
@@ -449,7 +545,10 @@ pub(crate) fn apply(job: &Job, quiet: bool) {
         Ok(entry) => entry,
         Err(_) if quiet => return,
         Err(why) => {
-            eprintln!("llmk: tune: không có cấu hình khớp ({why}), chạy mặc định");
+            llmk_env::say!(
+                "llmk: tune: không có cấu hình khớp ({why}), chạy mặc định",
+                "llmk: tune: no matching settings ({why}), running with defaults"
+            );
             return;
         }
     };
@@ -457,7 +556,10 @@ pub(crate) fn apply(job: &Job, quiet: bool) {
         if quiet {
             return;
         }
-        eprintln!("llmk: tune: mặc định là cấu hình nhanh nhất lúc đo, không đổi gì");
+        llmk_env::say!(
+            "llmk: tune: mặc định là cấu hình nhanh nhất lúc đo, không đổi gì",
+            "llmk: tune: the defaults were the fastest settings when measured, nothing changed"
+        );
         return;
     }
     for (name, value) in &entry.set {
@@ -466,14 +568,22 @@ pub(crate) fn apply(job: &Job, quiet: bool) {
             continue;
         };
         if llmk_env::set_tuned(var, value) {
-            eprintln!("llmk: tune: áp dụng {name}={value}");
+            llmk_env::say!(
+                "llmk: tune: áp dụng {name}={value}",
+                "llmk: tune: applying {name}={value}"
+            );
         } else {
-            eprintln!("llmk: tune: giữ {name} người dùng đã đặt, bỏ qua {name}={value}");
+            llmk_env::say!(
+                "llmk: tune: giữ {name} người dùng đã đặt, bỏ qua {name}={value}",
+                "llmk: tune: keeping {name} as you set it, ignoring {name}={value}"
+            );
         }
     }
-    eprintln!(
+    llmk_env::say!(
         "llmk: tune: lúc đo {:.2} → {:.2} token/s",
-        entry.base, entry.tuned
+        "llmk: tune: when measured, {:.2} → {:.2} tokens/s",
+        entry.base,
+        entry.tuned
     );
 }
 

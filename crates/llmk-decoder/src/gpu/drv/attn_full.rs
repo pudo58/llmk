@@ -304,11 +304,17 @@ fn lot(
     let (kv, cap, base) = dev.attn_kv[j.slot];
     let (k, v) = (kv, kv + cap as u64 * kv_row);
     if j.n == 0 || base + j.n > cap || j.table.len() != j.n * head {
-        return Err(GpuError::msg("attention cả prefix sai kích thước"));
+        return Err(GpuError::msg(llmk_env::tr!(
+            "attention cả prefix sai kích thước",
+            "full-prefix attention has the wrong size"
+        )));
     }
     let map = LotMap::new(plan.window, shape);
     if map.end > Device::dense_bytes(plan) {
-        return Err(GpuError::msg("attention cả prefix vượt vùng tạm"));
+        return Err(GpuError::msg(llmk_env::tr!(
+            "attention cả prefix vượt vùng tạm",
+            "full-prefix attention exceeds the temporary buffer"
+        )));
     }
     let at = |off: usize| plan.ptr + off as u64;
     let (raw, tmp) = (at(map.raw), at(map.tmp));

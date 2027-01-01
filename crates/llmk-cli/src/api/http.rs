@@ -51,16 +51,28 @@ impl Request {
             None => return Ok(None),
         };
         if request.header("transfer-encoding").is_some() {
-            return Err(Refusal::new(411, "cần Content-Length, chưa nhận chunked"));
+            return Err(Refusal::new(
+                411,
+                llmk_env::tr!(
+                    "cần Content-Length, chưa nhận chunked",
+                    "needs Content-Length, chunked is not accepted yet"
+                ),
+            ));
         }
         let length = match request.header("content-length") {
-            Some(text) => text
-                .parse::<usize>()
-                .map_err(|_| Refusal::new(400, "Content-Length không hợp lệ"))?,
+            Some(text) => text.parse::<usize>().map_err(|_| {
+                Refusal::new(
+                    400,
+                    llmk_env::tr!("Content-Length không hợp lệ", "invalid Content-Length"),
+                )
+            })?,
             None => 0,
         };
         if length > MAX_BODY {
-            return Err(Refusal::new(413, "yêu cầu quá lớn"));
+            return Err(Refusal::new(
+                413,
+                llmk_env::tr!("yêu cầu quá lớn", "request too large"),
+            ));
         }
         if request
             .header("expect")
@@ -70,30 +82,48 @@ impl Request {
             let _ = out.write_all(b"HTTP/1.1 100 Continue\r\n\r\n");
         }
         request.body.resize(length, 0);
-        reader
-            .read_exact(&mut request.body)
-            .map_err(|_| Refusal::new(400, "nội dung ngắn hơn Content-Length"))?;
+        reader.read_exact(&mut request.body).map_err(|_| {
+            Refusal::new(
+                400,
+                llmk_env::tr!(
+                    "nội dung ngắn hơn Content-Length",
+                    "body is shorter than Content-Length"
+                ),
+            )
+        })?;
         Ok(Some(request))
     }
 
     fn head(reader: &mut impl BufRead) -> Result<Option<Self>, Refusal> {
         let mut line = |first: bool| -> Result<Option<String>, Refusal> {
             let mut raw = Vec::new();
-            reader
-                .read_until(b'\n', &mut raw)
-                .map_err(|_| Refusal::new(408, "đọc yêu cầu quá lâu hoặc bị đứt"))?;
+            reader.read_until(b'\n', &mut raw).map_err(|_| {
+                Refusal::new(
+                    408,
+                    llmk_env::tr!(
+                        "đọc yêu cầu quá lâu hoặc bị đứt",
+                        "reading the request took too long or the connection dropped"
+                    ),
+                )
+            })?;
             if raw.is_empty() && first {
                 return Ok(None);
             }
             if raw.pop() != Some(b'\n') {
-                return Err(Refusal::new(431, "header thiếu hoặc quá dài"));
+                return Err(Refusal::new(
+                    431,
+                    llmk_env::tr!("header thiếu hoặc quá dài", "header incomplete or too long"),
+                ));
             }
             if raw.last() == Some(&b'\r') {
                 raw.pop();
             }
-            String::from_utf8(raw)
-                .map(Some)
-                .map_err(|_| Refusal::new(400, "header không phải UTF-8"))
+            String::from_utf8(raw).map(Some).map_err(|_| {
+                Refusal::new(
+                    400,
+                    llmk_env::tr!("header không phải UTF-8", "header is not UTF-8"),
+                )
+            })
         };
         let Some(start) = line(true)? else {
             return Ok(None);
@@ -102,10 +132,16 @@ impl Request {
         let (Some(method), Some(target), Some(version), None) =
             (words.next(), words.next(), words.next(), words.next())
         else {
-            return Err(Refusal::new(400, "dòng đầu không phải HTTP"));
+            return Err(Refusal::new(
+                400,
+                llmk_env::tr!("dòng đầu không phải HTTP", "first line is not HTTP"),
+            ));
         };
         if !version.starts_with("HTTP/1.") {
-            return Err(Refusal::new(505, "chỉ nhận HTTP/1.x"));
+            return Err(Refusal::new(
+                505,
+                llmk_env::tr!("chỉ nhận HTTP/1.x", "only HTTP/1.x is accepted"),
+            ));
         }
         let mut request = Self {
             method: method.into(),
@@ -114,9 +150,12 @@ impl Request {
             body: Vec::new(),
         };
         while let Some(text) = line(false)?.filter(|text| !text.is_empty()) {
-            let (name, value) = text
-                .split_once(':')
-                .ok_or_else(|| Refusal::new(400, "header thiếu dấu :"))?;
+            let (name, value) = text.split_once(':').ok_or_else(|| {
+                Refusal::new(
+                    400,
+                    llmk_env::tr!("header thiếu dấu :", "header is missing a :"),
+                )
+            })?;
             request.headers.push((name.into(), value.trim().into()));
         }
         Ok(Some(request))
@@ -126,7 +165,10 @@ impl Request {
     /// `Origin`, nếu có, cũng vậy. Trả `Origin` được phép để trả lại cho trình duyệt.
     pub fn origin(&self) -> Result<Option<&str>, Refusal> {
         if !self.header("host").is_some_and(is_local) {
-            return Err(Refusal::new(403, "Host không phải máy này"));
+            return Err(Refusal::new(
+                403,
+                llmk_env::tr!("Host không phải máy này", "Host is not this machine"),
+            ));
         }
         let Some(origin) = self.header("origin") else {
             return Ok(None);
@@ -137,7 +179,13 @@ impl Request {
         if host.is_some_and(is_local) {
             Ok(Some(origin))
         } else {
-            Err(Refusal::new(403, "chỉ nhận trang web chạy trên máy này"))
+            Err(Refusal::new(
+                403,
+                llmk_env::tr!(
+                    "chỉ nhận trang web chạy trên máy này",
+                    "only web pages served from this machine are accepted"
+                ),
+            ))
         }
     }
 }

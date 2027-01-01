@@ -83,8 +83,12 @@ fn relay_job<'a>(
     pick: bool,
     table: &'a [f32],
 ) -> Result<crate::gpu::AttnRelayJob<'a>, ExpError> {
-    let slot = state.attn_slot[layer]
-        .ok_or_else(|| ExpError::Layout(format!("lớp {layer} không phải attention")))?;
+    let slot = state.attn_slot[layer].ok_or_else(|| {
+        ExpError::Layout(llmk_env::text!(
+            "lớp {layer} không phải attention",
+            "layer {layer} is not attention"
+        ))
+    })?;
     Ok(crate::gpu::AttnRelayJob {
         proj: proj_rows(session, cfg, w),
         out: w.out.bytes(session),
@@ -202,7 +206,15 @@ impl Picks {
         let mut last = have;
         let picked = if let Some(long) = &mut p.long {
             last = llmk_consts::decoder::exp::long::LAST_SLOT;
-            let gone = || ExpError::Layout("thiếu hộp K/V của chuỗi dài".into());
+            let gone = || {
+                ExpError::Layout(
+                    llmk_env::tr!(
+                        "thiếu hộp K/V của chuỗi dài",
+                        "missing K/V box for the long sequence"
+                    )
+                    .into(),
+                )
+            };
             port.fill_box(p.slot)
                 .ok_or_else(gone)
                 .and_then(|fill| long.pick(cfg, w, have + 1, (query, key), fill))

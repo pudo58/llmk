@@ -126,7 +126,13 @@ pub(crate) fn parse(args: &[String]) -> Result<Cmd, Stop> {
                     if job.auto.ctx {
                         (job.ctx, job.auto.ctx) = (4096, false);
                     } else if job.ctx == 0 {
-                        return Err(Stop::Usage("ctx phải là số lớn hơn 0".into()));
+                        return Err(Stop::Usage(
+                            llmk_env::tr!(
+                                "ctx phải là số lớn hơn 0",
+                                "ctx must be a number greater than 0"
+                            )
+                            .into(),
+                        ));
                     }
                     job
                 },
@@ -160,14 +166,22 @@ pub(crate) fn parse(args: &[String]) -> Result<Cmd, Stop> {
                 reject_text(args, "--gate-list")?;
                 if flag_on(args, "--ids-file") || flag_on(args, "--force-ids") {
                     return Err(Stop::Usage(
-                        "--gate-list thay cho --ids-file và --force-ids".into(),
+                        llmk_env::tr!(
+                            "--gate-list thay cho --ids-file và --force-ids",
+                            "--gate-list replaces --ids-file and --force-ids"
+                        )
+                        .into(),
                     ));
                 }
                 let job = parse_job(args)?;
                 // Các dump phải so được với nhau nên không tự chọn cấu hình.
                 if job.auto != Auto::default() {
                     return Err(Stop::Usage(
-                        "--gate-list cần --ctx, --max-new và --ram".into(),
+                        llmk_env::tr!(
+                            "--gate-list cần --ctx, --max-new và --ram",
+                            "--gate-list needs --ctx, --max-new and --ram"
+                        )
+                        .into(),
                     ));
                 }
                 return Ok(Cmd::Gate {
@@ -177,7 +191,13 @@ pub(crate) fn parse(args: &[String]) -> Result<Cmd, Stop> {
                 });
             }
             if warm {
-                return Err(Stop::Usage("--gate-warm cần --gate-list".into()));
+                return Err(Stop::Usage(
+                    llmk_env::tr!(
+                        "--gate-warm cần --gate-list",
+                        "--gate-warm needs --gate-list"
+                    )
+                    .into(),
+                ));
             }
             let prompt = parse_prompt(args)?;
             Ok(Cmd::Bench(parse_job(args)?, prompt))
@@ -191,52 +211,80 @@ pub(crate) fn parse(args: &[String]) -> Result<Cmd, Stop> {
             Ok(Cmd::Api {
                 job: parse_job(args)?,
                 port: match optional_raw(args, "--port")? {
-                    Some(text) => text
-                        .parse()
-                        .map_err(|_| Stop::Usage("--port cần số từ 0 đến 65535".into()))?,
+                    Some(text) => text.parse().map_err(|_| {
+                        Stop::Usage(
+                            llmk_env::tr!(
+                                "--port cần số từ 0 đến 65535",
+                                "--port needs a number from 0 to 65535"
+                            )
+                            .into(),
+                        )
+                    })?,
                     None => llmk_consts::cli::api::PORT,
                 },
                 thinking: parse_thinking(args)?,
             })
         }
-        "tune" => {
-            reject_unknown(args)?;
-            let repeats = match optional_raw(args, "--repeats")? {
-                Some(text) => text
-                    .parse()
-                    .ok()
-                    .filter(|n| (1..=99).contains(n))
-                    .ok_or_else(|| Stop::Usage("repeats phải từ 1 đến 99".into()))?,
-                None => 3,
-            };
-            let min_gain = match optional_raw(args, "--min-gain")? {
-                Some(text) => text
-                    .parse::<f64>()
-                    .ok()
-                    .filter(|v| v.is_finite() && *v >= -100.0)
-                    .ok_or_else(|| Stop::Usage("min-gain là phần trăm, từ -100 trở lên".into()))?,
-                None => 3.0,
-            };
-            let mut extra = Vec::new();
-            for text in repeated_raw(args, "--try")? {
-                let (name, value) = text
-                    .split_once('=')
-                    .ok_or_else(|| Stop::Usage(format!("--try cần TÊN=GIÁ_TRỊ, nhận {text}")))?;
-                extra.push((name.to_string(), value.to_string()));
-            }
-            let prompt = parse_prompt(args)?;
-            Ok(Cmd::Tune(
-                TuneJob {
-                    job: parse_job(args)?,
-                    repeats,
-                    min_gain: min_gain / 100.0,
-                    extra,
-                },
-                prompt,
-            ))
-        }
-        other => Err(Stop::Usage(format!("lệnh không rõ: {other}"))),
+        "tune" => parse_tune(args),
+        other => Err(Stop::Usage(llmk_env::text!(
+            "lệnh không rõ: {other}",
+            "unknown command: {other}"
+        ))),
     }
+}
+
+/// `llmk tune`: số lần đo, mức lợi tối thiểu và các giá trị thử thêm.
+fn parse_tune(args: &[String]) -> Result<Cmd, Stop> {
+    reject_unknown(args)?;
+    let repeats = match optional_raw(args, "--repeats")? {
+        Some(text) => text
+            .parse()
+            .ok()
+            .filter(|n| (1..=99).contains(n))
+            .ok_or_else(|| {
+                Stop::Usage(
+                    llmk_env::tr!("repeats phải từ 1 đến 99", "repeats must be from 1 to 99")
+                        .into(),
+                )
+            })?,
+        None => 3,
+    };
+    let min_gain = match optional_raw(args, "--min-gain")? {
+        Some(text) => text
+            .parse::<f64>()
+            .ok()
+            .filter(|v| v.is_finite() && *v >= -100.0)
+            .ok_or_else(|| {
+                Stop::Usage(
+                    llmk_env::tr!(
+                        "min-gain là phần trăm, từ -100 trở lên",
+                        "min-gain is a percentage, -100 or more"
+                    )
+                    .into(),
+                )
+            })?,
+        None => 3.0,
+    };
+    let mut extra = Vec::new();
+    for text in repeated_raw(args, "--try")? {
+        let (name, value) = text.split_once('=').ok_or_else(|| {
+            Stop::Usage(llmk_env::text!(
+                "--try cần TÊN=GIÁ_TRỊ, nhận {text}",
+                "--try needs NAME=VALUE, got {text}"
+            ))
+        })?;
+        extra.push((name.to_string(), value.to_string()));
+    }
+    let prompt = parse_prompt(args)?;
+    Ok(Cmd::Tune(
+        TuneJob {
+            job: parse_job(args)?,
+            repeats,
+            min_gain: min_gain / 100.0,
+            extra,
+        },
+        prompt,
+    ))
 }
 
 /// Trần RAM người dùng đặt; `None` khi bỏ trống hoặc `auto`.
@@ -252,8 +300,13 @@ fn ram_flag(args: &[String]) -> Result<Option<u64>, Stop> {
 fn number(args: &[String], flag: &str) -> Result<Option<u32>, Stop> {
     optional_raw(args, flag)?
         .map(|text| {
-            text.parse()
-                .map_err(|_| Stop::Usage(format!("{} không phải số", &flag[2..])))
+            text.parse().map_err(|_| {
+                Stop::Usage(llmk_env::text!(
+                    "{} không phải số",
+                    "{} is not a number",
+                    &flag[2..]
+                ))
+            })
         })
         .transpose()
 }
@@ -264,7 +317,13 @@ fn parse_job(args: &[String]) -> Result<Job, Stop> {
     let max_new = number(args, "--max-new")?;
     let (gpu, cpu) = (flag_on(args, "--gpu"), flag_on(args, "--cpu"));
     if gpu && cpu {
-        return Err(Stop::Usage("chỉ dùng một trong --gpu và --cpu".into()));
+        return Err(Stop::Usage(
+            llmk_env::tr!(
+                "chỉ dùng một trong --gpu và --cpu",
+                "use only one of --gpu and --cpu"
+            )
+            .into(),
+        ));
     }
     Ok(Job {
         model: required(args, "--model")?,
@@ -298,7 +357,12 @@ fn repeated_raw(args: &[String], flag: &str) -> Result<Vec<String>, Stop> {
             let value = args
                 .get(i + 1)
                 .filter(|v| !v.starts_with("--"))
-                .ok_or_else(|| Stop::Usage(format!("thiếu giá trị {flag}")))?;
+                .ok_or_else(|| {
+                    Stop::Usage(llmk_env::text!(
+                        "thiếu giá trị {flag}",
+                        "missing value for {flag}"
+                    ))
+                })?;
             found.push(value.clone());
             i += 2;
         } else {
@@ -317,7 +381,8 @@ fn required(args: &[String], flag: &str) -> Result<PathBuf, Stop> {
 }
 
 fn required_raw(args: &[String], flag: &str) -> Result<String, Stop> {
-    optional_raw(args, flag)?.ok_or_else(|| Stop::Usage(format!("thiếu {flag}")))
+    optional_raw(args, flag)?
+        .ok_or_else(|| Stop::Usage(llmk_env::text!("thiếu {flag}", "missing {flag}")))
 }
 
 fn optional_raw(args: &[String], flag: &str) -> Result<Option<String>, Stop> {
@@ -325,14 +390,23 @@ fn optional_raw(args: &[String], flag: &str) -> Result<Option<String>, Stop> {
     let mut i = 1;
     while i < args.len() {
         if args[i] == flag {
-            let value = args
-                .get(i + 1)
-                .ok_or_else(|| Stop::Usage(format!("thiếu giá trị {flag}")))?;
+            let value = args.get(i + 1).ok_or_else(|| {
+                Stop::Usage(llmk_env::text!(
+                    "thiếu giá trị {flag}",
+                    "missing value for {flag}"
+                ))
+            })?;
             if value.starts_with("--") {
-                return Err(Stop::Usage(format!("thiếu giá trị {flag}")));
+                return Err(Stop::Usage(llmk_env::text!(
+                    "thiếu giá trị {flag}",
+                    "missing value for {flag}"
+                )));
             }
             if found.is_some() {
-                return Err(Stop::Usage(format!("{flag} lặp lại")));
+                return Err(Stop::Usage(llmk_env::text!(
+                    "{flag} lặp lại",
+                    "{flag} is repeated"
+                )));
             }
             found = Some(value.clone());
             i += 2;
@@ -349,7 +423,11 @@ fn optional_raw(args: &[String], flag: &str) -> Result<Option<String>, Stop> {
             }
             continue;
         }
-        return Err(Stop::Usage(format!("đối số không rõ: {}", args[i])));
+        return Err(Stop::Usage(llmk_env::text!(
+            "đối số không rõ: {}",
+            "unknown argument: {}",
+            args[i]
+        )));
     }
     Ok(found)
 }
@@ -357,11 +435,20 @@ fn optional_raw(args: &[String], flag: &str) -> Result<Option<String>, Stop> {
 fn ssd_file_mib(args: &[String]) -> Result<u64, Stop> {
     match optional_raw(args, "--ssd-file-mib")? {
         Some(text) => {
-            let n: u64 = text
-                .parse()
-                .map_err(|_| Stop::Usage("ssd-file-mib không phải số".into()))?;
+            let n: u64 = text.parse().map_err(|_| {
+                Stop::Usage(
+                    llmk_env::tr!("ssd-file-mib không phải số", "ssd-file-mib is not a number")
+                        .into(),
+                )
+            })?;
             if n == 0 {
-                return Err(Stop::Usage("ssd-file-mib phải lớn hơn 0".into()));
+                return Err(Stop::Usage(
+                    llmk_env::tr!(
+                        "ssd-file-mib phải lớn hơn 0",
+                        "ssd-file-mib must be greater than 0"
+                    )
+                    .into(),
+                ));
             }
             Ok(n)
         }
@@ -379,15 +466,19 @@ fn reject_unknown(args: &[String]) -> Result<(), Stop> {
     if cmd == "serve"
         && let Some(arg) = args.iter().find(|arg| TEXT_FLAGS.contains(&arg.as_str()))
     {
-        return Err(Stop::Usage(format!(
-            "serve không dùng {arg}, hãy gửi văn bản qua lệnh text hoặc chat trên stdin"
+        return Err(Stop::Usage(llmk_env::text!(
+            "serve không dùng {arg}, hãy gửi văn bản qua lệnh text hoặc chat trên stdin",
+            "serve does not take {arg}, send the text with a text or chat command on stdin"
         )));
     }
     let mut i = 1;
     while i < args.len() {
         let arg = args[i].as_str();
         if !arg.starts_with("--") {
-            return Err(Stop::Usage(format!("đối số không rõ: {arg}")));
+            return Err(Stop::Usage(llmk_env::text!(
+                "đối số không rõ: {arg}",
+                "unknown argument: {arg}"
+            )));
         }
         let text = TEXT_FLAGS.contains(&arg)
             && match cmd {
@@ -401,20 +492,26 @@ fn reject_unknown(args: &[String]) -> Result<(), Stop> {
             let known = TEXT_FLAGS.contains(&arg)
                 || COMMAND_FLAGS.iter().any(|(_, flags)| flags.contains(&arg));
             return Err(Stop::Usage(if known {
-                format!("{cmd} không dùng {arg}")
+                llmk_env::text!("{cmd} không dùng {arg}", "{cmd} does not take {arg}")
             } else {
-                format!("cờ không rõ: {arg}")
+                llmk_env::text!("cờ không rõ: {arg}", "unknown flag: {arg}")
             }));
         }
         if FLAGS.contains(&arg) {
             i += 1;
             continue;
         }
-        let value = args
-            .get(i + 1)
-            .ok_or_else(|| Stop::Usage(format!("thiếu giá trị {arg}")))?;
+        let value = args.get(i + 1).ok_or_else(|| {
+            Stop::Usage(llmk_env::text!(
+                "thiếu giá trị {arg}",
+                "missing value for {arg}"
+            ))
+        })?;
         if value.starts_with("--") {
-            return Err(Stop::Usage(format!("thiếu giá trị {arg}")));
+            return Err(Stop::Usage(llmk_env::text!(
+                "thiếu giá trị {arg}",
+                "missing value for {arg}"
+            )));
         }
         i += 2;
     }
@@ -422,7 +519,9 @@ fn reject_unknown(args: &[String]) -> Result<(), Stop> {
         && flag_on(args, "--tune-file")
         && !flag_on(args, "--tuned")
     {
-        return Err(Stop::Usage("--tune-file cần --tuned".into()));
+        return Err(Stop::Usage(
+            llmk_env::tr!("--tune-file cần --tuned", "--tune-file needs --tuned").into(),
+        ));
     }
     Ok(())
 }

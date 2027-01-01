@@ -142,7 +142,7 @@ pub(super) fn identify(index: &GgufIndex) -> Option<ChatKind> {
 impl Tokenizer {
     fn chat_kind(&self) -> Result<ChatKind, TokError> {
         self.chat_kind.ok_or(TokError::Chat(
-            "thiếu template chat hoặc template chat chưa hỗ trợ; có thể tự viết ChatML rồi dùng --special all thay cho --chat",
+            llmk_env::tr!("thiếu template chat hoặc template chat chưa hỗ trợ; có thể tự viết ChatML rồi dùng --special all thay cho --chat", "chat template is missing or not supported yet; you can write ChatML yourself and use --special all instead of --chat"),
         ))
     }
 
@@ -368,7 +368,10 @@ fn build(
     tools: &[String],
 ) -> Result<Vec<u32>, TokError> {
     if messages.is_empty() {
-        return Err(TokError::Chat("hội thoại rỗng"));
+        return Err(TokError::Chat(llmk_env::tr!(
+            "hội thoại rỗng",
+            "empty conversation"
+        )));
     }
     match kind {
         ChatKind::Llama3 => return llama::build(tok, messages, tools, &llama::today()),
@@ -398,7 +401,10 @@ fn build(
         }
         _ => {
             if kind.thinks() && matches!(thinking, Thinking::On(Effort::XHigh | Effort::Low)) {
-                return Err(TokError::Chat("chỉ Qwen4 hỗ trợ --effort khác high"));
+                return Err(TokError::Chat(llmk_env::tr!(
+                    "chỉ Qwen4 hỗ trợ --effort khác high",
+                    "only Qwen4 supports --effort other than high"
+                )));
             }
             match kind {
                 ChatKind::Qwen25 => {

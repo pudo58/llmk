@@ -45,6 +45,8 @@ Từ lúc gõ lệnh tới chữ đầu tiên của một câu ngắn mất 4–
 
 Kiến trúc khác bị từ chối lúc mở.
 
+**Ngôn ngữ.** llmk in thông báo bằng tiếng Anh, hoặc tiếng Việt khi hệ điều hành đặt tiếng Việt. Đặt `LLMK_LANG=vi` hoặc `LLMK_LANG=en` để chọn. Trang chat lúc đầu theo ngôn ngữ của trình duyệt và có nút đổi riêng ở phía trên.
+
 ## llmk tự chọn gì cho máy
 
 Cờ nào bạn đặt thì llmk giữ nguyên, phần còn lại llmk chọn và in ra.
@@ -305,6 +307,7 @@ Mặc định là cấu hình nhanh nhất đã đo. Các biến dưới đây �
 | --- | --- | --- |
 | `LLMK_DETERMINISTIC` | tắt | `1`: [kết quả lặp lại được](#kết-quả-lặp-lại-được) |
 | `LLMK_SHARE` | bật | `0`: không nhường máy |
+| `LLMK_LANG` | auto | Ngôn ngữ của thông báo: `vi` hoặc `en`. `auto`: tiếng Việt khi hệ điều hành đặt tiếng Việt, còn lại tiếng Anh |
 | `LLMK_HABIT` | cạnh model | `0`: không nhớ thói quen. Đường dẫn: lưu chỗ khác |
 | `LLMK_BOOKS` | cạnh model | `0`: không lưu tài liệu dài xuống đĩa. Đường dẫn: lưu chỗ khác |
 | `LLMK_LONG_CTX` | 16384 | Hội thoại dài hơn số này thì giữ K/V 8 bit trong RAM (Qwen4 trên card) |

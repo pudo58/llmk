@@ -136,7 +136,10 @@ impl PickOps for Device {
     fn scan_keys(&mut self, keys: KeyLanes<'_>) -> Result<(), GpuError> {
         let (ptr, cap) = self.scan.keys;
         if keys.count > cap {
-            return Err(GpuError::msg("vùng khoá indexer quá nhỏ"));
+            return Err(GpuError::msg(llmk_env::tr!(
+                "vùng khoá indexer quá nhỏ",
+                "indexer key buffer is too small"
+            )));
         }
         self.bind()?;
         self.scan.lanes = keys.count;
@@ -167,7 +170,10 @@ impl PickOps for Device {
 
     fn scan_part(&mut self, part: usize, rows: &[ScanRow]) -> Result<(), GpuError> {
         if rows.is_empty() || rows.len() > SCAN_PART || self.scan.lanes == 0 {
-            return Err(GpuError::msg("phần chọn khối sai cỡ"));
+            return Err(GpuError::msg(llmk_env::tr!(
+                "phần chọn khối sai cỡ",
+                "block selection part has the wrong size"
+            )));
         }
         self.bind()?;
         let side = part % 2;

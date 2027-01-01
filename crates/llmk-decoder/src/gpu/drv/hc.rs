@@ -101,7 +101,10 @@ impl HcOps for Device {
             || job.hidden == 0
             || job.hc == 0
         {
-            return Err(GpuError::msg("HC lệch kích thước"));
+            return Err(GpuError::msg(llmk_env::tr!(
+                "HC lệch kích thước",
+                "HC size mismatch"
+            )));
         }
         // `mixed` nằm ngay sau `y`: `inject = y[rank..]` và `mixed` liền nhau,
         // nên một lần DtoH đọc cả hai.
@@ -176,7 +179,10 @@ impl HcOps for Device {
             || up.cols != rank
             || up.rows != width
         {
-            return Err(GpuError::msg("HC trên card lệch kích thước"));
+            return Err(GpuError::msg(llmk_env::tr!(
+                "HC trên card lệch kích thước",
+                "on-card HC size mismatch"
+            )));
         }
         let off_mixed = down_rows.next_multiple_of(4);
         // L8: combine đang treo gộp vào rms nếu khớp hình dạng, src không chồng `xn` và
@@ -238,7 +244,10 @@ impl HcOps for Device {
         let (off_mixed, rank, hc, hidden) = self.hc_shape;
         if self.hcb == 0 || inject.len() != hc || mixed.as_ref().is_some_and(|m| m.len() != hidden)
         {
-            return Err(GpuError::msg("đọc HC lệch kích thước"));
+            return Err(GpuError::msg(llmk_env::tr!(
+                "đọc HC lệch kích thước",
+                "HC read size mismatch"
+            )));
         }
         self.bind()?;
         self.stream_sync()?;
@@ -278,7 +287,10 @@ impl HcOps for Device {
             || extra.is_some_and(|e| e.len() != hidden)
             || (src == 0) == host.is_none()
         {
-            return Err(GpuError::msg("combine lệch kích thước"));
+            return Err(GpuError::msg(llmk_env::tr!(
+                "combine lệch kích thước",
+                "combine size mismatch"
+            )));
         }
         self.bind()?;
         // comb = [gain (hc, đệm lên 4)] [host hoặc extra (hidden)]
@@ -300,7 +312,10 @@ impl HcOps for Device {
             (None, None) => (src, 0u64),
         };
         let Some(ptotal) = u32::try_from(total).ok() else {
-            return Err(GpuError::msg("residual quá dài"));
+            return Err(GpuError::msg(llmk_env::tr!(
+                "residual quá dài",
+                "residual too long"
+            )));
         };
         let phidden = u32::try_from(hidden).unwrap_or(0);
         // L8: treo lại; `hc_res` kế gộp vào `comb_rms`, lệnh khác launch qua `bind`.
@@ -319,10 +334,13 @@ impl HcOps for Device {
         eps: f32,
     ) -> Result<(), GpuError> {
         let Some(len) = u32::try_from(hidden).ok() else {
-            return Err(GpuError::msg("RMS quá dài"));
+            return Err(GpuError::msg(llmk_env::tr!("RMS quá dài", "RMS too long")));
         };
         let Some(grid) = u32::try_from(rows).ok() else {
-            return Err(GpuError::msg("quá nhiều luồng HC"));
+            return Err(GpuError::msg(llmk_env::tr!(
+                "quá nhiều luồng HC",
+                "too many HC streams"
+            )));
         };
         let mut pin = input;
         let mut pw = weight;
@@ -346,7 +364,7 @@ impl HcOps for Device {
         eps: f32,
     ) -> Result<(), GpuError> {
         let (Ok(len), Ok(grid)) = (u32::try_from(hidden), u32::try_from(rows)) else {
-            return Err(GpuError::msg("RMS quá dài"));
+            return Err(GpuError::msg(llmk_env::tr!("RMS quá dài", "RMS too long")));
         };
         let mut psrc = src;
         let mut pextra = extra;
@@ -362,10 +380,16 @@ impl HcOps for Device {
 
     fn launch_scale_silu(&self, y: u64, n: usize, rank: usize, scale: f32) -> Result<(), GpuError> {
         let Some(count) = u32::try_from(n).ok() else {
-            return Err(GpuError::msg("silu quá dài"));
+            return Err(GpuError::msg(llmk_env::tr!(
+                "silu quá dài",
+                "silu too long"
+            )));
         };
         let Some(rank) = u32::try_from(rank).ok() else {
-            return Err(GpuError::msg("rank quá dài"));
+            return Err(GpuError::msg(llmk_env::tr!(
+                "rank quá dài",
+                "rank too long"
+            )));
         };
         let mut py = y;
         let mut pn = count;
@@ -385,10 +409,16 @@ impl HcOps for Device {
         scale: f32,
     ) -> Result<(), GpuError> {
         let Some(len) = u32::try_from(hidden).ok() else {
-            return Err(GpuError::msg("hidden quá dài"));
+            return Err(GpuError::msg(llmk_env::tr!(
+                "hidden quá dài",
+                "hidden too long"
+            )));
         };
         let Some(streams) = u32::try_from(hc).ok() else {
-            return Err(GpuError::msg("quá nhiều luồng HC"));
+            return Err(GpuError::msg(llmk_env::tr!(
+                "quá nhiều luồng HC",
+                "too many HC streams"
+            )));
         };
         let mut pxn = xn;
         let mut pgate = gate;

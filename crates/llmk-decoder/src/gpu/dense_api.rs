@@ -241,7 +241,9 @@ pub(crate) fn residual_start(
     #[cfg(not(any(windows, target_os = "linux")))]
     {
         let _ = (dst, tmp, embeds, hc);
-        Err(GemvError::Device("GPU cần Windows".into()))
+        Err(GemvError::Device(
+            llmk_env::tr!("GPU cần Windows", "GPU needs Windows").into(),
+        ))
     }
 }
 

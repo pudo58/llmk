@@ -140,7 +140,10 @@ impl MoeBatchOps for Device {
             || !inter.is_multiple_of(256)
             || u32::try_from(n.saturating_mul(hidden.max(inter))).is_err()
         {
-            return Err(GpuError::msg("router theo lô lệch kích thước"));
+            return Err(GpuError::msg(llmk_env::tr!(
+                "router theo lô lệch kích thước",
+                "batched router size mismatch"
+            )));
         }
         // R8: chỉ OOM của lần cấp `buf` (trước mọi launch) được caller thử lại.
         self.bind().map_err(no_retry)?;
@@ -362,7 +365,7 @@ impl MoeBatchOps for Device {
         }
         let bad = |msg: &str| GpuError::msg(format!("MoE MMA: {msg}"));
         if !hidden.is_multiple_of(256) || !inter.is_multiple_of(128) || x == 0 || out == 0 {
-            return Err(bad("lệch kích thước"));
+            return Err(bad(llmk_env::tr!("lệch kích thước", "size mismatch")));
         }
         for job in jobs {
             let [g, u, d] = job.mats;
@@ -375,7 +378,10 @@ impl MoeBatchOps for Device {
                 && !job.toks.is_empty()
                 && job.toks.len() == job.wts.len();
             if !ok {
-                return Err(bad("expert lệch kích thước"));
+                return Err(bad(llmk_env::tr!(
+                    "expert lệch kích thước",
+                    "expert size mismatch"
+                )));
             }
         }
         let max_m = jobs.iter().map(|job| job.toks.len()).max().unwrap_or(0);
@@ -397,8 +403,10 @@ impl MoeBatchOps for Device {
         // Giữ bản host tới lần gọi kế (caller đợi card giữa hai lớp).
         self.mma_host = host;
         self.wait_copies()?;
-        let hid32 = u32::try_from(hidden).map_err(|_| bad("hidden quá lớn"))?;
-        let int32 = u32::try_from(inter).map_err(|_| bad("inter quá lớn"))?;
+        let hid32 = u32::try_from(hidden)
+            .map_err(|_| bad(llmk_env::tr!("hidden quá lớn", "hidden is too large")))?;
+        let int32 = u32::try_from(inter)
+            .map_err(|_| bad(llmk_env::tr!("inter quá lớn", "inter is too large")))?;
         let xh = base + off_xh as u64;
         let hbuf = base + off_h as u64;
         let mut at = 0usize;
@@ -412,7 +420,7 @@ impl MoeBatchOps for Device {
                     DevKind::Q4 | DevKind::Q6 => {
                         let dst = base + (i * wbytes) as u64;
                         let blocks = u32::try_from(mat.rows * mat.cols / 256)
-                            .map_err(|_| bad("quá nhiều khối"))?;
+                            .map_err(|_| bad(llmk_env::tr!("quá nhiều khối", "too many blocks")))?;
                         let kind = u32::from(matches!(mat.kind, DevKind::Q6));
                         self.launch_dequant(mat.ptr, dst, blocks, kind)?;
                         dst
@@ -422,14 +430,16 @@ impl MoeBatchOps for Device {
                         self.launch_q8deq(mat.ptr, dst, mat.rows * mat.cols)?;
                         dst
                     }
-                    DevKind::F32 => return Err(bad("kiểu trọng số")),
+                    DevKind::F32 => return Err(bad(llmk_env::tr!("kiểu trọng số", "weight type"))),
                 };
             }
             let mut pidx = base + (off_meta + at * 4) as u64;
             let pwt = base + (off_meta + (total + at) * 4) as u64;
             at += m;
-            let mut pm = u32::try_from(m).map_err(|_| bad("quá nhiều token"))?;
-            let mp32 = u32::try_from(mp).map_err(|_| bad("quá nhiều token"))?;
+            let mut pm = u32::try_from(m)
+                .map_err(|_| bad(llmk_env::tr!("quá nhiều token", "too many tokens")))?;
+            let mp32 = u32::try_from(mp)
+                .map_err(|_| bad(llmk_env::tr!("quá nhiều token", "too many tokens")))?;
             let mut px = x;
             let mut pxh = xh;
             let mut phid = hid32;

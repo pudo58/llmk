@@ -44,7 +44,10 @@ impl MoePlainOps for Device {
             || !x.is_multiple_of(16)
             || u32::try_from(n.saturating_mul(hidden)).is_err()
         {
-            return Err(GpuError::msg("router 128 theo lô lệch kích thước"));
+            return Err(GpuError::msg(llmk_env::tr!(
+                "router 128 theo lô lệch kích thước",
+                "batched router 128 size mismatch"
+            )));
         }
         self.bind().map_err(no_retry)?;
         let head = n.min(ROUTE_BATCH_TILE) * router.rows * 4;

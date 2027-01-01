@@ -337,9 +337,11 @@ pub(super) fn open(session: &Session) -> Result<Runtime, GpuError> {
         false => plan.home(free).unwrap_or([0; 2]),
     });
     if !whole && home == [0; 2] {
-        return Err(GpuError::msg(format!(
+        return Err(GpuError::msg(llmk_env::text!(
             "VRAM còn {free} byte, phần resident cần {} cộng {} byte đệm",
-            layout.pinned, RESERVE
+            "VRAM has {free} bytes left, the resident part needs {} plus {} buffer bytes",
+            layout.pinned,
+            RESERVE
         )));
     }
     let name = dev.name()?;
@@ -355,8 +357,9 @@ pub(super) fn open(session: &Session) -> Result<Runtime, GpuError> {
         }
         if !whole {
             pinned = plan.bytes(home);
-            eprintln!(
+            llmk_env::say!(
                 "llmk: card giữ attention của {}/{all} lớp và FFN của {}/{all} lớp; phần còn lại tính trên CPU lúc viết, và lần lượt lên card lúc đọc prompt",
+                "llmk: the card holds attention for {}/{all} layers and FFN for {}/{all} layers; the rest is computed on the CPU while writing, and goes to the card in turns while reading the prompt",
                 home[0],
                 home[1],
                 all = plan.layers.len()
@@ -389,9 +392,11 @@ pub(super) fn open(session: &Session) -> Result<Runtime, GpuError> {
     // theo cách khác (gồm cả lớp nextn); khác `layout.slot` thì tắt arena, cấp từng expert như R7.
     let catalog = session.catalog().ok().map(|c| c.per_expert_bytes as u64);
     if catalog.is_some_and(|c| c != layout.slot) {
-        eprintln!(
+        llmk_env::say!(
             "llmk: tắt arena expert: blob catalog {:?} byte khác slot GPU {} byte",
-            catalog, layout.slot
+            "llmk: expert arena off: catalog blob of {:?} bytes differs from the GPU slot of {} bytes",
+            catalog,
+            layout.slot
         );
     }
     rt.arena = usize::try_from(layout.slot)
@@ -400,15 +405,17 @@ pub(super) fn open(session: &Session) -> Result<Runtime, GpuError> {
         .filter(|_| catalog.is_none_or(|c| c == layout.slot))
         .and_then(|slot| slot.checked_next_multiple_of(256))
         .map(Arena::new);
-    eprintln!(
+    llmk_env::say!(
         "llmk: GPU {}, ghim {:.2} GiB, {} slot expert (Q4/Q6 giữ byte lượng tử)",
+        "llmk: GPU {}, pinned {:.2} GiB, {} expert slots (Q4/Q6 kept as quantized bytes)",
         rt.name,
         pinned as f64 / (1u64 << 30) as f64,
         rt.cap
     );
     if rt.dev.mem.fixed != 0 {
-        eprintln!(
+        llmk_env::say!(
             "llmk: LLMK_DETERMINISTIC: ngân sách VRAM {} MiB, {} slot expert khi decode",
+            "llmk: LLMK_DETERMINISTIC: VRAM budget {} MiB, {} expert slots during decode",
             rt.dev.mem.limit >> 20,
             rt.decode_cap
         );
@@ -456,7 +463,9 @@ pub(crate) fn lookup_shared(
 /// Đọc bảng expert trên card và so với bảng `experts` của host.
 pub(crate) fn etab_check() -> Result<usize, String> {
     let mut slot = access();
-    let rt = slot.as_mut().ok_or("card chưa mở")?;
+    let rt = slot
+        .as_mut()
+        .ok_or(llmk_env::tr!("card chưa mở", "card is not open"))?;
     rt.etab_check()
 }
 

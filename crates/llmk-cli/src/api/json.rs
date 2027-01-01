@@ -23,7 +23,7 @@ impl Json {
         let value = at.value(0)?;
         at.space();
         if at.pos < text.len() {
-            return Err(at.wrong("thừa dữ liệu"));
+            return Err(at.wrong(llmk_env::tr!("thừa dữ liệu", "trailing data")));
         }
         Ok(value)
     }
@@ -109,7 +109,11 @@ struct Reader<'a> {
 
 impl Reader<'_> {
     fn wrong(&self, what: &str) -> String {
-        format!("JSON sai ở byte {}: {what}", self.pos)
+        llmk_env::text!(
+            "JSON sai ở byte {}: {what}",
+            "invalid JSON at byte {}: {what}",
+            self.pos
+        )
     }
 
     fn peek(&self) -> Option<u8> {
@@ -130,7 +134,7 @@ impl Reader<'_> {
 
     fn value(&mut self, depth: usize) -> Result<Json, String> {
         if depth > JSON_DEPTH {
-            return Err(self.wrong("lồng quá sâu"));
+            return Err(self.wrong(llmk_env::tr!("lồng quá sâu", "nested too deep")));
         }
         self.space();
         match self.peek() {
@@ -149,7 +153,7 @@ impl Reader<'_> {
                         return Ok(value);
                     }
                 }
-                Err(self.wrong("cần một giá trị"))
+                Err(self.wrong(llmk_env::tr!("cần một giá trị", "expected a value")))
             }
         }
     }
@@ -168,7 +172,7 @@ impl Reader<'_> {
                 return Ok(Json::Arr(items));
             }
             if !self.eat(b',') {
-                return Err(self.wrong("cần , hoặc ]"));
+                return Err(self.wrong(llmk_env::tr!("cần , hoặc ]", "expected , or ]")));
             }
         }
     }
@@ -183,12 +187,12 @@ impl Reader<'_> {
         loop {
             self.space();
             if self.peek() != Some(b'"') {
-                return Err(self.wrong("cần tên trường"));
+                return Err(self.wrong(llmk_env::tr!("cần tên trường", "expected a field name")));
             }
             let name = self.string()?;
             self.space();
             if !self.eat(b':') {
-                return Err(self.wrong("cần :"));
+                return Err(self.wrong(llmk_env::tr!("cần :", "expected :")));
             }
             fields.push((name, self.value(depth + 1)?));
             self.space();
@@ -196,7 +200,7 @@ impl Reader<'_> {
                 return Ok(Json::Obj(fields));
             }
             if !self.eat(b',') {
-                return Err(self.wrong("cần , hoặc }"));
+                return Err(self.wrong(llmk_env::tr!("cần , hoặc }", "expected , or }")));
             }
         }
     }
@@ -218,7 +222,7 @@ impl Reader<'_> {
             .parse()
             .ok()
             .filter(|n: &f64| ok && n.is_finite())
-            .ok_or_else(|| self.wrong("số không hợp lệ"))?;
+            .ok_or_else(|| self.wrong(llmk_env::tr!("số không hợp lệ", "invalid number")))?;
         // Số nguyên lớn hơn 2^53 mà đi qua `f64` thì đổi chữ số cuối.
         let whole = !text.contains(['.', 'e', 'E']) && n.abs() < 9e15;
         Ok(if whole {
@@ -243,16 +247,23 @@ impl Reader<'_> {
             let rest = &self.text[self.pos..];
             let run = rest
                 .find(|c: char| matches!(c, '"' | '\\') || c < ' ')
-                .ok_or_else(|| self.wrong("chuỗi chưa đóng"))?;
+                .ok_or_else(|| {
+                    self.wrong(llmk_env::tr!("chuỗi chưa đóng", "unterminated string"))
+                })?;
             out.push_str(&rest[..run]);
             self.pos += run;
             if self.eat(b'"') {
                 return Ok(out);
             }
             if !self.eat(b'\\') {
-                return Err(self.wrong("ký tự điều khiển trong chuỗi"));
+                return Err(self.wrong(llmk_env::tr!(
+                    "ký tự điều khiển trong chuỗi",
+                    "control character in string"
+                )));
             }
-            let code = self.peek().ok_or_else(|| self.wrong("chuỗi chưa đóng"))?;
+            let code = self.peek().ok_or_else(|| {
+                self.wrong(llmk_env::tr!("chuỗi chưa đóng", "unterminated string"))
+            })?;
             out.push(match code {
                 b'"' => '"',
                 b'\\' => '\\',
@@ -267,7 +278,7 @@ impl Reader<'_> {
                     out.push(self.unicode()?);
                     continue;
                 }
-                _ => return Err(self.wrong("escape không hợp lệ")),
+                _ => return Err(self.wrong(llmk_env::tr!("escape không hợp lệ", "invalid escape"))),
             });
             self.pos += 1;
         }
@@ -279,7 +290,12 @@ impl Reader<'_> {
             .get(self.pos..self.pos + 4)
             .filter(|hex| hex.bytes().all(|b| b.is_ascii_hexdigit()))
             .and_then(|hex| u32::from_str_radix(hex, 16).ok())
-            .ok_or_else(|| self.wrong("\\u cần bốn chữ số hex"))?;
+            .ok_or_else(|| {
+                self.wrong(llmk_env::tr!(
+                    "\\u cần bốn chữ số hex",
+                    "\\u needs four hex digits"
+                ))
+            })?;
         self.pos += 4;
         Ok(code)
     }

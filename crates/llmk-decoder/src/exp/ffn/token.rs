@@ -423,7 +423,12 @@ pub(super) fn shared_on_card<'a>(
 ) -> Result<(SharedMats, &'a [f32]), ExpError> {
     shared_mats(session, cfg, w)
         .zip(w.shared.as_ref().map(|shared| shared.gate.as_slice()))
-        .ok_or_else(|| ExpError::Layout(format!("shared expert lớp {layer} không ở card")))
+        .ok_or_else(|| {
+            ExpError::Layout(llmk_env::text!(
+                "shared expert lớp {layer} không ở card",
+                "shared expert of layer {layer} is not on the card"
+            ))
+        })
 }
 
 /// Cổng sigmoid tại `x`; 1 khi không có cổng (FFN thường).

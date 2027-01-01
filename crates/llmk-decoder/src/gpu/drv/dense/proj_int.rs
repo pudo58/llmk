@@ -50,7 +50,12 @@ fn slice_rows(mat: DevMat, from: usize, to: usize) -> Result<DevMat, GpuError> {
         DevKind::Q6 => mat.cols / 256 * 210,
         DevKind::Q8 => mat.cols / 32 * 34,
         DevKind::F16 => mat.cols * 2,
-        _ => return Err(GpuError::msg("GEMM int8 cần Q4_K/Q6_K/Q8_0/F16")),
+        _ => {
+            return Err(GpuError::msg(llmk_env::tr!(
+                "GEMM int8 cần Q4_K/Q6_K/Q8_0/F16",
+                "int8 GEMM needs Q4_K/Q6_K/Q8_0/F16"
+            )));
+        }
     };
     Ok(DevMat {
         ptr: mat.ptr + (from * row) as u64,
@@ -197,7 +202,10 @@ impl Device {
         up: Option<u64>,
     ) -> Result<(), GpuError> {
         if rows == 0 || !k.is_multiple_of(256) || !pad.is_multiple_of(64) {
-            return Err(GpuError::msg("GEMM int8 lệch kích thước"));
+            return Err(GpuError::msg(llmk_env::tr!(
+                "GEMM int8 lệch kích thước",
+                "int8 GEMM size mismatch"
+            )));
         }
         let (mut px, mut pq, mut ps) = (src, dst, scales);
         let (mut step, mut pk, mut pr) = (stride as u32, k as u32, pad as u32);

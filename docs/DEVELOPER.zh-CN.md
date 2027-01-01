@@ -34,6 +34,7 @@
 | 哪些专家放在显卡上 | `llmk-decoder/src/exp/copy_plan/`、`gpu/rt/cache.rs` |
 | GPU 内核 | `llmk-decoder/src/gpu/gen_*.py`、`gpu/drv/` |
 | 张量放在内存、显存还是 SSD | `llmk-core/src/plan/` |
+| 提示信息的语言（越南语或英语）以及同时书写两种语言的宏 | `llmk-env/src/lang.rs` |
 | 读取模型文件 | `llmk-core/src/gguf/`、`session/`、`cache/` |
 
 CI 检查的代码规则见 [CLAUDE.md](../CLAUDE.md)（越南语）。在宣布修改完成之前请运行 `python -X utf8 ref/check.py`。
@@ -208,7 +209,7 @@ python -X utf8 ref/check.py
 
 | 分组 | 检查内容 | 时间 |
 | --- | --- | ---: |
-| `code` | 格式、代码限制、PTX 与脚本一致、clippy、ARM 编译 | 20 秒 |
+| `code` | 格式、代码限制、提示信息两种语言齐全、PTX 与脚本一致、clippy、ARM 编译 | 20 秒 |
 | `unit` | `cargo test`，包括显卡内核 | 45 秒 |
 | `chat` | 在真实模型上保留、回退、保存和交替对话 | 3 分钟 |
 | `prompts` | 12 段文本、强制 32 步，logits 逐字节一致 | 2 分钟 |

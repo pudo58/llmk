@@ -243,7 +243,9 @@ pub(crate) fn lm_plan(plan: Option<(&[u8], usize)>, top: usize) {
 pub(crate) fn mix_ahead(mixed: &mut [f32]) -> Result<(), GemvError> {
     let mut slot = access();
     let Some(rt) = slot.as_mut() else {
-        return Err(GemvError::Device("GPU đã tắt giữa token".into()));
+        return Err(GemvError::Device(
+            llmk_env::tr!("GPU đã tắt giữa token", "GPU shut down mid-token").into(),
+        ));
     };
     let err = |err: GpuError| GemvError::Device(err.msg);
     if rt.pick_ahead(mixed).map_err(err)? {

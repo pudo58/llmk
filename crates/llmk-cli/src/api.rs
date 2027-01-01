@@ -96,8 +96,9 @@ fn now() -> u64 {
 pub(crate) fn api(mut job: Job, port: u16, thinking: Thinking) -> Result<(), Stop> {
     // Giữ cổng trước khi mở model: cổng bận thì báo ngay.
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port)).map_err(|err| {
-        Stop::Data(format!(
-            "không mở được cổng {port} ({err}), hãy chọn cổng khác bằng --port"
+        Stop::Data(llmk_env::text!(
+            "không mở được cổng {port} ({err}), hãy chọn cổng khác bằng --port",
+            "cannot open port {port} ({err}), choose another port with --port"
         ))
     })?;
     let port = listener
@@ -130,8 +131,9 @@ pub(crate) fn api(mut job: Job, port: u16, thinking: Thinking) -> Result<(), Sto
         std::thread::spawn(move || accept(&listener, &hub));
     }
     println!("http://127.0.0.1:{port}/v1");
-    eprintln!(
+    llmk_env::say!(
         "llmk: mở http://127.0.0.1:{port} trong trình duyệt để chat, Ctrl+C để dừng ({})",
+        "llmk: open http://127.0.0.1:{port} in a browser to chat, Ctrl+C to stop ({})",
         hub.model
     );
     session.share_machine();
@@ -171,7 +173,11 @@ pub(crate) fn api(mut job: Job, port: u16, thinking: Thinking) -> Result<(), Sto
         desk.beat();
         if desk.session.needs_reopen() {
             return Err(Stop::Data(
-                "GPU hỏng sau lỗi đồng bộ, hãy chạy lại llmk api".into(),
+                llmk_env::tr!(
+                    "GPU hỏng sau lỗi đồng bộ, hãy chạy lại llmk api",
+                    "GPU failed after a sync error, run llmk api again"
+                )
+                .into(),
             ));
         }
     }
@@ -284,8 +290,9 @@ fn fits(len: usize, ctx: u32) -> Result<usize, Refusal> {
     if room == 0 {
         let mut refusal = Refusal::new(
             400,
-            format!(
-                "hội thoại dài {len} token, ngữ cảnh chỉ {ctx}; chạy lại llmk api với --ctx lớn hơn"
+            llmk_env::text!(
+                "hội thoại dài {len} token, ngữ cảnh chỉ {ctx}; chạy lại llmk api với --ctx lớn hơn",
+                "conversation is {len} tokens long, context is only {ctx}; run llmk api again with a larger --ctx"
             ),
         );
         refusal.code = Some("context_length_exceeded");
@@ -304,7 +311,10 @@ fn accept(listener: &TcpListener, hub: &Arc<Hub>) {
         let spawned = std::thread::Builder::new().spawn(move || {
             let _ = stream.set_nodelay(true);
             let served = if busy {
-                Err(Refusal::new(503, "quá nhiều kết nối cùng lúc"))
+                Err(Refusal::new(
+                    503,
+                    llmk_env::tr!("quá nhiều kết nối cùng lúc", "too many connections at once"),
+                ))
             } else {
                 handle(&stream, &mine)
             };
@@ -367,8 +377,17 @@ fn handle(stream: &TcpStream, hub: &Hub) -> Result<(), Refusal> {
             _,
             "/models" | "/health" | "/" | "/page.css" | "/page.js" | "/chat/completions"
             | "/chat/read_ahead",
-        ) => Err(Refusal::new(405, "đường dẫn này không nhận phương thức đó")),
-        _ => Err(Refusal::new(404, format!("không có {}", request.path))),
+        ) => Err(Refusal::new(
+            405,
+            llmk_env::tr!(
+                "đường dẫn này không nhận phương thức đó",
+                "this path does not accept that method"
+            ),
+        )),
+        _ => Err(Refusal::new(
+            404,
+            llmk_env::text!("không có {}", "no such path: {}", request.path),
+        )),
     };
     if let Err(refusal) = done {
         refuse(stream, &refusal, origin);
@@ -377,13 +396,22 @@ fn handle(stream: &TcpStream, hub: &Hub) -> Result<(), Refusal> {
 }
 
 fn stopped() -> Refusal {
-    Refusal::new(503, "llmk đang dừng")
+    Refusal::new(
+        503,
+        llmk_env::tr!("llmk đang dừng", "llmk is shutting down"),
+    )
 }
 
 fn read_chat(request: &Request) -> Result<ChatRequest, Refusal> {
     let kind = request.header("content-type").unwrap_or_default();
     if !kind.trim_start().starts_with("application/json") {
-        return Err(Refusal::new(415, "cần Content-Type: application/json"));
+        return Err(Refusal::new(
+            415,
+            llmk_env::tr!(
+                "cần Content-Type: application/json",
+                "needs Content-Type: application/json"
+            ),
+        ));
     }
     ChatRequest::parse(&request.body)
 }

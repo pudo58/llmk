@@ -99,8 +99,9 @@ impl ExpertLoad {
             .checked_mul(experts)
             .ok_or(CacheError::Overflow)?;
         if total > cache.capacity() {
-            return Err(CacheError::Io(format!(
+            return Err(CacheError::Io(llmk_env::text!(
                 "preload {total} expert nhưng cache chỉ có {} slot",
+                "preload of {total} experts but the cache has only {} slots",
                 cache.capacity()
             ))
             .into());

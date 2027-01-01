@@ -94,7 +94,13 @@ impl BlockGroupHeap {
             .and_then(|n| usize::try_from(n).ok())
             .filter(|h| *h > 0)
             .ok_or_else(|| {
-                DecoderError::Layout("thiếu llmk.block_group.hidden trong metadata".into())
+                DecoderError::Layout(
+                    llmk_env::tr!(
+                        "thiếu llmk.block_group.hidden trong metadata",
+                        "llmk.block_group.hidden is missing from the metadata"
+                    )
+                    .into(),
+                )
             })?;
         let square = hidden * hidden;
         let dn_w_z = load_f32_named(session, &format!("{prefix}dn_w_z"), square)?;
@@ -177,8 +183,9 @@ fn optional_f32_named(session: &Session, name: &str, len: usize) -> Option<Vec<f
 fn load_f32_len(session: &Session, name: &str, len: usize) -> Result<Vec<f32>, DecoderError> {
     let data = session.resident_tensor(name)?;
     if data.len() != len * 4 {
-        return Err(DecoderError::Layout(format!(
+        return Err(DecoderError::Layout(llmk_env::text!(
             "{name}: cần {} float, có {} byte",
+            "{name}: needs {} floats, has {} bytes",
             len,
             data.len()
         )));

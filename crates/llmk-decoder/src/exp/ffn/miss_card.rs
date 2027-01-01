@@ -175,7 +175,11 @@ fn hot_groups(
             .map_err(layout_err)?;
             if !ran {
                 return Err(SessionError::ExpertLayout(
-                    "moe_mma: expert rời card giữa lô".into(),
+                    llmk_env::tr!(
+                        "moe_mma: expert rời card giữa lô",
+                        "moe_mma: expert left the card mid-batch"
+                    )
+                    .into(),
                 ));
             }
         }
@@ -208,7 +212,11 @@ fn group_flush(
     .map_err(layout_err)?;
     if !ran {
         return Err(SessionError::ExpertLayout(
-            "moe_group: expert rời card giữa lô".into(),
+            llmk_env::tr!(
+                "moe_group: expert rời card giữa lô",
+                "moe_group: expert left the card mid-batch"
+            )
+            .into(),
         ));
     }
     GROUP_N[pending.len() - 1].fetch_add(1, Ordering::Relaxed);

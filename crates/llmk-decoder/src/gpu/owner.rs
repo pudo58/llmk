@@ -27,7 +27,13 @@ impl Owner {
     pub(crate) fn reserve() -> Result<Self, String> {
         RESERVED
             .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
-            .map_err(|_| "GPU đang được decoder khác sử dụng".to_owned())?;
+            .map_err(|_| {
+                llmk_env::tr!(
+                    "GPU đang được decoder khác sử dụng",
+                    "GPU is in use by another decoder"
+                )
+                .to_owned()
+            })?;
         Ok(Self {
             #[cfg(any(windows, target_os = "linux"))]
             runtime: None,
@@ -46,7 +52,11 @@ impl Owner {
         #[cfg(not(any(windows, target_os = "linux")))]
         {
             let _ = session;
-            Err("GPU cần driver NVIDIA trên Windows hoặc Linux".into())
+            Err(llmk_env::tr!(
+                "GPU cần driver NVIDIA trên Windows hoặc Linux",
+                "GPU needs the NVIDIA driver on Windows or Linux"
+            )
+            .into())
         }
     }
 

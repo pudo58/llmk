@@ -45,8 +45,10 @@ pub(crate) fn resident_mats(index: &GgufIndex) -> Result<Vec<MatSpec>, String> {
         if tensor.class != TensorClass::Resident || tensor.dims.len() != 2 || !gemv_ty(tensor.ty) {
             return Ok(None);
         }
-        let cols = usize::try_from(tensor.dims[0]).map_err(|_| format!("{} cột", tensor.name))?;
-        let rows = usize::try_from(tensor.dims[1]).map_err(|_| format!("{} hàng", tensor.name))?;
+        let cols = usize::try_from(tensor.dims[0])
+            .map_err(|_| llmk_env::text!("{} cột", "{} columns", tensor.name))?;
+        let rows = usize::try_from(tensor.dims[1])
+            .map_err(|_| llmk_env::text!("{} hàng", "{} rows", tensor.name))?;
         Ok((rows > 0 && cols > 0).then_some((rows, cols)))
     };
     let find = |name: &str| index.tensors.iter().find(|t| t.name == name);
@@ -65,10 +67,13 @@ pub(crate) fn resident_mats(index: &GgufIndex) -> Result<Vec<MatSpec>, String> {
             Some(next) => {
                 joined.insert(next.name.clone());
                 let extra = shape(next)?.map_or(0, |(r, _)| r);
-                let src = tensor
-                    .nbytes
-                    .checked_add(next.nbytes)
-                    .ok_or_else(|| format!("{} tràn byte nguồn", tensor.name))?;
+                let src = tensor.nbytes.checked_add(next.nbytes).ok_or_else(|| {
+                    llmk_env::text!(
+                        "{} tràn byte nguồn",
+                        "{} source byte count overflow",
+                        tensor.name
+                    )
+                })?;
                 (Some(next.name.clone()), rows + extra, src)
             }
             None => (None, rows, tensor.nbytes),
@@ -108,11 +113,11 @@ fn form_of(ty: GgmlType, rows: usize, cols: usize, src: u64) -> Result<(DevForm,
                 .ok()
                 .and_then(|cols| rows.checked_mul(cols))
         })
-        .ok_or_else(|| "tràn số phần tử".to_string())?;
+        .ok_or_else(|| llmk_env::tr!("tràn số phần tử", "element count overflow").to_string())?;
     let times = |width: u64| {
         elems
             .checked_mul(width)
-            .ok_or_else(|| "tràn byte GPU".to_string())
+            .ok_or_else(|| llmk_env::tr!("tràn byte GPU", "GPU byte count overflow").to_string())
     };
     if ty == GgmlType::F32 {
         return Ok((DevForm::F32, times(4)?));
@@ -123,7 +128,10 @@ fn form_of(ty: GgmlType, rows: usize, cols: usize, src: u64) -> Result<(DevForm,
             .flatten();
         return match bytes {
             Some(bytes) if bytes == src => Ok((DevForm::Q8, bytes)),
-            _ => Err(format!("q8_0 lệch khối lượng tử: {src} byte nguồn")),
+            _ => Err(llmk_env::text!(
+                "q8_0 lệch khối lượng tử: {src} byte nguồn",
+                "q8_0 does not match its quantized blocks: {src} source bytes"
+            )),
         };
     }
     let quant = match ty {
@@ -138,8 +146,9 @@ fn form_of(ty: GgmlType, rows: usize, cols: usize, src: u64) -> Result<(DevForm,
             .flatten();
         return match bytes {
             Some(bytes) if bytes == src => Ok((form, bytes)),
-            _ => Err(format!(
+            _ => Err(llmk_env::text!(
                 "{} lệch khối lượng tử: {src} byte nguồn",
+                "{} does not match its quantized blocks: {src} source bytes",
                 ty.name()
             )),
         };

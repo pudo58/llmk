@@ -7,8 +7,8 @@ publish = false
 description = "Byte vocab and BPE tables for llmk"
 
 [dependencies]
+llmk-env = { path = "../llmk-env" }
 llmk-core = { path = "../llmk-core" }
 llmk-consts = { path = "../llmk-consts" }
 
 [dev-dependencies]
-llmk-env = { path = "../llmk-env" }

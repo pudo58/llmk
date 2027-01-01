@@ -39,11 +39,16 @@ impl Samples {
     /// Vì sao không nhận cấu hình này, `None` khi nó thắng `base`.
     fn loses(&self, base: &Self, gain: f64) -> Option<String> {
         if !wins(&base.rates, &self.rates, gain) {
-            return Some("không thắng ổn định".into());
+            return Some(llmk_env::tr!("không thắng ổn định", "does not win consistently").into());
         }
         let (now, then) = (median(&self.prefill), median(&base.prefill));
-        (!prefill_ok(then, now, gain))
-            .then(|| format!("prefill chậm hơn mặc định ({:.0}%)", 100.0 * now / then))
+        (!prefill_ok(then, now, gain)).then(|| {
+            llmk_env::text!(
+                "prefill chậm hơn mặc định ({:.0}%)",
+                "prefill slower than default ({:.0}%)",
+                100.0 * now / then
+            )
+        })
     }
 
     fn row(&self, name: &str, base: &Self, result: &str) {
@@ -58,9 +63,14 @@ impl Samples {
 }
 
 fn header() {
-    println!(
+    llmk_env::show!(
         "{:<34} {:>10} {:>8} {:>10} {:>8}  kết quả",
-        "cấu hình", "token/s", "tỉ số", "prefill", "tỉ số"
+        "{:<34} {:>10} {:>8} {:>10} {:>8}  result",
+        llmk_env::tr!("cấu hình", "setting"),
+        llmk_env::tr!("token/s", "tokens/s"),
+        llmk_env::tr!("tỉ số", "ratio"),
+        "prefill",
+        llmk_env::tr!("tỉ số", "ratio")
     );
 }
 
@@ -69,8 +79,9 @@ fn header() {
 fn note_ids(name: &str, runs: &Samples, base: &Samples) {
     let n = runs.differs(base);
     if n > 0 {
-        println!(
+        llmk_env::show!(
             "{name:<34} sinh ID khác mặc định ở {n}/{} vòng đo",
+            "{name:<34} generated IDs that differ from default in {n}/{} measurement rounds",
             runs.ids.len()
         );
     }
@@ -82,14 +93,15 @@ fn load_file(path: &Path) -> Result<TuneFile, Stop> {
         Ok(bytes) => bytes,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(TuneFile::default()),
         Err(err) => {
-            return Err(Stop::Data(format!(
+            return Err(Stop::Data(llmk_env::text!(
                 "không đọc được {}: {err}",
+                "cannot read {}: {err}",
                 path.display()
             )));
         }
     };
     let parsed = String::from_utf8(bytes)
-        .map_err(|_| "không phải UTF-8".to_string())
+        .map_err(|_| llmk_env::tr!("không phải UTF-8", "not UTF-8").to_string())
         .and_then(|text| TuneFile::parse(&text));
     let why = match parsed {
         Ok(file) => return Ok(file),
@@ -98,13 +110,15 @@ fn load_file(path: &Path) -> Result<TuneFile, Stop> {
     let mut bad = path.to_path_buf().into_os_string();
     bad.push(".bad");
     std::fs::rename(path, &bad).map_err(|err| {
-        Stop::Data(format!(
+        Stop::Data(llmk_env::text!(
             "{} hỏng ({why}) và không đổi tên được thành .bad: {err}",
+            "{} is corrupt ({why}) and cannot be renamed to .bad: {err}",
             path.display()
         ))
     })?;
-    eprintln!(
+    llmk_env::say!(
         "llmk tune: {} hỏng ({why}), bản cũ đổi tên thành .bad",
+        "llmk tune: {} is corrupt ({why}), old copy renamed to .bad",
         path.display()
     );
     Ok(TuneFile::default())
@@ -117,7 +131,11 @@ fn save_file(path: &Path, text: &str) -> Result<(), Stop> {
         .and_then(|()| std::fs::rename(&tmp, path))
         .map_err(|err| {
             let _ = std::fs::remove_file(&tmp);
-            Stop::Data(format!("không ghi được {}: {err}", path.display()))
+            Stop::Data(llmk_env::text!(
+                "không ghi được {}: {err}",
+                "cannot write {}: {err}",
+                path.display()
+            ))
         })
 }
 
@@ -132,13 +150,28 @@ fn check_writable(path: &Path) -> Result<(), Stop> {
     let tmp = temp_path(path);
     std::fs::write(&tmp, "")
         .and_then(|()| std::fs::remove_file(&tmp))
-        .map_err(|err| Stop::Data(format!("không ghi được cạnh {}: {err}", path.display())))
+        .map_err(|err| {
+            Stop::Data(llmk_env::text!(
+                "không ghi được cạnh {}: {err}",
+                "cannot write next to {}: {err}",
+                path.display()
+            ))
+        })
 }
 
 pub(super) fn first_diff(a: &[u32], b: &[u32]) -> String {
     match a.iter().zip(b).position(|(x, y)| x != y) {
-        Some(at) => format!("ID thứ {} khác mặc định", at + 1),
-        None => format!("số ID khác mặc định ({} so với {})", a.len(), b.len()),
+        Some(at) => llmk_env::text!(
+            "ID thứ {} khác mặc định",
+            "ID at position {} differs from default",
+            at + 1
+        ),
+        None => llmk_env::text!(
+            "số ID khác mặc định ({} so với {})",
+            "number of IDs differs from default ({} vs {})",
+            a.len(),
+            b.len()
+        ),
     }
 }
 
@@ -147,13 +180,21 @@ fn load_prompt(model: &Path, input: Prompt) -> Result<(Vec<u32>, Option<PathBuf>
     if let PromptSource::Ids(path) = input.source {
         let ids = read_ids(&path)?;
         if ids.is_empty() {
-            return Err(Stop::Data("file ID rỗng".into()));
+            return Err(Stop::Data(
+                llmk_env::tr!("file ID rỗng", "ID file is empty").into(),
+            ));
         }
         return Ok((ids, Some(path)));
     }
     let (ids, _) = crate::text::load(model, input.source, input.special, input.chat.as_ref())?;
     if ids.is_empty() {
-        return Err(Stop::Data("prompt rỗng sau khi mã hoá".into()));
+        return Err(Stop::Data(
+            llmk_env::tr!(
+                "prompt rỗng sau khi mã hoá",
+                "prompt is empty after encoding"
+            )
+            .into(),
+        ));
     }
     eprintln!("llmk tune: prompt {} token", ids.len());
     Ok((ids, None))
@@ -167,13 +208,20 @@ fn write_ids(path: PathBuf, ids: &[u32]) -> Result<PathBuf, String> {
 pub(crate) fn tune(mut tune: TuneJob, input: Prompt) -> Result<(), Stop> {
     let job = &mut tune.job;
     if !job.model.is_file() {
-        return Err(Stop::Data(format!(
+        return Err(Stop::Data(llmk_env::text!(
             "không thấy model {}",
+            "model {} not found",
             job.model.display()
         )));
     }
     if job.ctx == 0 && !job.auto.ctx || job.max_new == 0 && !job.auto.max_new {
-        return Err(Stop::Usage("ctx và max-new phải lớn hơn 0".into()));
+        return Err(Stop::Usage(
+            llmk_env::tr!(
+                "ctx và max-new phải lớn hơn 0",
+                "ctx and max-new must be greater than 0"
+            )
+            .into(),
+        ));
     }
     let (prompt, original) = load_prompt(&job.model, input)?;
     let turn = crate::auto::Turn {
@@ -199,8 +247,9 @@ pub(crate) fn tune(mut tune: TuneJob, input: Prompt) -> Result<(), Stop> {
     for (name, value) in settings {
         let var = llmk_env::find(&name).expect("đã kiểm tên biến");
         if var.is_user_set() {
-            eprintln!(
-                "llmk tune: {name} đã đặt trong môi trường, giữ nguyên và không thử {name}={value}"
+            llmk_env::say!(
+                "llmk tune: {name} đã đặt trong môi trường, giữ nguyên và không thử {name}={value}",
+                "llmk tune: {name} is set in the environment, keeping it and not trying {name}={value}"
             );
             continue;
         }
@@ -223,8 +272,9 @@ pub(crate) fn tune(mut tune: TuneJob, input: Prompt) -> Result<(), Stop> {
         job,
         managed,
     };
-    eprintln!(
+    llmk_env::say!(
         "llmk tune: {} · driver {} · {} · RAM {} byte · {} cấu hình thử, {} lượt mỗi cấu hình",
+        "llmk tune: {} · driver {} · {} · RAM {} bytes · {} settings to try, {} runs each",
         key.device,
         key.driver,
         key.model,
@@ -269,17 +319,24 @@ pub(crate) fn tune(mut tune: TuneJob, input: Prompt) -> Result<(), Stop> {
         prompt: prompt.len(),
     });
     save_file(&path, &file.render())?;
-    println!(
+    llmk_env::show!(
         "chọn: {} ({base:.2} → {tuned:.2} token/s), lưu vào {}{}",
+        "selected: {} ({base:.2} → {tuned:.2} tokens/s), saved to {}{}",
         label(&set),
         path.display(),
         if dropped > 0 {
-            format!(", bỏ {dropped} cấu hình cũ")
+            llmk_env::text!(
+                ", bỏ {dropped} cấu hình cũ",
+                ", dropped {dropped} old entries"
+            )
         } else {
             String::new()
         }
     );
-    println!("dùng: thêm --tuned vào lệnh run hoặc bench");
+    llmk_env::show!(
+        "dùng: thêm --tuned vào lệnh run hoặc bench",
+        "to use it: add --tuned to a run or bench command"
+    );
     Ok(())
 }
 
@@ -303,7 +360,11 @@ pub(super) fn measure(
     let want = check_ids(bench, trials, files)?;
     let base = time_trials(tune, bench, trials, files.ids)?;
     header();
-    base.row("mặc định", &base, "chuẩn");
+    base.row(
+        llmk_env::tr!("mặc định", "default"),
+        &base,
+        llmk_env::tr!("chuẩn", "baseline"),
+    );
     let winners = pick_winners(trials, &base, tune.min_gain);
     let Some(&best) = winners.first() else {
         return Ok((base, None));
@@ -331,13 +392,14 @@ fn check_ids(
     let default = || {
         bench
             .run(files.check, files.check_new, &[], true)
-            .map_err(|err| format!("lượt kiểm mặc định: {err}"))
+            .map_err(|err| llmk_env::text!("lượt kiểm mặc định: {err}", "default check run: {err}"))
     };
     let want = default()?.ids;
     let again = default()?.ids;
     if again != want {
-        return Err(format!(
+        return Err(llmk_env::text!(
             "cấu hình mặc định không lặp lại được ở lượt kiểm ({}), không có chuẩn để so",
+            "the default settings did not repeat in the check run ({}), no baseline to compare against",
             first_diff(&again, &want)
         ));
     }
@@ -347,13 +409,14 @@ fn check_ids(
             Ok(run) => Err(first_diff(&run.ids, &want)),
             Err(err) => Err(err),
         };
-        eprintln!(
+        llmk_env::say!(
             "llmk tune: kiểm ID {}: {}",
+            "llmk tune: ID check {}: {}",
             label(&trial.set),
             trial
                 .state
                 .as_ref()
-                .map_or_else(String::clone, |_| "đạt".into())
+                .map_or_else(String::clone, |_| llmk_env::tr!("đạt", "passed").into())
         );
     }
     Ok(want)
@@ -376,11 +439,12 @@ fn time_trials(
         for slot in 0..slots {
             match (slot + round) % slots {
                 0 => {
-                    let run = bench
-                        .run(ids, max_new, &[], false)
-                        .map_err(|err| format!("đo mặc định: {err}"))?;
-                    eprintln!(
+                    let run = bench.run(ids, max_new, &[], false).map_err(|err| {
+                        llmk_env::text!("đo mặc định: {err}", "measuring default: {err}")
+                    })?;
+                    llmk_env::say!(
                         "llmk tune: vòng {} mặc định {:.2} token/s",
+                        "llmk tune: round {} default {:.2} tokens/s",
                         round + 1,
                         run.generate
                     );
@@ -390,8 +454,9 @@ fn time_trials(
                     let trial = &mut trials[live[pick - 1]];
                     match bench.run(ids, max_new, &trial.set, false) {
                         Ok(run) => {
-                            eprintln!(
+                            llmk_env::say!(
                                 "llmk tune: vòng {} {} {:.2} token/s",
+                                "llmk tune: round {} {} {:.2} tokens/s",
                                 round + 1,
                                 label(&trial.set),
                                 run.generate
@@ -418,8 +483,8 @@ fn pick_winners(trials: &mut [Trial], base: &Samples, min_gain: f64) -> Vec<usiz
         }
         let name = label(&trial.set);
         let result = match &trial.state {
-            Ok(()) => "nhận".to_string(),
-            Err(why) => format!("loại: {why}"),
+            Ok(()) => llmk_env::tr!("nhận", "accepted").to_string(),
+            Err(why) => llmk_env::text!("loại: {why}", "rejected: {why}"),
         };
         trial.runs.row(&name, base, &result);
         note_ids(&name, &trial.runs, base);
@@ -447,11 +512,15 @@ fn time_combo(
         Ok(run) if run.ids == want => {}
         Ok(run) => {
             let diff = first_diff(&run.ids, want);
-            println!("{:<34} loại: {diff}", label(combo));
+            llmk_env::show!(
+                "{:<34} loại: {diff}",
+                "{:<34} rejected: {diff}",
+                label(combo)
+            );
             return None;
         }
         Err(err) => {
-            println!("{:<34} loại: {err}", label(combo));
+            llmk_env::show!("{:<34} loại: {err}", "{:<34} rejected: {err}", label(combo));
             return None;
         }
     }
@@ -463,8 +532,9 @@ fn time_combo(
             let set = sets[pick];
             match bench.run(files.ids, bench.job.max_new, set, false) {
                 Ok(run) => {
-                    eprintln!(
+                    llmk_env::say!(
                         "llmk tune: vòng gộp {} {} {:.2} token/s",
+                        "llmk tune: combined round {} {} {:.2} tokens/s",
                         round + 1,
                         label(set),
                         run.generate
@@ -472,7 +542,7 @@ fn time_combo(
                     runs[pick].push(run);
                 }
                 Err(err) => {
-                    println!("{:<34} loại: {err}", label(set));
+                    llmk_env::show!("{:<34} loại: {err}", "{:<34} rejected: {err}", label(set));
                     return None;
                 }
             }
@@ -483,10 +553,11 @@ fn time_combo(
     let ok =
         both.loses(&base, tune.min_gain).is_none() && wins(&best.rates, &both.rates, tune.min_gain);
     let result = if ok {
-        "nhận".to_string()
+        llmk_env::tr!("nhận", "accepted").to_string()
     } else {
-        format!(
+        llmk_env::text!(
             "loại: không thắng ổn định {} ({:.2} token/s cùng vòng)",
+            "rejected: does not consistently beat {} ({:.2} tokens/s in the same rounds)",
             label(single),
             median(&best.rates)
         )

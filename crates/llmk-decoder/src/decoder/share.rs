@@ -207,16 +207,21 @@ impl MakeWay for GreedyDecoder {
                 let (given, gone) = gpu.install(|| crate::gpu::give_vram(bytes))?;
                 share.refill.splice(0..0, gone);
                 if given > 0 {
-                    let who = process_name(seen.who).unwrap_or_else(|| "ứng dụng khác".into());
+                    let who = process_name(seen.who).unwrap_or_else(|| {
+                        llmk_env::tr!("ứng dụng khác", "another application").into()
+                    });
                     let gib = given as f64 / (1u64 << 30) as f64;
-                    eprintln!("llmk: nhường {gib:.1} GB VRAM cho {who}");
+                    llmk_env::say!(
+                        "llmk: nhường {gib:.1} GB VRAM cho {who}",
+                        "llmk: giving {gib:.1} GB of VRAM to {who}"
+                    );
                 }
             }
             Step::Regain(bytes) => {
                 share.back = true;
                 if gpu.install(|| crate::gpu::regain_vram(bytes)) {
                     share.policy.lent = false;
-                    eprintln!("llmk: đã lấy lại đủ VRAM");
+                    llmk_env::say!("llmk: đã lấy lại đủ VRAM", "llmk: took back enough VRAM");
                 }
             }
         }

@@ -72,7 +72,15 @@ impl DecoderModel {
         check_logits(&logits)?;
         pick(leaders(&logits, TOP_MAX))
             .or_else(|| pick(logits.iter().copied().zip(0u32..).collect()))
-            .ok_or_else(|| DecoderError::Layout("khuôn không nhận token nào".into()))
+            .ok_or_else(|| {
+                DecoderError::Layout(
+                    llmk_env::tr!(
+                        "khuôn không nhận token nào",
+                        "the output template accepts no token"
+                    )
+                    .into(),
+                )
+            })
     }
 }
 

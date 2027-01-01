@@ -65,8 +65,9 @@ fn push_rows(
                 mixed ^= token.wrapping_mul(*mul);
             }
             let row = mixed % ple.vocabs[h] + ple.offsets[h];
-            let row =
-                u32::try_from(row).map_err(|_| ExpError::Layout("hàng PLE vượt u32".into()))?;
+            let row = u32::try_from(row).map_err(|_| {
+                ExpError::Layout(llmk_env::tr!("hàng PLE vượt u32", "PLE row exceeds u32").into())
+            })?;
             rows.push(row);
         }
     }
@@ -161,7 +162,9 @@ pub(super) fn gather_while(
         let mut vec = vec![0f32; per];
         for (i, row) in chunk.chunks(row_bytes).enumerate() {
             let dst = &mut vec[i * ple.head_dim..(i + 1) * ple.head_dim];
-            dequant_row(ty, row, dst).map_err(|_| ExpError::Layout("giải nén hàng PLE".into()))?;
+            dequant_row(ty, row, dst).map_err(|_| {
+                ExpError::Layout(llmk_env::tr!("giải nén hàng PLE", "PLE row decompression").into())
+            })?;
         }
         out.push(vec);
     }
@@ -317,7 +320,13 @@ fn pre_conv(
         || gated.len() != width
         || normed.len() != width
     {
-        return Err(ExpError::Layout("PLE key/value lệch kích thước".into()));
+        return Err(ExpError::Layout(
+            llmk_env::tr!(
+                "PLE key/value lệch kích thước",
+                "PLE key/value size mismatch"
+            )
+            .into(),
+        ));
     }
     let mut key_n = vec![0f32; width];
     for s in 0..hc {
@@ -433,7 +442,9 @@ pub fn apply_batch(
     let width = cfg.hc * hidden;
     let n = residuals.len() / width.max(1);
     if residuals.len() != n * width || keys.len() != n * width || values.len() != n * hidden {
-        return Err(ExpError::Layout("PLE lô lệch kích thước".into()));
+        return Err(ExpError::Layout(
+            llmk_env::tr!("PLE lô lệch kích thước", "PLE batch size mismatch").into(),
+        ));
     }
     let norms = &weights.norms;
     let mut gated = vec![0f32; n * width];
@@ -467,7 +478,9 @@ pub fn apply_batch(
         }
     });
     if failed.load(std::sync::atomic::Ordering::Relaxed) {
-        return Err(ExpError::Layout("PLE lô lỗi norm".into()));
+        return Err(ExpError::Layout(
+            llmk_env::tr!("PLE lô lỗi norm", "PLE batch norm failed").into(),
+        ));
     }
     // Conv nhân quả chỉ đọc `normed` của token cũ hơn (hoặc lịch sử trước lô), nên mọi token
     // tính song song; cùng thứ tự cộng với `causal_conv`.
@@ -478,7 +491,13 @@ pub fn apply_batch(
     let init = state.ple_hist[ple_slot].clone();
     let w = &weights.conv;
     if kernel == 0 || init.len() != hist * width || w.len() < kernel * width {
-        return Err(ExpError::Layout("PLE conv lô lệch kích thước".into()));
+        return Err(ExpError::Layout(
+            llmk_env::tr!(
+                "PLE conv lô lệch kích thước",
+                "PLE batch conv size mismatch"
+            )
+            .into(),
+        ));
     }
     let normed_ref: &[f32] = &normed;
     let res_ptr = super::ffn::OutPtr(residuals.as_mut_ptr());

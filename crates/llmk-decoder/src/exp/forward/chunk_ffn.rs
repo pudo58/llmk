@@ -132,7 +132,8 @@ impl LayerRun<'_> {
         let layers = &self.model.weights.layers;
         for t in 0..cx.n {
             crate::gpu::res_swap(cx.slots[t], cx.bytes)?;
-            let what = format_args!("HC ffn lớp {layer}");
+            let word = llmk_env::tr!("lớp", "layer");
+            let what = format_args!("HC ffn {word} {layer}");
             let x_dev = cx.hc_one(session, cfg, &self.lw.hc_ffn, what)?;
             let tick = cx.tick();
             let (inject, admission) = (&mut cx.inject, &mut seq.admission);

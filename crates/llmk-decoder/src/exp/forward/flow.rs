@@ -87,8 +87,12 @@ impl FlowLayers for ExpModel {
                     match kind {
                         Some(pick) => {
                             let y = attn::step_relay(session, cfg, state, layer, w, x_dev, pick)?;
-                            let gone =
-                                || ExpError::Layout(format!("attention lớp {layer} rời card"));
+                            let gone = || {
+                                ExpError::Layout(llmk_env::text!(
+                                    "attention lớp {layer} rời card",
+                                    "attention layer {layer} left the card"
+                                ))
+                            };
                             Some(y.ok_or_else(gone)?)
                         }
                         None => attn::step_flow(session, cfg, state, layer, w, x_dev)?,
@@ -146,9 +150,15 @@ impl FlowLayers for ExpModel {
     fn flow_finish(&self, flow: &FlowToken, state: &mut ExpState) -> Result<(), ExpError> {
         let routes = self.flow_read(state);
         for &layer in &flow.moe {
-            let rb = routes
-                .get(layer)
-                .ok_or_else(|| ExpError::Layout("thiếu kết quả router của token".into()))?;
+            let rb = routes.get(layer).ok_or_else(|| {
+                ExpError::Layout(
+                    llmk_env::tr!(
+                        "thiếu kết quả router của token",
+                        "missing router result for the token"
+                    )
+                    .into(),
+                )
+            })?;
             super::super::ffn::settle_route(&self.cfg, layer, rb)?;
         }
         Ok(())

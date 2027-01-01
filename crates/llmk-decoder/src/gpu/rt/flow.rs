@@ -166,7 +166,13 @@ pub(crate) fn flow_delta(job: &DeltaJob<'_>) -> Result<Option<u64>, GemvError> {
     let stride = job.n_v * job.d * job.d * 4;
     let off = job.slot * stride;
     if job.slot >= job.slots || off + stride > rt.ssm_bytes {
-        return Err(GemvError::Device("state DeltaNet lệch slot".into()));
+        return Err(GemvError::Device(
+            llmk_env::tr!(
+                "state DeltaNet lệch slot",
+                "DeltaNet state does not match slot"
+            )
+            .into(),
+        ));
     }
     let state = rt.ssm + off as u64;
     let mut pin = |v: &[f32]| rt.pinned_vec(f32_slice_bytes(v)).map_err(err);
@@ -212,7 +218,9 @@ pub(crate) fn flow_combine(
 ) -> Result<(), GemvError> {
     let mut slot = access();
     let Some(rt) = slot.as_mut() else {
-        return Err(GemvError::Device("GPU đã tắt giữa token".into()));
+        return Err(GemvError::Device(
+            llmk_env::tr!("GPU đã tắt giữa token", "GPU was shut down mid-token").into(),
+        ));
     };
     let extra = super::state::norm_vec(rt, extra.map_or(&[], f32_slice_bytes));
     extra
@@ -245,7 +253,9 @@ pub(crate) fn relay_end() {
 pub(crate) fn flow_route(layer: Option<usize>) -> Result<(), GemvError> {
     let mut slot = access();
     let Some(rt) = slot.as_mut() else {
-        return Err(GemvError::Device("GPU đã tắt giữa token".into()));
+        return Err(GemvError::Device(
+            llmk_env::tr!("GPU đã tắt giữa token", "GPU was shut down mid-token").into(),
+        ));
     };
     rt.dev
         .flow_route(layer)
@@ -255,7 +265,9 @@ pub(crate) fn flow_route(layer: Option<usize>) -> Result<(), GemvError> {
 pub(crate) fn flow_push() -> Result<(), GemvError> {
     let slot = access();
     let Some(rt) = slot.as_ref() else {
-        return Err(GemvError::Device("GPU đã tắt giữa token".into()));
+        return Err(GemvError::Device(
+            llmk_env::tr!("GPU đã tắt giữa token", "GPU was shut down mid-token").into(),
+        ));
     };
     rt.dev.flow_push().map_err(|err| GemvError::Device(err.msg))
 }
@@ -263,7 +275,9 @@ pub(crate) fn flow_push() -> Result<(), GemvError> {
 pub(crate) fn flow_close() -> Result<(), GemvError> {
     let mut slot = access();
     let Some(rt) = slot.as_mut() else {
-        return Err(GemvError::Device("GPU đã tắt giữa token".into()));
+        return Err(GemvError::Device(
+            llmk_env::tr!("GPU đã tắt giữa token", "GPU was shut down mid-token").into(),
+        ));
     };
     rt.dev
         .flow_close()

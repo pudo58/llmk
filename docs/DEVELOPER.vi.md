@@ -34,6 +34,7 @@ Trừ khi ghi khác, số đo lấy trên RTX 4060 8 GB, i5-13400F, 32 GB DDR4-2
 | Expert nào nằm trên card | `llmk-decoder/src/exp/copy_plan/`, `gpu/rt/cache.rs` |
 | Kernel card | `llmk-decoder/src/gpu/gen_*.py`, `gpu/drv/` |
 | Tensor nằm ở RAM, VRAM hay SSD | `llmk-core/src/plan/` |
+| Ngôn ngữ của thông báo (tiếng Việt hoặc tiếng Anh) và các macro viết cả hai | `llmk-env/src/lang.rs` |
 | Đọc file model | `llmk-core/src/gguf/`, `session/`, `cache/` |
 
 Quy tắc code mà CI kiểm nằm ở [CLAUDE.md](../CLAUDE.md). Trước khi báo xong thì chạy `python -X utf8 ref/check.py`.
@@ -208,7 +209,7 @@ Phải in `ĐẠT`. Lệnh cần card, model Qwen4 và khoảng 24 GB RAM trốn
 
 | Nhóm | Kiểm gì | Thời gian |
 | --- | --- | ---: |
-| `code` | định dạng, giới hạn code, PTX khớp script, clippy, biên dịch cho ARM | 20 giây |
+| `code` | định dạng, giới hạn code, thông báo đủ hai thứ tiếng, PTX khớp script, clippy, biên dịch cho ARM | 20 giây |
 | `unit` | `cargo test`, có kernel trên card | 45 giây |
 | `chat` | giữ, lùi, lưu và xen kẽ hội thoại trên model thật | 3 phút |
 | `prompts` | 12 đoạn văn, 32 bước ép token, logits trùng từng byte | 2 phút |

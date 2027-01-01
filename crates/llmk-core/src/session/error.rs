@@ -22,21 +22,21 @@ pub enum SessionError {
 impl fmt::Display for SessionError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Io(err) => write!(f, "phiên: {err}"),
-            Self::Gguf(err) => write!(f, "phiên: {err}"),
-            Self::Plan(err) => write!(f, "phiên: {err}"),
-            Self::Cache(err) => write!(f, "phiên: {err}"),
+            Self::Io(err) => llmk_env::put!(f, "phiên: {err}", "session: {err}"),
+            Self::Gguf(err) => llmk_env::put!(f, "phiên: {err}", "session: {err}"),
+            Self::Plan(err) => llmk_env::put!(f, "phiên: {err}", "session: {err}"),
+            Self::Cache(err) => llmk_env::put!(f, "phiên: {err}", "session: {err}"),
             Self::CannotRun {
                 shortfall_bytes,
                 expert_shortfall_bytes,
-            } => write!(
+            } => llmk_env::put!(
                 f,
-                "trần RAM không đủ: thiếu {shortfall_bytes} byte resident, thiếu {expert_shortfall_bytes} byte cho ít nhất một expert"
+                "trần RAM không đủ: thiếu {shortfall_bytes} byte resident, thiếu {expert_shortfall_bytes} byte cho ít nhất một expert", "RAM budget is not enough: short {shortfall_bytes} resident bytes, short {expert_shortfall_bytes} bytes for at least one expert"
             ),
-            Self::ExpertLayout(msg) => write!(f, "bố cục expert: {msg}"),
+            Self::ExpertLayout(msg) => llmk_env::put!(f, "bố cục expert: {msg}", "expert layout: {msg}"),
             Self::ForwardPending => {
                 f.write_str(
-                    "forward graph nằm trong llmk_decoder (QwenForwardSession / GreedyDecoder::step_token), không phải Session::step_token",
+                    llmk_env::tr!("forward graph nằm trong llmk_decoder (QwenForwardSession / GreedyDecoder::step_token), không phải Session::step_token", "the forward graph lives in llmk_decoder (QwenForwardSession / GreedyDecoder::step_token), not Session::step_token"),
                 )
             }
         }

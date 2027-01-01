@@ -47,16 +47,18 @@ impl Format {
             Some("json_object") => format.get("schema"),
             Some("json_schema") => {
                 let inner = format.get("json_schema").and_then(|f| f.get("schema"));
-                Some(
-                    inner
-                        .or_else(|| format.get("schema"))
-                        .ok_or_else(|| bad("response_format thiếu json_schema.schema"))?,
-                )
+                Some(inner.or_else(|| format.get("schema")).ok_or_else(|| {
+                    bad(llmk_env::tr!(
+                        "response_format thiếu json_schema.schema",
+                        "response_format is missing json_schema.schema"
+                    ))
+                })?)
             }
             _ => {
-                return Err(bad(
+                return Err(bad(llmk_env::tr!(
                     "response_format.type phải là text, json_object hoặc json_schema",
-                ));
+                    "response_format.type must be text, json_object or json_schema"
+                )));
             }
         };
         let format = Self {
@@ -71,7 +73,11 @@ impl Format {
             Some(schema) => {
                 let id = Schemas::strict(grammar, schema).value(schema)?;
                 if !grammar.start(id).alive() {
-                    return Err("không giá trị nào hợp với schema".into());
+                    return Err(llmk_env::tr!(
+                        "không giá trị nào hợp với schema",
+                        "no value can match the schema"
+                    )
+                    .into());
                 }
                 Ok(id)
             }
@@ -148,7 +154,10 @@ impl<'a> Form<'a> {
         let answer = match format {
             None => None,
             Some(_) if shape.is_some_and(|shape| shape.bare) => {
-                return Err(bad("model này không dùng tools cùng response_format được"));
+                return Err(bad(llmk_env::tr!(
+                    "model này không dùng tools cùng response_format được",
+                    "this model cannot use tools together with response_format"
+                )));
             }
             Some(format) => {
                 let body = format.build(&mut grammar).map_err(bad)?;

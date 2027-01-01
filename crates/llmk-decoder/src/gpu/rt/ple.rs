@@ -158,7 +158,11 @@ fn read_hard(dev: &Device, l: &PleLaunch) -> Result<(Vec<u32>, Vec<f32>), GemvEr
     dev.ple_read(l.hard, &mut count).map_err(dev_err)?;
     let n = u32::from_le_bytes(count) as usize;
     if n > l.cap as usize {
-        return Err(GemvError::Device(format!("PLE: {n} ca khó vượt {}", l.cap)));
+        return Err(GemvError::Device(llmk_env::text!(
+            "PLE: {n} ca khó vượt {}",
+            "PLE: {n} hard cases exceed {}",
+            l.cap
+        )));
     }
     let mut idx = vec![0u32; n];
     let mut val = vec![0f32; n];
@@ -188,11 +192,15 @@ impl PleBufs {
             return Ok(());
         }
         if m > self.part_max || xs.len() != m * self.cols || self.done + m > self.n {
-            return Err(GemvError::Device("PLE: đoạn lệch kích thước".into()));
+            return Err(GemvError::Device(
+                llmk_env::tr!("PLE: đoạn lệch kích thước", "PLE: part size mismatch").into(),
+            ));
         }
         let mut slot = access();
         let Some(rt) = slot.as_mut() else {
-            return Err(GemvError::Device("GPU đã tắt giữa lô".into()));
+            return Err(GemvError::Device(
+                llmk_env::tr!("GPU đã tắt giữa lô", "GPU shut down mid-batch").into(),
+            ));
         };
         let dev = &mut rt.dev;
         let l = PleLaunch {
@@ -252,13 +260,21 @@ impl PleBufs {
     /// phải đã tính.
     pub(crate) fn finish(mut self) -> Result<Vec<f32>, GemvError> {
         if self.done != self.n {
-            return Err(GemvError::Device("PLE trên card chưa đủ lô".into()));
+            return Err(GemvError::Device(
+                llmk_env::tr!(
+                    "PLE trên card chưa đủ lô",
+                    "PLE on the card has not received the whole batch"
+                )
+                .into(),
+            ));
         }
         let mut hist = vec![0f32; self.launch.hist as usize * self.width];
         {
             let mut slot = access();
             let Some(rt) = slot.as_mut() else {
-                return Err(GemvError::Device("GPU đã tắt giữa lô".into()));
+                return Err(GemvError::Device(
+                    llmk_env::tr!("GPU đã tắt giữa lô", "GPU shut down mid-batch").into(),
+                ));
             };
             rt.dev
                 .ple_read(self.launch.ring, as_bytes_mut(&mut hist))

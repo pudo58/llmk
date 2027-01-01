@@ -180,9 +180,13 @@ impl GdnKernelOps for Device {
         let mut pnqk = u32::try_from(n_qk).unwrap_or(0);
         let mut peps = eps;
         let mut args = args![ps, pq, pk, pv, pz, pg, pb, pn, po, pd, pnqk, peps];
-        let grid = u32::try_from(n_v).map_err(|_| GpuError::msg("quá nhiều head"))?;
+        let grid = u32::try_from(n_v)
+            .map_err(|_| GpuError::msg(llmk_env::tr!("quá nhiều head", "too many heads")))?;
         if d != 128 {
-            return Err(GpuError::msg("gdn2 cần d = 128"));
+            return Err(GpuError::msg(llmk_env::tr!(
+                "gdn2 cần d = 128",
+                "gdn2 needs d = 128"
+            )));
         }
         let gdn = if self.silu_gate { K_GDN2_SILU } else { K_GDN2 };
         self.enqueue(self.kernels[gdn], grid, 512, &mut args)

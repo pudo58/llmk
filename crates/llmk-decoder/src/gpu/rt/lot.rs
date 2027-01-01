@@ -7,14 +7,17 @@ use super::*;
 /// Chạy `f` với runtime đang mở; card tắt giữa lượt là lỗi.
 fn with<T>(f: impl FnOnce(&mut Runtime) -> Result<T, GpuError>) -> Result<T, GemvError> {
     let mut slot = access();
-    let rt = slot
-        .as_mut()
-        .ok_or_else(|| GemvError::Device("GPU đã tắt giữa lượt".into()))?;
+    let rt = slot.as_mut().ok_or_else(|| {
+        GemvError::Device(llmk_env::tr!("GPU đã tắt giữa lượt", "GPU shut down mid-turn").into())
+    })?;
     f(rt).map_err(|err| GemvError::Device(err.msg))
 }
 
 fn gone(what: &str) -> GpuError {
-    GpuError::msg(format!("{what} không chạy được theo lô trên card"))
+    GpuError::msg(llmk_env::text!(
+        "{what} không chạy được theo lô trên card",
+        "{what} cannot run batched on the card"
+    ))
 }
 
 /// Vùng cho `n` token, trả địa chỉ residual `[n, hc, hidden]`. `None` khi thiếu VRAM.
@@ -69,7 +72,7 @@ pub(crate) fn lot_delta(job: &DeltaJob<'_>, n: usize) -> Result<(), GemvError> {
         let state = rt.ssm + (job.slot * job.n_v * job.d * job.d * 4) as u64;
         let [(ssm, _), (conv_base, _)] = rt.recurrent();
         if rt.ckpt.len() + 1 < n {
-            return Err(gone("mốc DeltaNet"));
+            return Err(gone(llmk_env::tr!("mốc DeltaNet", "DeltaNet mark")));
         }
         let saves: Vec<[u64; 2]> = rt.ckpt[..n - 1]
             .iter()

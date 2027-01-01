@@ -44,7 +44,8 @@ unsafe impl Sync for Block {}
 impl Block {
     fn new(bytes: usize) -> Result<Self, CacheError> {
         const PAGE: usize = 4096;
-        let no_ram = || CacheError::Io("hết RAM cho expert".into());
+        let no_ram =
+            || CacheError::Io(llmk_env::tr!("hết RAM cho expert", "out of RAM for experts").into());
         let layout =
             std::alloc::Layout::from_size_align(bytes.max(1), PAGE).map_err(|_| no_ram())?;
         // SAFETY: `layout` khác 0 byte.
@@ -120,7 +121,12 @@ pub(crate) struct LazyExperts {
 
 impl std::fmt::Debug for LazyExperts {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "LazyExperts({} lớp)", self.layers.len())
+        llmk_env::put!(
+            f,
+            "LazyExperts({} lớp)",
+            "LazyExperts({} layers)",
+            self.layers.len()
+        )
     }
 }
 
@@ -422,7 +428,9 @@ impl LazyExperts {
         let mut desk = self.desk();
         desk.stop = true;
         if self.left() > 0 {
-            desk.failed.get_or_insert("lượt nạp expert đã dừng".into());
+            desk.failed.get_or_insert(
+                llmk_env::tr!("lượt nạp expert đã dừng", "expert loading was stopped").into(),
+            );
         }
         drop(desk);
         self.arrived.notify_all();

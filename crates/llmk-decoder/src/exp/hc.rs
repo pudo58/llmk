@@ -24,7 +24,9 @@ pub fn mix(
 ) -> Result<Mix, ExpError> {
     let width = hc * hidden;
     if residual.len() != width {
-        return Err(ExpError::Layout("residual HC không khớp".into()));
+        return Err(ExpError::Layout(
+            llmk_env::tr!("residual HC không khớp", "HC residual mismatch").into(),
+        ));
     }
     let Some([down_w, up_w]) = weights.mix else {
         return plain(residual, weights, hc, hidden, with_inject, eps);
@@ -53,7 +55,10 @@ pub fn mix(
     }
     let norm = &weights.norm_f32;
     if norm.len() != width {
-        return Err(ExpError::Layout(format!("HC norm không dài {width}")));
+        return Err(ExpError::Layout(llmk_env::text!(
+            "HC norm không dài {width}",
+            "HC norm length is not {width}"
+        )));
     }
     let mut xn = vec![0f32; width];
     for s in 0..hc {
@@ -101,7 +106,13 @@ fn plain(
     eps: f32,
 ) -> Result<Mix, ExpError> {
     if hc != 1 || weights.norm_f32.len() != hidden {
-        return Err(ExpError::Layout("HC không trộn cần một luồng".into()));
+        return Err(ExpError::Layout(
+            llmk_env::tr!(
+                "HC không trộn cần một luồng",
+                "HC without mixing needs one stream"
+            )
+            .into(),
+        ));
     }
     let mut mixed = vec![0f32; hidden];
     rms_norm(residual, &weights.norm_f32, eps, &mut mixed)?;

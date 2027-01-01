@@ -168,7 +168,7 @@ pub fn decode_watched(
     }
     let load_secs = open.elapsed().as_secs_f64();
     if let Some(ids) = forced {
-        check_vocab(ids, dec.config().vocab, "ép")?;
+        check_vocab(ids, dec.config().vocab, llmk_env::tr!("ép", "forced"))?;
     }
     let turn = Turn {
         forced,
@@ -185,7 +185,11 @@ pub fn decode_watched(
 
 fn check_vocab(ids: &[u32], vocab: usize, source: &str) -> Result<(), DecodeError> {
     if let Some(&id) = ids.iter().find(|&&id| id as usize >= vocab) {
-        return Err(DecoderError::Layout(format!("ID {source} {id} vượt vocab {vocab}")).into());
+        return Err(DecoderError::Layout(llmk_env::text!(
+            "ID {source} {id} vượt vocab {vocab}",
+            "{source} ID {id} exceeds vocab {vocab}"
+        ))
+        .into());
     }
     Ok(())
 }
@@ -201,8 +205,9 @@ fn with_new_dump<T>(
     if let Err(err) = &result
         && let Err(cleanup) = std::fs::remove_file(path)
     {
-        return Err(DecoderError::Layout(format!(
+        return Err(DecoderError::Layout(llmk_env::text!(
             "{err}, không xóa được dump dở {}: {cleanup}",
+            "{err}, cannot delete the partial dump {}: {cleanup}",
             path.display()
         ))
         .into());
@@ -212,15 +217,23 @@ fn with_new_dump<T>(
 
 fn check_forced(prompt: usize, ctx: u32, max_new: u32, ids: &[u32]) -> Result<(), DecodeError> {
     if ids.is_empty() || ids.len() != max_new as usize {
-        return Err(
-            DecoderError::Layout(format!("cần đúng {max_new} ID ép, nhận {}", ids.len())).into(),
-        );
+        return Err(DecoderError::Layout(llmk_env::text!(
+            "cần đúng {max_new} ID ép, nhận {}",
+            "needs exactly {max_new} forced IDs, got {}",
+            ids.len()
+        ))
+        .into());
     }
     // Bước đầu lấy ID cuối prompt. ID ép cuối không cần nạp lại.
     if prompt == 0 || (prompt - 1).saturating_add(ids.len()) > ctx as usize {
-        return Err(
-            DecoderError::Layout("prompt rỗng hoặc ctx không đủ cho chuỗi ép".into()).into(),
-        );
+        return Err(DecoderError::Layout(
+            llmk_env::tr!(
+                "prompt rỗng hoặc ctx không đủ cho chuỗi ép",
+                "empty prompt or ctx too small for the forced sequence"
+            )
+            .into(),
+        )
+        .into());
     }
     Ok(())
 }
@@ -247,7 +260,7 @@ fn teacher_forcing_validates_length_and_uses_current_step_after_divergence() {
 fn check_ctx(ids: &[u32], ctx: u32) -> Result<(), DecodeError> {
     if ids.len() > usize::try_from(ctx).unwrap_or(usize::MAX) {
         return Err(DecodeError::Decoder(crate::decoder::DecoderError::Layout(
-            "prompt dài hơn ctx".into(),
+            llmk_env::tr!("prompt dài hơn ctx", "prompt is longer than ctx").into(),
         )));
     }
     Ok(())

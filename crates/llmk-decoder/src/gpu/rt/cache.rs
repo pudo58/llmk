@@ -115,8 +115,9 @@ impl ExpertCache for Runtime {
             max_cols = max_cols.max(mat.cols);
             // Kế hoạch chọn dạng theo số byte trong mục lục; byte thật phải khớp.
             if raw.len() as u64 != mat.src_bytes {
-                return Err(GpuError::msg(format!(
+                return Err(GpuError::msg(llmk_env::text!(
                     "{}: {} byte, kế hoạch ghim cần {}",
+                    "{}: {} bytes, the pin plan needs {}",
                     mat.name,
                     raw.len(),
                     mat.src_bytes

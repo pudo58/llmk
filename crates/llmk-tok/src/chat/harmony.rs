@@ -222,12 +222,18 @@ pub(super) fn build(
                     .iter()
                     .find(|call| call.id == message.id)
                     .or(asked.last())
-                    .ok_or(TokError::Chat("kết quả tool phải đứng sau lời gọi của nó"))?;
+                    .ok_or(TokError::Chat(llmk_env::tr!(
+                        "kết quả tool phải đứng sau lời gọi của nó",
+                        "a tool result must come after its call"
+                    )))?;
                 let from = format!("{FUNCTIONS}{} {TO}{ASSISTANT}", call.name);
                 out.turn(&from, Some(COMMENTARY), &quote(message.content))?;
             }
             Role::System => {
-                return Err(TokError::Chat("gpt-oss chỉ nhận system ở đầu hội thoại"));
+                return Err(TokError::Chat(llmk_env::tr!(
+                    "gpt-oss chỉ nhận system ở đầu hội thoại",
+                    "gpt-oss accepts system only at the start of the conversation"
+                )));
             }
         }
     }

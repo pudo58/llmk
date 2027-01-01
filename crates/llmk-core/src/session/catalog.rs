@@ -51,7 +51,12 @@ impl ExpertCatalog {
         let layer = self.by_layer.get(&key.layer);
         let parts = layer.filter(|_| key.expert < self.experts_per_layer);
         let parts = parts.and_then(|layer| <&[_; 3]>::try_from(&layer.parts[..]).ok());
-        let parts = parts.ok_or_else(|| CacheError::Io(format!("không có expert {key:?}")))?;
+        let parts = parts.ok_or_else(|| {
+            CacheError::Io(llmk_env::text!(
+                "không có expert {key:?}",
+                "no expert {key:?}"
+            ))
+        })?;
         let at =
             |&(_, base, len): &(u8, u64, usize)| (base + u64::from(key.expert) * len as u64, len);
         place(dst, parts.each_ref().map(at))
@@ -60,7 +65,11 @@ impl ExpertCatalog {
     pub fn build(index: &GgufIndex, plan: &FilePlan) -> Result<Self, SessionError> {
         if plan.unit != ExpertUnit::PerExpert {
             return Err(SessionError::ExpertLayout(
-                "session chỉ hỗ trợ metadata PerExpert (llama.block_count × expert_count)".into(),
+                llmk_env::tr!(
+                    "session chỉ hỗ trợ metadata PerExpert (llama.block_count × expert_count)",
+                    "session only supports PerExpert metadata (llama.block_count × expert_count)"
+                )
+                .into(),
             ));
         }
         let experts_per_layer = index
@@ -68,10 +77,14 @@ impl ExpertCatalog {
             .experts
             .and_then(|n| u32::try_from(n).ok())
             .filter(|n| *n > 0)
-            .ok_or_else(|| SessionError::ExpertLayout("thiếu expert_count".into()))?;
+            .ok_or_else(|| {
+                SessionError::ExpertLayout(
+                    llmk_env::tr!("thiếu expert_count", "missing expert_count").into(),
+                )
+            })?;
         if expert_bytes_in_file(index) == 0 {
             return Err(SessionError::ExpertLayout(
-                "file không có tensor expert".into(),
+                llmk_env::tr!("file không có tensor expert", "file has no expert tensors").into(),
             ));
         }
 
@@ -84,8 +97,9 @@ impl ExpertCatalog {
                 continue;
             };
             if !tensor.nbytes.is_multiple_of(experts_per_layer as u64) {
-                return Err(SessionError::ExpertLayout(format!(
+                return Err(SessionError::ExpertLayout(llmk_env::text!(
                     "tensor {} không chia hết cho {experts_per_layer} expert",
+                    "tensor {} does not divide evenly into {experts_per_layer} experts",
                     tensor.name
                 )));
             }
@@ -102,7 +116,11 @@ impl ExpertCatalog {
         }
         if by_layer.is_empty() {
             return Err(SessionError::ExpertLayout(
-                "không tìm được lớp nào từ tên tensor expert".into(),
+                llmk_env::tr!(
+                    "không tìm được lớp nào từ tên tensor expert",
+                    "no layer found in the expert tensor names"
+                )
+                .into(),
             ));
         }
         for slices in by_layer.values_mut() {
@@ -113,7 +131,9 @@ impl ExpertCatalog {
             .map(|layer| layer.parts.iter().map(|(_, _, len)| *len).sum::<usize>())
             .max()
             .filter(|n| *n > 0)
-            .ok_or_else(|| SessionError::ExpertLayout("expert rỗng".into()))?;
+            .ok_or_else(|| {
+                SessionError::ExpertLayout(llmk_env::tr!("expert rỗng", "empty expert").into())
+            })?;
         let _ = &plan.decision;
         Ok(Self {
             per_expert_bytes,
@@ -129,10 +149,12 @@ impl ExpertCatalog {
 
     /// Byte mỗi lát tensor expert trên lớp, thứ tự gate, up, down.
     pub fn part_byte_lens(&self, layer: u32) -> Result<Vec<usize>, SessionError> {
-        let slices = self
-            .by_layer
-            .get(&layer)
-            .ok_or_else(|| SessionError::ExpertLayout(format!("không có expert ở lớp {layer}")))?;
+        let slices = self.by_layer.get(&layer).ok_or_else(|| {
+            SessionError::ExpertLayout(llmk_env::text!(
+                "không có expert ở lớp {layer}",
+                "no experts in layer {layer}"
+            ))
+        })?;
         Ok(slices.parts.iter().map(|(_, _, len)| *len).collect())
     }
 
@@ -143,7 +165,13 @@ impl ExpertCatalog {
         dst: &mut [u8],
     ) -> Result<(), CacheError> {
         if dst.len() != self.slot_bytes() {
-            return Err(CacheError::Io("độ dài buffer expert không khớp".into()));
+            return Err(CacheError::Io(
+                llmk_env::tr!(
+                    "độ dài buffer expert không khớp",
+                    "expert buffer length mismatch"
+                )
+                .into(),
+            ));
         }
         if self.spread {
             for (offset, piece, need) in self.placed(key, dst)? {
@@ -151,14 +179,19 @@ impl ExpertCatalog {
             }
             return Ok(());
         }
-        let slices = self
-            .by_layer
-            .get(&key.layer)
-            .ok_or_else(|| CacheError::Io(format!("không có expert ở lớp {}", key.layer)))?;
+        let slices = self.by_layer.get(&key.layer).ok_or_else(|| {
+            CacheError::Io(llmk_env::text!(
+                "không có expert ở lớp {}",
+                "no experts in layer {}",
+                key.layer
+            ))
+        })?;
         if key.expert >= self.experts_per_layer {
-            return Err(CacheError::Io(format!(
+            return Err(CacheError::Io(llmk_env::text!(
                 "expert {} vượt {}",
-                key.expert, self.experts_per_layer
+                "expert {} is out of range ({} per layer)",
+                key.expert,
+                self.experts_per_layer
             )));
         }
         let expert = key.expert as usize;
@@ -166,7 +199,9 @@ impl ExpertCatalog {
         for (_, base, slice) in &slices.parts {
             let end = at + slice;
             if end > dst.len() {
-                return Err(CacheError::Io("expert vượt buffer".into()));
+                return Err(CacheError::Io(
+                    llmk_env::tr!("expert vượt buffer", "expert exceeds the buffer").into(),
+                ));
             }
             let offset = base
                 .checked_add(expert as u64 * *slice as u64)
@@ -189,7 +224,12 @@ impl ExpertCatalog {
             .by_layer
             .get(&key.layer)
             .filter(|_| key.expert < self.experts_per_layer)
-            .ok_or_else(|| CacheError::Io(format!("không có expert {key:?}")))?;
+            .ok_or_else(|| {
+                CacheError::Io(llmk_env::text!(
+                    "không có expert {key:?}",
+                    "no expert {key:?}"
+                ))
+            })?;
         let mut out = Vec::new();
         for &(_, base, len) in &slices.parts {
             let mut offset = base
@@ -198,9 +238,11 @@ impl ExpertCatalog {
             let mut left = len;
             while left > 0 {
                 let take = left.min(most);
-                let (piece, rest) = dst
-                    .split_at_mut_checked(take)
-                    .ok_or_else(|| CacheError::Io("expert vượt buffer".into()))?;
+                let (piece, rest) = dst.split_at_mut_checked(take).ok_or_else(|| {
+                    CacheError::Io(
+                        llmk_env::tr!("expert vượt buffer", "expert exceeds the buffer").into(),
+                    )
+                })?;
                 out.push((offset, piece));
                 (dst, left) = (rest, left - take);
                 offset += take as u64;
@@ -247,21 +289,26 @@ impl ExpertCatalog {
             }
             let e1 = items[j - 1].0.expert;
             if e1 >= self.experts_per_layer {
-                return Err(CacheError::Io(format!(
+                return Err(CacheError::Io(llmk_env::text!(
                     "expert {e1} vượt {}",
+                    "expert {e1} is out of range ({} per layer)",
                     self.experts_per_layer
                 )));
             }
-            let slices = self
-                .by_layer
-                .get(&layer)
-                .ok_or_else(|| CacheError::Io(format!("không có expert ở lớp {layer}")))?;
+            let slices = self.by_layer.get(&layer).ok_or_else(|| {
+                CacheError::Io(llmk_env::text!(
+                    "không có expert ở lớp {layer}",
+                    "no experts in layer {layer}"
+                ))
+            })?;
             let span = (e1 - e0 + 1) as usize;
             let mut at = 0;
             for (_, base, slice) in &slices.parts {
                 let slice = *slice;
                 if at + slice > len {
-                    return Err(CacheError::Io("expert vượt buffer".into()));
+                    return Err(CacheError::Io(
+                        llmk_env::tr!("expert vượt buffer", "expert exceeds the buffer").into(),
+                    ));
                 }
                 let bytes = span.checked_mul(slice).ok_or(CacheError::Overflow)?;
                 if tmp.len() < bytes {

@@ -64,8 +64,14 @@ impl Layers {
         for mat in mats {
             if let Some(layer) = llmk_core::block_layer(&mat.name) {
                 let slot = all.get_mut(layer as usize);
-                slot.ok_or_else(|| GpuError::msg(format!("{} ngoài số lớp", mat.name)))?
-                    .push(mat);
+                slot.ok_or_else(|| {
+                    GpuError::msg(llmk_env::text!(
+                        "{} ngoài số lớp",
+                        "{} is outside the layer count",
+                        mat.name
+                    ))
+                })?
+                .push(mat);
             }
         }
         let mut out = Self {
@@ -99,7 +105,11 @@ impl Layers {
                     DevForm::Q8 => DevKind::Q8,
                     // Phải giải lúc chép: không vào ô khách được.
                     DevForm::F16 => {
-                        return Err(GpuError::msg(format!("{} không chia lớp được", mat.name)));
+                        return Err(GpuError::msg(llmk_env::text!(
+                            "{} không chia lớp được",
+                            "{} cannot be split by layer",
+                            mat.name
+                        )));
                     }
                 };
                 layer.push(LayerMat {

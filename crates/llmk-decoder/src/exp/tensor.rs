@@ -30,8 +30,9 @@ impl Matrix {
 
     fn check(self, x: &[f32], y: &[f32]) -> Result<(), ExpError> {
         if x.len() != self.cols || y.len() != self.rows {
-            return Err(ExpError::Layout(format!(
+            return Err(ExpError::Layout(llmk_env::text!(
                 "GEMV {}×{} nhận x={}, y={}",
+                "GEMV {}×{} got x={}, y={}",
                 self.rows,
                 self.cols,
                 x.len(),
@@ -69,8 +70,12 @@ pub fn gemv_many<const N: usize>(
 /// Kind::Conv chấp nhận cả f16 và f32. Chuẩn hóa một lần trước khi ghim.
 pub fn f32_named(session: &Session, name: &str) -> Result<Vec<f32>, ExpError> {
     let ty = tensor(session, name)?.ty;
-    decode_vector(ty, session.resident_tensor(name)?)
-        .ok_or_else(|| ExpError::Layout(format!("{name} không phải vector f16/f32 hợp lệ")))
+    decode_vector(ty, session.resident_tensor(name)?).ok_or_else(|| {
+        ExpError::Layout(llmk_env::text!(
+            "{name} không phải vector f16/f32 hợp lệ",
+            "{name} is not a valid f16/f32 vector"
+        ))
+    })
 }
 
 fn decode_vector(ty: GgmlType, bytes: &[u8]) -> Option<Vec<f32>> {
@@ -101,24 +106,40 @@ fn tensor<'a>(session: &'a Session, name: &str) -> Result<&'a llmk_core::TensorI
         .tensors
         .iter()
         .find(|t| t.name == name)
-        .ok_or_else(|| ExpError::Layout(format!("thiếu tensor {name}")))
+        .ok_or_else(|| {
+            ExpError::Layout(llmk_env::text!(
+                "thiếu tensor {name}",
+                "missing tensor {name}"
+            ))
+        })
 }
 
 pub fn dtype_named(session: &Session, name: &str) -> Result<GemvDType, ExpError> {
     let tensor = tensor(session, name)?;
-    ggml_gemv_dtype(tensor.ty).ok_or_else(|| ExpError::Layout(format!("{name} chưa có GEMV")))
+    ggml_gemv_dtype(tensor.ty).ok_or_else(|| {
+        ExpError::Layout(llmk_env::text!(
+            "{name} chưa có GEMV",
+            "{name} has no GEMV yet"
+        ))
+    })
 }
 
 fn mat_shape(session: &Session, name: &str) -> Result<(GemvDType, usize, usize), ExpError> {
     let tensor = tensor(session, name)?;
-    let ty = ggml_gemv_dtype(tensor.ty)
-        .ok_or_else(|| ExpError::Layout(format!("{name} dtype {:?} chưa có GEMV", tensor.ty)))?;
-    let cols =
-        usize::try_from(tensor.dims[0]).map_err(|_| ExpError::Layout(format!("{name} cột")))?;
+    let ty = ggml_gemv_dtype(tensor.ty).ok_or_else(|| {
+        ExpError::Layout(llmk_env::text!(
+            "{name} dtype {:?} chưa có GEMV",
+            "{name} dtype {:?} has no GEMV yet",
+            tensor.ty
+        ))
+    })?;
+    let cols = usize::try_from(tensor.dims[0])
+        .map_err(|_| ExpError::Layout(llmk_env::text!("{name} cột", "{name} columns")))?;
     let rows = if tensor.dims.len() == 1 {
         1
     } else {
-        usize::try_from(tensor.dims[1]).map_err(|_| ExpError::Layout(format!("{name} hàng")))?
+        usize::try_from(tensor.dims[1])
+            .map_err(|_| ExpError::Layout(llmk_env::text!("{name} hàng", "{name} rows")))?
     };
     Ok((ty, rows, cols))
 }

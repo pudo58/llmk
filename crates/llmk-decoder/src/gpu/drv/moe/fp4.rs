@@ -90,7 +90,12 @@ impl Areas {
 }
 
 fn small(n: usize) -> Result<u32, GpuError> {
-    u32::try_from(n).map_err(|_| GpuError::msg("expert MXFP4 quá lớn"))
+    u32::try_from(n).map_err(|_| {
+        GpuError::msg(llmk_env::tr!(
+            "expert MXFP4 quá lớn",
+            "MXFP4 expert is too large"
+        ))
+    })
 }
 
 /// Từng kernel của `mxfp4.ptx`. `fp4_rows` và `fp4_add` cũng đệm cột và cộng bias cho attention của gpt-oss.
@@ -133,7 +138,10 @@ pub(crate) trait Fp4Kernels {
 impl Fp4Kernels for Device {
     fn fp4_gemv(&self, w: u64, x: u64, y: u64, rows: usize, cols: usize) -> Result<(), GpuError> {
         if !rows.is_multiple_of(16) || !cols.is_multiple_of(32) || !x.is_multiple_of(4) {
-            return Err(GpuError::msg("expert MXFP4 lệch kích thước"));
+            return Err(GpuError::msg(llmk_env::tr!(
+                "expert MXFP4 lệch kích thước",
+                "MXFP4 expert size mismatch"
+            )));
         }
         let (mut pw, mut px, mut py, mut pcols) = (w, x, y, small(cols)?);
         let mut args = args![pw, px, py, pcols];

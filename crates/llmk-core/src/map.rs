@@ -24,7 +24,7 @@ impl FileMap {
     pub(crate) fn open(file: File) -> io::Result<Self> {
         let len = usize::try_from(file.metadata()?.len()).map_err(io::Error::other)?;
         if len == 0 {
-            return Err(io::Error::other("file rỗng"));
+            return Err(io::Error::other(llmk_env::tr!("file rỗng", "empty file")));
         }
         let ptr = sys::map(&file, len)?;
         Ok(Self {
@@ -245,7 +245,10 @@ mod sys {
     pub(super) fn prefetch(_ptr: *const u8, _ranges: &[Range<usize>]) {}
 
     pub(super) fn map(_file: &File, _len: usize) -> io::Result<*const u8> {
-        Err(io::Error::other("chưa hỗ trợ ánh xạ file trên hệ này"))
+        Err(io::Error::other(llmk_env::tr!(
+            "chưa hỗ trợ ánh xạ file trên hệ này",
+            "file mapping is not supported on this system yet"
+        )))
     }
 
     pub(super) fn unmap(_ptr: *const u8, _len: usize) {}

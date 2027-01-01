@@ -117,11 +117,18 @@ pub(crate) fn chat_answer(
 /// Vì sao chưa có câu trả lời và cách chữa. `max_new` và `ctx` là tên giới hạn ở nơi gọi.
 pub(crate) fn no_answer(n: usize, finish: Finish, max_new: &str, ctx: &str) -> String {
     let fix = match finish {
-        Finish::Ctx => format!("hết ctx, tăng {ctx}"),
-        Finish::End => "model dừng trước thẻ đóng, thử tắt thinking".into(),
-        Finish::MaxNew | Finish::Stopped => format!("tăng {max_new}"),
+        Finish::Ctx => llmk_env::text!("hết ctx, tăng {ctx}", "ctx ran out, raise {ctx}"),
+        Finish::End => llmk_env::tr!(
+            "model dừng trước thẻ đóng, thử tắt thinking",
+            "the model stopped before the closing tag, try turning thinking off"
+        )
+        .into(),
+        Finish::MaxNew | Finish::Stopped => llmk_env::text!("tăng {max_new}", "raise {max_new}"),
     };
-    format!("chưa hết phần thinking sau {n} token, {fix}")
+    llmk_env::text!(
+        "chưa hết phần thinking sau {n} token, {fix}",
+        "thinking not finished after {n} tokens, {fix}"
+    )
 }
 
 /// `run --json`. `token_ids` giữ toàn bộ ID, `text` chỉ gồm phần mới sinh trước EOS.
@@ -161,9 +168,15 @@ fn render(
     json: bool,
     view: View,
 ) -> Result<(String, Option<usize>), Stop> {
-    let generated = all
-        .get(prompt_len..)
-        .ok_or_else(|| Stop::Data("dãy ID trả về ngắn hơn prompt".into()))?;
+    let generated = all.get(prompt_len..).ok_or_else(|| {
+        Stop::Data(
+            llmk_env::tr!(
+                "dãy ID trả về ngắn hơn prompt",
+                "the returned ID sequence is shorter than the prompt"
+            )
+            .into(),
+        )
+    })?;
     let raw = matches!(view, View::Raw);
     let mut answer = Answer::new(tok, display, view);
     let mut text = String::new();

@@ -17,9 +17,13 @@ pub(super) fn turns(
         message.role == Role::User
             && !(text.starts_with(TOOL_RESPONSE) && text.ends_with(TOOL_RESPONSE_END))
     };
-    let last_query = messages.iter().rposition(asks).ok_or(TokError::Chat(
-        "Qwen3.6 không có câu hỏi user ngoài tool_response",
-    ))?;
+    let last_query = messages
+        .iter()
+        .rposition(asks)
+        .ok_or(TokError::Chat(llmk_env::tr!(
+            "Qwen3.6 không có câu hỏi user ngoài tool_response",
+            "Qwen3.6 has no user question other than tool_response"
+        )))?;
     if !tools.is_empty() {
         let system = match messages[0].role {
             Role::System => trim(messages[0].content),
@@ -31,7 +35,10 @@ pub(super) fn turns(
         let content = trim(message.content);
         match message.role {
             Role::System if at > 0 => {
-                return Err(TokError::Chat("Qwen3.6 chỉ nhận system ở đầu hội thoại"));
+                return Err(TokError::Chat(llmk_env::tr!(
+                    "Qwen3.6 chỉ nhận system ở đầu hội thoại",
+                    "Qwen3.6 accepts system only at the start of the conversation"
+                )));
             }
             // Đã nằm trong lượt khai báo tool.
             Role::System if !tools.is_empty() => {}

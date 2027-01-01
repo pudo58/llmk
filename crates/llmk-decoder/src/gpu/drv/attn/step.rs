@@ -154,10 +154,16 @@ pub(super) fn run(
     meta: &mut Vec<f32>,
 ) -> Result<u64, GpuError> {
     let Some(&entry) = dev.attn_kv.get(j.slot) else {
-        return Err(GpuError::msg("KV attention chưa cấp"));
+        return Err(GpuError::msg(llmk_env::tr!(
+            "KV attention chưa cấp",
+            "attention KV not allocated"
+        )));
     };
     if !fits(dev, j, entry) {
-        return Err(GpuError::msg("attention trên card lệch kích thước"));
+        return Err(GpuError::msg(llmk_env::tr!(
+            "attention trên card lệch kích thước",
+            "on-card attention size mismatch"
+        )));
     }
     dev.bind()?;
     let t = Tmp::new(j, entry.2 + 1);
@@ -382,7 +388,10 @@ fn pick(
         j.sel.to_vec()
     };
     if selected.is_empty() {
-        return Err(GpuError::msg("thiếu vị trí attention sparse"));
+        return Err(GpuError::msg(llmk_env::tr!(
+            "thiếu vị trí attention sparse",
+            "missing sparse attention positions"
+        )));
     }
     // Chuỗi dài: `selected` là ô trong vùng của lớp, không phải vị trí.
     let last = if dev.long_on() { kv.cap - 1 } else { kv.have };

@@ -42,8 +42,9 @@ fn main() -> ExitCode {
 }
 
 fn run() -> Result<(), Stop> {
+    llmk_env::choose_lang();
     for warning in llmk_env::check() {
-        eprintln!("llmk: cảnh báo: {warning}");
+        llmk_env::say!("llmk: cảnh báo: {warning}", "llmk: warning: {warning}");
     }
     let args: Vec<String> = env::args().skip(1).collect();
     match parse(&args)? {
@@ -54,7 +55,10 @@ fn run() -> Result<(), Stop> {
                 .map_err(|err| Stop::Data(err.to_string()))?;
             print_probe(&report);
             if let Err(err) = &report.disk {
-                return Err(Stop::Data(format!("đọc thẳng đĩa thất bại: {err}")));
+                return Err(Stop::Data(llmk_env::text!(
+                    "đọc thẳng đĩa thất bại: {err}",
+                    "direct disk read failed: {err}"
+                )));
             }
         }
         Cmd::Tensors { model } => {
@@ -91,11 +95,23 @@ fn run() -> Result<(), Stop> {
                 let report = vram_report(&index).map_err(Stop::Data)?;
                 print_vram(&report);
                 if !report.pinned_fits() && report.split.is_none() {
-                    return Err(Stop::Data("VRAM không chứa phần resident đã ghim".into()));
+                    return Err(Stop::Data(
+                        llmk_env::tr!(
+                            "VRAM không chứa phần resident đã ghim",
+                            "VRAM cannot hold the pinned resident part"
+                        )
+                        .into(),
+                    ));
                 }
             }
             if !plan.decision.can_run() {
-                return Err(Stop::Data("trần RAM không chứa phần resident".into()));
+                return Err(Stop::Data(
+                    llmk_env::tr!(
+                        "trần RAM không chứa phần resident",
+                        "RAM budget cannot hold the resident part"
+                    )
+                    .into(),
+                ));
             }
         }
         Cmd::Tokenize { model, prompt } => {
@@ -135,8 +151,9 @@ pub(crate) fn warn_ram(ram: u64) {
         && status.total_bytes > 0
         && ram > status.total_bytes
     {
-        eprintln!(
+        llmk_env::say!(
             "llmk: cảnh báo: --ram {:.1} GiB lớn hơn RAM của máy ({:.1} GiB)",
+            "llmk: warning: --ram {:.1} GiB is larger than the machine's RAM ({:.1} GiB)",
             ram as f64 / llmk_consts::cli::print::GIB,
             status.total_bytes as f64 / llmk_consts::cli::print::GIB
         );
@@ -152,8 +169,9 @@ fn probe_config(ssd_file_mib: u64) -> ProbeConfig {
 
 fn run_or_bench(mut job: args::Job, prompt: Prompt, bench: bool) -> Result<(), Stop> {
     if !job.model.is_file() {
-        return Err(Stop::Data(format!(
+        return Err(Stop::Data(llmk_env::text!(
             "không thấy model {}",
+            "model {} not found",
             job.model.display()
         )));
     }
@@ -161,8 +179,11 @@ fn run_or_bench(mut job: args::Job, prompt: Prompt, bench: bool) -> Result<(), S
     let (ids, tok) = text::load(&job.model, prompt.source, prompt.special, chat)?;
     if ids.is_empty() {
         let why = match tok {
-            Some(_) => "prompt rỗng sau khi mã hoá",
-            None => "file ID rỗng",
+            Some(_) => llmk_env::tr!(
+                "prompt rỗng sau khi mã hoá",
+                "prompt is empty after encoding"
+            ),
+            None => llmk_env::tr!("file ID rỗng", "ID file is empty"),
         };
         return Err(Stop::Data(why.into()));
     }
@@ -181,7 +202,13 @@ fn run_or_bench(mut job: args::Job, prompt: Prompt, bench: bool) -> Result<(), S
     let prompt_len = ids.len();
     let tok_text = tok.is_some();
     if job.ctx == 0 && !job.auto.ctx || job.max_new == 0 && !job.auto.max_new {
-        return Err(Stop::Usage("ctx và max-new phải lớn hơn 0".into()));
+        return Err(Stop::Usage(
+            llmk_env::tr!(
+                "ctx và max-new phải lớn hơn 0",
+                "ctx and max-new must be greater than 0"
+            )
+            .into(),
+        ));
     }
     auto::settle(
         &mut job,
@@ -201,7 +228,13 @@ fn run_or_bench(mut job: args::Job, prompt: Prompt, bench: bool) -> Result<(), S
     let plan = plan_file(&index, job.ram, state).map_err(|err| Stop::Data(err.to_string()))?;
     if !plan.decision.can_run() {
         print_plan(&index, job.ram, state, &plan, None);
-        return Err(Stop::Data("trần RAM không chứa phần resident".into()));
+        return Err(Stop::Data(
+            llmk_env::tr!(
+                "trần RAM không chứa phần resident",
+                "RAM budget cannot hold the resident part"
+            )
+            .into(),
+        ));
     }
     let mut live = match &tok {
         Some(tok) if prompt.output == Output::Text => {
@@ -248,8 +281,9 @@ fn run_or_bench(mut job: args::Job, prompt: Prompt, bench: bool) -> Result<(), S
     if bench {
         print::eprint_timing(&timing);
     } else if timing.finish == Finish::Ctx {
-        eprintln!(
+        llmk_env::say!(
             "llmk: hết ctx sau {} token mới, chưa đủ --max-new. Tăng --ctx để sinh tiếp.",
+            "llmk: ctx ran out after {} new tokens, before reaching --max-new. Raise --ctx to generate more.",
             timing.gen_tokens
         );
     }

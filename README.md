@@ -75,7 +75,7 @@ llmk api --model Qwen4-35B-A3B-Q4_K_M.gguf
 llmk run --chat --model Qwen4-35B-A3B-Q4_K_M.gguf --prompt "Hello"
 ```
 
-llmk chooses the card, RAM budget and context for your machine and prints what it chose. Every command and setting is in the [guide](docs/GUIDE.md).
+llmk chooses the card, RAM budget and context for your machine and prints what it chose. Every command and setting is in the [guide](docs/GUIDE.md). Messages are in English, or in Vietnamese on a Vietnamese system; `LLMK_LANG=en` or `vi` chooses.
 
 To build from source you need Rust 1.98.1 (pinned in `rust-toolchain.toml`). The binary is written to `target/release/llmk`:
 

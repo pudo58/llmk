@@ -153,7 +153,10 @@ impl GdnOps for Device {
         let d = job.d;
         let n_qk = job.n_qk;
         if d != 128 || n_qk == 0 || job.state == 0 {
-            return Err(GpuError::msg("GDN chỉ chạy head 128"));
+            return Err(GpuError::msg(llmk_env::tr!(
+                "GDN chỉ chạy head 128",
+                "GDN only runs with head 128"
+            )));
         }
         let n_v = job.g.len();
         if job.q.len() != n_qk * d
@@ -165,7 +168,10 @@ impl GdnOps for Device {
             || job.out.len() != n_v * d
             || n_v == 0
         {
-            return Err(GpuError::msg("GDN lệch kích thước"));
+            return Err(GpuError::msg(llmk_env::tr!(
+                "GDN lệch kích thước",
+                "GDN size mismatch"
+            )));
         }
         let off_q = 0usize;
         let off_k = n_qk * d;
@@ -198,11 +204,13 @@ impl GdnOps for Device {
         let mut pnqk = u32::try_from(n_qk).unwrap_or(0);
         let mut peps = job.eps;
         let mut args = args![ps, pq, pk, pv, pz, pg, pb, pn, po, pd, pnqk, peps];
-        let grid = u32::try_from(n_v).map_err(|_| GpuError::msg("quá nhiều head"))?;
+        let grid = u32::try_from(n_v)
+            .map_err(|_| GpuError::msg(llmk_env::tr!("quá nhiều head", "too many heads")))?;
         if d == 128 {
             self.enqueue(self.kernels[K_GDN2], grid, 512, &mut args)?;
         } else {
-            let block = u32::try_from(d).map_err(|_| GpuError::msg("head quá dài"))?;
+            let block = u32::try_from(d)
+                .map_err(|_| GpuError::msg(llmk_env::tr!("head quá dài", "head too long")))?;
             self.enqueue(self.kernels[K_GDN], grid, block, &mut args)?;
         }
         self.stream_sync()?;
@@ -236,7 +244,10 @@ impl GdnOps for Device {
             || conv_w.len() != k.saturating_mul(channels)
             || qkv.rows < channels
         {
-            return Err(GpuError::msg("DeltaNet phase 1 lệch kích thước"));
+            return Err(GpuError::msg(llmk_env::tr!(
+                "DeltaNet phase 1 lệch kích thước",
+                "DeltaNet phase 1 size mismatch"
+            )));
         }
         self.bind()?;
         self.grow_x(x_len.saturating_mul(4))?;
@@ -265,7 +276,10 @@ impl GdnOps for Device {
         let (_, rank, hc, _) = self.hc_shape;
         let inj_len = inject.as_ref().map_or(0, |i| i.len());
         if inject.is_some() && (self.hcb == 0 || inj_len != hc) {
-            return Err(GpuError::msg("đọc HC lệch kích thước"));
+            return Err(GpuError::msg(llmk_env::tr!(
+                "đọc HC lệch kích thước",
+                "HC read size mismatch"
+            )));
         }
         let ba_bytes = ba.len().saturating_mul(4);
         self.ensure_readback(ba_bytes.saturating_add(inj_len.saturating_mul(4)))?;
@@ -325,10 +339,16 @@ impl GdnOps for Device {
             || proj.cols != n_v.saturating_mul(d)
             || y.as_ref().is_some_and(|y| y.len() != proj.rows)
         {
-            return Err(GpuError::msg("DeltaNet phase 2 lệch kích thước"));
+            return Err(GpuError::msg(llmk_env::tr!(
+                "DeltaNet phase 2 lệch kích thước",
+                "DeltaNet phase 2 size mismatch"
+            )));
         }
         if proj.rows.saturating_mul(4) > self.y_cap {
-            return Err(GpuError::msg("buffer qkv không đủ chỗ cho ssm_out"));
+            return Err(GpuError::msg(llmk_env::tr!(
+                "buffer qkv không đủ chỗ cho ssm_out",
+                "qkv buffer has no room for ssm_out"
+            )));
         }
         self.grow_x(n_v.saturating_mul(d).saturating_mul(4))?;
         let o = self.x;
@@ -371,7 +391,10 @@ impl GdnOps for Device {
         qkv_pre: u64,
     ) -> Result<u64, GpuError> {
         if k == 0 || d != 128 || xp == 0 || conv_ptr == 0 || qkv.rows < channels {
-            return Err(GpuError::msg("DeltaNet tail lệch kích thước"));
+            return Err(GpuError::msg(llmk_env::tr!(
+                "DeltaNet tail lệch kích thước",
+                "DeltaNet tail size mismatch"
+            )));
         }
         self.bind()?;
         self.grow_y(qkv.rows.saturating_mul(4))?;
@@ -421,7 +444,10 @@ impl GdnOps for Device {
             || !qstride.is_multiple_of(16)
             || !ostride.is_multiple_of(16)
         {
-            return Err(GpuError::msg("DeltaNet tail theo lô lệch kích thước"));
+            return Err(GpuError::msg(llmk_env::tr!(
+                "DeltaNet tail theo lô lệch kích thước",
+                "batched DeltaNet tail size mismatch"
+            )));
         }
         self.bind()?;
         // [gates của n token | norm] trong buffer `x` (không dùng khi `proj` hoãn): một HtoD.

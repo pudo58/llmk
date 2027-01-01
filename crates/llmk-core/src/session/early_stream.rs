@@ -45,7 +45,11 @@ pub(super) fn stream<R>(
 ) -> Result<R, SessionError> {
     let (Some(early), Some(catalog)) = (&mut session.early, &session.catalog) else {
         return Err(SessionError::ExpertLayout(
-            "phiên không có luồng đọc expert".into(),
+            llmk_env::tr!(
+                "phiên không có luồng đọc expert",
+                "session has no expert reader thread"
+            )
+            .into(),
         ));
     };
     let cache = &mut session.expert_cache;

@@ -223,7 +223,7 @@ impl DecodeSession {
         check_forced(ids.len(), ctx, max_new, forced)?;
         let vocab = self.dec.config().vocab;
         check_vocab(ids, vocab, "prompt")?;
-        check_vocab(forced, vocab, "ép")?;
+        check_vocab(forced, vocab, llmk_env::tr!("ép", "forced"))?;
         self.begin(keep_experts)?;
         with_new_dump(path, |file| {
             let turn = Turn {

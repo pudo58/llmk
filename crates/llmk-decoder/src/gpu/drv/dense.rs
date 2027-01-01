@@ -68,18 +68,31 @@ impl DenseOps for Device {
                 });
             }
             DevKind::Q8 => return self.launch_q8deq(mat.ptr, dst, mat.rows * mat.cols),
-            _ => return Err(GpuError::msg("dense cần Q4_K/Q6_K/Q8_0/F16")),
+            _ => {
+                return Err(GpuError::msg(llmk_env::tr!(
+                    "dense cần Q4_K/Q6_K/Q8_0/F16",
+                    "dense needs Q4_K/Q6_K/Q8_0/F16"
+                )));
+            }
         };
         self.launch_dequant(mat.ptr, dst, (mat.rows * mat.cols / 256) as u32, kind)
     }
 
     fn launch_q8deq(&self, src: u64, dst: u64, n: usize) -> Result<(), GpuError> {
         if !n.is_multiple_of(32) {
-            return Err(GpuError::msg("Q8_0 không đủ khối 32"));
+            return Err(GpuError::msg(llmk_env::tr!(
+                "Q8_0 không đủ khối 32",
+                "Q8_0 does not fill blocks of 32"
+            )));
         }
         let mut psrc = src;
         let mut pdst = dst;
-        let mut pn = u32::try_from(n).map_err(|_| GpuError::msg("Q8_0 quá nhiều phần tử"))?;
+        let mut pn = u32::try_from(n).map_err(|_| {
+            GpuError::msg(llmk_env::tr!(
+                "Q8_0 quá nhiều phần tử",
+                "too many Q8_0 elements"
+            ))
+        })?;
         self.enqueue(
             self.kernels[K_Q8DEQ],
             pn.div_ceil(256),
@@ -92,7 +105,12 @@ impl DenseOps for Device {
         let kind = match mat.kind {
             DevKind::Q4 => 0,
             DevKind::Q6 => 1,
-            _ => return Err(GpuError::msg("dense cần Q4_K/Q6_K")),
+            _ => {
+                return Err(GpuError::msg(llmk_env::tr!(
+                    "dense cần Q4_K/Q6_K",
+                    "dense needs Q4_K/Q6_K"
+                )));
+            }
         };
         let mut psrc = mat.ptr;
         let mut phi = dst_hi;
@@ -126,7 +144,10 @@ impl DenseOps for Device {
             || !width.is_multiple_of(256)
             || !cols.is_multiple_of(TILE_N)
         {
-            return Err(GpuError::msg("dense split lệch kích thước"));
+            return Err(GpuError::msg(llmk_env::tr!(
+                "dense split lệch kích thước",
+                "dense split size mismatch"
+            )));
         }
         let mut m = rows as u32;
         let n = cols as u32;
@@ -152,7 +173,10 @@ impl DenseOps for Device {
                 let (mut py, mut pm, mut pn, mut pk) = (y, rows as u32, cols as u32, width as u32);
                 if let Some((mut part, splits)) = split_k {
                     if splits <= 1 || !width.is_multiple_of(splits * 16) {
-                        return Err(GpuError::msg("split-K lệch kích thước"));
+                        return Err(GpuError::msg(llmk_env::tr!(
+                            "split-K lệch kích thước",
+                            "split-K size mismatch"
+                        )));
                     }
                     let mut k_seg = (width / splits) as u32;
                     let mut splits_u32 = splits as u32;
@@ -231,7 +255,10 @@ impl DenseOps for Device {
             || !width.is_multiple_of(256)
             || !cols.is_multiple_of(tile_n)
         {
-            return Err(GpuError::msg("dense lệch kích thước"));
+            return Err(GpuError::msg(llmk_env::tr!(
+                "dense lệch kích thước",
+                "dense size mismatch"
+            )));
         }
         let mut m = rows as u32;
         let mut k = width as u32;

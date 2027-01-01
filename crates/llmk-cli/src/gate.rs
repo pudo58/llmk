@@ -7,9 +7,12 @@ use crate::{args::Job, error::Stop, ids::read_ids, print, tune};
 fn dump_key(dump: &str) -> Result<PathBuf, Stop> {
     // Tệp đích chưa tồn tại. Phân giải thư mục cha, kể cả symlink và "..".
     let path = Path::new(dump);
-    let name = path
-        .file_name()
-        .ok_or_else(|| Stop::Data(format!("đường dump không hợp lệ: {dump}")))?;
+    let name = path.file_name().ok_or_else(|| {
+        Stop::Data(llmk_env::text!(
+            "đường dump không hợp lệ: {dump}",
+            "invalid dump path: {dump}"
+        ))
+    })?;
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -32,29 +35,46 @@ fn entries(text: &str) -> Result<Vec<[&str; 3]>, Stop> {
         }
         let fields: Vec<_> = line.split('\t').collect();
         let [prompt, force, dump] = fields.as_slice() else {
-            return Err(Stop::Data(format!("dòng {} cần 3 cột TSV", i + 1)));
+            return Err(Stop::Data(llmk_env::text!(
+                "dòng {} cần 3 cột TSV",
+                "line {} needs 3 TSV columns",
+                i + 1
+            )));
         };
         if fields.iter().any(|s| s.trim().is_empty()) || !outputs.insert(dump_key(dump)?) {
-            return Err(Stop::Data(format!(
+            return Err(Stop::Data(llmk_env::text!(
                 "dòng {} có cột trống hoặc dump lặp",
+                "line {} has an empty column or a duplicate dump",
                 i + 1
             )));
         }
         rows.push([*prompt, *force, *dump]);
     }
     if rows.is_empty() {
-        return Err(Stop::Data("--gate-list rỗng".into()));
+        return Err(Stop::Data(
+            llmk_env::tr!("--gate-list rỗng", "--gate-list is empty").into(),
+        ));
     }
     Ok(rows)
 }
 
 pub(crate) fn run(job: Job, list: &Path, warm: bool) -> Result<(), Stop> {
     if job.ctx == 0 || job.max_new == 0 {
-        return Err(Stop::Usage("ctx và max-new phải lớn hơn 0".into()));
+        return Err(Stop::Usage(
+            llmk_env::tr!(
+                "ctx và max-new phải lớn hơn 0",
+                "ctx and max-new must be greater than 0"
+            )
+            .into(),
+        ));
     }
     if llmk_env::LOGITS_DUMP.is_set() {
         return Err(Stop::Usage(
-            "--gate-list đã có đường dump, bỏ LLMK_LOGITS_DUMP".into(),
+            llmk_env::tr!(
+                "--gate-list đã có đường dump, bỏ LLMK_LOGITS_DUMP",
+                "--gate-list already has dump paths, unset LLMK_LOGITS_DUMP"
+            )
+            .into(),
         ));
     }
     let text = crate::ids::read_text(list)?;

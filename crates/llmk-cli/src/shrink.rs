@@ -49,8 +49,9 @@ fn run(model: &Path, out: &Path) -> Result<(), String> {
     let part = PathBuf::from(part);
     for path in [out, &part] {
         if path.exists() {
-            return Err(format!(
+            return Err(llmk_env::text!(
                 "{} đã có, hãy chọn tên khác hoặc xoá nó trước",
+                "{} already exists, choose another name or delete it first",
                 path.display()
             ));
         }
@@ -64,15 +65,17 @@ fn run(model: &Path, out: &Path) -> Result<(), String> {
     if let Some(free) = llmk_core::disk_free(dir)
         && free < len
     {
-        return Err(format!(
+        return Err(llmk_env::text!(
             "ổ chứa {} còn {:.1} GiB, cần {:.1} GiB",
+            "the drive holding {} has {:.1} GiB free, needs {:.1} GiB",
             out.display(),
             free as f64 / GIB,
             len as f64 / GIB
         ));
     }
-    eprintln!(
+    llmk_env::say!(
         "llmk: nén {} tensor Q6_K xuống Q4_K, ghi {:.1} GiB",
+        "llmk: packing {} Q6_K tensors down to Q4_K, writing {:.1} GiB",
         moves.iter().filter(|m| m.pack).count(),
         len as f64 / GIB
     );
@@ -84,15 +87,20 @@ fn run(model: &Path, out: &Path) -> Result<(), String> {
         });
     let loss = done.map_err(|err| {
         let _ = fs::remove_file(&part);
-        format!("không ghi được {}: {err}", out.display())
+        llmk_env::text!(
+            "không ghi được {}: {err}",
+            "cannot write {}: {err}",
+            out.display()
+        )
     })?;
-    println!(
+    llmk_env::show!(
         "phần nén lại lệch {:.2}% so với file cũ; {:.2} GiB -> {:.2} GiB",
+        "the repacked part differs from the original file by {:.2}%; {:.2} GiB -> {:.2} GiB",
         loss * 100.,
         index.file_len as f64 / GIB,
         len as f64 / GIB
     );
-    println!("xong: {}", out.display());
+    llmk_env::show!("xong: {}", "done: {}", out.display());
     Ok(())
 }
 
@@ -109,7 +117,11 @@ fn wanted(tensor: &TensorInfo) -> bool {
 /// `gate`, `up` nhẹ hoặc nặng hơn Q4_K là bản nén khác, chưa đo chất lượng khi thu nhỏ.
 fn plan(index: &GgufIndex) -> Result<(Vec<Move<'_>>, u64), String> {
     if index.spec().arch != Some(Arch::Qwen4Exp) {
-        return Err("lệnh này chỉ dùng cho Qwen4".into());
+        return Err(llmk_env::tr!(
+            "lệnh này chỉ dùng cho Qwen4",
+            "this command only works on Qwen4"
+        )
+        .into());
     }
     let other = index.tensors.iter().find(|t| {
         t.class == TensorClass::Expert
@@ -117,8 +129,9 @@ fn plan(index: &GgufIndex) -> Result<(Vec<Move<'_>>, u64), String> {
             && !(t.ty == GgmlType::Q6K && t.name.ends_with(".ffn_down_exps.weight"))
     });
     if let Some(other) = other {
-        return Err(format!(
+        return Err(llmk_env::text!(
             "{} kiểu {}, lệnh này chỉ dùng cho file Q4_K_M",
+            "{} has type {}, this command only works on Q4_K_M files",
             other.name,
             other.ty.name()
         ));
@@ -137,7 +150,11 @@ fn plan(index: &GgufIndex) -> Result<(Vec<Move<'_>>, u64), String> {
         moves.push(one);
     }
     if !moves.iter().any(|m| m.pack) {
-        return Err("mọi expert đã là Q4_K, không còn gì để thu nhỏ".into());
+        return Err(llmk_env::tr!(
+            "mọi expert đã là Q4_K, không còn gì để thu nhỏ",
+            "every expert is already Q4_K, nothing left to shrink"
+        )
+        .into());
     }
     Ok((moves, index.data_start + at))
 }
@@ -151,7 +168,8 @@ fn write(index: &GgufIndex, moves: &[Move<'_>], len: u64, part: &Path) -> Result
     for one in moves {
         let at = index
             .type_offset(&one.old.name)
-            .ok_or("thiếu vị trí kiểu")? as usize;
+            .ok_or(llmk_env::tr!("thiếu vị trí kiểu", "missing type offset"))?
+            as usize;
         head[at..at + 4].copy_from_slice(&one.ty().id().to_le_bytes());
         head[at + 4..at + 12].copy_from_slice(&one.offset.to_le_bytes());
     }
@@ -223,7 +241,8 @@ fn repack_part(
     let (mut x, mut y) = ([0f32; QK_K], [0f32; QK_K]);
     for (old, new) in old.iter().zip(new) {
         dequant_block_q6_k(old, &mut x).map_err(|err| err.to_string())?;
-        pack_block_q4_k(&x, new).map_err(|_| "có số không hữu hạn")?;
+        pack_block_q4_k(&x, new)
+            .map_err(|_| llmk_env::tr!("có số không hữu hạn", "found a non-finite number"))?;
         dequant_block_q4_k(new, &mut y).map_err(|err| err.to_string())?;
         for (x, y) in x.iter().zip(y) {
             energy[0] += f64::from(*x).powi(2);
@@ -250,7 +269,11 @@ fn check(part: &Path, old: &GgufIndex, moves: &[Move<'_>], len: u64) -> Result<(
             .zip(&old.tensors)
             .all(|(new, old)| new.name == old.name && new.dims == old.dims);
     if !same {
-        return Err("mục lục file mới không đúng".into());
+        return Err(llmk_env::tr!(
+            "mục lục file mới không đúng",
+            "the new file's index is wrong"
+        )
+        .into());
     }
     let mut found: Vec<&TensorInfo> = new.tensors.iter().collect();
     found.sort_by_key(|t| t.offset);
@@ -258,7 +281,11 @@ fn check(part: &Path, old: &GgufIndex, moves: &[Move<'_>], len: u64) -> Result<(
         if (&one.old.name, one.offset, one.ty(), one.bytes())
             != (&found.name, found.offset, found.ty, found.nbytes)
         {
-            return Err(format!("{} nằm sai chỗ", one.old.name));
+            return Err(llmk_env::text!(
+                "{} nằm sai chỗ",
+                "{} is in the wrong place",
+                one.old.name
+            ));
         }
         if one.pack {
             continue;
@@ -275,7 +302,11 @@ fn check(part: &Path, old: &GgufIndex, moves: &[Move<'_>], len: u64) -> Result<(
                 .map_err(text)?;
         }
         if heads[0] != heads[1] {
-            return Err(format!("{} đọc lại không khớp", one.old.name));
+            return Err(llmk_env::text!(
+                "{} đọc lại không khớp",
+                "{} does not match when read back",
+                one.old.name
+            ));
         }
     }
     Ok(())

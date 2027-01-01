@@ -130,13 +130,21 @@ impl RelayPort {
         let at = self.pick_slot(slot);
         let mut meta = Vec::with_capacity(PICK_META);
         let mut run = if positions.is_empty() {
-            Err("thiếu vị trí attention sparse".to_string())
+            Err(llmk_env::tr!(
+                "thiếu vị trí attention sparse",
+                "missing sparse attention positions"
+            )
+            .to_string())
         } else {
             let made = attention_metadata(&mut meta, have, &[positions]);
             made.map(|_| ()).map_err(|err| err.msg)
         };
         if run.is_ok() && meta.len() > PICK_META {
-            run = Err("quá nhiều vị trí attention sparse".into());
+            run = Err(llmk_env::tr!(
+                "quá nhiều vị trí attention sparse",
+                "too many sparse attention positions"
+            )
+            .into());
         }
         if run.is_err() {
             meta.clear();
@@ -194,7 +202,12 @@ impl Device {
         let layer = self
             .flow_index(row)
             .filter(|&layer| layer < self.relay.layers)
-            .ok_or_else(|| GpuError::msg("lớp ngoài hộp thư"))?;
+            .ok_or_else(|| {
+                GpuError::msg(llmk_env::tr!(
+                    "lớp ngoài hộp thư",
+                    "layer outside the mailbox"
+                ))
+            })?;
         Ok((self.relay.host + layer * STRIDE) as u64)
     }
 }
@@ -267,7 +280,10 @@ impl RelayOps for Device {
             table: at + 32,
         };
         if self.relay.cell == 0 || !self.relay_on() || table.len() > 256 || t >= CELL_ROWS {
-            return Err(GpuError::msg("chưa bật tiếp sức"));
+            return Err(GpuError::msg(llmk_env::tr!(
+                "chưa bật tiếp sức",
+                "relay is not enabled"
+            )));
         }
         let mut written = self.relay.pos.get();
         if written[t] != Some(have) {
@@ -287,7 +303,10 @@ impl RelayOps for Device {
 
     fn relay_pick(&self, slot: usize, out: bool) -> Result<u64, GpuError> {
         if slot >= self.relay.layers {
-            return Err(GpuError::msg("slot ngoài hộp thư"));
+            return Err(GpuError::msg(llmk_env::tr!(
+                "slot ngoài hộp thư",
+                "slot outside the mailbox"
+            )));
         }
         let at = self.relay.host + self.relay.layers * STRIDE + slot * PICK_STRIDE;
         Ok((at + if out { 0 } else { PICK_IN }) as u64)

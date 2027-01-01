@@ -61,7 +61,7 @@ impl QwenForwardSession {
     pub fn feed_prompt(&mut self, token_id: u32) -> Result<(), DecodeError> {
         if self.decoder.tokens_seen() as usize >= self.ctx_limit {
             return Err(DecodeError::Decoder(DecoderError::Layout(
-                "đã đạt giới hạn ctx".into(),
+                llmk_env::tr!("đã đạt giới hạn ctx", "ctx limit reached").into(),
             )));
         }
         self.decoder.prefill(token_id)?;
@@ -72,7 +72,7 @@ impl QwenForwardSession {
     pub fn generate_one(&mut self, last_token_id: u32) -> Result<u32, DecodeError> {
         if self.decoder.tokens_seen() as usize >= self.ctx_limit {
             return Err(DecodeError::Decoder(DecoderError::Layout(
-                "đã đạt giới hạn ctx".into(),
+                llmk_env::tr!("đã đạt giới hạn ctx", "ctx limit reached").into(),
             )));
         }
         Ok(self.decoder.generate_next(last_token_id)?)

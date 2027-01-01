@@ -34,6 +34,7 @@ Unless noted, numbers come from an RTX 4060 8 GB, i5-13400F, 32 GB DDR4-2666 and
 | Which experts live on the card | `llmk-decoder/src/exp/copy_plan/`, `gpu/rt/cache.rs` |
 | GPU kernels | `llmk-decoder/src/gpu/gen_*.py`, `gpu/drv/` |
 | Whether a tensor lives in RAM, VRAM or on SSD | `llmk-core/src/plan/` |
+| Language of messages (Vietnamese or English), and the macros that write both | `llmk-env/src/lang.rs` |
 | Reading the model file | `llmk-core/src/gguf/`, `session/`, `cache/` |
 
 The code rules enforced by CI are in [CLAUDE.md](../CLAUDE.md) (in Vietnamese). Run `python -X utf8 ref/check.py` before you call a change done.
@@ -208,7 +209,7 @@ It must print `ĐẠT` ("passed"). It needs a card, the Qwen4 model and about 24
 
 | Group | What it checks | Time |
 | --- | --- | ---: |
-| `code` | formatting, code limits, PTX matches its scripts, clippy, ARM build | 20 s |
+| `code` | formatting, code limits, messages in both languages, PTX matches its scripts, clippy, ARM build | 20 s |
 | `unit` | `cargo test`, kernels on the card included | 45 s |
 | `chat` | keeping, rewinding, saving and interleaving conversations on the real model | 3 min |
 | `prompts` | 12 texts, 32 forced steps, logits identical byte for byte | 2 min |

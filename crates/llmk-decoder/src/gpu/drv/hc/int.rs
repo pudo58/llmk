@@ -41,7 +41,10 @@ pub(crate) trait HcIntOps {
 impl HcIntOps for Device {
     fn hc_int_mat(&self, mat: DevMat, to: IntMat) -> Result<(), GpuError> {
         if !matches!(mat.kind, DevKind::Q4) || !mat.cols.is_multiple_of(256) {
-            return Err(GpuError::msg("HC số nguyên cần Q4_K"));
+            return Err(GpuError::msg(llmk_env::tr!(
+                "HC số nguyên cần Q4_K",
+                "integer HC needs Q4_K"
+            )));
         }
         let (mut src, mut q, mut w) = (mat.ptr, to.q, to.w);
         let (mut cols, mut rows) = (mat.cols as u32, mat.rows as u32);
@@ -70,7 +73,10 @@ impl HcIntOps for Device {
             || !seg.is_multiple_of(256)
             || seg * splits != k
         {
-            return Err(GpuError::msg("HC số nguyên lệch kích thước"));
+            return Err(GpuError::msg(llmk_env::tr!(
+                "HC số nguyên lệch kích thước",
+                "integer HC size mismatch"
+            )));
         }
         let mut sums = tmp + (3 * m * k).next_multiple_of(256) as u64;
         let mut xs = sums + (m * k / 8).next_multiple_of(256) as u64;

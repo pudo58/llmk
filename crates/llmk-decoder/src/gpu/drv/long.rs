@@ -60,8 +60,9 @@ impl FillBox {
         row: impl Fn(usize) -> PackedRow<'a>,
     ) -> Result<(), String> {
         if rows.len() > self.cap {
-            return Err(format!(
+            return Err(llmk_env::text!(
                 "chép {} hàng, hộp chỉ chứa {}",
+                "copying {} rows, but the box only holds {}",
                 rows.len(),
                 self.cap
             ));
@@ -205,7 +206,10 @@ impl LongOps for Device {
 
     fn long_enter(&mut self, slot: usize, put: usize) -> Result<(), GpuError> {
         let Some(&pool) = self.long.pools.get(slot) else {
-            return Err(GpuError::msg("chưa cấp vùng K/V của chuỗi dài"));
+            return Err(GpuError::msg(llmk_env::tr!(
+                "chưa cấp vùng K/V của chuỗi dài",
+                "long-sequence K/V region is not allocated"
+            )));
         };
         self.point(slot, (pool, POOL, put));
         self.long.on = true;
@@ -237,7 +241,10 @@ impl LongOps for Device {
     fn long_load(&mut self, slot: usize, rows: PackedRows<'_>) -> Result<(), GpuError> {
         let (k, cap) = self.long.stage;
         if rows.count > cap {
-            return Err(GpuError::msg("vùng tạm K/V quá nhỏ"));
+            return Err(GpuError::msg(llmk_env::tr!(
+                "vùng tạm K/V quá nhỏ",
+                "K/V temporary buffer is too small"
+            )));
         }
         self.bind()?;
         let v = k + (cap * KV_BYTES / 2) as u64;
@@ -286,7 +293,10 @@ impl LongOps for Device {
 
     fn long_fill(&self, slot: usize, k: u64, v: u64) -> Result<(), GpuError> {
         let Some(from) = self.long_box(slot) else {
-            return Err(GpuError::msg("chưa cấp hộp K/V của chuỗi dài"));
+            return Err(GpuError::msg(llmk_env::tr!(
+                "chưa cấp hộp K/V của chuỗi dài",
+                "long-sequence K/V box is not allocated"
+            )));
         };
         self.fill(from.at, k, v, FILL, FILL)
     }

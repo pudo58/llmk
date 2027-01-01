@@ -29,9 +29,12 @@ fn count(schema: &Json, name: &str) -> Result<Option<u64>, String> {
     let Some(value) = schema.get(name) else {
         return Ok(None);
     };
-    let n = value
-        .count()
-        .ok_or_else(|| format!("{name} phải là số nguyên không âm"))?;
+    let n = value.count().ok_or_else(|| {
+        llmk_env::text!(
+            "{name} phải là số nguyên không âm",
+            "{name} must be a non-negative integer"
+        )
+    })?;
     Ok(Some(n.into()))
 }
 
@@ -39,7 +42,10 @@ fn range(schema: &Json, least: &str, most: &str) -> Result<(u64, u64), String> {
     let min = count(schema, least)?.unwrap_or(0);
     let max = count(schema, most)?.unwrap_or(u64::MAX);
     if min > max {
-        return Err(format!("{least} lớn hơn {most}"));
+        return Err(llmk_env::text!(
+            "{least} lớn hơn {most}",
+            "{least} is greater than {most}"
+        ));
     }
     Ok((min, max))
 }
@@ -97,7 +103,7 @@ impl<'a> Schemas<'a> {
 
     pub fn value(&mut self, schema: &Json) -> Result<Id, String> {
         if self.grammar.len() > NODES_MAX {
-            return Err("schema quá lớn".into());
+            return Err(llmk_env::tr!("schema quá lớn", "schema too large").into());
         }
         match self.exact(schema) {
             Err(_) if self.lax => Ok(self.anything()),
@@ -109,10 +115,19 @@ impl<'a> Schemas<'a> {
         let fields = match schema {
             Json::Bool(true) => return Ok(self.anything()),
             Json::Obj(fields) => fields,
-            _ => return Err("mỗi schema phải là một object hoặc true".into()),
+            _ => {
+                return Err(llmk_env::tr!(
+                    "mỗi schema phải là một object hoặc true",
+                    "each schema must be an object or true"
+                )
+                .into());
+            }
         };
         if let Some(name) = ODD.iter().find(|name| schema.get(name).is_some()) {
-            return Err(format!("chưa hỗ trợ {name} trong schema"));
+            return Err(llmk_env::text!(
+                "chưa hỗ trợ {name} trong schema",
+                "{name} is not supported in a schema yet"
+            ));
         }
         if let Some(path) = schema.get("$ref") {
             return self.reference(path);
@@ -124,24 +139,38 @@ impl<'a> Schemas<'a> {
             let list = list
                 .items()
                 .filter(|list| !list.is_empty())
-                .ok_or("enum phải là mảng có phần tử")?;
+                .ok_or(llmk_env::tr!(
+                    "enum phải là mảng có phần tử",
+                    "enum must be a non-empty array"
+                ))?;
             let list = list.iter().map(|v| self.text(&v.dump())).collect();
             return Ok(self.alt(list));
         }
         if let Some(list) = schema.get("allOf").and_then(Json::items) {
             return match list {
                 [one] => self.value(one),
-                _ => Err("allOf chỉ nhận đúng một phần tử".into()),
+                _ => Err(llmk_env::tr!(
+                    "allOf chỉ nhận đúng một phần tử",
+                    "allOf takes exactly one element"
+                )
+                .into()),
             };
         }
         if let Some(list) = schema.get("anyOf").or_else(|| schema.get("oneOf")) {
             if schema.get("properties").is_some() {
-                return Err("chưa hỗ trợ anyOf đứng cạnh properties".into());
+                return Err(llmk_env::tr!(
+                    "chưa hỗ trợ anyOf đứng cạnh properties",
+                    "anyOf alongside properties is not supported yet"
+                )
+                .into());
             }
             let list = list
                 .items()
                 .filter(|list| !list.is_empty())
-                .ok_or("anyOf phải là mảng có phần tử")?;
+                .ok_or(llmk_env::tr!(
+                    "anyOf phải là mảng có phần tử",
+                    "anyOf must be a non-empty array"
+                ))?;
             let list = list
                 .iter()
                 .map(|one| self.value(one))
@@ -157,7 +186,11 @@ impl<'a> Schemas<'a> {
                     .collect::<Result<_, _>>()?;
                 Ok(self.alt(kinds))
             }
-            Some(_) => Err("type phải là chuỗi hoặc mảng chuỗi".into()),
+            Some(_) => Err(llmk_env::tr!(
+                "type phải là chuỗi hoặc mảng chuỗi",
+                "type must be a string or an array of strings"
+            )
+            .into()),
             None => match guess(schema) {
                 Some(kind) => self.typed(kind, schema),
                 None => Ok(self.anything()),
@@ -167,11 +200,18 @@ impl<'a> Schemas<'a> {
 
     /// `$ref` trong cùng schema: `#`, `#/$defs/tên`, `#/properties/...`.
     fn reference(&mut self, path: &Json) -> Result<Id, String> {
-        let path = path.str().ok_or("$ref phải là chuỗi")?;
+        let path = path
+            .str()
+            .ok_or(llmk_env::tr!("$ref phải là chuỗi", "$ref must be a string"))?;
         if let Some(&id) = self.refs.get(path) {
             return Ok(id);
         }
-        let missing = || format!("không tìm thấy {path} trong schema");
+        let missing = || {
+            llmk_env::text!(
+                "không tìm thấy {path} trong schema",
+                "{path} not found in the schema"
+            )
+        };
         let mut target = self.root;
         for part in path.strip_prefix('#').ok_or_else(missing)?.split('/') {
             if part.is_empty() {
@@ -211,7 +251,10 @@ impl<'a> Schemas<'a> {
                 Ok(self.alt(words.into()))
             }
             "null" => Ok(self.text("null")),
-            other => Err(format!("type không rõ: {other}")),
+            other => Err(llmk_env::text!(
+                "type không rõ: {other}",
+                "unknown type: {other}"
+            )),
         }
     }
 
@@ -310,7 +353,9 @@ impl<'a> Schemas<'a> {
             }
         }
         if !fits(items.len()) {
-            return Err("object có quá nhiều trường".into());
+            return Err(
+                llmk_env::tr!("object có quá nhiều trường", "object has too many fields").into(),
+            );
         }
         let extra = match schema.get("additionalProperties") {
             Some(Json::Bool(false)) => None,

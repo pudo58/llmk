@@ -73,7 +73,7 @@ llmk api --model Qwen4-35B-A3B-Q4_K_M.gguf
 llmk run --chat --model Qwen4-35B-A3B-Q4_K_M.gguf --prompt "Xin chào"
 ```
 
-llmk tự chọn card, RAM và ngữ cảnh cho máy bạn rồi in ra. Mọi lệnh và cấu hình nằm trong [hướng dẫn](docs/GUIDE.vi.md).
+llmk tự chọn card, RAM và ngữ cảnh cho máy bạn rồi in ra. Mọi lệnh và cấu hình nằm trong [hướng dẫn](docs/GUIDE.vi.md). Thông báo bằng tiếng Anh, hoặc tiếng Việt khi máy đặt tiếng Việt; chọn bằng `LLMK_LANG=vi` hoặc `en`.
 
 Muốn tự dựng từ mã nguồn thì cần Rust 1.98.1 (ghim trong `rust-toolchain.toml`). File chạy nằm ở `target/release/llmk`:
 

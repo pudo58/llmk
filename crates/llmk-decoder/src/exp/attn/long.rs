@@ -119,7 +119,12 @@ pub(crate) fn long_batch(
     n: usize,
     inject: (u64, &mut [f32]),
 ) -> Result<KvLate, ExpError> {
-    let gone = || ExpError::Layout(format!("attention lớp {layer} của chuỗi dài rời card"));
+    let gone = || {
+        ExpError::Layout(llmk_env::text!(
+            "attention lớp {layer} của chuỗi dài rời card",
+            "attention of layer {layer} for the long sequence left the card"
+        ))
+    };
     let (Some(slot), Some(long)) = (state.attn_slot[layer], &mut state.long) else {
         return Err(gone());
     };
@@ -267,7 +272,13 @@ fn pick_long(
     (query, key): (&[f32], &[f32]),
 ) -> Result<Placed, ExpError> {
     if key.len() != 128 || query.len() != 512 || rows.len() + 1 != n_pos {
-        return Err(ExpError::Layout("indexer decode lệch kích thước".into()));
+        return Err(ExpError::Layout(
+            llmk_env::tr!(
+                "indexer decode lệch kích thước",
+                "decode indexer size mismatch"
+            )
+            .into(),
+        ));
     }
     let compress = w.plan.compress;
     push_keys(cfg, w, rows, key)?;
@@ -302,7 +313,9 @@ pub(super) fn long_step(
     inject: &mut [f32],
     flow: bool,
 ) -> Result<Option<u64>, ExpError> {
-    let gone = || ExpError::Layout("chuỗi dài cần card".into());
+    let gone = || {
+        ExpError::Layout(llmk_env::tr!("chuỗi dài cần card", "long sequences need a card").into())
+    };
     let have = state.tokens.len();
     let table = rope_row(cfg, have);
     let fill = crate::gpu::long_box(slot).ok_or_else(gone)?;

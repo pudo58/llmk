@@ -72,8 +72,12 @@ fn pick_card(job: &mut Job, index: &GgufIndex) -> Option<VramReport> {
     if job.auto.gpu && !index.spec().arch.is_some_and(|arch| arch.runs_exp()) {
         return None;
     }
-    let report =
-        vram_report(index).map_err(|why| format!("không thấy card NVIDIA dùng được ({why})"));
+    let report = vram_report(index).map_err(|why| {
+        llmk_env::text!(
+            "không thấy card NVIDIA dùng được ({why})",
+            "no usable NVIDIA card found ({why})"
+        )
+    });
     // Người dùng tự đặt `--gpu` thì giữ nguyên, card không hợp sẽ báo lỗi khi mở.
     if !job.auto.gpu {
         return report.ok();
@@ -81,11 +85,18 @@ fn pick_card(job: &mut Job, index: &GgufIndex) -> Option<VramReport> {
     match report.and_then(|report| report.refusal().map_or(Ok(report), Err)) {
         Ok(report) => {
             job.gpu = true;
-            eprintln!("llmk: tự chọn: {}", card_line(&report));
+            llmk_env::say!(
+                "llmk: tự chọn: {}",
+                "llmk: auto-selected: {}",
+                card_line(&report)
+            );
             Some(report)
         }
         Err(why) => {
-            eprintln!("llmk: tự chọn: chạy bằng CPU, {why}");
+            llmk_env::say!(
+                "llmk: tự chọn: chạy bằng CPU, {why}",
+                "llmk: auto-selected: running on the CPU, {why}"
+            );
             None
         }
     }
@@ -94,16 +105,22 @@ fn pick_card(job: &mut Job, index: &GgufIndex) -> Option<VramReport> {
 fn card_line(report: &VramReport) -> String {
     let total = report.total_bytes as f64 / GIB;
     let experts = match report.mode {
-        _ if let Some(split) = report.split => format!(
+        _ if let Some(split) = report.split => llmk_env::text!(
             "giữ attention của {}/{all} lớp và FFN của {}/{all} lớp, phần còn lại chạy trên CPU",
+            "holds attention for {}/{all} layers and FFN for {}/{all} layers, the rest runs on the CPU",
             split.home[0],
             split.home[1],
             all = split.layers
         ),
-        _ if report.expert_slot_bytes == 0 => "chứa cả model".to_string(),
-        ExpertMode::Preload => "giữ được mọi expert".to_string(),
-        ExpertMode::Lru => format!(
+        _ if report.expert_slot_bytes == 0 => {
+            llmk_env::tr!("chứa cả model", "holds the whole model").to_string()
+        }
+        ExpertMode::Preload => {
+            llmk_env::tr!("giữ được mọi expert", "holds every expert").to_string()
+        }
+        ExpertMode::Lru => llmk_env::text!(
             "giữ được khoảng {} expert, phần còn lại lấy từ RAM",
+            "holds about {} experts, the rest come from RAM",
             report.slots
         ),
     };
@@ -118,8 +135,12 @@ fn pick_budget(
     open: bool,
 ) -> Result<(), Stop> {
     let fail = |err: llmk_core::PlanError| Stop::Data(err.to_string());
-    let status = memory_status()
-        .map_err(|err| Stop::Data(format!("không đọc được RAM của máy ({err}), hãy đặt --ram")))?;
+    let status = memory_status().map_err(|err| {
+        Stop::Data(llmk_env::text!(
+            "không đọc được RAM của máy ({err}), hãy đặt --ram",
+            "cannot read the machine's RAM ({err}), set --ram"
+        ))
+    })?;
     let budget = |ctx: u32| {
         let state = llmk_decoder::runtime_state_bytes(index, u64::from(ctx), job.gpu);
         let plan = llmk_core::plan_file(index, u64::MAX, state.max(job.state)).map_err(fail)?;
@@ -139,12 +160,18 @@ fn pick_budget(
         }
     }
     if job.gpu && job.ctx > most {
-        eprintln!(
-            "llmk: card chỉ chứa khoảng {most} token ngữ cảnh cùng model này, dài hơn sẽ chậm đi nhiều lần"
+        llmk_env::say!(
+            "llmk: card chỉ chứa khoảng {most} token ngữ cảnh cùng model này, dài hơn sẽ chậm đi nhiều lần",
+            "llmk: the card holds only about {most} tokens of context next to this model, anything longer is several times slower"
         );
     }
     job.ram = got.budget;
-    eprintln!("llmk: tự chọn: {}, ngữ cảnh {}", ram_line(&got), job.ctx);
+    llmk_env::say!(
+        "llmk: tự chọn: {}, ngữ cảnh {}",
+        "llmk: auto-selected: {}, context {}",
+        ram_line(&got),
+        job.ctx
+    );
     if let Some(advice) = advice(&got) {
         eprintln!("llmk: {advice}");
     }
@@ -154,9 +181,15 @@ fn pick_budget(
 fn ram_line(got: &AutoRam) -> String {
     let budget = got.budget as f64 / GIB;
     match got.mode {
-        ExpertMode::Preload => format!("RAM tối đa {budget:.0} GiB, nạp hết model"),
+        ExpertMode::Preload => llmk_env::text!(
+            "RAM tối đa {budget:.0} GiB, nạp hết model",
+            "up to {budget:.0} GiB of RAM, loads the whole model"
+        ),
         ExpertMode::Lru => {
-            format!("RAM tối đa {budget:.1} GiB, chỉ nạp được một phần model")
+            llmk_env::text!(
+                "RAM tối đa {budget:.1} GiB, chỉ nạp được một phần model",
+                "up to {budget:.1} GiB of RAM, loads only part of the model"
+            )
         }
     }
 }
@@ -165,20 +198,26 @@ fn ram_line(got: &AutoRam) -> String {
 pub(crate) fn advice(got: &AutoRam) -> Option<String> {
     let gib = |bytes: u64| bytes as f64 / GIB;
     match got.mode {
-        ExpertMode::Preload if got.over > 0 => Some(format!(
+        ExpertMode::Preload if got.over > 0 => Some(llmk_env::text!(
             "RAM đang trống thiếu khoảng {:.1} GiB, hệ điều hành sẽ đẩy bớt ứng dụng khác ra đĩa; \
              nếu máy chậm hãy đóng bớt ứng dụng",
+            "free RAM is about {:.1} GiB short, so the operating system will page other apps out to \
+             disk; close some apps if the machine gets slow",
             gib(got.over)
         )),
         ExpertMode::Preload => None,
-        ExpertMode::Lru if got.machine_fits => Some(format!(
+        ExpertMode::Lru if got.machine_fits => Some(llmk_env::text!(
             "phần model còn lại đọc từ SSD nên chậm hơn nhiều; đóng ứng dụng để trống thêm khoảng \
              {:.1} GiB RAM rồi chạy lại",
+            "the rest of the model is read from the SSD, which is much slower; close apps to free \
+             about {:.1} GiB more RAM, then run again",
             gib(got.missing)
         )),
-        ExpertMode::Lru => Some(format!(
+        ExpertMode::Lru => Some(llmk_env::text!(
             "phần model còn lại đọc từ SSD nên chậm hơn nhiều; máy thiếu khoảng {:.1} GiB RAM để \
              nạp hết, bản lượng tử nhỏ hơn sẽ nhanh hơn",
+            "the rest of the model is read from the SSD, which is much slower; the machine is \
+             about {:.1} GiB of RAM short of loading it all, a smaller quantization will be faster",
             gib(got.missing)
         )),
     }
@@ -187,21 +226,32 @@ pub(crate) fn advice(got: &AutoRam) -> Option<String> {
 /// Tốc độ đo được của lượt vừa chạy, in khi llmk tự chọn cấu hình.
 pub(crate) fn speed_line(timing: &DecodeTiming) -> String {
     let rate = |n: u32, secs: f64| if secs > 0.0 { f64::from(n) / secs } else { 0.0 };
-    let mut line = format!(
+    let mut line = llmk_env::text!(
         "đọc {} token ({:.0} token/s), viết {} token ({:.1} token/s)",
+        "read {} tokens ({:.0} tokens/s), wrote {} tokens ({:.1} tokens/s)",
         timing.prefill_tokens,
         rate(timing.prefill_tokens, timing.prefill_secs),
         timing.gen_tokens,
         rate(timing.gen_tokens, timing.gen_secs)
     );
     if timing.kept_tokens > 0 {
-        line.push_str(&format!(", giữ {} token đã đọc", timing.kept_tokens));
+        line.push_str(&llmk_env::text!(
+            ", giữ {} token đã đọc",
+            ", kept {} already-read tokens",
+            timing.kept_tokens
+        ));
     }
     if timing.loading {
-        line.push_str(", tính cả lúc còn nạp model");
+        line.push_str(llmk_env::tr!(
+            ", tính cả lúc còn nạp model",
+            ", including the time the model was still loading"
+        ));
     }
     if timing.finish == Finish::MaxNew {
-        line.push_str("; dừng vì đủ số token, tăng --max-new để viết tiếp");
+        line.push_str(llmk_env::tr!(
+            "; dừng vì đủ số token, tăng --max-new để viết tiếp",
+            "; stopped at the token limit, raise --max-new to write more"
+        ));
     }
     line
 }

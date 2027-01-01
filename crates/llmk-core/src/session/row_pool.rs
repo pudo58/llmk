@@ -76,7 +76,12 @@ impl RowPool {
                             }
                             Ok(out)
                         }))
-                        .unwrap_or_else(|_| Err(CacheError::Io("luồng đọc hàng panic".into())));
+                        .unwrap_or_else(|_| {
+                            Err(CacheError::Io(
+                                llmk_env::tr!("luồng đọc hàng panic", "row reader thread panicked")
+                                    .into(),
+                            ))
+                        });
                         drop(job.hush);
                         if done_tx.send((job.turn, job.part, got)).is_err() {
                             break;
@@ -145,7 +150,13 @@ impl RowPool {
     /// Lượt đã bị lượt sau thay thì kết quả của nó có thể đã bỏ: báo lỗi thay vì đợi mãi.
     pub(super) fn receive(&self, sent: &Sent, buf: &mut [u8]) -> Result<(), Option<CacheError>> {
         if sent.turn != self.turns {
-            return Err(Some(CacheError::Io("lượt đọc hàng đã bị thay".into())));
+            return Err(Some(CacheError::Io(
+                llmk_env::tr!(
+                    "lượt đọc hàng đã bị thay",
+                    "row read turn has been replaced"
+                )
+                .into(),
+            )));
         }
         let mut err = None;
         let mut left = sent.parts;

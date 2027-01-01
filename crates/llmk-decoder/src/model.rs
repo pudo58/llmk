@@ -34,12 +34,24 @@ pub fn stack_config_from_index(index: &GgufIndex) -> Result<QwenStackConfig, Mod
         .tensors
         .iter()
         .find(|t| t.class == TensorClass::Gather && t.name.contains("token_embd"))
-        .ok_or_else(|| ModelError::Layout("không thấy token_embd.weight".into()))?;
+        .ok_or_else(|| {
+            ModelError::Layout(
+                llmk_env::tr!(
+                    "không thấy token_embd.weight",
+                    "token_embd.weight not found"
+                )
+                .into(),
+            )
+        })?;
     let output = index
         .tensors
         .iter()
         .find(|t| t.name == "output.weight")
-        .ok_or_else(|| ModelError::Layout("không thấy output.weight".into()))?;
+        .ok_or_else(|| {
+            ModelError::Layout(
+                llmk_env::tr!("không thấy output.weight", "output.weight not found").into(),
+            )
+        })?;
     let (hidden, vocab) = embed_dims(embed.dims.as_slice())?;
     let ngram_tensor = index
         .tensors
@@ -78,14 +90,23 @@ pub fn stack_config_from_index(index: &GgufIndex) -> Result<QwenStackConfig, Mod
 fn embed_dims(dims: &[u64]) -> Result<(usize, usize), ModelError> {
     if dims.len() < 2 {
         return Err(ModelError::Layout(
-            "token_embd cần ít nhất hai chiều [hidden, vocab]".into(),
+            llmk_env::tr!(
+                "token_embd cần ít nhất hai chiều [hidden, vocab]",
+                "token_embd needs at least two dimensions [hidden, vocab]"
+            )
+            .into(),
         ));
     }
-    let hidden =
-        usize::try_from(dims[0]).map_err(|_| ModelError::Layout("hidden quá lớn".into()))?;
-    let vocab = usize::try_from(dims[1]).map_err(|_| ModelError::Layout("vocab quá lớn".into()))?;
+    let hidden = usize::try_from(dims[0]).map_err(|_| {
+        ModelError::Layout(llmk_env::tr!("hidden quá lớn", "hidden is too large").into())
+    })?;
+    let vocab = usize::try_from(dims[1]).map_err(|_| {
+        ModelError::Layout(llmk_env::tr!("vocab quá lớn", "vocab is too large").into())
+    })?;
     if hidden == 0 || vocab == 0 {
-        return Err(ModelError::Layout("hidden/vocab phải > 0".into()));
+        return Err(ModelError::Layout(
+            llmk_env::tr!("hidden/vocab phải > 0", "hidden/vocab must be > 0").into(),
+        ));
     }
     Ok((hidden, vocab))
 }

@@ -25,8 +25,9 @@ def prompts():
 
 
 def clean_env(**extra):
-    """Môi trường không còn `LLMK_*` của người chạy, để kết quả không phụ thuộc máy đang đặt gì."""
+    """Môi trường không còn `LLMK_*` của người chạy và cố định tiếng Việt, để kết quả không phụ thuộc máy đang đặt gì."""
     env = {k: v for k, v in os.environ.items() if not k.upper().startswith("LLMK_")}
+    env["LLMK_LANG"] = "vi"  # script đọc thông báo tiếng Việt
     env.update({f"LLMK_{k}": str(v) for k, v in extra.items()})
     return env
 

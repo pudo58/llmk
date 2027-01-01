@@ -139,7 +139,10 @@ impl GuestOps for Device {
             mark,
         } = self.guest.cells[cell];
         if len == 0 || len > self.guest.bytes {
-            return Err(GpuError::msg("lớp khách lệch kích thước ô"));
+            return Err(GpuError::msg(llmk_env::tr!(
+                "lớp khách lệch kích thước ô",
+                "guest layer does not match the slot size"
+            )));
         }
         self.bind()?;
         let stream = self.guest.stream as *mut c_void;

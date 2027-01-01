@@ -97,7 +97,10 @@ pub(crate) fn print_plan(
     println!("row_bytes_per_token: {}", plan.row_bytes_per_token);
     match plan.support_bytes_per_token {
         Some(bytes) => println!("support_bytes_per_token: {}", fmt_bytes(bytes)),
-        None => println!("support_bytes_per_token: thiếu metadata expert để biết phần giá"),
+        None => llmk_env::show!(
+            "support_bytes_per_token: thiếu metadata expert để biết phần giá",
+            "support_bytes_per_token: missing expert metadata, the support is unknown"
+        ),
     }
     println!(
         "expert_unit: {}",
@@ -108,8 +111,9 @@ pub(crate) fn print_plan(
     );
     match plan.expert_read_if_all_miss {
         Some(bytes) => println!("expert_read_if_all_miss: {}", fmt_bytes(bytes)),
-        None => println!(
-            "expert_read_if_all_miss: thiếu metadata block_count, expert_count hoặc expert_used_count"
+        None => llmk_env::show!(
+            "expert_read_if_all_miss: thiếu metadata block_count, expert_count hoặc expert_used_count",
+            "expert_read_if_all_miss: missing metadata block_count, expert_count or expert_used_count"
         ),
     }
     println!("can_run: {}", yes(plan.decision.can_run()));
@@ -123,19 +127,28 @@ fn print_plan_token_estimate(
     probe: Option<&ProbeReport>,
 ) {
     let Some(report) = probe else {
-        println!("token_time_estimate: chạy kèm probe (mặc định trên `llmk plan`)");
+        llmk_env::show!(
+            "token_time_estimate: chạy kèm probe (mặc định trên `llmk plan`)",
+            "token_time_estimate: run with the probe (the default for `llmk plan`)"
+        );
         return;
     };
     let random = match &report.disk {
         Ok(disk) => disk.random,
         Err(err) => {
             println!("disk_error: {err}");
-            println!("token_time_estimate: bỏ qua vì không đo được đĩa");
+            llmk_env::show!(
+                "token_time_estimate: bỏ qua vì không đo được đĩa",
+                "token_time_estimate: skipped because the disk could not be measured"
+            );
             return;
         }
     };
     let Some(bw) = bandwidths_from_probe(report.ram_read_mt / GIB, random) else {
-        println!("token_time_estimate: băng thông RAM hoặc SSD không hợp lệ");
+        llmk_env::show!(
+            "token_time_estimate: băng thông RAM hoặc SSD không hợp lệ",
+            "token_time_estimate: invalid RAM or SSD bandwidth"
+        );
         return;
     };
     println!(
@@ -147,8 +160,9 @@ fn print_plan_token_estimate(
         bw.ssd_bytes_per_sec as f64 / MIB
     );
     let Some(est) = plan_token_estimate(index, plan, ram, bw) else {
-        println!(
-            "token_time_estimate: cần metadata MoE PerExpert (block_count, expert_count, expert_used_count)"
+        llmk_env::show!(
+            "token_time_estimate: cần metadata MoE PerExpert (block_count, expert_count, expert_used_count)",
+            "token_time_estimate: needs MoE PerExpert metadata (block_count, expert_count, expert_used_count)"
         );
         return;
     };
@@ -160,7 +174,10 @@ fn print_plan_token_estimate(
     }
     let show = |label: &str, range: Option<(u64, u64)>| match range {
         Some((lo, hi)) => println!("{label}: {lo}..={hi}"),
-        None => println!("{label}: không đạt 1 token/giây"),
+        None => llmk_env::show!(
+            "{label}: không đạt 1 token/giây",
+            "{label}: does not reach 1 token per second"
+        ),
     };
     show(
         "feasible_misses_at_1s_budget",
@@ -218,7 +235,10 @@ pub(crate) fn print_vram(report: &llmk_decoder::VramReport) {
         );
         println!("vram_layer_bytes: {}", fmt_bytes(split.bytes));
     }
-    println!("vram_note: chưa trừ KV trên card, phần này lớn dần theo số token");
+    llmk_env::show!(
+        "vram_note: chưa trừ KV trên card, phần này lớn dần theo số token",
+        "vram_note: KV on the card is not subtracted yet, it grows with the number of tokens"
+    );
 }
 
 fn yes(value: bool) -> &'static str {
@@ -226,7 +246,7 @@ fn yes(value: bool) -> &'static str {
 }
 
 pub(crate) fn print_help() {
-    println!(
+    llmk_env::show!(
         "\
 llmk {}
 Runtime suy luận Qwen4, Qwen3.6, Qwen3, Qwen2.5, Llama 3, Mistral và gpt-oss (GGUF): planner, cache expert, greedy decode, CPU và CUDA.
@@ -280,13 +300,69 @@ serve đọc từng dòng stdin sau khi mở model và in ready:
   chat MAX_NEW on|off PAYLOAD  -> ok-text TEXT | stopped-text TEXT | err LÝ DO
   stop dừng các yêu cầu trước đó chưa xong. quit thoát.
 text và chat dùng một dấu cách giữa các trường, giữ khoảng trắng trong PAYLOAD.
-PAYLOAD và TEXT dùng bốn escape \\n \\r \\t \\\\.",
+PAYLOAD và TEXT dùng bốn escape \\n \\r \\t \\\\.", "\
+llmk {}
+Inference runtime for Qwen4, Qwen3.6, Qwen3, Qwen2.5, Llama 3, Mistral and gpt-oss (GGUF): planner, expert cache, greedy decode, CPU and CUDA.
+
+Quick start, llmk picks the card, RAM and context for this machine:
+  llmk run --chat --model MODEL --prompt \"Hello\"
+  llmk api --model MODEL
+  llmk serve --model MODEL
+  llmk plan --model MODEL
+
+  llmk probe [--ssd-file-mib 1024]
+  llmk tensors --model MODEL
+  llmk shrink --model MODEL --out FILE
+  llmk plan --model MODEL [--ctx 4096] [--state 256MiB] [--ssd-file-mib 1024] [MACHINE]
+  llmk tokenize --model MODEL (--prompt TEXT | --prompt-file FILE) [--special literal|user|all | --chat] [--json]
+  llmk detokenize --model MODEL --ids-file IDS [--show-special] [--strict]
+  llmk run --model MODEL PROMPT [--ctx 4096] [--max-new 128] [--state 256MiB] [MACHINE]
+  llmk bench --model MODEL PROMPT [--ctx 4096] [--max-new 128] [--state 256MiB] [MACHINE] [--json]
+  llmk bench --model MODEL --gate-list FILE --ctx 4352 --max-new 32 --ram 24GiB [--gpu] [--gate-warm]
+  llmk tune --model MODEL PROMPT [--ctx 4096] [--max-new 128] [MACHINE] [--repeats 3] [--min-gain 3] [--try NAME=VALUE] [--tune-file FILE]
+  llmk serve --model MODEL [--ctx N] [--state 256MiB] [MACHINE]
+  llmk api --model MODEL [--port 8080] [--ctx N] [--thinking on|off] [--effort xhigh|high|low] [--state 256MiB] [MACHINE]
+
+MACHINE is [--ram 24GiB|auto] [--gpu | --cpu]. When omitted, llmk uses the card if the card can run the model,
+and takes the smallest RAM budget that loads the whole model. If you set --ram to a number, add --gpu to use the card.
+
+PROMPT is exactly one of --ids-file IDS, --prompt TEXT or --prompt-file FILE.
+Text that starts with -- must use --prompt-file. UTF-8 files keep their BOM and line breaks.
+Raw text takes --special literal|user|all, default literal. user recognizes the names of type 4 tokens, all also those of type 3.
+With text, run, bench, tune and tokenize accept --chat [--system TEXT] [--thinking on|off] [--effort xhigh|high|low].
+Single-turn chat always encodes the content as literal and does not take --special.
+Thinking is on by default. Only Qwen4 can change the effort from high, and only with thinking on.
+run --chat hides everything up to and including </think>. Use --show-thinking to see it or --thinking off to turn thinking off.
+run --chat --json separates thinking from text and keeps the full token_ids.
+Example: llmk run --chat --model MODEL --prompt \"Hello\" --thinking off
+run prints the newly generated part before EOS (--output text), --output ids prints the whole sequence, --json prints both.
+--show-special shows the names of special tokens. detokenize --strict reports an error on invalid UTF-8.
+With --ids-file, run prints one ID per line. bench always prints the whole sequence as JSON, with timings on stderr.
+tune encodes the text once and reuses the IDs for every measurement run.
+--gate-list only takes IDs.
+run and bench accept [--force-ids FILE] holding exactly max-new IDs to use in place of the greedy choices.
+--gate-list reads a TSV with the paths of the prompt, the forced IDs and a new dump. --gate-warm keeps the expert cache between entries.
+run, bench, serve and api also accept [--tuned] [--tune-file FILE] to use the settings saved by tune.
+When llmk picks the RAM itself, the tuned settings for this machine are applied automatically.
+api serves the chat page at http://127.0.0.1:8080 and an OpenAI-compatible chat API at /v1, and only accepts connections from this machine.
+--thinking and --effort set the defaults for requests that do not specify them.
+shrink only works on Qwen4 Q4_K_M: it packs the Q6_K experts down to Q4_K and writes a new file that is smaller and runs faster. The original file is left unchanged.
+serve reads stdin line by line after it has opened the model and printed ready:
+  gen MAX_NEW ID ID ...        -> ok ID ... | stopped ID ... | err REASON
+  text MAX_NEW PAYLOAD         -> ok-text TEXT | stopped-text TEXT | err REASON
+  chat MAX_NEW on|off PAYLOAD  -> ok-text TEXT | stopped-text TEXT | err REASON
+  stop cancels earlier requests that have not finished. quit exits.
+text and chat use one space between fields and keep the whitespace in PAYLOAD.
+PAYLOAD and TEXT use the four escapes \\n \\r \\t \\\\.",
         env!("CARGO_PKG_VERSION")
     );
 }
 
 pub(crate) fn eprint_help() {
-    eprintln!("chạy `llmk` để xem các lệnh");
+    llmk_env::say!(
+        "chạy `llmk` để xem các lệnh",
+        "run `llmk` to see the commands"
+    );
 }
 
 pub(crate) fn print_token_ids(ids: &[u32], json: bool) {
@@ -306,16 +382,18 @@ pub(crate) fn eprint_timing(timing: &llmk_decoder::DecodeTiming) {
     let rate = |n: u32, secs: f64| if secs > 0.0 { f64::from(n) / secs } else { 0.0 };
     // stderr đã đóng thì bỏ qua, `eprintln!` sẽ panic.
     let mut stderr = std::io::stderr().lock();
-    let _ = writeln!(
+    let _ = llmk_env::putln!(
         stderr,
         "prefill: {} token trong {:.2}s ({:.2} token/s)",
+        "prefill: {} tokens in {:.2}s ({:.2} tokens/s)",
         timing.prefill_tokens,
         timing.prefill_secs,
         rate(timing.prefill_tokens, timing.prefill_secs)
     );
-    let _ = writeln!(
+    let _ = llmk_env::putln!(
         stderr,
         "generate: {} token trong {:.2}s ({:.2} token/s)",
+        "generate: {} tokens in {:.2}s ({:.2} tokens/s)",
         timing.gen_tokens,
         timing.gen_secs,
         rate(timing.gen_tokens, timing.gen_secs)

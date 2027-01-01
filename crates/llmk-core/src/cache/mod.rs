@@ -30,10 +30,18 @@ pub enum CacheError {
 impl fmt::Display for CacheError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Io(msg) => write!(f, "đọc expert: {msg}"),
-            Self::NoFreeSlot => write!(f, "hết slot cache đang rảnh"),
-            Self::BadSlot => write!(f, "slot không còn người giữ"),
-            Self::Overflow => write!(f, "quá nhiều người giữ cùng một expert"),
+            Self::Io(msg) => llmk_env::put!(f, "đọc expert: {msg}", "reading expert: {msg}"),
+            Self::NoFreeSlot => {
+                llmk_env::put!(f, "hết slot cache đang rảnh", "no free cache slot left")
+            }
+            Self::BadSlot => {
+                llmk_env::put!(f, "slot không còn người giữ", "slot is no longer held")
+            }
+            Self::Overflow => llmk_env::put!(
+                f,
+                "quá nhiều người giữ cùng một expert",
+                "too many holders of the same expert"
+            ),
         }
     }
 }
@@ -386,7 +394,13 @@ impl<R: RandomRead> ExpertCache<R> {
     ) -> Result<Vec<usize>, CacheError> {
         if bufs.len() != batch.pend.len() || bufs.iter().any(|(_, data)| data.len() != len) {
             self.abort_batch(batch);
-            return Err(CacheError::Io("buffer expert thiếu byte".into()));
+            return Err(CacheError::Io(
+                llmk_env::tr!(
+                    "buffer expert thiếu byte",
+                    "expert buffer is short of bytes"
+                )
+                .into(),
+            ));
         }
         for (&(slot, last_used), (key, data)) in batch.pend.iter().zip(bufs) {
             self.slots[slot] = Some(Slot {

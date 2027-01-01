@@ -151,8 +151,12 @@ pub(crate) fn chunk_route(
         &mut x,
     );
     crate::gpu::set_route_defer(0);
-    let (y, rb) =
-        routed?.ok_or_else(|| ExpError::Layout(format!("router lớp {layer} rời card")))?;
+    let (y, rb) = routed?.ok_or_else(|| {
+        ExpError::Layout(llmk_env::text!(
+            "router lớp {layer} rời card",
+            "router layer {layer} left the card"
+        ))
+    })?;
     moe_tick(0, &mut since);
     if defer != 0 {
         return Ok(ChunkTok {
@@ -189,7 +193,13 @@ pub(crate) fn chunk_route_many(
     let (shared, shared_gate) = shared_on_card(session, cfg, w, layer)?;
     let router = w.router_bytes(session);
     if inject.len() != n * cfg.hc {
-        return Err(ExpError::Layout("inject của lô lệch kích thước".into()));
+        return Err(ExpError::Layout(
+            llmk_env::tr!(
+                "inject của lô lệch kích thước",
+                "batch inject size mismatch"
+            )
+            .into(),
+        ));
     }
     let mut early = vec![0f32; n * (32 + cfg.hc + hidden)];
     if !crate::gpu::moe_gpu_many(

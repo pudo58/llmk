@@ -21,7 +21,10 @@ pub fn memory_status() -> io::Result<MemoryStatus> {
     {
         Err(io::Error::new(
             io::ErrorKind::Unsupported,
-            "chưa đọc được RAM trên hệ này",
+            llmk_env::tr!(
+                "chưa đọc được RAM trên hệ này",
+                "reading RAM is not supported on this system yet"
+            ),
         ))
     }
 }
@@ -30,12 +33,19 @@ pub fn memory_status() -> io::Result<MemoryStatus> {
 fn linux_memory() -> io::Result<MemoryStatus> {
     let status = std::fs::read_to_string("/proc/self/status")?;
     let info = std::fs::read_to_string("/proc/meminfo")?;
-    let rss_kb = find_kb(&status, "VmRSS:").ok_or_else(|| io::Error::other("không thấy VmRSS"))?;
+    let rss_kb = find_kb(&status, "VmRSS:")
+        .ok_or_else(|| io::Error::other(llmk_env::tr!("không thấy VmRSS", "VmRSS not found")))?;
     let avail_kb = find_kb(&info, "MemAvailable:")
         .or_else(|| find_kb(&info, "MemFree:"))
-        .ok_or_else(|| io::Error::other("không thấy MemAvailable"))?;
-    let total_kb =
-        find_kb(&info, "MemTotal:").ok_or_else(|| io::Error::other("không thấy MemTotal"))?;
+        .ok_or_else(|| {
+            io::Error::other(llmk_env::tr!(
+                "không thấy MemAvailable",
+                "MemAvailable not found"
+            ))
+        })?;
+    let total_kb = find_kb(&info, "MemTotal:").ok_or_else(|| {
+        io::Error::other(llmk_env::tr!("không thấy MemTotal", "MemTotal not found"))
+    })?;
     let mut out = MemoryStatus {
         rss_bytes: rss_kb * 1024,
         available_bytes: avail_kb * 1024,
@@ -169,7 +179,10 @@ fn windows_memory() -> io::Result<MemoryStatus> {
     // SAFETY: như trên.
     let status_ok = unsafe { GlobalMemoryStatusEx(&mut status) };
     if process_ok == 0 || status_ok == 0 {
-        return Err(io::Error::other("không đọc được bộ nhớ Windows"));
+        return Err(io::Error::other(llmk_env::tr!(
+            "không đọc được bộ nhớ Windows",
+            "cannot read Windows memory information"
+        )));
     }
     Ok(MemoryStatus {
         rss_bytes: counters.working_set_size as u64,

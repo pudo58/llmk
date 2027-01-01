@@ -7,6 +7,7 @@ mod check;
 use check::*;
 mod dense;
 mod gpt_oss;
+mod ple;
 mod qwen3;
 mod qwen35;
 
@@ -202,15 +203,16 @@ impl ExpConfig {
         let name = spec
             .name
             .as_deref()
-            .ok_or_else(|| "thiếu general.architecture".to_string())?;
+            .ok_or_else(|| missing("general.architecture"))?;
         match llmk_core::Arch::from_name(name) {
             Some(llmk_core::Arch::Qwen35Moe) => qwen35::load(index),
             Some(llmk_core::Arch::Qwen3Moe) => qwen3::load(index),
             Some(llmk_core::Arch::GptOss) => gpt_oss::load(index),
             Some(arch) if arch.dense() => dense::load(index, arch.name()),
             Some(llmk_core::Arch::Qwen4Exp) => Self::load_qwen4(index),
-            _ => Err(format!(
-                "architecture {name}, cần qwen4exp, qwen35moe, qwen3moe, gpt-oss, qwen3, qwen2 hoặc llama"
+            _ => Err(llmk_env::text!(
+                "architecture {name}, cần qwen4exp, qwen35moe, qwen3moe, gpt-oss, qwen3, qwen2 hoặc llama",
+                "architecture {name}, needs qwen4exp, qwen35moe, qwen3moe, gpt-oss, qwen3, qwen2 or llama"
             )),
         }
     }
@@ -219,7 +221,11 @@ impl ExpConfig {
         let blocks = need_usize(index, "qwen4exp.block_count")?;
         let nextn = need_usize(index, "qwen4exp.nextn_predict_layers")?;
         if nextn >= blocks {
-            return Err("nextn_predict_layers không nhỏ hơn block_count".into());
+            return Err(llmk_env::tr!(
+                "nextn_predict_layers không nhỏ hơn block_count",
+                "nextn_predict_layers is not smaller than block_count"
+            )
+            .into());
         }
         let n_layers = blocks - nextn;
         let hidden = need_usize(index, "qwen4exp.embedding_length")?;
@@ -228,7 +234,7 @@ impl ExpConfig {
         let rank = need_usize(index, "qwen4exp.hyper_connection.low_rank")?;
         let eps = index
             .meta_f64("qwen4exp.attention.layer_norm_rms_epsilon")
-            .ok_or_else(|| "thiếu qwen4exp.attention.layer_norm_rms_epsilon".to_string())?
+            .ok_or_else(|| missing("qwen4exp.attention.layer_norm_rms_epsilon"))?
             as f32;
         let n_q = need_usize(index, "qwen4exp.attention.head_count")?;
         let n_kv = need_usize(index, "qwen4exp.attention.head_count_kv")?;
@@ -236,12 +242,11 @@ impl ExpConfig {
         let rope_dim = need_usize(index, "qwen4exp.rope.dimension_count")?;
         let rope_base = index
             .meta_f64("qwen4exp.rope.freq_base")
-            .ok_or_else(|| "thiếu qwen4exp.rope.freq_base".to_string())?
-            as f32;
+            .ok_or_else(|| missing("qwen4exp.rope.freq_base"))? as f32;
         let sections = index
             .meta_i32s("qwen4exp.rope.dimension_sections")
             .filter(|v| v.len() == 4)
-            .ok_or_else(|| "thiếu qwen4exp.rope.dimension_sections".to_string())?;
+            .ok_or_else(|| missing("qwen4exp.rope.dimension_sections"))?;
         let ssm_k = need_usize(index, "qwen4exp.ssm.conv_kernel")?;
         let ssm_d = need_usize(index, "qwen4exp.ssm.state_size")?;
         let n_qk = need_usize(index, "qwen4exp.ssm.group_count")?;
@@ -255,52 +260,39 @@ impl ExpConfig {
         let indexer_topk = need_usize(index, "qwen4exp.attention.indexer.top_k")?;
         let recurrent_all = index
             .meta_bools("qwen4exp.attention.recurrent_layers")
-            .ok_or_else(|| "thiếu qwen4exp.attention.recurrent_layers".to_string())?;
+            .ok_or_else(|| missing("qwen4exp.attention.recurrent_layers"))?;
         let compress_all = index
             .meta_i32s("qwen4exp.attention.compress_ratios")
-            .ok_or_else(|| "thiếu qwen4exp.attention.compress_ratios".to_string())?;
+            .ok_or_else(|| missing("qwen4exp.attention.compress_ratios"))?;
         if recurrent_all.len() != blocks || compress_all.len() != blocks {
-            return Err("recurrent_layers/compress_ratios không dài bằng block_count".into());
+            return Err(llmk_env::tr!(
+                "recurrent_layers/compress_ratios không dài bằng block_count",
+                "recurrent_layers/compress_ratios length differs from block_count"
+            )
+            .into());
         }
         if top_k == 0 || top_k > 8 || top_k > experts {
-            return Err("expert_used_count phải từ 1 đến 8".into());
+            return Err(llmk_env::tr!(
+                "expert_used_count phải từ 1 đến 8",
+                "expert_used_count must be from 1 to 8"
+            )
+            .into());
         }
         if n_kv == 0 || !n_q.is_multiple_of(n_kv) {
-            return Err("head Q không chia hết cho head KV".into());
+            return Err(llmk_env::tr!(
+                "head Q không chia hết cho head KV",
+                "Q heads are not divisible by KV heads"
+            )
+            .into());
         }
         if inner != n_v * ssm_d {
-            return Err("ssm.inner_size không bằng head V × state".into());
+            return Err(llmk_env::tr!(
+                "ssm.inner_size không bằng head V × state",
+                "ssm.inner_size does not equal V heads × state"
+            )
+            .into());
         }
-        let ngram = need_usize(index, "qwen4exp.ple.ngram_size")?;
-        let per_gram = need_usize(index, "qwen4exp.ple.heads_per_ngram")?;
-        let conv_k = need_usize(index, "qwen4exp.ple.conv_kernel")?;
-        let eos = u32::try_from(need_u64(index, "qwen4exp.ple.eos_token_id")?)
-            .map_err(|_| "ple.eos_token_id vượt u32".to_string())?;
-        let head_dim_ple = need_usize(index, "qwen4exp.embedding_length_per_layer_input")?;
-        let multipliers = index
-            .meta_u64s("qwen4exp.ple.layer_multipliers")
-            .ok_or_else(|| "thiếu qwen4exp.ple.layer_multipliers".to_string())?;
-        let offsets = index
-            .meta_u64s("qwen4exp.ple.head_offsets")
-            .ok_or_else(|| "thiếu qwen4exp.ple.head_offsets".to_string())?;
-        let vocabs = index
-            .meta_u64s("qwen4exp.ple.head_vocab_sizes")
-            .ok_or_else(|| "thiếu qwen4exp.ple.head_vocab_sizes".to_string())?;
-        let heads = per_gram * ngram.saturating_sub(1);
-        if multipliers.len() < ngram || offsets.len() != heads || vocabs.len() != heads {
-            return Err("PLE multipliers/offsets/vocab không khớp số head".into());
-        }
-        let ple_layers = index
-            .meta_i32s("qwen4exp.ple.layers")
-            .ok_or_else(|| "thiếu qwen4exp.ple.layers".to_string())?
-            .into_iter()
-            .map(|v| usize::try_from(v).map_err(|_| "ple.layers âm".to_string()))
-            .collect::<Result<Vec<_>, _>>()?;
-        for layer in &ple_layers {
-            if *layer >= n_layers {
-                return Err(format!("PLE lớp {layer} nằm ngoài 0..{n_layers}"));
-            }
-        }
+        let (ple, ple_layers) = ple::load(index, n_layers)?;
         let cfg = Self {
             residual: Residual::Hc,
             delta_gate: Gate::Sigmoid,
@@ -337,18 +329,7 @@ impl ExpConfig {
             indexer_topk,
             compress: compress_all[..n_layers].to_vec(),
             ple_layers,
-            ple: PleMeta {
-                ngram,
-                per_gram,
-                heads,
-                conv_k,
-                eos,
-                head_dim: head_dim_ple,
-                multipliers,
-                offsets,
-                vocabs,
-                table: "per_layer_token_embd.weight".into(),
-            },
+            ple,
         };
         cfg.check_tensors(index)?;
         Ok(cfg)
@@ -367,15 +348,21 @@ impl ExpConfig {
                 .tensors
                 .iter()
                 .find(|t| t.name == self.ple.table)
-                .ok_or_else(|| format!("thiếu {}", self.ple.table))?;
+                .ok_or_else(|| llmk_env::text!("thiếu {}", "missing {}", self.ple.table))?;
             if table.dims.first().copied() != Some(self.ple.head_dim as u64) {
-                return Err(format!(
+                return Err(llmk_env::text!(
                     "{} chiều đầu không phải {}",
-                    self.ple.table, self.ple.head_dim
+                    "{} first dimension is not {}",
+                    self.ple.table,
+                    self.ple.head_dim
                 ));
             }
             if table.ty != GgmlType::Q5_0 {
-                return Err(format!("{} cần Q5_0", self.ple.table));
+                return Err(llmk_env::text!(
+                    "{} cần Q5_0",
+                    "{} needs Q5_0",
+                    self.ple.table
+                ));
             }
         }
         let qkv = self.qkv_dim() as u64;
@@ -533,12 +520,17 @@ pub fn runtime_state_bytes(index: &GgufIndex, ctx: u64, gpu: bool) -> u64 {
 }
 
 fn need_u64(index: &GgufIndex, key: &str) -> Result<u64, String> {
-    index.meta_u64(key).ok_or_else(|| format!("thiếu {key}"))
+    index.meta_u64(key).ok_or_else(|| missing(key))
+}
+
+/// Metadata của file không có khoá `key`.
+fn missing(key: &str) -> String {
+    llmk_env::text!("thiếu {key}", "missing {key}")
 }
 
 fn need_usize(index: &GgufIndex, key: &str) -> Result<usize, String> {
     let n = need_u64(index, key)?;
-    usize::try_from(n).map_err(|_| format!("{key} quá lớn"))
+    usize::try_from(n).map_err(|_| llmk_env::text!("{key} quá lớn", "{key} is too large"))
 }
 
 fn vocab_of(index: &GgufIndex) -> Result<usize, String> {
@@ -546,12 +538,12 @@ fn vocab_of(index: &GgufIndex) -> Result<usize, String> {
         .tensors
         .iter()
         .find(|t| t.name == "token_embd.weight")
-        .ok_or_else(|| "thiếu token_embd.weight".to_string())?;
-    let vocab = *embed
-        .dims
-        .get(1)
-        .ok_or_else(|| "token_embd thiếu vocab".to_string())?;
-    usize::try_from(vocab).map_err(|_| "vocab quá lớn".to_string())
+        .ok_or_else(|| missing("token_embd.weight"))?;
+    let vocab = *embed.dims.get(1).ok_or_else(|| {
+        llmk_env::tr!("token_embd thiếu vocab", "token_embd is missing vocab").to_string()
+    })?;
+    usize::try_from(vocab)
+        .map_err(|_| llmk_env::tr!("vocab quá lớn", "vocab is too large").to_string())
 }
 
 #[cfg(test)]

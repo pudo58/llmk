@@ -550,7 +550,12 @@ impl Device {
 /// vào residual: chạy lại sẽ cộng hai lần. Mã CUDA gốc giữ trong thông báo.
 pub(super) fn no_retry(mut err: GpuError) -> GpuError {
     if err.code == CUDA_OOM {
-        err.msg = format!("{} (mã CUDA {}, sau khi đã xếp lệnh)", err.msg, err.code);
+        err.msg = llmk_env::text!(
+            "{} (mã CUDA {}, sau khi đã xếp lệnh)",
+            "{} (CUDA code {}, after commands were queued)",
+            err.msg,
+            err.code
+        );
         err.code = 0;
     }
     err

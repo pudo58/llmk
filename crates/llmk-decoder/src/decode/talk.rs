@@ -83,7 +83,9 @@ impl Talks for DecodeSession {
         stop: &dyn Fn() -> bool,
     ) -> Result<Talk, DecodeError> {
         let Some((_, prompt)) = ids.split_last() else {
-            return Err(DecoderError::Layout("prompt rỗng".into()).into());
+            return Err(
+                DecoderError::Layout(llmk_env::tr!("prompt rỗng", "empty prompt").into()).into(),
+            );
         };
         check_ctx(ids, ctx)?;
         self.follow(prompt)?;
@@ -187,7 +189,11 @@ fn bring(session: &mut DecodeSession, id: u64) -> Result<(), DecodeError> {
     set_aside(session)?;
     let lost = || {
         DecodeError::from(DecoderError::Layout(
-            "câu trả lời dở đã mất trạng thái".into(),
+            llmk_env::tr!(
+                "câu trả lời dở đã mất trạng thái",
+                "the unfinished answer has lost its state"
+            )
+            .into(),
         ))
     };
     let parked = session.dec.shelf.pick_up(id).ok_or_else(lost)?;

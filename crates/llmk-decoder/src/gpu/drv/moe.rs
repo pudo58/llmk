@@ -139,7 +139,10 @@ impl MoeOps for Device {
     ) -> Result<(), GpuError> {
         let total: usize = segs.iter().map(|seg| seg.0).sum();
         if total != pairs.len() || segs.iter().any(|seg| seg.0 == 0 || seg.0 > COLD_CHUNK) {
-            return Err(GpuError::msg("expert nguội lệch đoạn"));
+            return Err(GpuError::msg(llmk_env::tr!(
+                "expert nguội lệch đoạn",
+                "cold expert segment mismatch"
+            )));
         }
         for pair in pairs {
             if pair.gate.rows != inter
@@ -151,7 +154,10 @@ impl MoeOps for Device {
                 || pair.x == 0
                 || !pair.x.is_multiple_of(16)
             {
-                return Err(GpuError::msg("expert nguội lệch kích thước"));
+                return Err(GpuError::msg(llmk_env::tr!(
+                    "expert nguội lệch kích thước",
+                    "cold expert size mismatch"
+                )));
             }
         }
         if pairs.is_empty() {
@@ -269,7 +275,10 @@ impl MoeOps for Device {
             || job.downs.len() != routed
             || (job.x.len() != job.hidden && (job.x_dev == 0 || !job.x_dev.is_multiple_of(16)))
         {
-            return Err(GpuError::msg("MoE lệch kích thước"));
+            return Err(GpuError::msg(llmk_env::tr!(
+                "MoE lệch kích thước",
+                "MoE size mismatch"
+            )));
         }
         let mut gates = job.gates.to_vec();
         let mut ups = job.ups.to_vec();
@@ -308,7 +317,10 @@ impl MoeOps for Device {
             let gate = gates[i];
             let up = ups[i];
             if gate.rows != inter || gate.cols != hid || up.rows != inter || up.cols != hid {
-                return Err(GpuError::msg("gate/up lệch hidden"));
+                return Err(GpuError::msg(llmk_env::tr!(
+                    "gate/up lệch hidden",
+                    "gate/up do not match hidden"
+                )));
             }
             first.push((gate, x_ptr, self.at(off_gate + i * inter)));
             first.push((up, x_ptr, self.at(off_up + i * inter)));
@@ -317,7 +329,10 @@ impl MoeOps for Device {
         if routed == 0 && weights == [1.0] {
             let down = downs[0];
             if down.rows != hid || down.cols != inter {
-                return Err(GpuError::msg("down lệch hidden"));
+                return Err(GpuError::msg(llmk_env::tr!(
+                    "down lệch hidden",
+                    "down does not match hidden"
+                )));
             }
             self.wait_copies()?;
             let (gate, up, h) = (self.at(off_gate), self.at(off_up), self.at(off_h));
@@ -329,7 +344,10 @@ impl MoeOps for Device {
         let mut second = Vec::with_capacity(n);
         for (i, down) in downs.iter().copied().enumerate() {
             if down.rows != hid || down.cols != inter {
-                return Err(GpuError::msg("down lệch hidden"));
+                return Err(GpuError::msg(llmk_env::tr!(
+                    "down lệch hidden",
+                    "down does not match hidden"
+                )));
             }
             second.push((
                 down,
@@ -381,7 +399,10 @@ impl MoeOps for Device {
             || su.rows != inter
             || sd.rows != hidden
         {
-            return Err(GpuError::msg("MoE GPU route lệch kích thước"));
+            return Err(GpuError::msg(llmk_env::tr!(
+                "MoE GPU route lệch kích thước",
+                "GPU MoE route size mismatch"
+            )));
         }
         self.bind()?;
         // Ô bị xoá không cần đợi: DMA đè lên ô nhớ cũ của nó chỉ chạy sau các kernel đã đọc.

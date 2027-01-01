@@ -13,21 +13,29 @@ pub(super) fn parse_text(line: &str) -> Result<Option<TextCmd>, String> {
     if !matches!(name, TEXT | CHAT) {
         return Ok(None);
     }
-    let rest = rest
-        .strip_prefix(' ')
-        .ok_or_else(|| format!("{name} cần một dấu cách trước MAX_NEW"))?;
+    let rest = rest.strip_prefix(' ').ok_or_else(|| {
+        llmk_env::text!(
+            "{name} cần một dấu cách trước MAX_NEW",
+            "{name} needs one space before MAX_NEW"
+        )
+    })?;
     let (count, rest) = rest.split_once(' ').unwrap_or((rest, ""));
     let max_new = count
         .parse::<u32>()
         .ok()
         .filter(|n| *n > 0)
-        .ok_or_else(|| format!("{name} cần MAX_NEW là số nguyên dương"))?;
+        .ok_or_else(|| {
+            llmk_env::text!(
+                "{name} cần MAX_NEW là số nguyên dương",
+                "{name} needs MAX_NEW to be a positive integer"
+            )
+        })?;
     let (thinking, payload) = if name == CHAT {
         let (mode, payload) = rest.split_once(' ').unwrap_or((rest, ""));
         let thinking = match mode {
             "on" => Thinking::default(),
             "off" => Thinking::Off,
-            _ => return Err("chat cần on hoặc off".into()),
+            _ => return Err(llmk_env::tr!("chat cần on hoặc off", "chat needs on or off").into()),
         };
         (Some(thinking), payload)
     } else {
@@ -50,8 +58,20 @@ pub(super) fn unescape(payload: &str) -> Result<String, String> {
                 Some('r') => '\r',
                 Some('t') => '\t',
                 Some('\\') => '\\',
-                Some(c) => return Err(format!("escape không hợp lệ: \\{}", c.escape_debug())),
-                None => return Err("thiếu ký tự sau dấu \\ cuối dòng".into()),
+                Some(c) => {
+                    return Err(llmk_env::text!(
+                        "escape không hợp lệ: \\{}",
+                        "invalid escape: \\{}",
+                        c.escape_debug()
+                    ));
+                }
+                None => {
+                    return Err(llmk_env::tr!(
+                        "thiếu ký tự sau dấu \\ cuối dòng",
+                        "missing character after the \\ at the end of the line"
+                    )
+                    .into());
+                }
             }
         } else {
             c
@@ -69,7 +89,12 @@ pub(super) fn text_reply(
         return if finish == Finish::Stopped {
             Ok(STOPPED_TEXT.into())
         } else {
-            Err(text::no_answer(n, finish, "MAX_NEW", "--ctx của serve"))
+            Err(text::no_answer(
+                n,
+                finish,
+                "MAX_NEW",
+                llmk_env::tr!("--ctx của serve", "serve's --ctx"),
+            ))
         };
     }
     let mut out = String::from(match finish {

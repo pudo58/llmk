@@ -23,7 +23,9 @@ pub(crate) fn chunk_route_host(
     if w.shared.is_some() && shared_mats(session, cfg, w).is_none() {
         return Ok(None);
     }
-    let too_big = || ExpError::Layout("lô prefill quá lớn".into());
+    let too_big = || {
+        ExpError::Layout(llmk_env::tr!("lô prefill quá lớn", "prefill batch is too large").into())
+    };
     let mut logits = vec![0f32; n.checked_mul(experts).ok_or_else(too_big)?];
     let router = w.router_bytes(session);
     if !crate::gpu::try_gemv_rows_dev(
@@ -51,7 +53,12 @@ pub(crate) fn chunk_route_host(
         select_row(cfg.router, row, &mut picked)?;
         let xd = x + (t * hidden * 4) as u64;
         let yt = ys + (t * hidden * 4) as u64;
-        let gone = || ExpError::Layout(format!("shared lớp {layer} rời card"));
+        let gone = || {
+            ExpError::Layout(llmk_env::text!(
+                "shared lớp {layer} rời card",
+                "shared layer {layer} left the card"
+            ))
+        };
         if let Some(job) = shared_job(session, cfg, w, xt).ok_or_else(gone)? {
             let y = crate::gpu::moe_routed_begin(&[], &[], xt, xd, hidden, cfg.ffn, Some(job))?
                 .ok_or_else(gone)?;
