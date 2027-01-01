@@ -138,10 +138,11 @@ fn block_group_matches_golden_fixture() {
 
     assert_eq!(traces.len(), GOLDEN.steps.len());
     for (got, want) in traces.iter().zip(GOLDEN.steps.iter()) {
-        assert_eq!(got.hidden_checksum, want.hidden_checksum);
         // `tanh` và `exp` của DeltaNet lấy từ thư viện toán của hệ điều hành, khác nhau ở bit cuối giữa các
-        // hệ. Mã chuẩn ghi trên Windows, nên trạng thái DeltaNet chỉ so từng bit ở đó.
+        // hệ, và độ lệch đó đi tiếp vào hidden của các bước sau. Mã chuẩn ghi trên Windows nên chỉ so từng bit
+        // ở đó. Hệ khác vẫn chạy đủ các bước và kiểm lựa chọn QSA.
         if cfg!(windows) {
+            assert_eq!(got.hidden_checksum, want.hidden_checksum);
             assert_eq!(got.deltanet_checksums, want.deltanet_checksums);
         }
         assert_eq!(got.qsa_selected.as_slice(), want.qsa_selected());
