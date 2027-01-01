@@ -10,6 +10,8 @@ impl Runtime {
     /// ngay ở đây, trước khi chọn chế độ token: đẩy giữa token làm MoE chạy liền trượt expert.
     /// Không còn gì để đẩy thì để attention báo lỗi như thường.
     fn kv_ahead(&mut self, (slots, need, kv_dim): (usize, usize, usize)) -> Result<(), GpuError> {
+        let home = self.layers.kv_slots(slots);
+        super::attn_full::kv_step_set(self, home, kv_dim);
         let short = |rt: &Self| {
             let home = rt.layers.kv_slots(slots);
             (0..home)

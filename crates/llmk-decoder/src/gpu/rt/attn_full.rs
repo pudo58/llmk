@@ -55,6 +55,18 @@ fn full_lot(
     Ok(true)
 }
 
+/// Đặt nấc nới K/V trước khi cấp cho `home` lớp. Card có cache expert đủ lớn (`KV_STEP_CACHE`) dùng
+/// `drv::kv_step`. Cache nhỏ hơn, hoặc model FFN thường, giữ nấc nhỏ nhất: VRAM thừa ở đó đắt hơn mức
+/// công thức giả định.
+pub(super) fn kv_step_set(rt: &mut Runtime, home: usize, kv_dim: usize) {
+    use llmk_consts::decoder::gpu::drv::attn::{KV_STEP_CACHE, KV_STEP_MIN};
+    rt.dev.kv_step = if rt.cap >= KV_STEP_CACHE {
+        super::super::drv::kv_step(home * kv_dim * 8)
+    } else {
+        KV_STEP_MIN
+    };
+}
+
 /// Cấp K/V của mọi lớp cho `need` vị trí ngay từ lớp đầu của lô, thiếu VRAM thì đẩy expert LRU. Cấp dần
 /// theo lớp thì expert đã chiếm hết card, mà trên Windows `cuMemAlloc` không báo thiếu: vùng tràn nằm ở
 /// RAM và các lớp cuối chậm đi hàng chục lần (xem `prefill_reserve`).
@@ -62,6 +74,7 @@ fn kv_room(rt: &mut Runtime, slots: usize, need: usize, kv_dim: usize) -> Result
     loop {
         // Attention ở RAM dùng K/V khách, đã cấp ở `layer_enter`.
         let home = rt.layers.kv_slots(slots);
+        kv_step_set(rt, home, kv_dim);
         let missing = super::super::drv::kv_missing(&rt.dev, home, need, kv_dim);
         if missing == 0 {
             return Ok(true);

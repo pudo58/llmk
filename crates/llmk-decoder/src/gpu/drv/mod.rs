@@ -50,7 +50,7 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 use super::GpuError;
 
-pub(crate) use attn::{AttnLaunch, kv_growth, kv_missing};
+pub(crate) use attn::{AttnLaunch, kv_growth, kv_missing, kv_step};
 pub(crate) use attn_relay::AttnRelay;
 pub(crate) use dense::gemm_kind;
 pub(crate) use ffi::{arch_of, nvml_driver_version};
@@ -257,6 +257,8 @@ pub(crate) struct Device {
     /// L11: KV cache attention trên card theo slot: `(ptr, cap vị trí, số vị trí đã có)`.
     /// K ở `ptr`, V ở `ptr + cap * kv_dim * 4`; hàng `kv_dim` f32.
     pub(in crate::gpu) attn_kv: Vec<(u64, usize, usize)>,
+    /// Nấc nới `attn_kv`, tính bằng vị trí (`attn::kv_step`).
+    pub(in crate::gpu) kv_step: usize,
     /// Bước B: scratch của `mma_layer` (trọng số f16, activation f16, hàng/trọng số token).
     mma: u64,
     mma_cap: usize,

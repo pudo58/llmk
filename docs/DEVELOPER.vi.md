@@ -138,7 +138,7 @@ Cả lô (4.096 token; Qwen4 đọc quá 8.192 token mà đủ VRAM thì 8.192 h
 
 Mỗi token đi một mạch qua mọi lớp, card không dừng đợi CPU giữa các lớp:
 
-1. Đầu token: nới K/V theo nấc 256 vị trí. Thiếu VRAM thì đẩy expert ở đây, không bao giờ đẩy giữa token.
+1. Đầu token: nới K/V theo nấc của `drv::kv_step`, 2.048 vị trí với Qwen4 và 256 khi card không có cache expert từ 1.024 ô (công thức ở mục [Ước lượng tốc độ](#ước-lượng-tốc-độ)). Thiếu VRAM thì đẩy expert ở đây, không bao giờ đẩy giữa token.
 2. Host xếp lệnh của cả 40 lớp. Router chạy trên card và ghi kết quả vào hộp thư trong RAM ghim.
 3. **Tiếp sức.** Card tính shared và expert có sẵn. Cùng lúc một luồng CPU tính các expert trượt rồi trả qua hộp thư, và card cộng vào.
 4. **Băng ghi** (`gpu/drv/tape.rs`). Đoạn lệnh gặp lần đầu chạy từng lệnh, lần hai được dựng thành CUDA Graph, sau đó phát lại khi mọi tham số trùng từng byte.
@@ -290,6 +290,14 @@ Code ở `llmk-core/src/plan/perf.rs`. Các kết luận dùng được:
 
 Trên card: RTX 4060 có 272 GB/s VRAM trên giấy, GEMV lớn đạt 160–195. PCIe 4.0 x8 đạt 12–13 GB/s. Mỗi lần host đợi card tốn khoảng 25 µs.
 
+**Ba công thức chi phí trên card**, đo với Qwen4 trên RTX 4060 ngày 01/01/2027. Hai công thức đầu cho lại đúng hằng số đang dùng, công thức thứ ba đổi nấc nới K/V.
+
+| Quyết định | Công thức | Kết quả |
+| --- | --- | --- |
+| Nối tiếp tới bao nhiêu token thì còn đi lô tiếp sức (`STEP_MAX`) | Lô lớn tốn `F + b·n`, lô tiếp sức tốn `a·n`, hoà vốn ở `n = F/(a − b)`. Đo được `F` = 0,43 giây, `b` = 3,4 ms, `a` = 15–17 ms | `n` = 32–37. Đo thẳng: 34 token thì hai đường bằng nhau (0,57 giây), 47 token thì lô tiếp sức chậm hơn (0,82 so với 0,50). Giữ 32 |
+| CPU nhận bao nhiêu expert nguội của lô ngắn (`COLD_PER_COPY`) | Mỗi lớp CPU tốn `2,0 + 0,071·p` ms cho `p` lượt nhân, chép một expert tốn 0,216 ms. Cân thời gian hai bên thì CPU nhận khoảng 2 lượt nhân cho mỗi expert còn phải chép | Tỉ lệ 1, 2 và 3 đọc mất 2,66, 2,81 và 3,06 ms mỗi token trên 36 lượt 65–1.200 token. Mô hình sai ở chỗ coi hai bên độc lập: CPU và đường chép cùng đọc RAM. Giữ 1 |
+| Nấc nới K/V (`drv::kv_step`) | Mỗi lần nới tốn `R` ms dựng lại băng ghi. Nấc `s` giữ thừa trung bình `s/2` vị trí, mỗi byte thừa lấy của cache expert `c` ms mỗi token. Chi phí mỗi token `R/s + c·row·s/2` nhỏ nhất ở `s = √(2R/(c·row))`. `R` = 50 ms, `c` = 3e-10, `row` = 40 KB mỗi vị trí | `s` ≈ 2.850, làm tròn xuống 2.048; trước đó là 256. Một phiên agent nới 3 lần thay vì 15 |
+
 ## Số đo
 
 | Việc | Tốc độ | Điều kiện |
@@ -334,7 +342,7 @@ So với llama.cpp b13171 cùng máy, cùng file, đo ngày 12/12: viết sau pr
 | llmk, `Q4_K_M` | 424 giây | 6/6 | 2,4 giây | 45 token/s |
 | llama.cpp b13171, tự chia lớp | 532 giây | 6/6 | 1,5 giây | 31 token/s |
 
-Số token mỗi bên viết khác nhau (8.400 tới 12.400), nên tổng thời gian chỉ so được ở mức lớn. `Q4_K_M` chậm vì máy hụt RAM giữa chừng. Lượt trật là model quên một điều kiện của đề; llama.cpp cũng quên đúng điều đó ở một lượt thử. llmk còn thua Strata ở đọc nối vài trăm token sau mỗi lần gọi tool. Đo lại ngày 01/01/2027 sau khi lô ngắn được CPU gánh bớt, riêng việc sửa lỗi, llmk với file `shrink`: đợi trung bình 1,51 → 1,27 giây; lượt đọc khoảng 460 token 2,01 → 1,60 giây (Strata 1,52), khoảng 700 token 2,27 → 1,85 (Strata 1,60), 22 token vẫn 0,6 (Strata 0,4). Cũng ngày đó, sau khi phần nối tiếp ngắn đi theo lô tiếp sức: phát lại 8 yêu cầu đã ghi của một phiên OpenCode rồi thêm 8 lượt nối ngắn, ba vòng xen kẽ với bản 0.1.1, mỗi bản 30 lượt đọc 22–32 token. Đọc 0,52 → 0,39 giây, đợi tới mẩu trả lời đầu 0,62 → 0,49 giây (riêng lượt 22–23 token 0,64 → 0,50). Tốc độ viết và các lượt đọc dài hơn không đổi.
+Số token mỗi bên viết khác nhau (8.400 tới 12.400), nên tổng thời gian chỉ so được ở mức lớn. `Q4_K_M` chậm vì máy hụt RAM giữa chừng. Lượt trật là model quên một điều kiện của đề; llama.cpp cũng quên đúng điều đó ở một lượt thử. llmk còn thua Strata ở đọc nối vài trăm token sau mỗi lần gọi tool. Đo lại ngày 01/01/2027 sau khi lô ngắn được CPU gánh bớt, riêng việc sửa lỗi, llmk với file `shrink`: đợi trung bình 1,51 → 1,27 giây; lượt đọc khoảng 460 token 2,01 → 1,60 giây (Strata 1,52), khoảng 700 token 2,27 → 1,85 (Strata 1,60), 22 token vẫn 0,6 (Strata 0,4). Cũng ngày đó, sau khi phần nối tiếp ngắn đi theo lô tiếp sức: phát lại 8 yêu cầu đã ghi của một phiên OpenCode rồi thêm 8 lượt nối ngắn, ba vòng xen kẽ với bản 0.1.1, mỗi bản 30 lượt đọc 22–32 token. Đọc 0,52 → 0,39 giây, đợi tới mẩu trả lời đầu 0,62 → 0,49 giây (riêng lượt 22–23 token 0,64 → 0,50). Tốc độ viết và các lượt đọc dài hơn không đổi. Sau khi nấc nới K/V tính theo công thức (2.048 vị trí thay cho 256), cùng phép phát lại với 12 lượt nối ngắn, ba vòng xen kẽ, mỗi bản 42 lượt: đợi 0,478 → 0,466 giây, riêng lượt 20–25 token 0,499 → 0,476. Cả ba vòng bản mới đều nhanh hơn (2,5% tới 5,7%); đọc dài hơn và tốc độ viết nằm trong nhiễu. K/V giữ thừa trung bình thêm khoảng 37 MB VRAM, bằng 22 trong 3.057 ô expert.
 
 **Cũng việc đó lúc máy hụt RAM** (01/01/2027). Một tiến trình khác giữ bớt RAM để máy còn 19 GB trống trước khi mỗi máy chủ mở. OpenCode làm việc sửa lỗi 6 lượt mỗi máy chủ, hai vòng xoay, mỗi lượt tối đa 5 phút.
 
@@ -379,6 +387,7 @@ Expert được đọc bởi sáu luồng giữ sẵn (`session/early.rs`), mỗ
 | Chạy trước expert nào chép xong trước | 4,17 so với 4,12 giây | Khoảng chờ chỉ dời chỗ |
 | Đổi thứ tự ghim RAM (bốn cách) | −1,3% tới dưới +1% | Như trên |
 | Khoá phần RAM không ghim được | 45–48 so với 49–50 | Mất RAM trống mà không nhanh hơn |
+| CPU nhận expert nguội của lô ngắn theo tỉ lệ 2 hay 3 lượt nhân mỗi expert phải chép | đọc 2,66 → 2,81 và 3,06 ms mỗi token | CPU và đường chép PCIe cùng đọc RAM |
 | Chỉ mục LRU trên card | đọc +1,5%, viết văn bản lặp −1,6% | |
 
 **Đoán trước token**
@@ -389,6 +398,7 @@ Expert được đọc bởi sáu luồng giữ sẵn (`session/early.rs`), mỗ
 | Luật đoán lỏng hơn | ×0,64–0,92 trên văn bản thường | Đoán sai đắt hơn đoán đúng được lợi |
 | Tính mọi expert của lượt kiểm trên CPU | 22 so với 49 | |
 | Gom token theo expert trong lượt kiểm | 41,5 → 41,2 ms | Expert trượt thường chỉ có một token dùng |
+| Nối tiếp tới 200 token theo lô tiếp sức | 47 token: 0,50 → 0,82 giây | Lô tiếp sức tốn 15–17 ms mỗi token, lô lớn chỉ thêm 3,4 ms |
 | Nạp cả đoạn JSON bắt buộc thành một lô | 14 token: 194 → 546 ms | Mỗi token có expert trượt riêng, CPU trả lời không kịp. Lô tối đa 7 token thì nhanh hơn đi từng token |
 
 **Kernel và lịch chạy**
@@ -432,7 +442,7 @@ Expert được đọc bởi sáu luồng giữ sẵn (`session/early.rs`), mỗ
 - Đoán trước nhiều token chưa chạy cho hội thoại quá 16.384 token.
 - Lúc trả RAM, câu trả lời dừng 1 tới 3 giây, phần lớn là `DiscardVirtualMemory` và bỏ ghim.
 - `LLMK_PROFILE` ở đường tiếp sức chỉ in `relay_ms`, nên `ref/decode_cache_check.py --profile` có thể không đọc được. Suy từ code, chưa chạy.
-- Các hằng chỉnh theo RTX 4060 (số luồng đọc PLE, cỡ cửa sổ, số expert chép trước) chưa đo trên card lớn.
+- Các hằng chỉnh theo RTX 4060 (số luồng đọc PLE, cỡ cửa sổ, số expert chép trước, `R` và `c` của nấc nới K/V) chưa đo trên card lớn.
 - Chưa đo: đọc prompt bản mới trên Linux, đọc không đệm khi mở model trên ổ quay, Qwen3.6 sau 17/12.
 - Card trước Ampere, nhiều card, ảnh, NFC.
 - Khoá của `llmk tune` không gồm `--ctx`.

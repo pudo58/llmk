@@ -86,6 +86,19 @@ fn kv_growth_evicts_before_the_token_picks_its_mode() {
     assert_eq!(rt.dev.kv_bits(KV), [bits(&k), bits(&v)]);
 }
 
+/// Nấc nới K/V theo công thức chỉ dùng khi cache expert đủ lớn.
+#[test]
+fn the_kv_step_needs_a_large_expert_cache() {
+    let Some(mut rt) = with_experts(4) else {
+        return;
+    };
+    super::attn_full::kv_step_set(&mut rt, 10, 512);
+    assert_eq!(rt.dev.kv_step, 256);
+    rt.cap = 1024;
+    super::attn_full::kv_step_set(&mut rt, 10, 512);
+    assert_eq!(rt.dev.kv_step, 2048);
+}
+
 /// Địa chỉ RAM của expert đã thả không được dùng để tra trọng số trên card.
 #[test]
 fn a_released_expert_is_not_found_by_its_old_address() {

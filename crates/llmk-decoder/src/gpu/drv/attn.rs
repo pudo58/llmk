@@ -2,7 +2,10 @@
 
 use super::*;
 pub(super) use llmk_consts::decoder::gpu::drv::attn::{ATTN_SPLIT_MAX, ATTN_SPLIT_POS};
+use llmk_consts::decoder::gpu::drv::attn::{KV_STEP_AREA, KV_STEP_MAX, KV_STEP_MIN};
 
+#[cfg(test)]
+mod kv_tests;
 mod step;
 
 /// L11: một bước attention decode trên card (xem `Device::attn_step`).
@@ -34,7 +37,7 @@ pub(crate) struct AttnLaunch<'a> {
 
 /// Attention decode trên card (chuẩn bị, split-K, merge).
 pub(crate) trait AttnOps {
-    /// Tăng theo nấc 256. G2 giữ prefix ngay trên GPU để tránh nạp lại qua PCIe.
+    /// Tăng theo nấc `kv_step` của card. G2 giữ prefix ngay trên GPU để tránh nạp lại qua PCIe.
     fn attn_kv_reserve(
         &mut self,
         slot: usize,
@@ -81,10 +84,20 @@ pub(crate) trait AttnOps {
     fn attn_step(&mut self, j: &mut AttnLaunch<'_>) -> Result<u64, GpuError>;
 }
 
+/// Nấc nới K/V cho model có cache expert; `row` là số byte K/V của một vị trí, tính cả mọi lớp.
+///
+/// Mỗi lần nới đổi địa chỉ K/V nên tốn `R` ms dựng lại băng ghi. Nấc `s` vị trí giữ thừa trung bình `s/2`
+/// vị trí, và mỗi byte thừa lấy của cache expert `c` ms mỗi token. Chi phí mỗi token `R/s + c·row·s/2`
+/// nhỏ nhất ở `s = √(2R / (c·row))`. Đáy rất phẳng nên làm tròn xuống luỹ thừa của 2.
+pub(crate) fn kv_step(row: usize) -> usize {
+    let best = (KV_STEP_AREA / row.max(1) as u64).isqrt() as usize;
+    1 << best.clamp(KV_STEP_MIN, KV_STEP_MAX).ilog2()
+}
+
 /// Số byte phải cấp thêm để K/V của mọi lớp chứa `positions` vị trí, kể cả lúc bản cũ của một lớp còn
 /// sống để chép sang. Lớp chưa cấp lần nào thì không tính được.
 pub(crate) fn kv_growth(dev: &Device, positions: usize) -> u64 {
-    let want = positions.next_multiple_of(256);
+    let want = positions.next_multiple_of(dev.kv_step);
     let (mut grow, mut copy) = (0u64, 0u64);
     for &(ptr, cap, _) in dev.attn_kv.iter().filter(|kv| kv.1 > 0 && kv.1 < want) {
         let old = dev.mem.size_of(ptr) as u64;
@@ -96,7 +109,7 @@ pub(crate) fn kv_growth(dev: &Device, positions: usize) -> u64 {
 
 /// Như `kv_growth` cho `slots` lớp hàng `kv_dim`, tính cả lớp chưa cấp lần nào.
 pub(crate) fn kv_missing(dev: &Device, slots: usize, positions: usize, kv_dim: usize) -> u64 {
-    let want = positions.next_multiple_of(256);
+    let want = positions.next_multiple_of(dev.kv_step);
     let bytes = |rows: usize| (rows * kv_dim * 8) as u64;
     let caps = (0..slots).map(|slot| dev.attn_kv.get(slot).map_or(0, |kv| kv.1));
     let short: Vec<usize> = caps.filter(|&cap| cap < want).collect();
@@ -119,7 +132,7 @@ impl AttnOps for Device {
         if need <= cap {
             return Ok(());
         }
-        let new_cap = need.next_multiple_of(256);
+        let new_cap = need.next_multiple_of(self.kv_step);
         let fresh = self.alloc(new_cap.saturating_mul(kv_dim).saturating_mul(8))?;
         let keep = if preserve { have } else { 0 };
         if keep > 0 {

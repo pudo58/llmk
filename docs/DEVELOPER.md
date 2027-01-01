@@ -138,7 +138,7 @@ A whole batch (4,096 tokens; 8,192 or 12,288 when Qwen4 reads more than 8,192 to
 
 A token runs through all layers in one go; the card does not stop between layers to wait for the CPU:
 
-1. At the start, the KV cache grows in steps of 256 positions. If VRAM is short, experts are evicted here and never in the middle of a token.
+1. At the start, the KV cache grows in steps given by `drv::kv_step`: 2,048 positions for Qwen4 and 256 when the card has no expert cache of at least 1,024 slots (formula under [Estimating speed](#estimating-speed)). If VRAM is short, experts are evicted here and never in the middle of a token.
 2. The host queues the commands of all 40 layers. The router runs on the card and writes its result to a mailbox in pinned RAM.
 3. **Relay.** The card computes the shared expert and the experts it holds. Meanwhile a CPU thread computes the missing ones and answers through the mailbox, and the card adds them in.
 4. **Tape** (`gpu/drv/tape.rs`). A sequence of commands runs one by one the first time, is recorded as a CUDA Graph the second time, and is replayed from then on if every argument matches byte for byte.
@@ -290,6 +290,14 @@ The code is in `llmk-core/src/plan/perf.rs`. Practical conclusions:
 
 On the card: the RTX 4060 has 272 GB/s of VRAM bandwidth on paper and large GEMVs reach 160–195. PCIe 4.0 x8 reaches 12–13 GB/s. Each time the host waits for the card costs about 25 µs.
 
+**Three cost formulas on the card**, measured with Qwen4 on the RTX 4060 on 1 January 2027. The first two return the constants already in use; the third changes the KV growth step.
+
+| Decision | Formula | Result |
+| --- | --- | --- |
+| Up to how many follow-up tokens still go through relay lots (`STEP_MAX`) | A large batch costs `F + b·n` and relay lots cost `a·n`, so they break even at `n = F/(a − b)`. Measured: `F` = 0.43 s, `b` = 3.4 ms, `a` = 15–17 ms | `n` = 32–37. Measured directly: at 34 tokens the two paths tie (0.57 s), at 47 tokens relay lots are slower (0.82 against 0.50). Kept at 32 |
+| How many cold experts of a short batch the CPU takes (`COLD_PER_COPY`) | Per layer the CPU costs `2.0 + 0.071·p` ms for `p` multiplications, and copying one expert costs 0.216 ms. Balancing the two times gives the CPU about 2 multiplications for every expert still to copy | Ratios 1, 2 and 3 read at 2.66, 2.81 and 3.06 ms per token over 36 requests of 65–1,200 tokens. The model is wrong to treat the two sides as independent: the CPU and the copy path both read RAM. Kept at 1 |
+| KV growth step (`drv::kv_step`) | Each growth costs `R` ms to rebuild the command tape. A step of `s` keeps `s/2` spare positions on average, and each spare byte takes `c` ms per token from the expert cache. The cost per token `R/s + c·row·s/2` is lowest at `s = √(2R/(c·row))`. `R` = 50 ms, `c` = 3e-10, `row` = 40 KB per position | `s` ≈ 2,850, rounded down to 2,048; it was 256. One agent session grows 3 times instead of 15 |
+
 ## Measurements
 
 | Task | Speed | Conditions |
@@ -334,7 +342,7 @@ Against llama.cpp b13171 on the same machine and file, measured on 12 December: 
 | llmk, `Q4_K_M` | 424 s | 6/6 | 2.4 s | 45 tokens/s |
 | llama.cpp b13171, automatic layer split | 532 s | 6/6 | 1.5 s | 31 tokens/s |
 
-Each server wrote a different number of tokens (8,400 to 12,400), so only large differences in total time mean anything. `Q4_K_M` was slow because the machine ran short of RAM on the way. In the failed run the model forgot one condition of the task; llama.cpp forgot the same one in a trial run. llmk is still behind Strata at reading the few hundred tokens that follow each tool call. Measured again on 1 January 2027, after the CPU took part of the short batches, on the bug-fixing task alone with the `shrink` file: the average wait went from 1.51 to 1.27 s; reading about 460 tokens from 2.01 to 1.60 s (Strata 1.52), about 700 tokens from 2.27 to 1.85 (Strata 1.60), and 22 tokens still take 0.6 (Strata 0.4). The same day, after short follow-ups moved to relay lots: the 8 recorded requests of one OpenCode session were replayed, followed by 8 short follow-ups, in three rounds interleaved with 0.1.1, giving 30 reads of 22–32 tokens per build. Reading went from 0.52 to 0.39 s and the wait for the first piece of the answer from 0.62 to 0.49 s (22–23 tokens alone: 0.64 to 0.50). Writing speed and longer reads did not change.
+Each server wrote a different number of tokens (8,400 to 12,400), so only large differences in total time mean anything. `Q4_K_M` was slow because the machine ran short of RAM on the way. In the failed run the model forgot one condition of the task; llama.cpp forgot the same one in a trial run. llmk is still behind Strata at reading the few hundred tokens that follow each tool call. Measured again on 1 January 2027, after the CPU took part of the short batches, on the bug-fixing task alone with the `shrink` file: the average wait went from 1.51 to 1.27 s; reading about 460 tokens from 2.01 to 1.60 s (Strata 1.52), about 700 tokens from 2.27 to 1.85 (Strata 1.60), and 22 tokens still take 0.6 (Strata 0.4). The same day, after short follow-ups moved to relay lots: the 8 recorded requests of one OpenCode session were replayed, followed by 8 short follow-ups, in three rounds interleaved with 0.1.1, giving 30 reads of 22–32 tokens per build. Reading went from 0.52 to 0.39 s and the wait for the first piece of the answer from 0.62 to 0.49 s (22–23 tokens alone: 0.64 to 0.50). Writing speed and longer reads did not change. After the KV growth step came from the formula (2,048 positions instead of 256), the same replay with 12 short follow-ups, three interleaved rounds and 42 requests per build: the wait went from 0.478 to 0.466 s, and for 20–25 tokens alone from 0.499 to 0.476. The new build was faster in all three rounds (2.5% to 5.7%); longer reads and writing speed stayed within noise. The KV cache keeps about 37 MB more spare VRAM on average, which is 22 of the 3,057 expert slots.
 
 **The same task when RAM runs short** (2027-01-01). Another process held memory so that 19 GB was free before each server opened. OpenCode ran the bug-fixing task six times per server in two rotations, with a five-minute limit per run.
 
@@ -379,6 +387,7 @@ Read this before trying a new idea. Numbers are tokens/s unless noted.
 | Running whichever expert arrives first | 4.17 against 4.12 s | The wait only moved elsewhere |
 | Other orders for pinning RAM (four variants) | −1.3% to under +1% | Same |
 | Locking the RAM that could not be pinned | 45–48 against 49–50 | Used up free RAM without a gain |
+| The CPU takes cold experts of a short batch at 2 or 3 multiplications per expert still to copy | reading 2.66 → 2.81 and 3.06 ms per token | The CPU and the PCIe copy path both read RAM |
 | LRU index on the card | reading +1.5%, repetitive writing −1.6% | |
 
 **Guessing tokens**
@@ -389,6 +398,7 @@ Read this before trying a new idea. Numbers are tokens/s unless noted.
 | Looser guessing rules | ×0.64–0.92 on ordinary text | A wrong guess costs more than a right one saves |
 | Computing every expert of a check pass on the CPU | 22 against 49 | |
 | Grouping tokens by expert in a check pass | 41.5 → 41.2 ms | A missing expert is usually used by one token |
+| Follow-ups of up to 200 tokens through relay lots | 47 tokens: 0.50 → 0.82 s | Relay lots cost 15–17 ms per token, a large batch only 3.4 ms more |
 | Feeding a whole piece of forced JSON text as one lot | 14 tokens: 194 → 546 ms | Each token brings its own missing experts and the CPU cannot keep up. Lots of at most 7 tokens are faster than single tokens |
 
 **Kernels and scheduling**
@@ -432,7 +442,7 @@ Read this before trying a new idea. Numbers are tokens/s unless noted.
 - Several tokens are not guessed at once in conversations over 16,384 tokens.
 - Giving back RAM pauses the answer for 1 to 3 seconds, mostly in `DiscardVirtualMemory` and unpinning.
 - On the relay path `LLMK_PROFILE` prints only `relay_ms`, so `ref/decode_cache_check.py --profile` may fail to parse it. Inferred from the code, not run.
-- Constants tuned on the RTX 4060 (PLE reader threads, window size, experts copied ahead) have not been measured on larger cards.
+- Constants tuned on the RTX 4060 (PLE reader threads, window size, experts copied ahead, `R` and `c` of the KV growth step) have not been measured on larger cards.
 - Not measured: the current prompt reader on Linux, unbuffered opening on a spinning disk, Qwen3.6 after 17 December.
 - Cards before Ampere, several cards, images, NFC.
 - The `llmk tune` key does not include `--ctx`.

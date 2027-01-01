@@ -315,6 +315,7 @@ impl Api {
             silu_gate: false,
             comb_pending: Cell::new(None),
             attn_kv: Vec::new(),
+            kv_step: llmk_consts::decoder::gpu::drv::attn::KV_STEP_MIN,
             mma: 0,
             mma_cap: 0,
             mma_host: Vec::new(),

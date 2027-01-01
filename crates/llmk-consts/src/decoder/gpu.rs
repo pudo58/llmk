@@ -111,6 +111,21 @@ pub mod drv {
 
         /// Số vị trí tối đa mà lõi attention đọc được khi không chọn khối.
         pub const DENSE_MAX: usize = ATTN_SPLIT_MAX * super::super::ATTN_MAX_POS;
+
+        /// Nấc nới K/V nhỏ nhất, tính bằng vị trí. Model không có cache expert luôn dùng nấc này.
+        pub const KV_STEP_MIN: usize = 256;
+
+        /// Nấc nới K/V lớn nhất.
+        pub const KV_STEP_MAX: usize = 4096;
+
+        /// `2R/c` của công thức nấc nới K/V (`drv::kv_step`), đơn vị byte nhân vị trí. `R` = 50 ms là khoản
+        /// dựng lại băng ghi sau mỗi lần K/V đổi địa chỉ; `c` = 3e-10 ms mỗi token cho mỗi byte VRAM lấy
+        /// của cache expert. Cả hai đo trên RTX 4060 với Qwen4.
+        pub const KV_STEP_AREA: u64 = 333_000_000_000;
+
+        /// Cache expert nhỏ hơn chừng này ô thì giữ nấc nhỏ nhất. `c` đo với cache 1.664 tới 2.432 ô; cache
+        /// nhỏ hơn nhiều thì mỗi ô đáng giá hơn, và nấc lớn có thể không vừa VRAM dù đã đẩy hết expert.
+        pub const KV_STEP_CACHE: usize = 1024;
     }
 
     pub mod attn_full {
