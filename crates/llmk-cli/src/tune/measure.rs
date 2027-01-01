@@ -176,7 +176,10 @@ pub(super) fn first_diff(a: &[u32], b: &[u32]) -> String {
 }
 
 /// Giữ đường dẫn ID gốc cho bench. Với văn bản, thả tokenizer ngay sau khi mã hoá.
-fn load_prompt(model: &Path, input: Prompt) -> Result<(Vec<u32>, Option<PathBuf>), Stop> {
+pub(super) fn load_prompt(
+    model: &Path,
+    input: Prompt,
+) -> Result<(Vec<u32>, Option<PathBuf>), Stop> {
     if let PromptSource::Ids(path) = input.source {
         let ids = read_ids(&path)?;
         if ids.is_empty() {

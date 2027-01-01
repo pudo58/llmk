@@ -1,8 +1,8 @@
 //! Attention decode trên card (L11/L12): KV cache theo slot, split-K.
 
 use super::*;
+use llmk_consts::decoder::gpu::drv::attn::KV_STEP_AREA;
 pub(super) use llmk_consts::decoder::gpu::drv::attn::{ATTN_SPLIT_MAX, ATTN_SPLIT_POS};
-use llmk_consts::decoder::gpu::drv::attn::{KV_STEP_AREA, KV_STEP_MAX, KV_STEP_MIN};
 
 #[cfg(test)]
 mod kv_tests;
@@ -90,8 +90,7 @@ pub(crate) trait AttnOps {
 /// vị trí, và mỗi byte thừa lấy của cache expert `c` ms mỗi token. Chi phí mỗi token `R/s + c·row·s/2`
 /// nhỏ nhất ở `s = √(2R / (c·row))`. Đáy rất phẳng nên làm tròn xuống luỹ thừa của 2.
 pub(crate) fn kv_step(row: usize) -> usize {
-    let best = (KV_STEP_AREA / row.max(1) as u64).isqrt() as usize;
-    1 << best.clamp(KV_STEP_MIN, KV_STEP_MAX).ilog2()
+    super::super::kv_step_of(KV_STEP_AREA, row)
 }
 
 /// Số byte phải cấp thêm để K/V của mọi lớp chứa `positions` vị trí, kể cả lúc bản cũ của một lớp còn

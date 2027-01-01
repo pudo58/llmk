@@ -290,6 +290,10 @@ pub struct GpuMemory {
     pub expert_capacity: usize,
     /// R8: byte của ô arena chưa gắn expert; đã nằm trong `experts`.
     pub expert_unused: u64,
+    /// Số vị trí K/V đang cấp trên card, lấy lớp lớn nhất.
+    pub kv_cap: usize,
+    /// Byte K/V trên card của một vị trí, cộng mọi lớp đã cấp.
+    pub kv_row: u64,
 }
 
 pub(crate) fn mem_stats() -> Option<GpuMemory> {
@@ -318,7 +322,7 @@ pub(crate) fn mem_report(phase: &str) {
     let mib = |v: u64| v as f64 / (1u64 << 20) as f64;
     let host = llmk_core::memory_status().ok();
     eprintln!(
-        "LLMK_GPU_MEM phase={phase} vram_free={:.0} live={:.1} peak={:.1} weights={:.1} experts={:.1} seq={:.1} scratch={:.1} other={:.1} pinned_host={:.1} slots={}/{} expert_cap={} expert_allocs={} expert_unused={:.1} allocs={} frees={} graphs={} rss={:.0} ram_avail={:.0}",
+        "LLMK_GPU_MEM phase={phase} vram_free={:.0} live={:.1} peak={:.1} weights={:.1} experts={:.1} seq={:.1} scratch={:.1} other={:.1} pinned_host={:.1} slots={}/{} expert_cap={} expert_allocs={} expert_unused={:.1} allocs={} frees={} graphs={} rss={:.0} ram_avail={:.0} kv_cap={} kv_row={}",
         mib(m.free),
         mib(m.live),
         mib(m.peak),
@@ -338,6 +342,8 @@ pub(crate) fn mem_report(phase: &str) {
         m.graphs,
         host.map_or(0., |h| mib(h.rss_bytes)),
         host.map_or(0., |h| mib(h.available_bytes)),
+        m.kv_cap,
+        m.kv_row,
     );
 }
 

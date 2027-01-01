@@ -27,3 +27,35 @@ pub const FIXED: &[(&llmk_env::Var, &str)] = &[
     (&llmk_env::PREFILL_GPU, "0"),
     (&llmk_env::PREFILL_WARM, "0"),
 ];
+
+/// `tune --costs`: mỗi lượt nối ngắn đọc chừng này token đã biết rồi viết `COST_WRITE` token.
+pub const COST_READ: usize = 24;
+
+pub const COST_WRITE: u32 = 8;
+
+/// Số lượt nối ngắn của một phiên, nhiều nhất và ít nhất.
+pub const COST_ROUNDS: usize = 40;
+
+pub const COST_ROUNDS_MIN: usize = 16;
+
+/// Số lượt nối ngắn đầu không tính: cache expert còn đang đầy dần.
+pub const COST_WARM: usize = 3;
+
+/// Cỡ các lượt đọc của pha nhiều cỡ, tính bằng phần tư của `STEP_MAX`: bốn cỡ đi lô tiếp sức rồi bốn cỡ
+/// đi lô lớn.
+pub const COST_SIZES: [usize; 8] = [1, 2, 3, 4, 6, 8, 12, 16];
+
+/// Số vòng của pha nhiều cỡ, nhiều nhất.
+pub const COST_CYCLES: usize = 3;
+
+/// Phiên thứ ba giữ lại chừng này cache expert: tử số và mẫu số.
+pub const COST_CAP: (usize, usize) = (3, 4);
+
+/// Nghỉ sau lượt đọc prompt, dài hơn `SETTLE_IDLE`, để `serve` ghim RAM trước các lượt đo.
+pub const COST_SETTLE: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Sau `quit`, đợi tiến trình con tự thoát tối đa chừng này rồi mới buộc dừng.
+pub const COST_QUIT: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// `tune --costs` cần prompt dài ít nhất chừng này token: một phần ba đầu làm prompt, phần còn lại nối dần.
+pub const COST_PROMPT_MIN: usize = 64;

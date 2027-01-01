@@ -6,6 +6,8 @@ use std::time::Duration;
 pub const SETTLE_IDLE: Duration = Duration::from_millis(500);
 
 pub const GEN: &str = "gen";
+/// Như `gen`, nhưng không đọc lại phần đầu trùng với yêu cầu `next` trước.
+pub const NEXT: &str = "next";
 pub const TEXT: &str = "text";
 pub const CHAT: &str = "chat";
 pub const STOP: &str = "stop";

@@ -267,6 +267,7 @@ Chạy nhanh, llmk tự chọn card, RAM và ngữ cảnh cho máy này:
   llmk bench --model MODEL PROMPT [--ctx 4096] [--max-new 128] [--state 256MiB] [MÁY] [--json]
   llmk bench --model MODEL --gate-list FILE --ctx 4352 --max-new 32 --ram 24GiB [--gpu] [--gate-warm]
   llmk tune --model MODEL PROMPT [--ctx 4096] [--max-new 128] [MÁY] [--repeats 3] [--min-gain 3] [--try TÊN=GIÁ_TRỊ] [--tune-file FILE]
+  llmk tune --model MODEL PROMPT --costs [--ctx N] [MÁY] [--repeats 3]
   llmk serve --model MODEL [--ctx N] [--state 256MiB] [MÁY]
   llmk api --model MODEL [--port 8080] [--ctx N] [--thinking on|off] [--effort xhigh|high|low] [--state 256MiB] [MÁY]
 
@@ -286,6 +287,7 @@ run in phần mới sinh trước EOS (--output text), --output ids in toàn dã
 --show-special hiện tên token đặc biệt. detokenize --strict báo lỗi nếu UTF-8 không hợp lệ.
 Với --ids-file, run in mỗi ID một dòng. bench luôn in JSON toàn dãy, thời gian trên stderr.
 tune mã hoá văn bản một lần rồi dùng lại ID cho mọi lượt đo.
+tune --costs đo trên máy này hệ số của các công thức chi phí và in cạnh giá trị đang dùng, không đổi cấu hình nào.
 --gate-list chỉ nhận ID.
 run và bench nhận [--force-ids FILE] gồm đúng max-new ID thay cho lựa chọn greedy.
 --gate-list đọc TSV gồm đường dẫn prompt, ID ép, dump mới. --gate-warm giữ cache expert giữa các mục.
@@ -320,6 +322,7 @@ Quick start, llmk picks the card, RAM and context for this machine:
   llmk bench --model MODEL PROMPT [--ctx 4096] [--max-new 128] [--state 256MiB] [MACHINE] [--json]
   llmk bench --model MODEL --gate-list FILE --ctx 4352 --max-new 32 --ram 24GiB [--gpu] [--gate-warm]
   llmk tune --model MODEL PROMPT [--ctx 4096] [--max-new 128] [MACHINE] [--repeats 3] [--min-gain 3] [--try NAME=VALUE] [--tune-file FILE]
+  llmk tune --model MODEL PROMPT --costs [--ctx N] [MACHINE] [--repeats 3]
   llmk serve --model MODEL [--ctx N] [--state 256MiB] [MACHINE]
   llmk api --model MODEL [--port 8080] [--ctx N] [--thinking on|off] [--effort xhigh|high|low] [--state 256MiB] [MACHINE]
 
@@ -339,6 +342,7 @@ run prints the newly generated part before EOS (--output text), --output ids pri
 --show-special shows the names of special tokens. detokenize --strict reports an error on invalid UTF-8.
 With --ids-file, run prints one ID per line. bench always prints the whole sequence as JSON, with timings on stderr.
 tune encodes the text once and reuses the IDs for every measurement run.
+tune --costs measures the coefficients of the cost formulas on this machine and prints them next to the values in use, changing no setting.
 --gate-list only takes IDs.
 run and bench accept [--force-ids FILE] holding exactly max-new IDs to use in place of the greedy choices.
 --gate-list reads a TSV with the paths of the prompt, the forced IDs and a new dump. --gate-warm keeps the expert cache between entries.

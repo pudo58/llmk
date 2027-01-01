@@ -5,6 +5,7 @@
 //!
 //! ```text
 //! gen MAX_NEW ID ID ...        ->  ok ID ... | full ID ... | stopped ID ... | err LÝ DO
+//! next MAX_NEW ID ID ...       ->  như gen
 //! text MAX_NEW PAYLOAD         ->  ok-text TEXT | full-text TEXT | stopped-text TEXT | err LÝ DO
 //! chat MAX_NEW on|off PAYLOAD  ->  như text
 //! stop                         ->  dừng mọi yêu cầu trước đó chưa xong
@@ -14,8 +15,9 @@
 //! `text` và `chat` dừng ở EOS, `gen` luôn sinh đủ MAX_NEW. `full` là hết ctx trước khi đủ.
 //! Khi dừng, trả phần đã sinh hoặc rỗng nếu đang xếp hàng. Không trả lời riêng cho stop.
 //! Hết stdin thì thoát sau khi xong các yêu cầu đã nhận. Mỗi yêu cầu bắt đầu từ chuỗi rỗng
-//! (`DecodeSession::run`), nên kết quả không phụ thuộc yêu cầu trước. Runtime GPU hỏng thì trả
-//! `err` cho yêu cầu đang chạy rồi thoát với lỗi. Xem `docs/GUIDE.vi.md`.
+//! (`DecodeSession::run`), nên kết quả không phụ thuộc yêu cầu trước. Riêng `next` đi đường của `api`
+//! (`DecodeSession::run_next`): còn giữ hội thoại của yêu cầu `next` trước thì chỉ đọc phần mới.
+//! Runtime GPU hỏng thì trả `err` cho yêu cầu đang chạy rồi thoát với lỗi. Xem `docs/GUIDE.vi.md`.
 
 use std::cell::OnceCell;
 use std::io::Write;
@@ -40,11 +42,11 @@ use text_cmd::*;
 #[cfg(test)]
 mod tests;
 
-/// `gen MAX_NEW ID ID ...` thành `(max_new, ids)`.
-fn parse_gen(line: &str) -> Result<(u32, Vec<u32>), String> {
+/// `gen MAX_NEW ID ID ...` hoặc `next MAX_NEW ID ID ...` thành `(max_new, ids, nối tiếp)`.
+fn parse_gen(line: &str) -> Result<(u32, Vec<u32>, bool), String> {
     let mut words = line.split_whitespace();
-    match words.next() {
-        Some(GEN) => {}
+    let name = match words.next() {
+        Some(name @ (GEN | NEXT)) => name,
         Some(other) => {
             return Err(llmk_env::text!(
                 "lệnh không rõ: {other}",
@@ -52,15 +54,17 @@ fn parse_gen(line: &str) -> Result<(u32, Vec<u32>), String> {
             ));
         }
         None => return Err(llmk_env::tr!("dòng rỗng", "empty line").into()),
-    }
+    };
     let max_new = words
         .next()
         .and_then(|w| w.parse::<u32>().ok())
         .filter(|n| *n > 0)
-        .ok_or(llmk_env::tr!(
-            "gen cần MAX_NEW là số nguyên dương",
-            "gen needs MAX_NEW to be a positive integer"
-        ))?;
+        .ok_or_else(|| {
+            llmk_env::text!(
+                "{name} cần MAX_NEW là số nguyên dương",
+                "{name} needs MAX_NEW to be a positive integer"
+            )
+        })?;
     let ids = words
         .map(|w| {
             w.parse::<u32>()
@@ -68,9 +72,12 @@ fn parse_gen(line: &str) -> Result<(u32, Vec<u32>), String> {
         })
         .collect::<Result<Vec<u32>, String>>()?;
     if ids.is_empty() {
-        return Err(llmk_env::tr!("gen cần ít nhất một ID", "gen needs at least one ID").into());
+        return Err(llmk_env::text!(
+            "{name} cần ít nhất một ID",
+            "{name} needs at least one ID"
+        ));
     }
-    Ok((max_new, ids))
+    Ok((max_new, ids, name == NEXT))
 }
 
 fn reply(head: &str, ids: &[u32]) -> String {
@@ -89,7 +96,7 @@ fn answer(
     tokenizer: &OnceCell<Result<Tokenizer, TokError>>,
     stopped: &dyn Fn() -> bool,
 ) -> Result<(String, Option<DecodeTiming>), Stop> {
-    let (max_new, ids, output) = match parse_text(line).map_err(Stop::Data)? {
+    let (max_new, ids, output, next) = match parse_text(line).map_err(Stop::Data)? {
         Some(cmd) => {
             if stopped() {
                 return Ok((STOPPED_TEXT.into(), None));
@@ -114,14 +121,14 @@ fn answer(
                     .into(),
                 ));
             }
-            (cmd.max_new, ids, Some((tok, chat)))
+            (cmd.max_new, ids, Some((tok, chat)), false)
         }
         None => {
-            let (max_new, ids) = parse_gen(line).map_err(Stop::Data)?;
+            let (max_new, ids, next) = parse_gen(line).map_err(Stop::Data)?;
             if stopped() {
                 return Ok((STOPPED.into(), None));
             }
-            (max_new, ids, None)
+            (max_new, ids, None, next)
         }
     };
     let mut token = |id| match &output {
@@ -133,9 +140,12 @@ fn answer(
         token: &mut token,
         mold: None,
     };
-    let (all, timing) = session
-        .run(&ids, job.ctx, max_new, watch)
-        .map_err(|err| Stop::Data(err.to_string()))?;
+    let (all, timing) = if next {
+        session.run_next(&ids, 0, job.ctx, max_new, None, watch)
+    } else {
+        session.run(&ids, job.ctx, max_new, watch)
+    }
+    .map_err(|err| Stop::Data(err.to_string()))?;
     let line = if let Some((tok, chat)) = output {
         let (text, unfinished) = text::render_generated(
             tok,

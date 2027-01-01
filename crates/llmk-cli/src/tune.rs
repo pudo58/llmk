@@ -13,6 +13,8 @@ use llmk_consts::cli::tune::{FIXED, GPU_TRIALS, MAGIC, PREFILL_FLOOR, QUIET};
 
 mod measure;
 pub(crate) use measure::*;
+mod costs;
+pub(crate) use costs::costs;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Key {
@@ -341,11 +343,11 @@ pub(crate) fn check_plan(ids: &[u32], ctx: u32) -> (Vec<u32>, u32) {
     (unit.iter().copied().cycle().take(len).collect(), new)
 }
 
-/// Số trong `(… token/s)` của dòng bắt đầu bằng `label`.
+/// Số trong `(… token/s)` của dòng bắt đầu bằng `label`, bản tiếng Việt hay tiếng Anh.
 fn rate(stderr: &str, label: &str) -> Option<f64> {
     let line = stderr.lines().find(|line| line.starts_with(label))?;
     let (_, tail) = line.rsplit_once('(')?;
-    tail.strip_suffix(" token/s)")?.parse().ok()
+    tail.split_whitespace().next()?.parse().ok()
 }
 
 fn token_ids(stdout: &str) -> Option<Vec<u32>> {

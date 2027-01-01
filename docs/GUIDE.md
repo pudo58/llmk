@@ -249,6 +249,7 @@ llmk run        --model MODEL PROMPT [--ctx 4096] [--max-new 128] [--state 256Mi
 llmk bench      --model MODEL PROMPT [--ctx 4096] [--max-new 128] [--state 256MiB] [--json] [MACHINE]
 llmk bench      --model MODEL --gate-list FILE --ctx 4352 --max-new 32 --ram 24GiB [--gpu] [--gate-warm]
 llmk tune       --model MODEL PROMPT [--ctx 4096] [--max-new 128] [MACHINE] [--repeats 3] [--min-gain 3] [--try NAME=VALUE] [--tune-file FILE]
+llmk tune       --model MODEL PROMPT --costs [--ctx N] [MACHINE] [--repeats 3]
 llmk serve      --model MODEL [--ctx N] [--state 256MiB] [MACHINE]
 llmk api        --model MODEL [--port 8080] [--ctx N] [--thinking on|off] [--effort xhigh|high|low] [--state 256MiB] [MACHINE]
 ```
@@ -279,6 +280,7 @@ On an 8 GB RTX 4060 the smaller file reads a 2,400-token prompt about 20% faster
 
 ```text
 gen MAX_NEW ID ID ...        -> ok ID ... | full ID ... | stopped ID ... | err REASON
+next MAX_NEW ID ID ...       -> same as gen
 text MAX_NEW PAYLOAD         -> ok-text TEXT | full-text TEXT | stopped-text TEXT | err REASON
 chat MAX_NEW on|off PAYLOAD  -> ok-text TEXT | full-text TEXT | stopped-text TEXT | err REASON
 stop                         -> cancels earlier requests
@@ -287,7 +289,11 @@ quit                         -> exits
 
 `full` means the context filled up. Fields are separated by exactly one space; all other spaces belong to `PAYLOAD`. Both directions use `\n`, `\r`, `\t` and `\\`. Timings go to stderr: read or redirect it, because a full stderr pipe blocks the server.
 
+`next` works like `gen`, but takes the path `api` uses: when llmk still holds the conversation of the previous `next` request, it reads only what is new. The kept part may have been computed while writing instead of while reading, and the two paths round differently, so the result can differ slightly from `gen`. With `LLMK_DETERMINISTIC=1`, `next` reads everything again, like `gen`.
+
 **`tune`.** Keeps a setting only if it produces the same ids in a check run, beats the default in every measured pair, and is faster by at least `--min-gain` percent. The result is saved to `MODEL.llmk-tune`, tied to the card, driver, model and RAM budget. When llmk picks the RAM budget itself, a matching entry is applied automatically; with a numeric `--ram`, add `--tuned`. Variables you set yourself always win. Results depend on the prompt you measured with.
+
+**`tune --costs`.** Measures on your machine the five coefficients of the cost formulas in [DEVELOPER.md](DEVELOPER.md#estimating-speed) and prints them next to the values llmk uses. It only runs on the card, saves nothing and changes no setting. The first third of the prompt is read as the prompt; the rest is appended bit by bit over 40 short turns and 24 longer ones. Give it a text of about 3,400 tokens or more: a shorter text repeats, and `c` then reads low. Each measurement round runs three `llmk serve` sessions: the largest KV growth step, the smallest, and an expert cache cut to 3/4. Three rounds take about 4 minutes on an RTX 4060. The "per round" column is the smallest and largest value across rounds; when `R` or `c` is not positive in every round, the command says that it cannot conclude. `R` grows with the context, so measure with a long prompt to get the number for long contexts. The command also prints the KV growth step these numbers lead to. Do not keep a step smaller than the default before trying it on a long session: on Windows every growth leaves VRAM that is not reused, and this short measurement does not see that.
 
 ## Repeatable results
 
@@ -343,6 +349,7 @@ The defaults are the fastest settings measured. The variables below are for expe
 | `LLMK_GPU_INSERT` | 2 | Experts copied to the card per layer and token |
 | `LLMK_GPU_ADMIT` | 16 | An expert is copied only after a second miss within N tokens. `0`: copy at once |
 | `LLMK_GPU_EXPERT_CAP` | auto | Most experts held on the card |
+| `LLMK_GPU_KV_STEP` | auto | Growth step of the KV cache on the card, in positions, at most 4,096. The default comes from the formula in [DEVELOPER.md](DEVELOPER.md#estimating-speed) |
 
 ### Reading from disk
 

@@ -141,3 +141,68 @@ fn serve_answers_each_request_from_an_empty_sequence() {
     assert_eq!(lines[3], a, "yêu cầu gửi sau `stop` không bị dừng");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// GGUF toy chạy CPU không giữ hội thoại giữa hai yêu cầu, nên `next` phải trả đúng kết quả của `gen`.
+#[test]
+fn next_answers_like_gen_when_nothing_is_kept() {
+    let dir = std::env::temp_dir().join(format!("llmk-cli-serve-next-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let model = dir.join("toy.gguf");
+    write_toy_decode_gguf(
+        &model,
+        ToyGgufSpec {
+            hidden: 4,
+            vocab: 4,
+            with_block_group: true,
+            block_count: 4,
+            with_blk_moe: false,
+            moe_layers: 0,
+        },
+    )
+    .unwrap();
+    let serve = |script: &str| {
+        let mut child = llmk()
+            .args(["serve", "--model", model.to_str().unwrap()])
+            .args(["--ctx", "64", "--ram", "2MiB"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        stdin.write_all(script.as_bytes()).unwrap();
+        drop(stdin);
+        let out = child.wait_with_output().unwrap();
+        let err = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert!(out.status.success(), "{err}");
+        let lines: Vec<String> = String::from_utf8(out.stdout)
+            .unwrap()
+            .lines()
+            .map(str::to_string)
+            .collect();
+        (lines, err)
+    };
+    let (first, _) = serve("gen 6 1 2 3\n");
+    let written = first[1].strip_prefix("ok ").unwrap();
+    assert_eq!(written.split(' ').count(), 6);
+    let longer = format!("3 1 2 3 {written} 1 2");
+    let (fresh, _) = serve(&format!("gen {longer}\n"));
+
+    let script =
+        format!("next 6 1 2 3\nnext {longer}\nnext 0 1\nnext 4 1 x\ngen 6 1 2 3\nnext {longer}\n");
+    let (lines, err) = serve(&script);
+    assert_eq!(lines.len(), 7, "{lines:?}");
+    assert_eq!(lines[1], first[1]);
+    assert_eq!(lines[2], fresh[1]);
+    assert_eq!(lines[2].split(' ').count(), 4, "{}", lines[2]);
+    assert!(lines[3].contains("MAX_NEW"), "{}", lines[3]);
+    assert!(lines[4].contains("ID không hợp lệ"), "{}", lines[4]);
+    // `gen` sau `next` vẫn bắt đầu từ chuỗi rỗng, và `next` sau `gen` cũng vậy.
+    assert_eq!(lines[5], first[1]);
+    assert_eq!(lines[6], fresh[1]);
+    // Mỗi yêu cầu chạy được in đủ ba dòng thời gian, thứ mà `tune --costs` đọc.
+    assert_eq!(err.matches("prefill: ").count(), 4, "{err}");
+    assert_eq!(err.matches("finish: ").count(), 4, "{err}");
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -57,10 +57,14 @@ fn full_lot(
 
 /// Đặt nấc nới K/V trước khi cấp cho `home` lớp. Card có cache expert đủ lớn (`KV_STEP_CACHE`) dùng
 /// `drv::kv_step`. Cache nhỏ hơn, hoặc model FFN thường, giữ nấc nhỏ nhất: VRAM thừa ở đó đắt hơn mức
-/// công thức giả định.
+/// công thức giả định. `LLMK_GPU_KV_STEP` thay cả hai, tới trần `KV_STEP_MAX`.
 pub(super) fn kv_step_set(rt: &mut Runtime, home: usize, kv_dim: usize) {
-    use llmk_consts::decoder::gpu::drv::attn::{KV_STEP_CACHE, KV_STEP_MIN};
-    rt.dev.kv_step = if rt.cap >= KV_STEP_CACHE {
+    use llmk_consts::decoder::gpu::drv::attn::{KV_STEP_CACHE, KV_STEP_MAX, KV_STEP_MIN};
+    static FIXED: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    let fixed = *FIXED.get_or_init(|| llmk_env::GPU_KV_STEP.parse().filter(|&step| step > 0));
+    rt.dev.kv_step = if let Some(step) = fixed {
+        step.min(KV_STEP_MAX)
+    } else if rt.cap >= KV_STEP_CACHE {
         super::super::drv::kv_step(home * kv_dim * 8)
     } else {
         KV_STEP_MIN

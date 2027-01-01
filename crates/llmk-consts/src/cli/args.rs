@@ -5,6 +5,7 @@ pub const FLAGS: &[&str] = &[
     "--cpu",
     "--tuned",
     "--gate-warm",
+    "--costs",
     "--show-special",
     "--strict",
     "--chat",
@@ -95,6 +96,7 @@ pub const COMMAND_FLAGS: &[(&str, &[&str])] = &[
             "--repeats",
             "--min-gain",
             "--try",
+            "--costs",
         ],
     ),
     (

@@ -249,6 +249,7 @@ llmk run        --model MODEL PROMPT [--ctx 4096] [--max-new 128] [--state 256Mi
 llmk bench      --model MODEL PROMPT [--ctx 4096] [--max-new 128] [--state 256MiB] [--json] [MACHINE]
 llmk bench      --model MODEL --gate-list FILE --ctx 4352 --max-new 32 --ram 24GiB [--gpu] [--gate-warm]
 llmk tune       --model MODEL PROMPT [--ctx 4096] [--max-new 128] [MACHINE] [--repeats 3] [--min-gain 3] [--try NAME=VALUE] [--tune-file FILE]
+llmk tune       --model MODEL PROMPT --costs [--ctx N] [MACHINE] [--repeats 3]
 llmk serve      --model MODEL [--ctx N] [--state 256MiB] [MACHINE]
 llmk api        --model MODEL [--port 8080] [--ctx N] [--thinking on|off] [--effort xhigh|high|low] [--state 256MiB] [MACHINE]
 ```
@@ -279,6 +280,7 @@ llmk shrink --model Qwen4-35B-A3B-Q4_K_M.gguf --out Qwen4-35B-A3B-Q4_K.gguf
 
 ```text
 gen MAX_NEW ID ID ...        -> ok ID ... | full ID ... | stopped ID ... | err 原因
+next MAX_NEW ID ID ...       -> 同 gen
 text MAX_NEW PAYLOAD         -> ok-text TEXT | full-text TEXT | stopped-text TEXT | err 原因
 chat MAX_NEW on|off PAYLOAD  -> ok-text TEXT | full-text TEXT | stopped-text TEXT | err 原因
 stop                         -> 取消之前的请求
@@ -287,7 +289,11 @@ quit                         -> 退出
 
 `full` 表示上下文已满。字段之间恰好一个空格，其余空白都属于 `PAYLOAD`。输入输出都使用 `\n`、`\r`、`\t`、`\\` 转义。耗时写入 stderr：请读取或重定向，否则 stderr 管道写满后服务器会被阻塞。
 
+`next` 与 `gen` 相同，但走的是 `api` 的路径：如果 llmk 还保留着上一个 `next` 请求的对话，就只读取新增的内容。保留的部分可能是在输出时而不是读取时算出的，两条路径的舍入不同，所以结果可能与 `gen` 略有差异。设置 `LLMK_DETERMINISTIC=1` 时，`next` 与 `gen` 一样从头读取。
+
 **`tune`。** 只有在校验中生成相同 ID、每一对测量都快于默认值，且至少快 `--min-gain` 百分比的设置才会保留。结果保存在 `MODEL.llmk-tune`，与显卡、驱动、模型和内存预算绑定。llmk 自动选择内存预算时会直接应用匹配的条目；`--ram` 为数字时请加 `--tuned`。你自己设置的变量始终优先。结果取决于测量所用的提示词。
+
+**`tune --costs`。** 在你的机器上测量 [DEVELOPER.zh-CN.md](DEVELOPER.zh-CN.md#估算速度) 中成本公式的五个系数，并与 llmk 正在使用的值并排输出。该命令只能在显卡上运行，不保存任何内容，也不修改任何设置。提示词的前三分之一作为提示词读取，其余部分在 40 次简短续读和 24 次较长续读中逐步追加。请提供约 3,400 个 token 以上的文本：文本太短会被重复使用，测得的 `c` 会偏低。每轮测量运行三个 `llmk serve` 会话：最大的 KV 扩展级距、最小的级距，以及缩减到 3/4 的专家缓存。在 RTX 4060 上三轮约需 4 分钟。“每轮”一列是各轮中的最小值和最大值；如果 `R` 或 `c` 不是每一轮都为正，命令会说明无法得出结论。`R` 随上下文增大，所以想得到长上下文下的数值，请用长提示词测量。命令还会输出由这些数值推出的 KV 扩展级距。在长会话中试过之前，不要保留比默认值更小的级距：在 Windows 上每次扩展都会留下无法再利用的显存，而这种短时间测量看不到这一点。
 
 ## 可重复的结果
 
@@ -343,6 +349,7 @@ quit                         -> 退出
 | `LLMK_GPU_INSERT` | 2 | 每个 token 每层复制到显卡的专家数 |
 | `LLMK_GPU_ADMIT` | 16 | 专家在 N 个 token 内再次未命中才复制。`0`：立即复制 |
 | `LLMK_GPU_EXPERT_CAP` | auto | 显卡上专家数的上限 |
+| `LLMK_GPU_KV_STEP` | auto | 显卡上 KV 的扩展级距，以位置计，最大 4,096。默认值来自 [DEVELOPER.zh-CN.md](DEVELOPER.zh-CN.md#估算速度) 中的公式 |
 
 ### 读取磁盘
 

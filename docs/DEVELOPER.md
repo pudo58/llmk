@@ -298,6 +298,23 @@ On the card: the RTX 4060 has 272 GB/s of VRAM bandwidth on paper and large GEMV
 | How many cold experts of a short batch the CPU takes (`COLD_PER_COPY`) | Per layer the CPU costs `2.0 + 0.071·p` ms for `p` multiplications, and copying one expert costs 0.216 ms. Balancing the two times gives the CPU about 2 multiplications for every expert still to copy | Ratios 1, 2 and 3 read at 2.66, 2.81 and 3.06 ms per token over 36 requests of 65–1,200 tokens. The model is wrong to treat the two sides as independent: the CPU and the copy path both read RAM. Kept at 1 |
 | KV growth step (`drv::kv_step`) | Each growth costs `R` ms to rebuild the command tape. A step of `s` keeps `s/2` spare positions on average, and each spare byte takes `c` ms per token from the expert cache. The cost per token `R/s + c·row·s/2` is lowest at `s = √(2R/(c·row))`. `R` = 50 ms, `c` = 3e-10, `row` = 40 KB per position | `s` ≈ 2,850, rounded down to 2,048; it was 256. One agent session grows 3 times instead of 15 |
 
+**Measuring the coefficients on another machine: `llmk tune --costs`** (`llmk-cli/src/tune/costs.rs`). Each measurement round runs three `llmk serve` sessions over the same 40 `next` turns, each reading 24 tokens and writing 8: a baseline with a KV step of 4,096, a session with a step of 256, and one with the expert cache cut to 3/4. The baseline then runs 24 more turns that read 8 to 128 tokens. `LLMK_GPU_KV_STEP` forces the KV step.
+
+| Coefficient | How it is measured | RTX 4060, 2 January 2027, context of 1,400–2,600 tokens |
+| --- | --- | --- |
+| `R` | How much slower a turn is when only the step-256 session grows the KV cache, against the same turn of the baseline, minus the median difference of the turns with no growth. The card reports the KV capacity in the `kv_cap` field of the `LLMK_GPU_MEM` line | 22 ms (19.8–24.4 over three rounds of 5 growths each). A separate single round gave 14.1 |
+| `c` | The extra time of the small-cache session, divided by the tokens and by the cache bytes removed | 7.6e-10 ms (7.4–7.8e-10 over three runs of three rounds). A separate single round gave 5.3e-10 |
+| `a` | The baseline turns that read up to 32 tokens: total seconds over total tokens | 10.4 ms |
+| `F`, `b` | The turns that read 48 to 128 tokens: a straight-line fit | 272–289 ms and 2.3–2.4 ms |
+
+These numbers put the break-even at 34–36 tokens, in line with `STEP_MAX` = 32, and give a KV step of 1,024 at a short context. The default stays at 2,048, because of three things a short measurement does not see:
+
+- `R` grows with the context: 22 ms at about 2,000 tokens, 50 ms at about 10,000. Single growths differ too: five in a row cost 0, 22, 9, 30 and 31 ms, and two pairs of sessions gave nearly the same sequence.
+- `c` is higher than the price of the last byte, because time against cache size is a convex curve. Removing the first 459 slots costs 8.0e-10 ms per byte, the next 765 slots 1.3e-9 ms.
+- On Windows every growth leaves VRAM that is not reused. After 5 growths the step-256 session holds 66 MiB more than the baseline according to `nvidia-smi`, although its KV cache is 50 MiB smaller: about 23 MiB per growth. With the step forced to 32, used VRAM reaches 7,915 MiB after about 15 growths and every turn gets 3–5 times slower.
+
+Do not compute `R` from the total time of the two sessions: a single turn can be off by ±50 ms, more than `R` itself, and the totals of two sessions with the same settings differ by up to 0.3 s.
+
 ## Measurements
 
 | Task | Speed | Conditions |
@@ -442,7 +459,8 @@ Read this before trying a new idea. Numbers are tokens/s unless noted.
 - Several tokens are not guessed at once in conversations over 16,384 tokens.
 - Giving back RAM pauses the answer for 1 to 3 seconds, mostly in `DiscardVirtualMemory` and unpinning.
 - On the relay path `LLMK_PROFILE` prints only `relay_ms`, so `ref/decode_cache_check.py --profile` may fail to parse it. Inferred from the code, not run.
-- Constants tuned on the RTX 4060 (PLE reader threads, window size, experts copied ahead, `R` and `c` of the KV growth step) have not been measured on larger cards.
+- Constants tuned on the RTX 4060 (PLE reader threads, window size, experts copied ahead, `R` and `c` of the KV growth step) have not been measured on larger cards. `llmk tune --costs` measures `R`, `c`, `a`, `b` and `F` on any machine, but has only been run on the RTX 4060.
+- On Windows every KV growth leaves about 23 MiB of VRAM that is not reused. The cause is not known, and it has not been measured on Linux.
 - Not measured: the current prompt reader on Linux, unbuffered opening on a spinning disk, Qwen3.6 after 17 December.
 - Cards before Ampere, several cards, images, NFC.
 - The `llmk tune` key does not include `--ctx`.

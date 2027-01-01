@@ -21,6 +21,7 @@ pub(crate) use ple_api::*;
 mod flow_api;
 pub(crate) use flow_api::*;
 mod layout;
+pub use layout::kv_step_of;
 pub(crate) use layout::*;
 mod weight_plan;
 pub(crate) use weight_plan::*;

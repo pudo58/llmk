@@ -118,6 +118,8 @@ impl Runtime {
                 .flatten()
                 .map(|&ptr| size(ptr))
                 .sum::<u64>();
+        let held = self.dev.attn_kv.iter().filter(|kv| kv.1 > 0);
+        let kv_row = held.map(|&(ptr, cap, _)| size(ptr) / cap as u64).sum();
         let d = self.dev.mem_snapshot();
         let sequence = d.sequence as u64 + recurrent;
         let known = weights + experts + sequence + d.scratch as u64;
@@ -140,6 +142,8 @@ impl Runtime {
             expert_allocs,
             expert_capacity,
             expert_unused,
+            kv_cap: self.dev.attn_kv.iter().map(|kv| kv.1).max().unwrap_or(0),
+            kv_row,
         })
     }
 

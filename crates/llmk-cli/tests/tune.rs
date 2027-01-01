@@ -250,3 +250,28 @@ fn an_automatic_run_applies_the_saved_config() {
     assert!(after.contains("áp dụng LLMK_THREADS=1"), "{after}");
     assert_eq!(plain, tuned);
 }
+
+/// `--costs` chỉ đo trên card và cần prompt đủ dài; cả hai lỗi đều không ghi file nào.
+#[test]
+fn costs_needs_a_long_prompt_and_the_card() {
+    let toy = Toy::new("costs");
+    let short = toy.llmk("tune", &["--costs"], &[]);
+    assert!(!short.status.success());
+    assert!(
+        text(&short.stderr).contains("--costs cần prompt từ 64 token"),
+        "{}",
+        text(&short.stderr)
+    );
+
+    let long: Vec<String> = (0..96).map(|i| (i % 4).to_string()).collect();
+    std::fs::write(&toy.ids, long.join(" ")).unwrap();
+    let cpu = toy.llmk("tune", &["--costs"], &[]);
+    assert!(!cpu.status.success());
+    assert!(
+        text(&cpu.stderr).contains("--costs chỉ đo khi chạy bằng card"),
+        "{}",
+        text(&cpu.stderr)
+    );
+    assert!(text(&cpu.stdout).is_empty());
+    assert!(!toy.tune_file().exists());
+}

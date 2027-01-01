@@ -87,6 +87,9 @@ fn flags_of_other_commands_are_errors() {
         format!("run {job} --repeats 5"),
         format!("run {job} --tune-file f"),
         format!("tune {job} --tuned"),
+        format!("tune {job} --costs --try LLMK_THREADS=1"),
+        format!("run {job} --costs"),
+        format!("bench {job} --costs"),
         "serve --model m --ctx 32 --ram 2MiB --max-new 8".into(),
         "plan --model m --ram 2MiB --max-new 8".into(),
         "plan --model m --ram 2MiB --ctx 0".into(),
@@ -97,6 +100,10 @@ fn flags_of_other_commands_are_errors() {
     }
     let plan = parse(&args("plan --model m --ram 2MiB --ctx 32768"));
     assert!(matches!(plan, Ok(Cmd::Plan { job, .. }) if job.ctx == 32768));
+    let plain = parse(&args(&format!("tune {job}")));
+    assert!(matches!(plain, Ok(Cmd::Tune(tune, _)) if !tune.costs));
+    let costs = parse(&args(&format!("tune {job} --costs --repeats 2")));
+    assert!(matches!(costs, Ok(Cmd::Tune(tune, _)) if tune.costs && tune.repeats == 2));
     let tuned = format!("run {job} --tuned --tune-file f");
     assert!(matches!(parse(&args(&tuned)), Ok(Cmd::Run(..))));
     assert!(matches!(parse(&args("run --help")), Ok(Cmd::Help)));

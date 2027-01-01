@@ -168,6 +168,7 @@ vars! {
     GPU_DENSE_WINDOW = Int, "512";
     GPU_MOE_MMA_MIN = Int, "16";
     GPU_EXPERT_CAP = Int, "auto";
+    GPU_KV_STEP = Int, "auto";
     GPU_INSERT = Int, "2";
     GPU_ADMIT = Int, "16";
     GPU_G1 = Int, "auto";

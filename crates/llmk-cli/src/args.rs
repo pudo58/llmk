@@ -63,6 +63,8 @@ pub(crate) struct TuneJob {
     pub min_gain: f64,
     /// Cấu hình thử thêm từ `--try TÊN=GIÁ_TRỊ`.
     pub extra: Vec<(String, String)>,
+    /// `--costs`: đo hệ số của các công thức chi phí thay vì thử cấu hình.
+    pub costs: bool,
 }
 
 pub(crate) struct Job {
@@ -275,6 +277,16 @@ fn parse_tune(args: &[String]) -> Result<Cmd, Stop> {
         })?;
         extra.push((name.to_string(), value.to_string()));
     }
+    let costs = flag_on(args, "--costs");
+    if costs && !extra.is_empty() {
+        return Err(Stop::Usage(
+            llmk_env::tr!(
+                "--costs không thử cấu hình, bỏ --try",
+                "--costs tries no settings, drop --try"
+            )
+            .into(),
+        ));
+    }
     let prompt = parse_prompt(args)?;
     Ok(Cmd::Tune(
         TuneJob {
@@ -282,6 +294,7 @@ fn parse_tune(args: &[String]) -> Result<Cmd, Stop> {
             repeats,
             min_gain: min_gain / 100.0,
             extra,
+            costs,
         },
         prompt,
     ))

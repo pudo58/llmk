@@ -118,10 +118,16 @@ pub mod drv {
         /// Nấc nới K/V lớn nhất.
         pub const KV_STEP_MAX: usize = 4096;
 
-        /// `2R/c` của công thức nấc nới K/V (`drv::kv_step`), đơn vị byte nhân vị trí. `R` = 50 ms là khoản
-        /// dựng lại băng ghi sau mỗi lần K/V đổi địa chỉ; `c` = 3e-10 ms mỗi token cho mỗi byte VRAM lấy
-        /// của cache expert. Cả hai đo trên RTX 4060 với Qwen4.
+        /// `2R/c` của công thức nấc nới K/V (`drv::kv_step`), đơn vị byte nhân vị trí, với `R` là `KV_MOVE_MS`
+        /// và `c` là `VRAM_BYTE_MS`.
         pub const KV_STEP_AREA: u64 = 333_000_000_000;
+
+        /// `R`: một lần K/V đổi địa chỉ làm lượt đọc nối kế đó chậm thêm chừng này ms. Đo trên RTX 4060 với
+        /// Qwen4, ngữ cảnh khoảng 10.000 token.
+        pub const KV_MOVE_MS: f64 = 50.0;
+
+        /// `c`: mỗi byte VRAM lấy của cache expert làm mỗi token chậm thêm chừng này ms. Đo cùng chỗ với `R`.
+        pub const VRAM_BYTE_MS: f64 = 3e-10;
 
         /// Cache expert nhỏ hơn chừng này ô thì giữ nấc nhỏ nhất. `c` đo với cache 1.664 tới 2.432 ô; cache
         /// nhỏ hơn nhiều thì mỗi ô đáng giá hơn, và nấc lớn có thể không vừa VRAM dù đã đẩy hết expert.

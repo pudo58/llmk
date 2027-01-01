@@ -3,6 +3,14 @@
 use super::*;
 use llmk_consts::decoder::gpu::split::{KV_ROWS, WORK};
 
+/// Nấc nới K/V cho `area` = `2R/c` (byte nhân vị trí) và `row` byte K/V mỗi vị trí: `√(area / row)`, chặn
+/// trong `KV_STEP_MIN..=KV_STEP_MAX` rồi làm tròn xuống luỹ thừa của 2. `R`, `c` xem `drv::kv_step`.
+pub fn kv_step_of(area: u64, row: usize) -> usize {
+    use llmk_consts::decoder::gpu::drv::attn::{KV_STEP_MAX, KV_STEP_MIN};
+    let best = (area / row.max(1) as u64).isqrt() as usize;
+    1 << best.clamp(KV_STEP_MIN, KV_STEP_MAX).ilog2()
+}
+
 pub(super) fn weight_on_device(
     weight: &[u8],
     rows: usize,

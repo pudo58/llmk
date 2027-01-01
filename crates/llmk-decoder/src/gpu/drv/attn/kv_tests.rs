@@ -11,3 +11,10 @@ fn the_kv_step_follows_the_square_root_rule() {
     assert_eq!(kv_step(0), 4096);
     assert_eq!(kv_step(usize::MAX), 256);
 }
+
+#[test]
+fn the_built_in_area_is_twice_the_move_cost_over_the_vram_price() {
+    use llmk_consts::decoder::gpu::drv::attn::{KV_MOVE_MS, KV_STEP_AREA, VRAM_BYTE_MS};
+    let area = 2.0 * KV_MOVE_MS / VRAM_BYTE_MS;
+    assert!((area / KV_STEP_AREA as f64 - 1.0).abs() < 0.01);
+}

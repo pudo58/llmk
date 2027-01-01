@@ -2,8 +2,9 @@ use super::*;
 
 #[test]
 fn gen_lines_are_parsed_strictly() {
-    assert_eq!(parse_gen("gen 4 1 2 3"), Ok((4, vec![1, 2, 3])));
-    assert_eq!(parse_gen("  gen   1   7 "), Ok((1, vec![7])));
+    assert_eq!(parse_gen("gen 4 1 2 3"), Ok((4, vec![1, 2, 3], false)));
+    assert_eq!(parse_gen("  gen   1   7 "), Ok((1, vec![7], false)));
+    assert_eq!(parse_gen("next 2 5 6"), Ok((2, vec![5, 6], true)));
     for bad in [
         "",
         "run 4 1",

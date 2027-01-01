@@ -37,7 +37,7 @@ pub use deltanet::{DeltaNetError, DeltaNetParams, DeltaNetState, deltanet_step};
 pub use embedding::{EmbedError, gather_embedding_f32};
 pub use exp::runtime_state_bytes;
 pub use forward_session::QwenForwardSession;
-pub use gpu::{GpuIdentity, GpuMemory, Split, VramReport, gpu_identity, vram_report};
+pub use gpu::{GpuIdentity, GpuMemory, Split, VramReport, gpu_identity, kv_step_of, vram_report};
 pub use model::{ModelError, QwenStackConfig, stack_config_from_index};
 pub use moe::{
     ExpertWeights, MoeError, MoeGeom, MoeResidentNames, expert_weights_from_packed,

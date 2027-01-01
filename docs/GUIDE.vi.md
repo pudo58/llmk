@@ -249,6 +249,7 @@ llmk run        --model MODEL PROMPT [--ctx 4096] [--max-new 128] [--state 256Mi
 llmk bench      --model MODEL PROMPT [--ctx 4096] [--max-new 128] [--state 256MiB] [--json] [MÁY]
 llmk bench      --model MODEL --gate-list FILE --ctx 4352 --max-new 32 --ram 24GiB [--gpu] [--gate-warm]
 llmk tune       --model MODEL PROMPT [--ctx 4096] [--max-new 128] [MÁY] [--repeats 3] [--min-gain 3] [--try TÊN=GIÁ_TRỊ] [--tune-file FILE]
+llmk tune       --model MODEL PROMPT --costs [--ctx N] [MÁY] [--repeats 3]
 llmk serve      --model MODEL [--ctx N] [--state 256MiB] [MÁY]
 llmk api        --model MODEL [--port 8080] [--ctx N] [--thinking on|off] [--effort xhigh|high|low] [--state 256MiB] [MÁY]
 ```
@@ -279,6 +280,7 @@ Trên RTX 4060 8 GB, bản nhẹ đọc prompt 2.400 token nhanh hơn khoảng 2
 
 ```text
 gen MAX_NEW ID ID ...        -> ok ID ... | full ID ... | stopped ID ... | err LÝ DO
+next MAX_NEW ID ID ...       -> như gen
 text MAX_NEW PAYLOAD         -> ok-text TEXT | full-text TEXT | stopped-text TEXT | err LÝ DO
 chat MAX_NEW on|off PAYLOAD  -> ok-text TEXT | full-text TEXT | stopped-text TEXT | err LÝ DO
 stop                         -> dừng các yêu cầu gửi trước đó
@@ -287,7 +289,11 @@ quit                         -> thoát
 
 `full` là hết ngữ cảnh. Các trường cách nhau đúng một dấu cách, mọi khoảng trắng còn lại thuộc `PAYLOAD`. Hai chiều dùng `\n`, `\r`, `\t`, `\\`. Thời gian in ra stderr: phải đọc hoặc chuyển hướng nó, vì ống stderr đầy sẽ chặn server.
 
+`next` giống `gen`, nhưng đi đường của `api`: khi llmk còn giữ hội thoại của yêu cầu `next` trước thì chỉ đọc phần mới. Phần giữ lại có thể do lượt viết tính ra thay vì lượt đọc, hai đường làm tròn khác nhau, nên kết quả có thể lệch chút ít so với `gen`. Với `LLMK_DETERMINISTIC=1` thì `next` đọc lại từ đầu như `gen`.
+
 **`tune`.** Chỉ giữ cấu hình sinh đúng ID trong lượt kiểm, viết nhanh hơn mặc định ở mọi cặp đo và nhanh hơn ít nhất `--min-gain` phần trăm. Kết quả lưu ở `MODEL.llmk-tune`, gắn với card, driver, model và trần RAM. Khi llmk tự chọn RAM thì mục khớp được áp luôn; đặt `--ram` bằng số thì thêm `--tuned`. Biến bạn tự đặt luôn thắng. Kết quả phụ thuộc prompt đem đo.
+
+**`tune --costs`.** Đo trên máy bạn năm hệ số của các công thức chi phí trong [DEVELOPER.vi.md](DEVELOPER.vi.md#ước-lượng-tốc-độ) rồi in chúng cạnh giá trị llmk đang dùng. Lệnh chỉ chạy trên card, không lưu gì và không đổi cấu hình nào. Một phần ba đầu của prompt được đọc như prompt; phần còn lại được nối dần vào 40 lượt ngắn và 24 lượt dài hơn. Hãy đưa văn bản từ khoảng 3.400 token: văn bản ngắn hơn bị lặp lại, và `c` đo ra sẽ thấp. Mỗi vòng đo chạy ba phiên `llmk serve`: nấc nới K/V lớn nhất, nấc nhỏ nhất, và cache expert còn 3/4. Ba vòng mất khoảng 4 phút trên RTX 4060. Cột "từng vòng" là số nhỏ nhất và lớn nhất giữa các vòng; khi `R` hoặc `c` không dương ở mọi vòng, lệnh nói rõ là chưa kết luận được. `R` lớn dần theo ngữ cảnh, nên muốn có số cho ngữ cảnh dài thì đo với prompt dài. Lệnh cũng in nấc nới K/V mà số đo dẫn tới. Đừng giữ nấc nhỏ hơn mặc định khi chưa thử trên phiên dài: trên Windows mỗi lần nới để lại VRAM không dùng lại được, và phép đo ngắn này không thấy khoản đó.
 
 ## Kết quả lặp lại được
 
@@ -343,6 +349,7 @@ Mặc định là cấu hình nhanh nhất đã đo. Các biến dưới đây �
 | `LLMK_GPU_INSERT` | 2 | Số expert mỗi lớp được chép lên card mỗi token |
 | `LLMK_GPU_ADMIT` | 16 | Expert phải trượt lại trong N token mới được chép lên. `0`: nhận ngay |
 | `LLMK_GPU_EXPERT_CAP` | auto | Trần số expert trên card |
+| `LLMK_GPU_KV_STEP` | auto | Nấc nới K/V trên card, tính bằng vị trí, tối đa 4.096. Mặc định theo công thức trong [DEVELOPER.vi.md](DEVELOPER.vi.md#ước-lượng-tốc-độ) |
 
 ### Đọc đĩa
 

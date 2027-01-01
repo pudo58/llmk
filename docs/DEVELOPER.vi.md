@@ -298,6 +298,23 @@ Trên card: RTX 4060 có 272 GB/s VRAM trên giấy, GEMV lớn đạt 160–195
 | CPU nhận bao nhiêu expert nguội của lô ngắn (`COLD_PER_COPY`) | Mỗi lớp CPU tốn `2,0 + 0,071·p` ms cho `p` lượt nhân, chép một expert tốn 0,216 ms. Cân thời gian hai bên thì CPU nhận khoảng 2 lượt nhân cho mỗi expert còn phải chép | Tỉ lệ 1, 2 và 3 đọc mất 2,66, 2,81 và 3,06 ms mỗi token trên 36 lượt 65–1.200 token. Mô hình sai ở chỗ coi hai bên độc lập: CPU và đường chép cùng đọc RAM. Giữ 1 |
 | Nấc nới K/V (`drv::kv_step`) | Mỗi lần nới tốn `R` ms dựng lại băng ghi. Nấc `s` giữ thừa trung bình `s/2` vị trí, mỗi byte thừa lấy của cache expert `c` ms mỗi token. Chi phí mỗi token `R/s + c·row·s/2` nhỏ nhất ở `s = √(2R/(c·row))`. `R` = 50 ms, `c` = 3e-10, `row` = 40 KB mỗi vị trí | `s` ≈ 2.850, làm tròn xuống 2.048; trước đó là 256. Một phiên agent nới 3 lần thay vì 15 |
 
+**Đo lại các hệ số trên máy khác: `llmk tune --costs`** (`llmk-cli/src/tune/costs.rs`). Mỗi vòng đo chạy ba phiên `llmk serve` trên cùng một chuỗi 40 lượt `next`, mỗi lượt đọc 24 token và viết 8: phiên nền với nấc K/V 4.096, phiên nấc 256, và phiên cache expert còn 3/4. Phiên nền chạy thêm 24 lượt đọc 8 tới 128 token. Ép nấc K/V bằng `LLMK_GPU_KV_STEP`.
+
+| Hệ số | Cách đo | RTX 4060, 02/01/2027, ngữ cảnh 1.400–2.600 token |
+| --- | --- | --- |
+| `R` | Lượt mà chỉ phiên nấc 256 nới K/V chậm hơn lượt cùng chỗ của phiên nền bao nhiêu, trừ trung vị chênh lệch của các lượt không nới. Card báo sức chứa K/V ở trường `kv_cap` của dòng `LLMK_GPU_MEM` | 22 ms (19,8–24,4 qua ba vòng, mỗi vòng 5 lần nới). Một vòng chạy riêng cho 14,1 |
+| `c` | Phần chậm thêm của phiên cache nhỏ, chia cho số token và số byte cache bị bớt | 7,6e-10 ms (7,4–7,8e-10 qua ba lần chạy ba vòng). Một vòng chạy riêng cho 5,3e-10 |
+| `a` | Các lượt đọc tới 32 token của phiên nền: tổng giây chia tổng token | 10,4 ms |
+| `F`, `b` | Các lượt đọc 48 tới 128 token: khớp đường thẳng | 272–289 ms và 2,3–2,4 ms |
+
+Các số này cho hoà vốn ở 34–36 token, khớp `STEP_MAX` = 32, và cho nấc K/V 1.024 ở ngữ cảnh ngắn. Mặc định vẫn là 2.048, vì ba điều phép đo ngắn không thấy:
+
+- `R` lớn dần theo ngữ cảnh: 22 ms ở khoảng 2.000 token, 50 ms ở khoảng 10.000 token. Từng lần nới cũng khác nhau: năm lần liên tiếp tốn 0, 22, 9, 30 và 31 ms, và hai cặp phiên cho hai dãy gần như nhau.
+- `c` cao hơn giá của byte cuối cùng, vì thời gian theo cỡ cache là đường lồi. Bớt 459 ô đầu thì mỗi byte giá 8,0e-10 ms, bớt tiếp 765 ô thì 1,3e-9 ms.
+- Mỗi lần nới trên Windows để lại VRAM không dùng lại được. Sau 5 lần nới, phiên nấc 256 chiếm nhiều hơn phiên nền 66 MiB theo `nvidia-smi`, dù K/V của nó nhỏ hơn 50 MiB: khoảng 23 MiB mỗi lần. Ép nấc 32 thì sau khoảng 15 lần nới VRAM đã dùng lên 7.915 MiB và mọi lượt chậm đi 3–5 lần.
+
+Đừng tính `R` bằng tổng thời gian của hai phiên: một lượt bất kỳ có thể lệch ±50 ms, lớn hơn chính `R`, và tổng của hai phiên cùng cấu hình lệch nhau tới 0,3 giây.
+
 ## Số đo
 
 | Việc | Tốc độ | Điều kiện |
@@ -442,7 +459,8 @@ Expert được đọc bởi sáu luồng giữ sẵn (`session/early.rs`), mỗ
 - Đoán trước nhiều token chưa chạy cho hội thoại quá 16.384 token.
 - Lúc trả RAM, câu trả lời dừng 1 tới 3 giây, phần lớn là `DiscardVirtualMemory` và bỏ ghim.
 - `LLMK_PROFILE` ở đường tiếp sức chỉ in `relay_ms`, nên `ref/decode_cache_check.py --profile` có thể không đọc được. Suy từ code, chưa chạy.
-- Các hằng chỉnh theo RTX 4060 (số luồng đọc PLE, cỡ cửa sổ, số expert chép trước, `R` và `c` của nấc nới K/V) chưa đo trên card lớn.
+- Các hằng chỉnh theo RTX 4060 (số luồng đọc PLE, cỡ cửa sổ, số expert chép trước, `R` và `c` của nấc nới K/V) chưa đo trên card lớn. `llmk tune --costs` đo được `R`, `c`, `a`, `b`, `F` trên máy bất kỳ, nhưng mới chạy trên RTX 4060.
+- Mỗi lần nới K/V trên Windows để lại khoảng 23 MiB VRAM không dùng lại được. Chưa tìm nguyên nhân, chưa đo trên Linux.
 - Chưa đo: đọc prompt bản mới trên Linux, đọc không đệm khi mở model trên ổ quay, Qwen3.6 sau 17/12.
 - Card trước Ampere, nhiều card, ảnh, NFC.
 - Khoá của `llmk tune` không gồm `--ctx`.
