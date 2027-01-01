@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "llmk-cli"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "llmk-consts",
  "llmk-core",
@@ -16,14 +16,14 @@ dependencies = [
 
 [[package]]
 name = "llmk-consts"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "llmk-env",
 ]
 
 [[package]]
 name = "llmk-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "llmk-consts",
  "llmk-env",
@@ -31,7 +31,7 @@ dependencies = [
 
 [[package]]
 name = "llmk-cpu"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "llmk-consts",
  "llmk-env",
@@ -39,7 +39,7 @@ dependencies = [
 
 [[package]]
 name = "llmk-decoder"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "llmk-consts",
  "llmk-core",
@@ -49,11 +49,11 @@ dependencies = [
 
 [[package]]
 name = "llmk-env"
-version = "0.1.0"
+version = "0.1.1"
 
 [[package]]
 name = "llmk-tok"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "llmk-consts",
  "llmk-core",
