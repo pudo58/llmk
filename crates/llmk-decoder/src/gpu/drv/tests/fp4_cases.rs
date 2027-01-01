@@ -171,3 +171,41 @@ fn fp4_lot_matches_the_formula() {
         close(&got, &want, slack, &format!("lô {count}"));
     }
 }
+
+/// Cộng hàng từ host: chỉ các hàng trong danh sách đổi, và đổi đúng từng bit.
+#[test]
+#[ignore = "cần GPU CUDA"]
+fn rows_add_touches_only_the_listed_rows() {
+    let mut dev = Device::open().unwrap();
+    let mut seed = 0x5eed_1234;
+    let rows = [5u32, 0, 17];
+    let start = floats(20 * HIDDEN, 1.0, &mut seed);
+    let more = floats(rows.len() * HIDDEN, 1.0, &mut seed);
+    let y = dev.alloc(start.len() * 4).unwrap();
+    dev.upload(y, f32_bytes(&start)).unwrap();
+    // Các hàng, một hàng bias 0, số hàng rồi hệ số 1.
+    let mut side = more.clone();
+    side.resize(more.len() + HIDDEN, 0.0);
+    side.extend(rows.map(f32::from_bits));
+    side.extend([1.0; 3]);
+    let d = dev.alloc(side.len() * 4).unwrap();
+    dev.upload(d, f32_bytes(&side)).unwrap();
+    let bias = d + (more.len() * 4) as u64;
+    let list = bias + (HIDDEN * 4) as u64;
+    dev.rows_add((d, bias), (list, list + 12), y, (rows.len(), HIDDEN))
+        .unwrap();
+    let mut want = start;
+    for (&row, add) in rows.iter().zip(more.as_chunks::<HIDDEN>().0) {
+        let at = row as usize * HIDDEN;
+        want[at..at + HIDDEN]
+            .iter_mut()
+            .zip(add)
+            .for_each(|(w, a)| *w += a);
+    }
+    let got = read(&mut dev, y, want.len());
+    assert!(
+        got.iter()
+            .zip(&want)
+            .all(|(a, b)| a.to_bits() == b.to_bits())
+    );
+}

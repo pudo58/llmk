@@ -77,3 +77,21 @@ pub(crate) fn fp4_lot(
         Ok(false)
     }
 }
+
+/// `y[rows[t]] += ones[t] · (d[t] + bias)` cho `m` hàng; mọi con trỏ ở trên card. Không đợi.
+pub(crate) fn rows_add(
+    d: (u64, u64),
+    to: (u64, u64),
+    y: u64,
+    shape: (usize, usize),
+) -> Result<(), GemvError> {
+    #[cfg(any(windows, target_os = "linux"))]
+    {
+        rt::rows_add(d, to, y, shape)
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        let _ = (d, to, y, shape);
+        Err(GemvError::Device("không có card".into()))
+    }
+}

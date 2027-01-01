@@ -6,6 +6,7 @@ use super::chunk_layer::LayerRun;
 use super::chunk_route::{RouteBy, Routes};
 use super::chunk_run::{ChunkRun, since};
 use super::*;
+use llmk_consts::decoder::exp::ffn::COLD_LOT;
 
 impl LayerRun<'_> {
     /// HC trước FFN, router, expert trượt và combine. `ffns` là FFN của mọi lớp (chép trước expert
@@ -43,6 +44,9 @@ impl LayerRun<'_> {
         if cx.gbuf == 0 && ffn::chunk_gpu_on() {
             cx.gbuf = cx.tmp.alloc(cx.n * cx.hidden * 4)?;
         }
+        if cx.side == 0 && cx.gbuf != 0 && by == RouteBy::Lot && cx.n < COLD_LOT {
+            cx.side = cx.tmp.alloc(ffn::side_len(cx.n, cx.hidden) * 4)?;
+        }
         // Expert nạp thẳng cho lớp này: mọi kernel xếp sau đợi DMA của chúng.
         crate::gpu::prewarm_layer(layer)?;
         let missed = ffn::chunk_cpu(
@@ -51,7 +55,7 @@ impl LayerRun<'_> {
             layer,
             &self.lw.ffn,
             &toks,
-            (cx.gbuf, fence),
+            (cx.gbuf, cx.side, fence),
             &mut seq.admission,
             // D5: lượt kiểm chạy trên cache đã nóng, giữ chính sách chèn của decode (G1).
             seq.decode_cache.as_mut().filter(|_| cx.verify),
@@ -94,6 +98,10 @@ impl LayerRun<'_> {
         let (cfg, next) = (&self.model.cfg, self.layer + 1);
         if cx.ahead {
             return ffn::load_ahead(session, cfg, ffns, next, &cx.heat);
+        }
+        if cx.side != 0 && cx.steady {
+            ffn::keep_later(cfg, next, &cx.heat);
+            return Ok(());
         }
         // Router batch xem mọi expert là trượt. warm() vẫn duyệt đủ khoá theo thứ tự cũ, kể cả
         // khi đã có trên card.

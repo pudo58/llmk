@@ -35,6 +35,15 @@ pub(crate) trait MoeFp4Ops {
         y: u64,
         shape: (usize, usize),
     ) -> Result<(), GpuError>;
+
+    /// `y[rows[t]] += ones[t] · (d[t] + bias)` cho `m` hàng. Không đợi.
+    fn rows_add(
+        &mut self,
+        d: (u64, u64),
+        to: (u64, u64),
+        y: u64,
+        shape: (usize, usize),
+    ) -> Result<(), GpuError>;
 }
 
 /// Phép nhân theo khối cần số cột là bội của 256.
@@ -193,6 +202,17 @@ impl Fp4Kernels for Device {
 }
 
 impl MoeFp4Ops for Device {
+    fn rows_add(
+        &mut self,
+        d: (u64, u64),
+        (rows, ones): (u64, u64),
+        y: u64,
+        shape: (usize, usize),
+    ) -> Result<(), GpuError> {
+        self.bind()?;
+        self.fp4_add(d, (rows, ones, 0.0), y, shape)
+    }
+
     fn fp4_token(
         &mut self,
         experts: &[(Fp4Expert, f32)],

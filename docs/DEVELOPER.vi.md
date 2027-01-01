@@ -121,6 +121,11 @@ Cả lô (4.096 token; Qwen4 đọc quá 8.192 token mà đủ VRAM thì 8.192 h
 
 **Chép trước.** Cuối lớp L, luồng phụ chép expert của lớp L+1 và L+2 vào cache card, đè expert cũ nhất nhưng giữ expert hay dùng ở cuối lô. Cache đã đủ bốn lớp thì thôi lớn thêm, vì VRAM trống là của vùng tạm của lô: thiếu luật này, Windows đẩy bớt sang RAM và một lô chậm thêm 2 giây. Lô nào từ 1.024 token cũng làm vậy, khi có router chạy trên card (256/8, hoặc 128/8 không có shared expert), mọi expert trong RAM và cache card đủ bốn lớp expert (Qwen4: 1.024 ô). Không đủ điều kiện thì chép tối đa 128 expert của lớp kế vào một vùng riêng.
 
+**Lô ngắn hơn 1.024 token**, như phần mới sau mỗi lần gọi tool. Lô 500 token đã đụng tới khoảng 80% expert, nên thời gian chủ yếu là chép: nếu làm như lô dài thì 740 token còn lâu hơn 1.200 token. Hai việc bớt khoản đó:
+
+- CPU tính expert nguội (`ffn/cold_host.rs`) trong lúc card chép và tính phần còn lại. Expert ít token nhất đi trước, tới khi số lượt nhân trên CPU bằng số expert còn phải chép. Chọn chỉ theo số token, nên kết quả không phụ thuộc expert nào đang nằm trên card. Activation tách thành phần thô và phần dư, mỗi phần 8 bit, vì chỉ phần thô như lúc viết thì trượt cổng KL (95,5 bước vượt trần). Lượt nhân thứ hai lấy trọng số từ cache nên gần như không chậm thêm.
+- Expert của lớp đã xong bị đẩy trước (`keep_later`). Đẩy theo LRU thường thì expert của các lớp sau bị mất ngay trước khi tới lượt: lô 500 token chỉ dùng lại được 400 trong 2.750 expert đang có trên card, giờ là khoảng 2.000.
+
 **Cuối lô.** Cache card hạ về sức chứa dùng khi viết, rồi nạp các expert hay dùng trong 128 token cuối.
 
 **Ghim RAM.** Đăng ký RAM với CUDA cho card đọc thẳng. Driver dừng ở khoảng 15 GiB trên máy 32 GB, phần còn lại chép qua vùng đệm.
@@ -314,7 +319,7 @@ So với llama.cpp b13171 cùng máy, cùng file, đo ngày 12/12: viết sau pr
 | llmk, `Q4_K_M` | 424 giây | 6/6 | 2,4 giây | 45 token/s |
 | llama.cpp b13171, tự chia lớp | 532 giây | 6/6 | 1,5 giây | 31 token/s |
 
-Số token mỗi bên viết khác nhau (8.400 tới 12.400), nên tổng thời gian chỉ so được ở mức lớn. `Q4_K_M` chậm vì máy hụt RAM giữa chừng. Lượt trật là model quên một điều kiện của đề; llama.cpp cũng quên đúng điều đó ở một lượt thử. llmk còn thua Strata ở đọc nối vài trăm token sau mỗi lần gọi tool.
+Số token mỗi bên viết khác nhau (8.400 tới 12.400), nên tổng thời gian chỉ so được ở mức lớn. `Q4_K_M` chậm vì máy hụt RAM giữa chừng. Lượt trật là model quên một điều kiện của đề; llama.cpp cũng quên đúng điều đó ở một lượt thử. llmk còn thua Strata ở đọc nối vài trăm token sau mỗi lần gọi tool. Đo lại ngày 01/01/2027 sau khi lô ngắn được CPU gánh bớt, riêng việc sửa lỗi, llmk với file `shrink`: đợi trung bình 1,51 → 1,27 giây; lượt đọc khoảng 460 token 2,01 → 1,60 giây (Strata 1,52), khoảng 700 token 2,27 → 1,85 (Strata 1,60), 22 token vẫn 0,6 (Strata 0,4).
 
 **gpt-oss** (31/12/2026, RTX 4060, viết 150 token sau prompt ngắn hoặc 100 token sau prompt dài; llama.cpp b13171 với `-ub 2048` trên cùng prompt 2.766 token):
 
@@ -344,6 +349,8 @@ Expert được đọc bởi sáu luồng giữ sẵn (`session/early.rs`), mỗ
 | Cache card lớn hơn 1.664 → 2.432 ô | khoảng +2% | |
 | Chép trước bằng chính luồng chép đang dùng | 759 → 716 | Chiếm bộ chép lúc card cần |
 | Chép trước 3–4 lớp, hoặc hơn 128 expert | không hơn | Phải chép lại expert hay dùng |
+| Chép trước hai lớp cho lô dưới 1.024 token | 135 token 1,29 → 1,65 giây, 500 token 1,89 → 1,82 | Chép cả expert mà lô không dùng |
+| CPU nhận mọi expert dưới 10 hay 16 token của lô ngắn | 500 token 1,53 → 1,87 và 2,23 giây | Card phải đợi CPU |
 | Chạy trước expert nào chép xong trước | 4,17 so với 4,12 giây | Khoảng chờ chỉ dời chỗ |
 | Đổi thứ tự ghim RAM (bốn cách) | −1,3% tới dưới +1% | Như trên |
 | Khoá phần RAM không ghim được | 45–48 so với 49–50 | Mất RAM trống mà không nhanh hơn |

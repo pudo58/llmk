@@ -42,12 +42,35 @@ pub(super) fn upload_overlap(
         .iter()
         .map(|(list, _)| is_hot(list.len(), min))
         .collect();
-    if cand.iter().any(|&c| c) {
+    let cold = ColdHost::plan(job, &lists)?;
+    if cold.is_some() || cand.iter().any(|&c| c) {
         crate::gpu::dev_zero(job.gbuf, job.toks.len() * job.hidden * 4).map_err(layout_err)?;
     }
+    if let Some(cold) = &cold {
+        card.hosted.clone_from(&cold.hosted);
+    }
+    std::thread::scope(|scope| {
+        let rows = cold.as_ref().map(|cold| cold.start(scope, job, stream));
+        upload_rest(job, stream, card, lists, &cand, xbase)?;
+        match (cold.as_ref(), rows) {
+            (Some(cold), Some(rows)) => cold.finish(job, rows),
+            _ => Ok(()),
+        }
+    })
+}
+
+/// Phần của `upload_overlap` trên card: mọi expert trừ `card.hosted`.
+fn upload_rest(
+    job: &MissJob<'_>,
+    stream: &ExpertStream<'_>,
+    card: &mut CardState,
+    lists: Vec<(Vec<u32>, Vec<f32>)>,
+    cand: &[bool],
+    xbase: u64,
+) -> Result<(), SessionError> {
     let tick = Instant::now();
     for &index in stream.order() {
-        if cand[index] {
+        if cand[index] || card.hosted[index] {
             continue;
         }
         if let Some(hold) = hold_blob(job, job.unique[index], stream.get(index)?)? {
@@ -58,9 +81,9 @@ pub(super) fn upload_overlap(
     phase(0, tick);
     let tick = Instant::now();
     let none = vec![false; job.toks.len()];
-    card.grouped = cold_batch(job, &cand, &card.on_card, &none)?;
+    card.grouped = cold_batch(job, &either(cand, &card.hosted), &card.on_card, &none)?;
     phase(1, tick);
-    hot_groups(job, stream, card, lists, &cand, xbase)?;
+    hot_groups(job, stream, card, lists, cand, xbase)?;
     // Đường cũ giữ theo `stream.order()`. Mỗi lần giữ ghi dấu LRU, nên đóng lại dấu theo
     // thứ tự đó: expert bị đẩy ở lớp sau và lúc decode khớp đường cũ (trùng logits ở LRU).
     let order: Vec<ExpertKey> = stream
@@ -70,7 +93,10 @@ pub(super) fn upload_overlap(
         .map(|&index| job.unique[index])
         .collect();
     crate::gpu::restamp_experts(&order);
-    let short = card.on_card.iter().filter(|&&c| !c).count() as u64;
+    let short = either(&card.on_card, &card.hosted)
+        .iter()
+        .filter(|&&c| !c)
+        .count() as u64;
     if short > 0 {
         OVERLAP_SHORT[0].fetch_add(short, Ordering::Relaxed);
         OVERLAP_SHORT[1].fetch_add(1, Ordering::Relaxed);
@@ -216,19 +242,21 @@ pub(super) fn token_outs(
 ) -> Result<Vec<Option<Vec<f32>>>, SessionError> {
     let (hidden, intermediate) = (job.hidden, job.intermediate);
     let mut outs = Vec::with_capacity(job.toks.len());
+    let ready = either(&card.on_card, &card.hosted);
+    let done = either(&card.hot, &card.hosted);
     for (t, (tok, plan)) in job.toks.iter().zip(job.plans).enumerate() {
         let Some((at, ids, weights)) = plan else {
             outs.push(None);
             continue;
         };
-        let all_on_card = at.iter().all(|&index| card.on_card[index]);
+        let all_on_card = at.iter().all(|&index| ready[index]);
         if card.grouped[t] && all_on_card {
             outs.push(Some(Vec::new()));
             continue;
         }
         if gpu_miss && all_on_card {
             // Bước B: expert nóng đã xếp vào `gbuf` qua `moe_mma`; ở đây chỉ expert nguội.
-            let cold: Vec<usize> = (0..at.len()).filter(|&pos| !card.hot[at[pos]]).collect();
+            let cold: Vec<usize> = (0..at.len()).filter(|&pos| !done[at[pos]]).collect();
             if cold.is_empty() {
                 outs.push(Some(Vec::new()));
                 continue;
@@ -237,7 +265,7 @@ pub(super) fn token_outs(
         // Mục 5: phần nóng đã cộng vào hàng của token, chép DtoD phần nguội sẽ đè lên nó.
         // Token có phần nguội mà card không nhận theo lô thì tính trên CPU.
         if gpu_miss && !overlap && all_on_card {
-            let cold: Vec<usize> = (0..at.len()).filter(|&pos| !card.hot[at[pos]]).collect();
+            let cold: Vec<usize> = (0..at.len()).filter(|&pos| !done[at[pos]]).collect();
             let keys: Vec<ExpertKey> = cold.iter().map(|&pos| job.unique[at[pos]]).collect();
             let scales: Vec<f32> = cold.iter().map(|&pos| weights[pos]).collect();
             let queued = crate::gpu::moe_routed_begin(
@@ -289,6 +317,11 @@ pub(super) fn token_outs(
         outs.push(Some(out));
     }
     Ok(outs)
+}
+
+/// Hoặc từng phần tử.
+fn either(a: &[bool], b: &[bool]) -> Vec<bool> {
+    a.iter().zip(b).map(|(a, b)| *a || *b).collect()
 }
 
 /// Token dùng từng expert trượt của lớp (theo chỉ số `unique`) và trọng số tương ứng.

@@ -121,6 +121,11 @@ A whole batch (4,096 tokens; 8,192 or 12,288 when Qwen4 reads more than 8,192 to
 
 **Copying ahead.** At the end of layer L a helper thread copies the experts of layers L+1 and L+2 into the card's cache, over the oldest experts but keeping those used at the end of the batch. The cache stops growing once it holds four layers, because free VRAM belongs to the temporary buffers of the batch: without this, Windows moved memory to RAM and one batch lost 2 seconds. Every batch does this if it has at least 1,024 tokens, a router that runs on the card (256/8, or 128/8 without a shared expert), all experts in RAM and room on the card for four layers of experts (1,024 slots for Qwen4). Otherwise up to 128 experts of the next layer are copied into a separate area.
 
+**Batches under 1,024 tokens**, such as the new part after each tool call. A batch of 500 tokens already touches about 80% of the experts, so most of the time is copying: handled like a long batch, 740 tokens took longer than 1,200. Two things cut that:
+
+- The CPU computes the cold experts (`ffn/cold_host.rs`) while the card copies and computes the rest. Experts with the fewest tokens go first, until the CPU has as many products to do as there are experts left to copy. The choice depends only on token counts, so the result does not depend on which experts are on the card. Activations are split into a coarse part and a remainder of 8 bits each, because the coarse part alone, which is what writing uses, fails the KL gate (95.5 steps over the limit). The second product finds the weights in cache, so it costs almost nothing.
+- Experts of finished layers are evicted first (`keep_later`). Plain LRU threw out the experts of later layers just before their turn: a 500-token batch reused only 400 of the 2,750 experts on the card, now about 2,000.
+
 **End of the batch.** The card's cache shrinks to the size used for writing, then receives the experts used most in the last 128 tokens.
 
 **Pinned RAM** is registered with CUDA so the card can read it directly. The driver stops at about 15 GiB on a 32 GB machine; the rest is copied through a buffer.
@@ -314,7 +319,7 @@ Against llama.cpp b13171 on the same machine and file, measured on 12 December: 
 | llmk, `Q4_K_M` | 424 s | 6/6 | 2.4 s | 45 tokens/s |
 | llama.cpp b13171, automatic layer split | 532 s | 6/6 | 1.5 s | 31 tokens/s |
 
-Each server wrote a different number of tokens (8,400 to 12,400), so only large differences in total time mean anything. `Q4_K_M` was slow because the machine ran short of RAM on the way. In the failed run the model forgot one condition of the task; llama.cpp forgot the same one in a trial run. llmk is still behind Strata at reading the few hundred tokens that follow each tool call.
+Each server wrote a different number of tokens (8,400 to 12,400), so only large differences in total time mean anything. `Q4_K_M` was slow because the machine ran short of RAM on the way. In the failed run the model forgot one condition of the task; llama.cpp forgot the same one in a trial run. llmk is still behind Strata at reading the few hundred tokens that follow each tool call. Measured again on 1 January 2027, after the CPU took part of the short batches, on the bug-fixing task alone with the `shrink` file: the average wait went from 1.51 to 1.27 s; reading about 460 tokens from 2.01 to 1.60 s (Strata 1.52), about 700 tokens from 2.27 to 1.85 (Strata 1.60), and 22 tokens still take 0.6 (Strata 0.4).
 
 **gpt-oss** (2026-12-31, RTX 4060, 150 tokens written after a short prompt or 100 after the long one; llama.cpp b13171 with `-ub 2048` on the same 2,766-token prompt):
 
@@ -344,6 +349,8 @@ Read this before trying a new idea. Numbers are tokens/s unless noted.
 | Larger card cache, 1,664 → 2,432 slots | about +2% | |
 | Copying ahead on the existing copy stream | 759 → 716 | Occupied the copy engine when the card needed it |
 | Copying 3–4 layers or more than 128 experts ahead | no gain | Hot experts had to be copied again |
+| Copying two layers ahead for batches under 1,024 tokens | 135 tokens 1.29 → 1.65 s, 500 tokens 1.89 → 1.82 | Also copies experts the batch never uses |
+| Giving the CPU every expert under 10 or 16 tokens in short batches | 500 tokens 1.53 → 1.87 and 2.23 s | The card waits for the CPU |
 | Running whichever expert arrives first | 4.17 against 4.12 s | The wait only moved elsewhere |
 | Other orders for pinning RAM (four variants) | −1.3% to under +1% | Same |
 | Locking the RAM that could not be pinned | 45–48 against 49–50 | Used up free RAM without a gain |

@@ -351,6 +351,7 @@ impl Picked<'_> {
             (s.hidden, s.intermediate),
             &xs,
             each,
+            false,
         )
         .map_err(layout_err)
     }

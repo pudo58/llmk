@@ -208,3 +208,12 @@ impl Prewarm {
         Ok(())
     }
 }
+
+/// Lô ngắn không nạp trước: xếp lại thứ tự đẩy sau mỗi lớp. Đi trước là expert nguội của các lớp đã xong, rồi expert
+/// nóng của chúng (`heat`), sau cùng là expert của các lớp từ `next`, mà nếu bị đẩy thì sắp phải chép lại.
+pub(crate) fn keep_later(cfg: &ExpConfig, next: usize, heat: &super::super::copy_plan::Heat) {
+    use super::super::copy_plan::ahead_stamps;
+    let keep = crate::gpu::experts_held().saturating_sub(cfg.experts);
+    crate::gpu::restamp_experts(&heat.hottest(keep));
+    crate::gpu::restamp_experts(&ahead_stamps(next, cfg.n_layers, cfg.experts));
+}

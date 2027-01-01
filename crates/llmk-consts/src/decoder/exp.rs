@@ -34,6 +34,14 @@ pub mod ffn {
     pub const HEAT_HALF: f32 = 32.0;
     pub const HEAT_GAIN: f32 = 2.0;
 
+    /// Lô ngắn hơn chừng này token thì CPU gánh expert nguội (`ffn/cold_host.rs`). Lô dài hơn chép trước expert của các
+    /// lớp sau, và expert nào cũng có nhiều token dùng.
+    pub const COLD_LOT: usize = 1024;
+
+    /// Số lượt nhân một expert với một token trên CPU (activation 16 bit) tốn bằng một lần chép expert lên card. Đo trên
+    /// i5-13400F và PCIe 4.0 x8: 1 nhanh hơn 2 từ 340 token trở lên, ngang nhau khi ngắn hơn.
+    pub const COLD_PER_COPY: usize = 1;
+
     /// Đọc sớm expert đoán cho từng lớp sau (`ffn/foresee.rs`): điểm router phải hơn expert đầu tiên không được
     /// chọn chừng này. Trên 120b, ngưỡng 0,2 đoán trúng khoảng một nửa số expert phải đọc mà hầu như không đọc
     /// thừa; đọc thừa thì tranh SSD với expert đang cần.

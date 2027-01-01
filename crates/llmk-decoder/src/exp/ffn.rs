@@ -43,8 +43,11 @@ mod prefetch;
 pub(crate) use prefetch::*;
 mod flow;
 pub(crate) use flow::*;
+mod cold_host;
 mod prewarm;
 mod relay;
+pub(crate) use cold_host::side_len;
+use cold_host::*;
 pub(crate) use prewarm::*;
 pub(crate) use relay::*;
 mod foresee;
@@ -103,6 +106,8 @@ impl Drop for MissOnCpu {
 enum MatInput<'a> {
     F32(&'a [f32]),
     Q8k(&'a Q8kAct),
+    /// Phần thô và phần dư (`Q8kAct::split`).
+    Fine(&'a [Q8kAct; 2]),
     Q80(&'a Q80Act),
 }
 
@@ -161,6 +166,12 @@ fn run_mats(mats: &[Mat<'_>], out: &mut [f32]) -> Result<(), GemvError> {
         let result = match mat.input {
             MatInput::F32(x) => gemv(mat.ty, w, end - start, mat.cols, x, dst),
             MatInput::Q8k(act) => gemv_q8k(mat.ty, w, end - start, mat.cols, act, dst),
+            MatInput::Fine([coarse, rest]) => {
+                let mut more = vec![0f32; end - start];
+                gemv_q8k(mat.ty, w, end - start, mat.cols, coarse, dst)
+                    .and_then(|()| gemv_q8k(mat.ty, w, end - start, mat.cols, rest, &mut more))
+                    .map(|()| dst.iter_mut().zip(&more).for_each(|(d, m)| *d += m))
+            }
             MatInput::Q80(act) => gemv_mxfp4(w, end - start, act, dst),
         };
         if result.is_err() {
@@ -205,7 +216,7 @@ fn routed_batched(
             bias: oss.map(|oss| oss.expert(id as usize)),
         })
         .collect();
-    routed_rows(&jobs, part_lens, types, (hidden, inter), &[x], out)
+    routed_rows(&jobs, part_lens, types, (hidden, inter), &[x], out, false)
 }
 
 /// Một expert trượt của token `row`.
@@ -220,13 +231,16 @@ pub(crate) struct RowMiss<'a> {
 /// Một hàng activation đã lượng tử theo kiểu của trọng số.
 enum Act {
     Q8k(Q8kAct),
+    Fine(Box<[Q8kAct; 2]>),
     Q80(Q80Act),
 }
 
 impl Act {
     /// `None`: kiểu này nhân thẳng với f32.
-    fn of(ty: GemvDType, x: &[f32]) -> Result<Option<Self>, GemvError> {
-        Ok(if uses_q8k(ty) {
+    fn of(ty: GemvDType, x: &[f32], fine: bool) -> Result<Option<Self>, GemvError> {
+        Ok(if uses_q8k(ty) && fine {
+            Some(Self::Fine(Box::new(Q8kAct::split(x)?)))
+        } else if uses_q8k(ty) {
             Some(Self::Q8k(Q8kAct::new(x)?))
         } else if uses_q80(ty) {
             Some(Self::Q80(Q80Act::new(x)?))
@@ -238,6 +252,7 @@ impl Act {
     fn input(&self) -> MatInput<'_> {
         match self {
             Self::Q8k(act) => MatInput::Q8k(act),
+            Self::Fine(acts) => MatInput::Fine(acts),
             Self::Q80(act) => MatInput::Q80(act),
         }
     }
@@ -256,7 +271,7 @@ fn clamped_glu(gate: &mut [f32], up: &[f32]) {
 
 /// SwiGLU của từng expert trong `jobs` trên `xs[row]`, nhân `scale` rồi cộng vào hàng `row` của `out`
 /// theo thứ tự `jobs`. Mỗi pha chạy một lượt trên pool cho mọi token, kết quả trùng bit với tính
-/// riêng từng expert.
+/// riêng từng expert. `fine`: activation 16 bit thay vì 8 bit, cho lô đọc prompt.
 fn routed_rows(
     jobs: &[RowMiss<'_>],
     part_lens: &[usize],
@@ -264,6 +279,7 @@ fn routed_rows(
     (hidden, inter): (usize, usize),
     xs: &[&[f32]],
     out: &mut [f32],
+    fine: bool,
 ) -> Result<(), GemvError> {
     let k = jobs.len();
     if out.len() != xs.len() * hidden || jobs.iter().any(|job| job.row >= xs.len()) {
@@ -280,7 +296,11 @@ fn routed_rows(
     let mut shared = Vec::with_capacity(xs.len());
     for (row, x) in xs.iter().enumerate() {
         let used = one_type && jobs.iter().any(|job| job.row == row);
-        shared.push(if used { Act::of(gate_ty, x)? } else { None });
+        shared.push(if used {
+            Act::of(gate_ty, x, fine)?
+        } else {
+            None
+        });
     }
     let input = |row: usize| match &shared[row] {
         Some(act) => act.input(),
@@ -329,7 +349,7 @@ fn routed_rows(
             }
         }
         // Mỗi expert có một hàng SwiGLU riêng, dùng chung cho mọi khúc down.
-        quantized.push(Act::of(down_ty, a)?);
+        quantized.push(Act::of(down_ty, a, fine)?);
     }
     let mut down = vec![0f32; k * hidden];
     let mats: Vec<Mat<'_>> = ews

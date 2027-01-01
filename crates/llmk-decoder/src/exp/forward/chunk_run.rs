@@ -80,6 +80,8 @@ pub(super) struct ChunkRun<'a> {
     pub(super) ahead: bool,
     /// gpt-oss: đầu ra lõi attention của cả lô, chờ chiếu.
     pub(super) heads: u64,
+    /// Vùng tạm của expert nguội tính ở CPU (`ffn/cold_host.rs`).
+    pub(super) side: u64,
     /// gpt-oss: danh sách hàng và trọng số của các expert một lớp, trên card.
     pub(super) lists: u64,
     /// gpt-oss: expert được giữ lại qua các lớp của lô.
@@ -193,6 +195,7 @@ impl<'a> ChunkRun<'a> {
             kv_late: Vec::new(),
             ahead: false,
             heads: 0,
+            side: 0,
             lists: 0,
             keep: Default::default(),
         }

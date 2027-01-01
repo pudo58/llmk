@@ -25,6 +25,8 @@ pub(super) struct MissJob<'a> {
     pub(super) top_k: usize,
     /// Hàng đầu ra trên card của từng token (0 khi tính trên host).
     pub(super) gbuf: u64,
+    /// Vùng tạm trên card cho expert nguội tính ở CPU (`cold_host.rs`). 0: mọi expert tính trên card.
+    pub(super) side: u64,
 }
 
 /// Expert của lớp đang giữ trên card và cờ theo expert/token trong pha trượt.
@@ -35,6 +37,8 @@ pub(super) struct CardState {
     pub(super) hot: Vec<bool>,
     /// Token đã xếp phần nguội theo lô (`cold_batch`).
     pub(super) grouped: Vec<bool>,
+    /// Expert nguội giao cho CPU (`cold_host.rs`).
+    pub(super) hosted: Vec<bool>,
 }
 
 /// Lỗi giữa chừng cũng phải trả copy stream về chế độ đợi compute.
@@ -75,7 +79,7 @@ pub(crate) fn chunk_cpu(
     layer: usize,
     w: &FfnWeights,
     toks: &[ChunkTok],
-    (gbuf, fence): (u64, Option<CopyGuard>),
+    (gbuf, side, fence): (u64, u64, Option<CopyGuard>),
     admission: &mut Admission,
     cache: Option<&mut DecodeCache>,
 ) -> Result<ChunkMoe, ExpError> {
@@ -104,6 +108,7 @@ pub(crate) fn chunk_cpu(
         intermediate: cfg.ffn,
         top_k: cfg.top_k,
         gbuf,
+        side,
     };
     // M6: expert trượt RAM đọc song song trong lúc expert đã có được chép lên card.
     let outs = session.with_experts_stream(&unique, |stream| {
@@ -221,6 +226,7 @@ fn miss_layer(
         on_card: vec![false; unique.len()],
         hot: vec![false; unique.len()],
         grouped: vec![false; toks.len()],
+        hosted: vec![false; unique.len()],
     };
     // GEMM xếp trong vòng chỉ đọc expert đang giữ: copy không cần đợi chúng.
     let mut guard = fence.unwrap_or(CopyGuard(false));

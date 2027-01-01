@@ -166,6 +166,26 @@ impl Q8kAct {
         Ok(Self(bytes))
     }
 
+    /// `x` thành hai phần có tổng gần bằng `x`: phần thô như `new`, và phần dư cũng lượng tử 8 bit. Nhân với cả hai
+    /// rồi cộng thì sai số còn cỡ 1/250 so với chỉ dùng phần thô.
+    pub fn split(x: &[f32]) -> Result<[Self; 2], GemvError> {
+        let coarse = Self::new(x)?;
+        let mut rest = x.to_vec();
+        for (block, xs) in coarse
+            .0
+            .as_chunks::<Q8_K_BLOCK>()
+            .0
+            .iter()
+            .zip(rest.as_chunks_mut::<QK_K>().0)
+        {
+            let scale = f32::from_le_bytes([block[0], block[1], block[2], block[3]]);
+            for (x, &q) in xs.iter_mut().zip(&block[4..4 + QK_K]) {
+                *x -= scale * f32::from(q as i8);
+            }
+        }
+        Ok([coarse, Self::new(&rest)?])
+    }
+
     /// Như `new`, chia các khối cho pool đang cài. Mỗi khối lượng tử độc lập nên trùng bit.
     pub fn new_parallel(x: &[f32]) -> Result<Self, GemvError> {
         const STEP: usize = 4;
@@ -271,6 +291,43 @@ mod tests {
         gemv_f32(&w, 1, 2, &[4.0, 5.0], &mut y1).unwrap();
         gemv(GemvDType::F32, &w, 1, 2, &[4.0, 5.0], &mut y2).unwrap();
         assert_eq!(y1, y2);
+    }
+
+    /// Hai phần 8 bit cộng lại sát FP32 hơn hẳn một phần.
+    #[test]
+    fn split_activations_come_close_to_the_exact_product() {
+        const ROWS: usize = 8;
+        let noise = |i: usize| (i * 7919 % 2003) as f32 / 1001.5 - 1.0;
+        let x: Vec<f32> = (0..2 * QK_K).map(|i| noise(i).powi(5) * 9.0).collect();
+        let mut w = vec![0u8; ROWS * 2 * llmk_consts::cpu::q4k::BLOCK_BYTES];
+        for (i, block) in w.chunks_mut(llmk_consts::cpu::q4k::BLOCK_BYTES).enumerate() {
+            let values = std::array::from_fn(|j| noise(i * 311 + j * 13));
+            super::super::q4k::pack_block_q4_k(&values, block.try_into().unwrap()).unwrap();
+        }
+        let run = |act: &Q8kAct| {
+            let mut y = [0f32; ROWS];
+            gemv_q8k(GemvDType::Q4K, &w, ROWS, x.len(), act, &mut y).unwrap();
+            y
+        };
+        let mut exact = [0f32; ROWS];
+        gemv_mode(
+            GemvDType::Q4K,
+            ActMode::F32,
+            &w,
+            ROWS,
+            x.len(),
+            &x,
+            &mut exact,
+        )
+        .unwrap();
+        let off = |y: [f32; ROWS]| -> f32 {
+            let each = y.iter().zip(&exact).map(|(a, b)| (a - b).abs());
+            each.fold(0.0, f32::max)
+        };
+        let [coarse, rest] = Q8kAct::split(&x).unwrap();
+        let (one, more) = (run(&coarse), run(&rest));
+        let both = std::array::from_fn(|i| one[i] + more[i]);
+        assert!(off(both) * 50.0 < off(one), "{} {}", off(both), off(one));
     }
 
     #[test]

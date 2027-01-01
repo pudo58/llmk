@@ -146,7 +146,15 @@ fn lot_layer<'a>(
         }
     }
     let xs: Vec<&[f32]> = rows.iter().map(|&(_, x)| x).collect();
-    routed_rows(&jobs, &w.part_lens, w.types, (cfg.hidden, cfg.ffn), &xs, ys)?;
+    routed_rows(
+        &jobs,
+        &w.part_lens,
+        w.types,
+        (cfg.hidden, cfg.ffn),
+        &xs,
+        ys,
+        false,
+    )?;
     Ok(jobs.len())
 }
 

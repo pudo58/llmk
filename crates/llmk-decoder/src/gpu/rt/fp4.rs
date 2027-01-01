@@ -153,3 +153,17 @@ pub(crate) fn fp4_lot(
         .map_err(device)?;
     Ok(true)
 }
+
+/// Xem `gpu::rows_add`.
+pub(crate) fn rows_add(
+    d: (u64, u64),
+    (rows, ones): (u64, u64),
+    y: u64,
+    shape: (usize, usize),
+) -> Result<(), GemvError> {
+    let mut slot = access();
+    let Some(rt) = slot.as_mut() else {
+        return Err(GemvError::Device("GPU đã tắt giữa lô".into()));
+    };
+    rt.dev.rows_add(d, (rows, ones), y, shape).map_err(device)
+}
