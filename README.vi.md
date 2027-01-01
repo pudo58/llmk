@@ -4,9 +4,10 @@
 
 **Chạy model MoE 35B lớn hơn cả RAM của máy, trên một card đồ hoạ phổ thông 8 GB.**
 
-Runtime suy luận lai CPU + CUDA cho Qwen4 MoE và Qwen3.5/3.6 MoE, viết bằng Rust, không dùng crate ngoài nào.
+Runtime suy luận lai CPU + CUDA cho các model MoE Qwen4, Qwen3.x và gpt-oss, cùng các model dense Qwen, Llama và Mistral, viết bằng Rust, không dùng crate ngoài nào.
 
 [![CI](https://github.com/pudo58/llmk/actions/workflows/ci.yml/badge.svg)](https://github.com/pudo58/llmk/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/pudo58/llmk?include_prereleases)](https://github.com/pudo58/llmk/releases)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Rust 1.98.1](https://img.shields.io/badge/rust-1.98.1-orange.svg?logo=rust)](rust-toolchain.toml)
 [![Dependencies: 0](https://img.shields.io/badge/crates.io%20deps-0-brightgreen.svg)](Cargo.lock)
@@ -58,23 +59,29 @@ i5-13400F, RAM DDR4 32 GB, RTX 4060 8 GB (PCIe Gen4 x8), Windows 11, `Qwen4-35B-
 
 Hai dòng đầu là trung vị của 8 và 4 lượt ngày 24/12/2026 với `--ram 22GiB`. Hai dòng sau đo ở commit `6bf40dd`; llama.cpp chạy cấu hình nhanh nhất của nó trên card này. Qwen3.6 đọc 1.317 token/s. Thêm số đo ở [trang cho người phát triển](docs/DEVELOPER.vi.md#số-đo) và [README tiếng Anh](README.md#detailed-benchmarks).
 
+**Việc agent lúc máy hụt RAM.** OpenCode sửa một lỗi trong dự án Python nhỏ, 6 lượt, máy còn 19 GB RAM trống trước khi mở model (file của `llmk shrink`, ngày 01/01/2027): mỗi lượt mất 36 giây (trung vị), mỗi yêu cầu đợi 1,5 giây và llmk viết khoảng 60 token/s. Bản trước đó (commit `a4005ea`) mất 63 giây, đợi 5,6 giây mỗi yêu cầu và chỉ xong 3 trong 6 lượt trong vòng 5 phút. Phần so với các máy chủ khác nằm ở [trang cho người phát triển](docs/DEVELOPER.vi.md#số-đo).
+
 ## Bắt đầu nhanh
 
-Cần Rust 1.98.1 (ghim trong `rust-toolchain.toml`). Muốn dùng card: Windows hoặc Linux x86-64, driver NVIDIA và card từ đời Ampere (RTX 30xx) trở lên.
+Tải gói cho Windows hoặc Linux x86-64 ở [trang phát hành](https://github.com/pudo58/llmk/releases) rồi giải nén, không phải cài gì. Muốn dùng card thì cần driver NVIDIA và card từ đời Ampere (RTX 30xx) trở lên. Bản Linux cần glibc 2.34 trở lên (Ubuntu 22.04+, Debian 12+).
+
+```bash
+# Trang chat và API ở http://127.0.0.1:8080
+llmk api --model Qwen4-35B-A3B-Q4_K_M.gguf
+
+# Hoặc hỏi một câu trên dòng lệnh
+llmk run --chat --model Qwen4-35B-A3B-Q4_K_M.gguf --prompt "Xin chào"
+```
+
+llmk tự chọn card, RAM và ngữ cảnh cho máy bạn rồi in ra. Mọi lệnh và cấu hình nằm trong [hướng dẫn](docs/GUIDE.vi.md).
+
+Muốn tự dựng từ mã nguồn thì cần Rust 1.98.1 (ghim trong `rust-toolchain.toml`). File chạy nằm ở `target/release/llmk`:
 
 ```bash
 git clone https://github.com/pudo58/llmk
 cd llmk
 cargo build --release
-
-# Trang chat và API ở http://127.0.0.1:8080
-target/release/llmk api --model Qwen4-35B-A3B-Q4_K_M.gguf
-
-# Hoặc hỏi một câu trên dòng lệnh
-target/release/llmk run --chat --model Qwen4-35B-A3B-Q4_K_M.gguf --prompt "Xin chào"
 ```
-
-llmk tự chọn card, RAM và ngữ cảnh cho máy bạn rồi in ra. Mọi lệnh và cấu hình nằm trong [hướng dẫn](docs/GUIDE.vi.md).
 
 ## Nền tảng
 

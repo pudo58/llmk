@@ -20,10 +20,10 @@ Mọi số đo ở đây lấy trên RTX 4060 8 GB, i5-13400F, 32 GB RAM, Window
 
 ## Bắt đầu
 
-Cần Rust 1.98.1 và một file model GGUF. Muốn chạy bằng card thì cần Windows hoặc Linux x86-64, driver NVIDIA và card từ đời Ampere (RTX 30xx) trở lên. Không cần cài CUDA toolkit.
+Cần file chạy `llmk` và một file model GGUF. Tải file chạy cho Windows hoặc Linux x86-64 ở [trang phát hành](https://github.com/pudo58/llmk/releases), hoặc tự dựng bằng Rust 1.98.1 như dưới đây. Muốn chạy bằng card thì cần Windows hoặc Linux x86-64, driver NVIDIA và card từ đời Ampere (RTX 30xx) trở lên. Không cần cài CUDA toolkit.
 
 ```powershell
-cargo build --release
+cargo build --release   # chỉ khi tự dựng; đã tải file chạy thì dùng `llmk` thay cho `target/release/llmk`
 $m = "$HOME/models/Qwen4-35B-A3B-Q4_K_M.gguf"
 
 # Hỏi một câu

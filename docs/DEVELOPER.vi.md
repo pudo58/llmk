@@ -332,6 +332,16 @@ So với llama.cpp b13171 cùng máy, cùng file, đo ngày 12/12: viết sau pr
 
 Số token mỗi bên viết khác nhau (8.400 tới 12.400), nên tổng thời gian chỉ so được ở mức lớn. `Q4_K_M` chậm vì máy hụt RAM giữa chừng. Lượt trật là model quên một điều kiện của đề; llama.cpp cũng quên đúng điều đó ở một lượt thử. llmk còn thua Strata ở đọc nối vài trăm token sau mỗi lần gọi tool. Đo lại ngày 01/01/2027 sau khi lô ngắn được CPU gánh bớt, riêng việc sửa lỗi, llmk với file `shrink`: đợi trung bình 1,51 → 1,27 giây; lượt đọc khoảng 460 token 2,01 → 1,60 giây (Strata 1,52), khoảng 700 token 2,27 → 1,85 (Strata 1,60), 22 token vẫn 0,6 (Strata 0,4).
 
+**Cũng việc đó lúc máy hụt RAM** (01/01/2027). Một tiến trình khác giữ bớt RAM để máy còn 19 GB trống trước khi mỗi máy chủ mở. OpenCode làm việc sửa lỗi 6 lượt mỗi máy chủ, hai vòng xoay, mỗi lượt tối đa 5 phút.
+
+| Máy chủ | Xong | Trung vị lượt xong | Đợi mỗi yêu cầu | Viết | RAM trống thấp nhất |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| llmk 0.1.0, file `shrink` | 6/6 | 36 giây | 1,49 giây | 60 token/s | 0,9 GB |
+| Strata 0.1.96, bản Q4 của nó, có MTP | 5/6 | 91 giây | 3,98 giây | 20 token/s | 3,6 GB |
+| llmk ở `a4005ea`, file `shrink` | 3/6 | 63 giây | 5,56 giây | 15 token/s | 0,3 GB |
+
+Mọi lượt không xong đều chạm mức 5 phút. Lượt của Strata là model lặp một lệnh gọi tool (28 yêu cầu), nên với 6 lượt thì số lượt xong của hai dòng đầu chưa cho thấy khác biệt. llmk ở `a4005ea` trả RAM 60 và 143 lần trong hai vòng, llmk 0.1.0 trả 3 lần mỗi vòng. Strata luôn chừa ít nhất 3,6 GB trống và viết 20 token/s, so với 63 khi đủ RAM. Khi đủ RAM, Strata vẫn đợi ít hơn mỗi yêu cầu (1,0 so với 1,27 giây).
+
 **gpt-oss** (31/12/2026, RTX 4060, viết 150 token sau prompt ngắn hoặc 100 token sau prompt dài; llama.cpp b13171 với `-ub 2048` trên cùng prompt 2.766 token):
 
 | | llmk | llama.cpp |

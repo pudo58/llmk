@@ -332,6 +332,16 @@ Against llama.cpp b13171 on the same machine and file, measured on 12 December: 
 
 Each server wrote a different number of tokens (8,400 to 12,400), so only large differences in total time mean anything. `Q4_K_M` was slow because the machine ran short of RAM on the way. In the failed run the model forgot one condition of the task; llama.cpp forgot the same one in a trial run. llmk is still behind Strata at reading the few hundred tokens that follow each tool call. Measured again on 1 January 2027, after the CPU took part of the short batches, on the bug-fixing task alone with the `shrink` file: the average wait went from 1.51 to 1.27 s; reading about 460 tokens from 2.01 to 1.60 s (Strata 1.52), about 700 tokens from 2.27 to 1.85 (Strata 1.60), and 22 tokens still take 0.6 (Strata 0.4).
 
+**The same task when RAM runs short** (2027-01-01). Another process held memory so that 19 GB was free before each server opened. OpenCode ran the bug-fixing task six times per server in two rotations, with a five-minute limit per run.
+
+| Server | Finished | Median of finished runs | Wait per request | Writing | Lowest free RAM |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| llmk 0.1.0, `shrink` file | 6/6 | 36 s | 1.49 s | 60 tokens/s | 0.9 GB |
+| Strata 0.1.96, its own Q4 build, with MTP | 5/6 | 91 s | 3.98 s | 20 tokens/s | 3.6 GB |
+| llmk at `a4005ea`, `shrink` file | 3/6 | 63 s | 5.56 s | 15 tokens/s | 0.3 GB |
+
+Every unfinished run hit the five-minute limit. Strata's was the model repeating one tool call (28 requests), so with six runs the counts in the first two rows do not show a difference. llmk at `a4005ea` gave RAM back 60 and 143 times in its two rotations, llmk 0.1.0 three times in each. Strata kept at least 3.6 GB free and wrote at 20 tokens/s, against 63 with enough RAM. With enough RAM Strata still waits less per request (1.0 s against 1.27).
+
 **gpt-oss** (2026-12-31, RTX 4060, 150 tokens written after a short prompt or 100 after the long one; llama.cpp b13171 with `-ub 2048` on the same 2,766-token prompt):
 
 | | llmk | llama.cpp |

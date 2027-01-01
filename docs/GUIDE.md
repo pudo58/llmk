@@ -20,10 +20,10 @@ All numbers here were measured on an RTX 4060 8 GB, i5-13400F, 32 GB RAM and Win
 
 ## Getting started
 
-You need Rust 1.98.1 and a GGUF model file. To use the card you need Windows or Linux x86-64, an NVIDIA driver, and an Ampere (RTX 30xx) or newer GPU. The CUDA toolkit is not required.
+You need the `llmk` binary and a GGUF model file. Download the binary for Windows or Linux x86-64 from the [releases page](https://github.com/pudo58/llmk/releases), or build it with Rust 1.98.1 as below. To use the card you need Windows or Linux x86-64, an NVIDIA driver, and an Ampere (RTX 30xx) or newer GPU. The CUDA toolkit is not required.
 
 ```bash
-cargo build --release
+cargo build --release   # only when building; with a downloaded binary use `llmk` in place of `target/release/llmk`
 m=~/models/Qwen4-35B-A3B-Q4_K_M.gguf
 
 # Ask one question

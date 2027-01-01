@@ -4,9 +4,10 @@
 
 **在一块 8 GB 消费级显卡上，运行比内存还大的 35B MoE 模型。**
 
-面向 Qwen4 MoE 与 Qwen3.5/3.6 MoE 的 CPU + CUDA 混合推理运行时，使用 Rust 编写，不依赖任何外部 crate。
+面向 Qwen4、Qwen3.x 和 gpt-oss 等 MoE 模型，以及 Qwen、Llama、Mistral 稠密模型的 CPU + CUDA 混合推理运行时，使用 Rust 编写，不依赖任何外部 crate。
 
 [![CI](https://github.com/pudo58/llmk/actions/workflows/ci.yml/badge.svg)](https://github.com/pudo58/llmk/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/pudo58/llmk?include_prereleases)](https://github.com/pudo58/llmk/releases)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Rust 1.98.1](https://img.shields.io/badge/rust-1.98.1-orange.svg?logo=rust)](rust-toolchain.toml)
 [![Dependencies: 0](https://img.shields.io/badge/crates.io%20deps-0-brightgreen.svg)](Cargo.lock)
@@ -58,23 +59,29 @@ i5-13400F、32 GB DDR4、RTX 4060 8 GB（PCIe Gen4 x8）、Windows 11，模型 `
 
 前两行为 2026-12-24 在 `--ram 22GiB` 下 8 次和 4 次运行的中位数。后两行在提交 `6bf40dd` 上测得，llama.cpp 使用其在该显卡上最快的配置。Qwen3.6 的读取速度为 1,317 token/s。更多数据见[开发者文档](docs/DEVELOPER.zh-CN.md#测量结果)和[英文 README](README.md#detailed-benchmarks)。
 
+**内存不足时的 agent 任务。** OpenCode 修复一个小型 Python 项目中的错误，共 6 次，打开模型前空闲内存为 19 GB（使用 `llmk shrink` 生成的文件，2027 年 1 月 1 日）：每次用时 36 秒（中位数），每个请求等待 1.5 秒，输出约 60 token/s。此前的版本（提交 `a4005ea`）用时 63 秒，每个请求等待 5.6 秒，6 次中只有 3 次在 5 分钟内完成。与其他服务器的比较见[开发者文档](docs/DEVELOPER.zh-CN.md#测量结果)。
+
 ## 快速开始
 
-需要 Rust 1.98.1（已固定在 `rust-toolchain.toml`）。使用显卡需要 Windows 或 Linux x86-64、NVIDIA 驱动，以及 Ampere（RTX 30xx）或更新的显卡。
+从[发布页面](https://github.com/pudo58/llmk/releases)下载适用于 Windows 或 Linux x86-64 的压缩包并解压，无需安装。使用显卡需要 NVIDIA 驱动，以及 Ampere（RTX 30xx）或更新的显卡。Linux 版本需要 glibc 2.34 或更新（Ubuntu 22.04+、Debian 12+）。
+
+```bash
+# 在 http://127.0.0.1:8080 打开聊天页面和 API
+llmk api --model Qwen4-35B-A3B-Q4_K_M.gguf
+
+# 或在命令行中提一个问题
+llmk run --chat --model Qwen4-35B-A3B-Q4_K_M.gguf --prompt "你好"
+```
+
+llmk 会为你的电脑选择显卡、内存和上下文，并打印出来。所有命令和设置见[使用指南](docs/GUIDE.zh-CN.md)。
+
+如需从源码构建，需要 Rust 1.98.1（已固定在 `rust-toolchain.toml`）。可执行文件位于 `target/release/llmk`：
 
 ```bash
 git clone https://github.com/pudo58/llmk
 cd llmk
 cargo build --release
-
-# 在 http://127.0.0.1:8080 打开聊天页面和 API
-target/release/llmk api --model Qwen4-35B-A3B-Q4_K_M.gguf
-
-# 或在命令行中提一个问题
-target/release/llmk run --chat --model Qwen4-35B-A3B-Q4_K_M.gguf --prompt "你好"
 ```
-
-llmk 会为你的电脑选择显卡、内存和上下文，并打印出来。所有命令和设置见[使用指南](docs/GUIDE.zh-CN.md)。
 
 ## 平台支持
 

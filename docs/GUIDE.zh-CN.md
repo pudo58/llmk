@@ -20,10 +20,10 @@ llmk 能在一块 8 GB 显卡上运行比内存还大的 35B MoE 模型。本页
 
 ## 开始使用
 
-需要 Rust 1.98.1 和一个 GGUF 模型文件。使用显卡需要 Windows 或 Linux x86-64、NVIDIA 驱动，以及 Ampere（RTX 30xx）或更新的显卡。不需要安装 CUDA Toolkit。
+需要 `llmk` 可执行文件和一个 GGUF 模型文件。可从[发布页面](https://github.com/pudo58/llmk/releases)下载适用于 Windows 或 Linux x86-64 的可执行文件，或按下面的方式用 Rust 1.98.1 构建。使用显卡需要 Windows 或 Linux x86-64、NVIDIA 驱动，以及 Ampere（RTX 30xx）或更新的显卡。不需要安装 CUDA Toolkit。
 
 ```bash
-cargo build --release
+cargo build --release   # 仅在自行构建时需要；已下载可执行文件时，用 `llmk` 代替 `target/release/llmk`
 m=~/models/Qwen4-35B-A3B-Q4_K_M.gguf
 
 # 问一个问题

@@ -4,9 +4,10 @@
 
 **Run a 35B-parameter MoE model larger than your RAM on a single 8 GB consumer GPU.**
 
-A hybrid CPU + CUDA inference runtime for Qwen4 MoE and Qwen3.5/3.6 MoE, written in Rust with zero external crates.
+A hybrid CPU + CUDA inference runtime for the Qwen4, Qwen3.x and gpt-oss MoE models and for dense Qwen, Llama and Mistral models, written in Rust with zero external crates.
 
 [![CI](https://github.com/pudo58/llmk/actions/workflows/ci.yml/badge.svg)](https://github.com/pudo58/llmk/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/pudo58/llmk?include_prereleases)](https://github.com/pudo58/llmk/releases)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Rust 1.98.1](https://img.shields.io/badge/rust-1.98.1-orange.svg?logo=rust)](rust-toolchain.toml)
 [![Dependencies: 0](https://img.shields.io/badge/crates.io%20deps-0-brightgreen.svg)](Cargo.lock)
@@ -60,23 +61,29 @@ i5-13400F, 32 GB DDR4, RTX 4060 8 GB (PCIe Gen4 x8), Windows 11, `Qwen4-35B-A3B-
 
 The first two rows are medians of 8 and 4 runs on 2026-12-24 with `--ram 22GiB`. The others were measured at commit `6bf40dd`; llama.cpp used its best setting on this card. Qwen3.6 reads at 1,317 tokens/s. More in [Detailed benchmarks](#detailed-benchmarks) and the [developer page](docs/DEVELOPER.md#measurements).
 
+**Agent work when RAM runs short.** OpenCode fixing a bug in a small Python project, six runs, with 19 GB of RAM free before the model opens (file made by `llmk shrink`, 1 January 2027): a run takes 36 seconds (median), each request waits 1.5 seconds and llmk writes about 60 tokens/s. The build before it (commit `a4005ea`) took 63 seconds, waited 5.6 seconds per request and finished only three of the six runs within five minutes. The comparison with other servers is on the [developer page](docs/DEVELOPER.md#measurements).
+
 ## Quick start
 
-You need Rust 1.98.1 (pinned in `rust-toolchain.toml`). For the GPU: Windows or Linux x86-64, an NVIDIA driver and an Ampere (RTX 30xx) or newer card.
+Download the archive for Windows or Linux x86-64 from the [releases page](https://github.com/pudo58/llmk/releases) and unpack it; there is nothing to install. For the GPU you need an NVIDIA driver and an Ampere (RTX 30xx) or newer card. The Linux build needs glibc 2.34 or newer (Ubuntu 22.04+, Debian 12+).
+
+```bash
+# Chat page and API at http://127.0.0.1:8080
+llmk api --model Qwen4-35B-A3B-Q4_K_M.gguf
+
+# Or one question on the command line
+llmk run --chat --model Qwen4-35B-A3B-Q4_K_M.gguf --prompt "Hello"
+```
+
+llmk chooses the card, RAM budget and context for your machine and prints what it chose. Every command and setting is in the [guide](docs/GUIDE.md).
+
+To build from source you need Rust 1.98.1 (pinned in `rust-toolchain.toml`). The binary is written to `target/release/llmk`:
 
 ```bash
 git clone https://github.com/pudo58/llmk
 cd llmk
 cargo build --release
-
-# Chat page and API at http://127.0.0.1:8080
-target/release/llmk api --model Qwen4-35B-A3B-Q4_K_M.gguf
-
-# Or one question on the command line
-target/release/llmk run --chat --model Qwen4-35B-A3B-Q4_K_M.gguf --prompt "Hello"
 ```
-
-llmk chooses the card, RAM budget and context for your machine and prints what it chose. Every command and setting is in the [guide](docs/GUIDE.md).
 
 ## Platform support
 
