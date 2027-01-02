@@ -161,7 +161,7 @@ Tiếp sức cần mọi expert trong RAM và router 256/8. Không đủ thì ca
 
 **Nhường máy** (`decoder/share.rs`). Windows cho xin quá VRAM thật rồi lặng lẽ đẩy sang RAM. llmk đọc bộ đếm hiệu năng mỗi nửa giây để biết ai đang thiếu, gỡ expert cũ nhất giữa hai token, và lấy lại sau 5 giây yên. RAM còn dưới 1,5 GB thì trả expert cho Windows tới khi còn 2,25 GB, hoặc 4 GB nếu đã dưới 0,75 GB. Đừng trả nhiều hơn mức cần.
 
-**Trả RAM mà không phải đọc lại** (`decoder/share/ram.rs`, `gpu/rt/sole.rs`). Trả trước là các expert card đang giữ, nóng nhất trước, tối đa ba phần tư cache card. Bản trên card thành bản duy nhất: nó bị đẩy sau mọi expert khác, và lô dùng nó mà không hỏi byte (`MissJob::solo`). RAM đang ghim thì không trả được, nên llmk bỏ ghim từng vùng từ các lớp cuối, phần còn lại vẫn ghim. Nếu thiếu RAM trước khi kịp ghim thì expert trả đi được dồn vào các lớp cuối, rồi ghim ngay các lớp còn đủ. Phần đã trả giữ nguyên cỡ tới khi máy dư RAM: expert bị prompt dài đọc lại sẽ được trả tiếp khi phần vào lại quá 256 MB. Ba vòng đọc nối (khoảng 45, 140, 500 và 720 token) mất chừng này, theo RAM trống trước khi mở model 19 GB:
+**Trả RAM mà không phải đọc lại** (`decoder/share/ram.rs`, `gpu/rt/sole.rs`). Trả trước là các expert card đang giữ, nóng nhất trước, tối đa ba phần tư cache card. Bản trên card thành bản duy nhất: nó bị đẩy sau mọi expert khác, và lô dùng nó mà không hỏi byte (`MissJob::solo`). RAM đang ghim thì không trả được, nên llmk bỏ ghim từng vùng từ các lớp cuối, phần còn lại vẫn ghim. Nếu thiếu RAM trước khi kịp ghim thì expert trả đi được dồn vào các lớp cuối, rồi ghim ngay các lớp còn đủ. Phần đã trả giữ nguyên cỡ tới khi máy dư RAM: expert bị prompt dài đọc lại sẽ được trả tiếp khi phần vào lại quá 256 MB. Trên Windows trang được trả bằng `MEM_RESET` rồi `VirtualUnlock`: `DiscardVirtualMemory` tốn khoảng 2 ms mỗi lệnh, mà mỗi cụm expert là một lệnh. Trả 1 GiB mất 0,17–0,28 giây và 3 GiB mất 0,52 giây, trước là 0,94–1,15 và 1,90 (RTX 4060, 02/01/2027). Ba vòng đọc nối (khoảng 45, 140, 500 và 720 token) mất chừng này, theo RAM trống trước khi mở model 19 GB:
 
 | RAM trống | Trước | Sau |
 |---:|---:|---:|
@@ -460,7 +460,7 @@ Expert được đọc bởi sáu luồng giữ sẵn (`session/early.rs`), mỗ
 ## Việc còn mở
 
 - Đoán trước nhiều token chưa chạy cho hội thoại quá 16.384 token.
-- Lúc trả RAM, câu trả lời dừng 1 tới 3 giây, phần lớn là `DiscardVirtualMemory` và bỏ ghim.
+- Lúc trả RAM, câu trả lời còn dừng 0,2 tới 0,5 giây: trả trang và bỏ ghim chạy ngay trên luồng viết.
 - `LLMK_PROFILE` ở đường tiếp sức chỉ in `relay_ms`, nên `ref/decode_cache_check.py --profile` có thể không đọc được. Suy từ code, chưa chạy.
 - Các hằng chỉnh theo RTX 4060 (số luồng đọc PLE, cỡ cửa sổ, số expert chép trước) chưa đo trên card lớn. `llmk tune --costs` đã đo `R`, `c`, `a`, `b`, `F` trên RTX 4060 và RTX PRO 4000 Blackwell 24 GB.
 - Chuỗi đầu sau khi mở cấp K/V theo nấc 256, các chuỗi sau theo 2.048: `attention_dense` và `relay_kv` cấp K/V mà không gọi `kv_step_set`. Chỉ khác lượng VRAM, kết quả không đổi.

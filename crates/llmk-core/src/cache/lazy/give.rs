@@ -60,6 +60,7 @@ pub(crate) fn span(all: &LazyExperts, expert: usize) -> (usize, usize) {
 }
 
 /// Trả các trang nằm trọn trong `[ptr, ptr + len)`. Hệ điều hành từ chối thì RAM vẫn bị giữ, không hỏng gì.
+/// Trang nào được ghi lại sau đó thì hệ điều hành giữ như trang thường.
 ///
 /// # Safety
 /// Vùng do `Block` cấp, không ai đọc hay ghi trong lúc gọi, và nội dung không cần nữa.
@@ -74,12 +75,26 @@ unsafe fn discard(ptr: *mut u8, len: usize) {
     let at = unsafe { ptr.add(skip) }.cast::<std::ffi::c_void>();
     #[cfg(windows)]
     {
+        use std::ffi::c_void;
+        const MEM_RESET: u32 = 0x8_0000;
+        const PAGE_READWRITE: u32 = 4;
         #[link(name = "kernel32")]
         unsafe extern "system" {
-            fn DiscardVirtualMemory(at: *mut std::ffi::c_void, bytes: usize) -> u32;
+            fn VirtualAlloc(at: *mut c_void, bytes: usize, kind: u32, protect: u32) -> *mut c_void;
+            fn VirtualUnlock(address: *const c_void, bytes: usize) -> i32;
+            fn DiscardVirtualMemory(at: *mut c_void, bytes: usize) -> u32;
         }
         // SAFETY: vùng căn trang, đang được cấp, nội dung bỏ được.
-        unsafe { DiscardVirtualMemory(at, len) };
+        unsafe {
+            if VirtualAlloc(at, len, MEM_RESET, PAGE_READWRITE).is_null() {
+                DiscardVirtualMemory(at, len);
+            } else {
+                // Đánh dấu bỏ nội dung rồi gỡ trang khỏi working set: RAM về máy ngay, nhanh hơn
+                // `DiscardVirtualMemory` nhiều khi gọi cho từng cụm expert nhỏ. Vùng không khoá nên lệnh báo
+                // lỗi, việc gỡ trang vẫn được làm.
+                VirtualUnlock(at, len);
+            }
+        }
     }
     #[cfg(target_os = "linux")]
     {
