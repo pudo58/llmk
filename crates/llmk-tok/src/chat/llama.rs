@@ -58,8 +58,9 @@ pub(super) fn build(
             // Template bỏ phần chữ đi kèm lời gọi.
             (Role::Assistant, [call]) => {
                 let text = format!(
-                    r#"{{"name": "{}", "parameters": {}}}"#,
-                    call.name, call.json
+                    r#"{{"name": {}, "parameters": {}}}"#,
+                    quote(&call.name),
+                    call.json
                 );
                 turn(ASSISTANT, Some(&text))?;
             }

@@ -50,8 +50,9 @@ impl<'f, 'a> Run<'f, 'a> {
             }
             self.tag(TOOL_CALL)?;
             self.text.push_str(&format!(
-                "\n{{\"name\": \"{}\", \"arguments\": {}}}\n",
-                call.name, call.json
+                "\n{{\"name\": {}, \"arguments\": {}}}\n",
+                quote(&call.name),
+                call.json
             ));
             self.tag(TOOL_CALL_END)?;
         }

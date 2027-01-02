@@ -58,6 +58,26 @@ fn lines() -> Vec<String> {
 }
 
 #[test]
+fn history_quotes_tool_names() {
+    let tok = bpe(
+        "qwen2",
+        ChatKind::Qwen25,
+        &[IM_START, IM_END, TOOL_CALL, TOOL_CALL_END],
+    );
+    let calls = [call("a\"b\\c\n", "{}", "1")];
+    let turns = [
+        say(Role::User, "A"),
+        asked("", &calls),
+        result("B", "1", ""),
+    ];
+    assert!(
+        text(&tok, &turns, &lines())
+            .unwrap()
+            .contains(r#""name": "a\"b\\c\n""#)
+    );
+}
+
+#[test]
 fn qwen_calls_sit_between_tags_and_results_share_a_turn() {
     let mut tags = vec![IM_START, IM_END, TOOL_CALL, TOOL_CALL_END];
     let old = bpe("qwen2", ChatKind::Qwen25, &tags);

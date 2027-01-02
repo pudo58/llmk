@@ -92,8 +92,8 @@ pub(super) fn build(
 
 fn written(call: &ToolCall) -> String {
     format!(
-        r#"{{"name": "{}", "arguments": {}, "id": "{}"}}"#,
-        call.name,
+        r#"{{"name": {}, "arguments": {}, "id": "{}"}}"#,
+        quote(&call.name),
         call.json,
         short_id(&call.id)
     )
