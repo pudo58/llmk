@@ -26,6 +26,11 @@ fn near(got: &[f64], want: &[f64]) {
 }
 
 #[test]
+fn unrestricted_filtered_sampling_keeps_the_only_legal_token() {
+    assert_eq!(how(1., 1., 0).pick_from(vec![(0., 42)], &[], 0), 42);
+}
+
+#[test]
 fn rates_follow_the_softmax() {
     let probs = [0.5f64, 0.25, 0.15, 0.1];
     let logits = probs.map(|p| p.ln() as f32 + 3.0);

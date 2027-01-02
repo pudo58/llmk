@@ -45,7 +45,7 @@ pub(super) fn upload_overlap(
         .iter()
         .map(|(list, _)| is_hot(list.len(), min))
         .collect();
-    let cold = ColdHost::plan(job, &lists)?;
+    let cold = ColdHost::plan(job, &lists, &cand)?;
     if cold.is_some() || cand.iter().any(|&c| c) {
         crate::gpu::dev_zero(job.gbuf, job.toks.len() * job.hidden * 4).map_err(layout_err)?;
     }

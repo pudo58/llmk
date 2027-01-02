@@ -193,7 +193,7 @@ pub(crate) enum TurnHome {
 }
 
 /// Xem `rt::turn_save`.
-pub(crate) fn turn_save(kv: &mut Vec<usize>) -> Result<TurnHome, GemvError> {
+pub(crate) fn turn_save(kv: &mut Vec<usize>) -> Result<(TurnHome, bool), GemvError> {
     #[cfg(any(windows, target_os = "linux"))]
     {
         rt::turn_save(kv)
@@ -201,19 +201,23 @@ pub(crate) fn turn_save(kv: &mut Vec<usize>) -> Result<TurnHome, GemvError> {
     #[cfg(not(any(windows, target_os = "linux")))]
     {
         let _ = kv;
-        Ok(TurnHome::Host)
+        Ok((TurnHome::Host, false))
     }
 }
 
 /// Xem `rt::turn_restore`.
-pub(crate) fn turn_restore(home: &TurnHome, kv: &[usize]) -> Result<bool, GemvError> {
+pub(crate) fn turn_restore(
+    home: &TurnHome,
+    kv: &[usize],
+    gdn_cpu: bool,
+) -> Result<bool, GemvError> {
     #[cfg(any(windows, target_os = "linux"))]
     {
-        rt::turn_restore(home, kv)
+        rt::turn_restore(home, kv, gdn_cpu)
     }
     #[cfg(not(any(windows, target_os = "linux")))]
     {
-        let _ = kv;
+        let _ = (kv, gdn_cpu);
         Ok(matches!(home, TurnHome::Host))
     }
 }

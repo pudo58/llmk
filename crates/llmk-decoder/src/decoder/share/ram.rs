@@ -150,7 +150,9 @@ impl GiveRam for GreedyDecoder {
             if fresh {
                 pins.pop();
             } else {
-                gpu.install(crate::gpu::loosen_ram);
+                if !gpu.install(crate::gpu::loosen_ram)? {
+                    break given;
+                }
                 pins = gpu.install(crate::gpu::pinned_spans);
             }
         };

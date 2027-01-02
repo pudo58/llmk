@@ -66,7 +66,7 @@ fn check_shape(
         return Err(GemvError::Shape);
     }
     let row_bytes = cols / QK_K * Q6_K_BLOCK;
-    if weight.len() != rows * row_bytes {
+    if !super::gemv::matrix_fits(rows, row_bytes, weight.len()) {
         return Err(GemvError::Shape);
     }
     Ok(row_bytes)

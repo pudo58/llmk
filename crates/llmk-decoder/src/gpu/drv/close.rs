@@ -9,7 +9,7 @@ impl Drop for Device {
         self.prefetch_shutdown();
         let _ = self.stream_sync();
         // Trước khi huỷ stream chép: `unpin_hosts` đợi DMA còn đọc RAM đã ghim.
-        self.unpin_hosts();
+        let _ = self.unpin_hosts();
         if self.cstream != 0 {
             // SAFETY: stream và event do ensure_copy_stream tạo; đợi DMA xong rồi huỷ.
             unsafe {

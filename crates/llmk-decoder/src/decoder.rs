@@ -585,10 +585,13 @@ pub(crate) fn keeps_hot(dec: &GreedyDecoder) -> bool {
     dec.model.exp.as_ref().is_some_and(ExpModel::keeps_hot)
 }
 
-/// Card đang giữ mọi expert của model: lúc viết không hỏi tới cache RAM, nên không cần đuôi đọc từng token.
-pub(crate) fn holds_experts(dec: &mut GreedyDecoder) -> bool {
-    match (&mut dec.runtime.gpu, &dec.model.exp) {
-        (Some(gpu), Some(exp)) => gpu.install(|| exp.on_card()),
+/// Card giữ được mọi expert của model (`card_keeps`): lúc viết không hỏi tới cache RAM, nên không cần đuôi đọc
+/// từng token. Cùng điều kiện với `card_first`, để vài expert bị đẩy khỏi card không đưa đuôi đó trở lại.
+pub(crate) fn keeps_experts(dec: &mut GreedyDecoder) -> bool {
+    match (&mut dec.runtime.gpu, dec.model.moe_shape()) {
+        (Some(gpu), Some((layers, experts))) => {
+            gpu.install(|| crate::exp::card_keeps(layers * experts))
+        }
         _ => false,
     }
 }

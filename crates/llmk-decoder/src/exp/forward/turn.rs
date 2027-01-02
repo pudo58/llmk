@@ -22,6 +22,8 @@ pub(crate) struct TurnMark {
     ssm: Option<Arc<[Vec<Vec<f32>>; 2]>>,
     /// Dấu vết router lúc đặt mốc (`exp/habit.rs`).
     trace: Vec<f32>,
+    /// DeltaNet đã lùi về CPU, không cấp lại trạng thái rỗng khi trở về mốc.
+    gdn_cpu: bool,
     /// Cuối một câu hỏi đã được trả lời.
     pub(crate) asked: bool,
 }
@@ -61,7 +63,7 @@ pub(crate) trait TurnSteps {
 impl TurnSteps for ExpModel {
     fn turn_mark(&self, seq: &ExpSequence) -> Result<Option<TurnMark>, ExpError> {
         let mut kv = Vec::new();
-        let home = crate::gpu::turn_save(&mut kv)?;
+        let (home, gdn_cpu) = crate::gpu::turn_save(&mut kv)?;
         let state = &seq.state;
         Ok(Some(TurnMark {
             state: state.mark(),
@@ -70,13 +72,14 @@ impl TurnSteps for ExpModel {
             home,
             kv,
             trace: super::super::habit::save(),
+            gdn_cpu,
             asked: false,
         }))
     }
 
     fn turn_back(&self, seq: &mut ExpSequence, mark: &TurnMark) -> Result<bool, ExpError> {
         if mark.tokens() > seq.state.tokens.len()
-            || !crate::gpu::turn_restore(&mark.home, &mark.kv)?
+            || !crate::gpu::turn_restore(&mark.home, &mark.kv, mark.gdn_cpu)?
         {
             return Ok(false);
         }

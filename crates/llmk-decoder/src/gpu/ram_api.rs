@@ -17,8 +17,8 @@ mod none {
         Vec::new()
     }
 
-    pub(crate) fn loosen_ram() -> bool {
-        false
+    pub(crate) fn loosen_ram() -> Result<bool, GemvError> {
+        Ok(false)
     }
 
     pub(crate) fn keep_sole(_: &[ExpertKey]) {}

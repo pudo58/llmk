@@ -63,7 +63,7 @@ pub fn gemv_q4_k(
     }
     let blocks = cols / QK_K;
     let row_bytes = blocks * BLOCK_BYTES;
-    if weight.len() != rows * row_bytes {
+    if !super::gemv::matrix_fits(rows, row_bytes, weight.len()) {
         return Err(GemvError::Shape);
     }
     let y_ptr = RowPtr::new(y.as_mut_ptr());

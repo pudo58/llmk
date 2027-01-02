@@ -72,7 +72,12 @@ pub(crate) fn settle_route(
 /// expert, và khi card đủ chỗ cho mọi expert của model: `fill_card` nạp đủ chúng, RAM không cần bản nào.
 /// `LLMK_DETERMINISTIC` không dùng trường hợp sau, vì expert nào tính trên CPU sẽ tuỳ vào RAM đang giữ gì.
 pub(crate) fn card_first(session: &Session, total: usize) -> bool {
-    session.giving_ram() || (!llmk_env::DETERMINISTIC.on() && crate::gpu::card_fits(total))
+    session.giving_ram() || card_keeps(total)
+}
+
+/// Card đủ chỗ cho cả `total` expert và `fill_card` nạp chúng (gọi trong `Owner::install`).
+pub(crate) fn card_keeps(total: usize) -> bool {
+    !llmk_env::DETERMINISTIC.on() && crate::gpu::card_fits(total)
 }
 
 /// Card chứa được mọi expert của model thì nạp nốt expert còn thiếu, theo lớp rồi ID. Trả số

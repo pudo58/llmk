@@ -92,7 +92,7 @@ fn prefill_tail_for(dec: &mut GreedyDecoder) -> usize {
     if let Some(v) = llmk_env::PREFILL_TAIL.parse::<usize>() {
         return v;
     }
-    if crate::decoder::keeps_hot(dec) || crate::decoder::holds_experts(dec) {
+    if crate::decoder::keeps_hot(dec) || crate::decoder::keeps_experts(dec) {
         return PREFILL_TAIL_DEFAULT;
     }
     let session = dec.session();

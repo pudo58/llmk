@@ -71,6 +71,24 @@ pub(super) fn kv_step_set(rt: &mut Runtime, home: usize, kv_dim: usize) {
     };
 }
 
+/// `kv_step_set` cho chỗ cấp K/V không hỏi VRAM trống trước (`attention_dense`, attention từng token). Windows
+/// không báo thiếu VRAM mà để vùng tràn nằm ở RAM, nên card không còn chỗ cho nấc theo công thức thì lần cấp
+/// này dùng nấc nhỏ nhất.
+pub(super) fn kv_step_fit(
+    rt: &mut Runtime,
+    home: usize,
+    need: usize,
+    kv_dim: usize,
+) -> Result<(), GpuError> {
+    use llmk_consts::decoder::gpu::drv::attn::KV_STEP_MIN;
+    kv_step_set(rt, home, kv_dim);
+    let missing = super::super::drv::kv_missing(&rt.dev, home, need, kv_dim);
+    if missing > 0 && rt.dev.mem_info()?.0 < missing.saturating_add(RESERVE) {
+        rt.dev.kv_step = KV_STEP_MIN;
+    }
+    Ok(())
+}
+
 /// Cấp K/V của mọi lớp cho `need` vị trí ngay từ lớp đầu của lô, thiếu VRAM thì đẩy expert LRU. Cấp dần
 /// theo lớp thì expert đã chiếm hết card, mà trên Windows `cuMemAlloc` không báo thiếu: vùng tràn nằm ở
 /// RAM và các lớp cuối chậm đi hàng chục lần (xem `prefill_reserve`).

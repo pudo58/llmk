@@ -157,7 +157,7 @@ pub unsafe fn gemv_q8_0_llama(
         return Err(GemvError::Shape);
     }
     let row_bytes = cols / QK8_0 * Q8_0_BLOCK;
-    if weight.len() != rows * row_bytes {
+    if !super::gemv::matrix_fits(rows, row_bytes, weight.len()) {
         return Err(GemvError::Shape);
     }
     let mut act = vec![0u8; x.len() / QK8_0 * Q8_0_BLOCK];
@@ -238,7 +238,7 @@ pub unsafe fn gemv_q8_0_f32(
     }
     let blocks = cols / QK8_0;
     let row_bytes = blocks * Q8_0_BLOCK;
-    if weight.len() != rows * row_bytes {
+    if !super::gemv::matrix_fits(rows, row_bytes, weight.len()) {
         return Err(GemvError::Shape);
     }
     let y_ptr = RowPtr::new(y.as_mut_ptr());
@@ -303,7 +303,7 @@ pub unsafe fn gemv_q4_k_f32(
     }
     let blocks = cols / QK_K;
     let row_bytes = blocks * Q4_K_BLOCK;
-    if weight.len() != rows * row_bytes {
+    if !super::gemv::matrix_fits(rows, row_bytes, weight.len()) {
         return Err(GemvError::Shape);
     }
     let y_ptr = RowPtr::new(y.as_mut_ptr());

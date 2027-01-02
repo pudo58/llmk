@@ -224,20 +224,23 @@ pub(super) fn run(
     // SAFETY: event vừa ghi trên stream này.
     dev.event_wait(dev.rb_event)?;
     let n_new = j.kv_new.len();
-    // SAFETY: event cuối xác nhận đủ KV, K indexer, Q tùy chọn và inject.
-    let back =
-        unsafe { std::slice::from_raw_parts(host as *const f32, n_new + t.query + j.inject.len()) };
     if j.full.is_some() {
         // K rồi V dạng FP16, liền nhau ở đầu vùng nhận.
-        // SAFETY: `n_new` giá trị u16 nằm trong `n_new` f32 vừa đọc về.
+        // SAFETY: event xác nhận đúng `n_new` giá trị u16, phần đệm chưa ghi.
         let half = unsafe { std::slice::from_raw_parts(host as *const u16, n_new) };
         let mut row = Vec::with_capacity(n_new);
         llmk_cpu::widen_half(half, &mut row);
         j.kv_new.copy_from_slice(&row);
     } else {
-        j.kv_new.copy_from_slice(&back[..n_new]);
+        // SAFETY: event xác nhận K, V và khoá indexer dạng f32.
+        let back = unsafe { std::slice::from_raw_parts(host as *const f32, n_new) };
+        j.kv_new.copy_from_slice(back);
     }
-    j.inject.copy_from_slice(&back[n_new + t.query..]);
+    // SAFETY: `read_back` ghi inject sau toàn bộ chỗ chừa cho K/V và indexer.
+    let inject = unsafe {
+        std::slice::from_raw_parts((host as *const f32).add(n_new + t.query), j.inject.len())
+    };
+    j.inject.copy_from_slice(inject);
     Ok(dev.y)
 }
 

@@ -530,6 +530,13 @@ fn missing(key: &str) -> String {
 
 fn need_usize(index: &GgufIndex, key: &str) -> Result<usize, String> {
     let n = need_u64(index, key)?;
+    // Mỗi lớp cần ít nhất một tensor trước khi cấp các bảng theo lớp.
+    if key.ends_with(".block_count") && n > index.tensors.len() as u64 {
+        return Err(llmk_env::text!(
+            "{key} vượt số tensor",
+            "{key} exceeds the tensor count"
+        ));
+    }
     usize::try_from(n).map_err(|_| llmk_env::text!("{key} quá lớn", "{key} is too large"))
 }
 

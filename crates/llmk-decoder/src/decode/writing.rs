@@ -186,6 +186,7 @@ impl Writing {
             if must.is_empty() {
                 self.spec.note(draft.len(), ids.len() - 1);
             }
+            let spare = ids.len() < room;
             for id in ids {
                 self.out.push(id);
                 self.cur = id;
@@ -198,7 +199,7 @@ impl Writing {
                     return Ok(true);
                 }
             }
-            return Ok(self.settle(watch));
+            return Ok(self.settle(watch, spare));
         }
         #[cfg(any(windows, target_os = "linux"))]
         let fast = if self.g4 > 0 && !bound {
@@ -238,19 +239,21 @@ impl Writing {
             self.timing.finish = Finish::End;
             return Ok(true);
         }
-        Ok(self.settle(watch))
+        Ok(self.settle(watch, room > 1))
     }
 
     /// Khuôn báo câu trả lời đã trọn thì tự viết token kết thúc. Token cuối của `out` không bao giờ cần nạp,
     /// nên chuỗi trong decoder vẫn khớp.
-    fn settle(&mut self, watch: &mut Watch<'_>) -> bool {
+    fn settle(&mut self, watch: &mut Watch<'_>, spare: bool) -> bool {
         let Some(end) = watch.mold.as_ref().and_then(|mold| mold.end()) else {
             return false;
         };
-        self.out.push(end);
-        self.cur = end;
-        self.timing.gen_tokens += 1;
-        (watch.token)(end);
+        if spare {
+            self.out.push(end);
+            self.cur = end;
+            self.timing.gen_tokens += 1;
+            (watch.token)(end);
+        }
         self.timing.finish = Finish::End;
         true
     }

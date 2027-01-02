@@ -328,6 +328,45 @@ fn toy_dense(arch: &str, experts: u32, extra: Option<&str>) -> llmk_core::GgufIn
 }
 
 #[test]
+fn impossible_layer_counts_fail_before_allocation() {
+    for mut index in [
+        toy_dense("llama", 0, None),
+        toy_qwen3(None, None),
+        toy_qwen35(None),
+    ] {
+        for (key, value) in &mut index.metadata {
+            if key.ends_with(".block_count") {
+                *value = llmk_core::MetaValue::U64(u64::MAX);
+            }
+        }
+        assert_eq!(runtime_state_bytes(&index, 16, false), 0);
+        assert!(ExpConfig::load(&index).unwrap_err().contains("block_count"));
+    }
+}
+
+#[test]
+fn ungated_wide_heads_use_host_attention() {
+    use crate::exp::plan::{AttentionKernel, ExecutionPlan};
+    let mut cfg = ExpConfig::load(&toy_dense("llama", 0, None)).unwrap();
+    cfg.hidden = 2048;
+    cfg.n_q = 8;
+    cfg.n_kv = 2;
+    cfg.head_dim = 256;
+    let plan = ExecutionPlan::load(&cfg, true);
+    for heads in [8, 16] {
+        cfg.n_q = heads;
+        let attn = plan.attention(&cfg, 0);
+        assert_eq!(attn.select(1, false), AttentionKernel::HostDense);
+        assert!(attn.host_batch() && !attn.batch_allowed(1));
+    }
+    cfg.attn_gate = true;
+    assert_eq!(
+        plan.attention(&cfg, 0).select(1, false),
+        AttentionKernel::Dense
+    );
+}
+
+#[test]
 fn dense_models_load_and_refuse_what_they_cannot_run() {
     let qwen = ExpConfig::load(&toy_dense("qwen3", 0, None)).unwrap();
     let llama = ExpConfig::load(&toy_dense("llama", 0, Some("rope_freqs.weight"))).unwrap_err();

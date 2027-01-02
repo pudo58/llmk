@@ -24,7 +24,7 @@ pub(crate) use config::dense_kv_row;
 pub use config::runtime_state_bytes;
 #[cfg(test)]
 pub(crate) use deltanet::gdn;
-pub(crate) use ffn::{RouteTrace, moe_layers_take};
+pub(crate) use ffn::{RouteTrace, card_keeps, moe_layers_take};
 #[cfg(test)]
 pub(crate) use forward::relay_state;
 pub(crate) use forward::{

@@ -92,14 +92,14 @@ pub(crate) fn seq_restore(row: usize, kv: &[usize]) -> Result<(), GemvError> {
 }
 
 /// Chép trạng thái cộng dồn về RAM, sống qua nhiều lượt (vùng của lượt kiểm bị ghi đè liên tục).
-pub(crate) fn turn_save(kv: &mut Vec<usize>) -> Result<TurnHome, GemvError> {
+pub(crate) fn turn_save(kv: &mut Vec<usize>) -> Result<(TurnHome, bool), GemvError> {
     let mut slot = access();
     let Some(rt) = slot.as_mut() else {
-        return Ok(TurnHome::Host);
+        return Ok((TurnHome::Host, false));
     };
     rt.dev.attn_kv_lens(kv);
     if !on_card(rt) {
-        return Ok(TurnHome::Host);
+        return Ok((TurnHome::Host, rt.gdn_cpu));
     }
     let mut saved = std::mem::take(&mut rt.spare);
     saved.resize_with(2, Vec::new);
@@ -109,19 +109,23 @@ pub(crate) fn turn_save(kv: &mut Vec<usize>) -> Result<TurnHome, GemvError> {
             .download_staged(src, copy)
             .map_err(|err| GemvError::Device(err.msg))?;
     }
-    Ok(TurnHome::Card(std::sync::Arc::new(saved)))
+    Ok((TurnHome::Card(std::sync::Arc::new(saved)), false))
 }
 
 /// Đưa chuỗi về bản của `turn_save`. `false`: trạng thái không còn ở chỗ cũ nên bản lưu không dùng
 /// được, chưa đổi gì.
-pub(crate) fn turn_restore(home: &TurnHome, kv: &[usize]) -> Result<bool, GemvError> {
+pub(crate) fn turn_restore(
+    home: &TurnHome,
+    kv: &[usize],
+    gdn_cpu: bool,
+) -> Result<bool, GemvError> {
     let mut slot = access();
     let Some(rt) = slot.as_mut() else {
         return Ok(matches!(home, TurnHome::Host));
     };
     match home {
         TurnHome::Host if on_card(rt) => return Ok(false),
-        TurnHome::Host => {}
+        TurnHome::Host => rt.gdn_cpu |= gdn_cpu,
         TurnHome::Card(saved) => {
             if rt.ssm == 0 && !rt.gdn_cpu {
                 // Chuỗi lấy từ đĩa khi card chưa chạy lượt nào.

@@ -36,8 +36,12 @@ pub(crate) fn pinned_spans() -> Vec<(usize, usize)> {
 }
 
 /// Bỏ ghim vùng ghim sau cùng. `false` khi không còn vùng nào.
-pub(crate) fn loosen_ram() -> bool {
-    access().as_mut().is_some_and(|rt| rt.dev.loosen_hosts())
+pub(crate) fn loosen_ram() -> Result<bool, GemvError> {
+    access().as_mut().map_or(Ok(false), |rt| {
+        rt.dev
+            .loosen_hosts()
+            .map_err(|err| GemvError::Device(err.msg))
+    })
 }
 
 /// RAM vừa trả bản của `keys`.

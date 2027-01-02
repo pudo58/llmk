@@ -49,7 +49,7 @@ impl Runtime {
                 };
                 if mem.available_bytes.saturating_sub(left) < least {
                     if last {
-                        self.dev.unpin_hosts();
+                        self.dev.unpin_hosts()?;
                         llmk_env::say!(
                             "llmk: không ghim RAM: chỉ còn {:.1} GiB trống",
                             "llmk: not pinning RAM: only {:.1} GiB free",
@@ -276,7 +276,7 @@ impl Runtime {
         let need = j.keys.len() / 512 + j.selected.len();
         // Cùng nấc với lúc viết (`kv_ahead`): K/V cấp ở đây không phải nới lại sau vài trăm token.
         let home = self.layers.kv_slots(j.slots);
-        super::attn_full::kv_step_set(self, home, 512);
+        super::attn_full::kv_step_fit(self, home, need, 512)?;
         // Như decode: thiếu VRAM thì đẩy expert LRU. Về đường từng token chậm hơn nhiều lần.
         loop {
             match self.dev.attn_kv_reserve(j.slot, need, 512, false) {
@@ -432,7 +432,7 @@ impl Runtime {
                 None => (kv_dim, job.direct),
             };
             let home = self.layers.kv_slots(job.slots);
-            super::attn_full::kv_step_set(self, home, row);
+            super::attn_full::kv_step_fit(self, home, need, row)?;
             match self.dev.attn_kv_reserve(job.slot, need, row, keep) {
                 Ok(()) => break,
                 Err(err) if err.code == CUDA_OOM => {

@@ -187,7 +187,9 @@ impl Draw for GreedyDecoder {
                         mold.take(id);
                     }
                     out.push(id);
-                    if draft.get(i).is_some_and(|&guess| guess != id) {
+                    if draft.get(i).is_some_and(|&guess| guess != id)
+                        || mold.as_ref().is_some_and(|mold| mold.end().is_some())
+                    {
                         break;
                     }
                 }

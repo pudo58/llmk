@@ -89,7 +89,7 @@ impl Sampling {
     }
 
     /// Số token đứng đầu phải lấy: `top_k`, và đủ để khoá chữ viết còn token khác mà chọn. 0 là lấy hết.
-    fn reach(&self) -> usize {
+    pub(super) fn reach(&self) -> usize {
         const SPARE: usize = 20;
         match (self.lock, self.top_k) {
             (0, k) | (_, k @ 0) => k,
@@ -105,7 +105,10 @@ impl Sampling {
     /// Như `pick`, từ danh sách chứa đủ `card_top` token đứng đầu.
     pub(super) fn pick_from(&self, mut list: Vec<(f32, u32)>, scripts: &[u8], at: usize) -> u32 {
         list.sort_unstable_by(by_score);
-        list.truncate(self.reach());
+        let reach = self.reach();
+        if reach != 0 {
+            list.truncate(reach);
+        }
         self.choose(list, scripts, at)
     }
 

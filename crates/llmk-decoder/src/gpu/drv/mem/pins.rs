@@ -15,6 +15,23 @@ pub(crate) struct HostPins {
 }
 
 impl HostPins {
+    /// Chỉ bỏ vùng cuối khỏi cả hai sổ khi driver đã huỷ ghim.
+    fn release_last(
+        &mut self,
+        unregister: impl FnOnce(usize) -> i32,
+    ) -> Result<Option<usize>, GpuError> {
+        let Some(&(at, len, _)) = self.order.last() else {
+            return Ok(None);
+        };
+        let code = unregister(at);
+        if code != 0 {
+            return Err(GpuError::cuda(code, format!("cuMemHostUnregister {code}")));
+        }
+        self.order.pop();
+        self.at.remove(&at);
+        Ok(Some(len))
+    }
+
     /// Địa chỉ đầu của vùng chứa trọn `src`. Một lệnh chép không được vắt qua hai vùng.
     pub(super) fn region(&self, src: &[u8]) -> Option<usize> {
         let at = src.as_ptr() as usize;
@@ -88,17 +105,17 @@ pub(crate) trait PinOps {
     fn pinned_hosts(&self) -> (usize, usize);
 
     /// Bước cuối của `pin_hosts`: chừa `PIN_HEADROOM` cho các buffer ghim cấp sau.
-    fn pin_headroom(&mut self);
+    fn pin_headroom(&mut self) -> Result<(), GpuError>;
 
     /// Các vùng đang ghim: (địa chỉ, số byte), địa chỉ tăng dần.
     fn host_spans(&self) -> Vec<(usize, usize)>;
 
     /// Huỷ vùng ghim sau cùng, sau khi stream chép đã xong. `false` khi không còn vùng nào. Sau đó `pin_hosts`
     /// ghim lại được.
-    fn loosen_hosts(&mut self) -> bool;
+    fn loosen_hosts(&mut self) -> Result<bool, GpuError>;
 
     /// Huỷ mọi đăng ký của `pin_hosts`, sau khi stream chép đã xong. Sau đó ghim lại từ đầu được.
-    fn unpin_hosts(&mut self);
+    fn unpin_hosts(&mut self) -> Result<(), GpuError>;
 }
 
 impl PinOps for Device {
@@ -185,7 +202,7 @@ impl PinOps for Device {
         }
         if full || last {
             self.host_pins.closed = true;
-            self.pin_headroom();
+            self.pin_headroom()?;
         }
         Ok(())
     }
@@ -194,7 +211,7 @@ impl PinOps for Device {
         self.host_pins.total()
     }
 
-    fn pin_headroom(&mut self) {
+    fn pin_headroom(&mut self) -> Result<(), GpuError> {
         const PIN_HEADROOM: usize = 1 << 30;
         const PIN_BACKOFF: usize = 256 << 20;
         while !self.host_pins.order.is_empty() {
@@ -205,57 +222,82 @@ impl PinOps for Device {
                 unsafe { (self.api.host_free)(probe) };
                 break;
             }
+            self.copy_sync()?;
             let mut back = 0usize;
             while back < PIN_BACKOFF {
-                let Some((at, len, _)) = self.host_pins.order.pop() else {
+                // SAFETY: đã đợi mọi lệnh chép từ vùng ghim này.
+                let Some(len) = self
+                    .host_pins
+                    .release_last(|at| unsafe { (self.api.host_unregister)(at as *mut c_void) })?
+                else {
                     break;
                 };
-                // SAFETY: địa chỉ do `pin_hosts` đăng ký trong lúc card không chép expert; lệnh chép
-                // xếp trước đó đi từ buffer ghim trung gian.
-                unsafe { (self.api.host_unregister)(at as *mut c_void) };
-                self.host_pins.at.remove(&at);
                 back += len;
             }
         }
+        Ok(())
     }
 
     fn host_spans(&self) -> Vec<(usize, usize)> {
         self.host_pins.at.iter().map(|(&at, &n)| (at, n)).collect()
     }
 
-    fn loosen_hosts(&mut self) -> bool {
+    fn loosen_hosts(&mut self) -> Result<bool, GpuError> {
         if self.host_pins.order.is_empty() {
-            return false;
+            return Ok(false);
         }
-        let _ = self.bind();
-        let _ = self.copy_sync();
+        self.bind()?;
+        self.copy_sync()?;
+        // SAFETY: đã đợi mọi lệnh chép từ vùng ghim này.
+        let released = self
+            .host_pins
+            .release_last(|at| unsafe { (self.api.host_unregister)(at as *mut c_void) })?;
         self.host_pins.closed = false;
-        if let Some((at, _, _)) = self.host_pins.order.pop() {
-            self.host_pins.at.remove(&at);
-            // SAFETY: địa chỉ do `pin_hosts` đăng ký; không lệnh chép nào còn đọc nó.
-            unsafe { (self.api.host_unregister)(at as *mut c_void) };
-        }
-        true
+        Ok(released.is_some())
     }
 
-    fn unpin_hosts(&mut self) {
-        self.host_pins.closed = false;
+    fn unpin_hosts(&mut self) -> Result<(), GpuError> {
         if self.host_pins.at.is_empty() {
-            return;
+            self.host_pins.closed = false;
+            return Ok(());
         }
-        let _ = self.bind();
-        let _ = self.copy_sync();
-        self.host_pins.order.clear();
-        for (at, _) in std::mem::take(&mut self.host_pins.at) {
+        self.bind()?;
+        self.copy_sync()?;
+        let mut failed = 0;
+        self.host_pins.at.retain(|&at, _| {
             // SAFETY: địa chỉ do `pin_hosts` đăng ký; không lệnh chép nào còn đọc nó.
-            unsafe { (self.api.host_unregister)(at as *mut c_void) };
-        }
+            let code = unsafe { (self.api.host_unregister)(at as *mut c_void) };
+            if code != 0 {
+                failed = code;
+            }
+            code != 0
+        });
+        self.host_pins
+            .order
+            .retain(|pin| self.host_pins.at.contains_key(&pin.0));
+        self.check(failed)?;
+        self.host_pins.closed = false;
+        Ok(())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_unregister_keeps_the_span_for_retry() {
+        let mut pins = HostPins {
+            at: BTreeMap::from([(100, 64)]),
+            order: vec![(100, 64, 2)],
+            closed: false,
+        };
+        assert!(pins.release_last(|_| 1).is_err());
+        assert_eq!(pins.total(), (2, 64));
+        assert_eq!(pins.at.get(&100), Some(&64));
+        assert_eq!(pins.release_last(|_| 0).unwrap(), Some(64));
+        assert!(pins.order.is_empty() && pins.at.is_empty());
+    }
 
     #[test]
     fn runs_join_only_touching_blobs() {

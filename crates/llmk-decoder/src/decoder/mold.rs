@@ -48,8 +48,10 @@ impl DecoderModel {
             return Ok(best);
         }
         let pick = |mut list: Vec<(f32, u32)>| {
+            let complete = list.len() == self.output_rows;
             list.retain(|t| mold.allows(t.1));
-            if list.is_empty() {
+            let need = dice.map_or(1, |d| d.how.reach());
+            if list.is_empty() || !complete && (need == 0 || list.len() < need) {
                 return None;
             }
             Some(match dice {

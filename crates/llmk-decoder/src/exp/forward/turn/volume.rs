@@ -139,6 +139,7 @@ impl Volume {
                 home: TurnHome::Card(Arc::new(home)),
                 kv: vec![0; slots],
                 ssm: None,
+                gdn_cpu: false,
                 trace,
                 asked,
             });

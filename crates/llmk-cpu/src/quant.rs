@@ -236,7 +236,7 @@ pub fn gemv_q8_0_llama(
         return Err(GemvError::Shape);
     }
     let row_bytes = cols / QK8_0 * Q8_0_BLOCK;
-    if weight.len() != rows * row_bytes {
+    if !super::gemv::matrix_fits(rows, row_bytes, weight.len()) {
         return Err(GemvError::Shape);
     }
     let mut act = vec![0u8; x.len() / QK8_0 * Q8_0_BLOCK];

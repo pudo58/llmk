@@ -211,20 +211,27 @@ impl CopyOps for Device {
         let mut stream: *mut c_void = std::ptr::null_mut();
         // SAFETY: context current; 1 = CU_STREAM_NON_BLOCKING.
         self.check(unsafe { (self.api.stream_create)(&mut stream, 1) })?;
-        self.cstream = stream as usize;
-        let [copy_done, compute_done] = [&mut self.copy_done, &mut self.compute_done];
-        for slot in [copy_done, compute_done]
-            .into_iter()
-            .chain(self.slot_done.iter_mut())
-        {
+        let mut events = [0usize; COPY_SLOTS + 2];
+        for i in 0..events.len() {
             let mut event: *mut c_void = std::ptr::null_mut();
             // SAFETY: context current; 2 = CU_EVENT_DISABLE_TIMING.
             let code = unsafe { (self.api.event_create)(&mut event, 2) };
             if code != 0 {
+                // SAFETY: chỉ huỷ các handle vừa tạo, chưa có lệnh nào dùng chúng.
+                unsafe {
+                    for &created in &events[..i] {
+                        (self.api.event_destroy)(created as *mut c_void);
+                    }
+                    (self.api.stream_destroy)(stream);
+                }
                 return Err(GpuError::cuda(code, format!("cuEventCreate {code}")));
             }
-            *slot = event as usize;
+            events[i] = event as usize;
         }
+        self.copy_done = events[0];
+        self.compute_done = events[1];
+        self.slot_done.copy_from_slice(&events[2..]);
+        self.cstream = stream as usize;
         Ok(())
     }
 

@@ -197,7 +197,7 @@ impl ExecutionPlan {
 
     pub fn attention(&self, cfg: &ExpConfig, layer: usize) -> AttentionPlan {
         let compress = cfg.compress.get(layer).copied().unwrap_or(0).max(0) as usize;
-        let dense = self.gpu && cfg.head_dim == 256;
+        let dense = self.gpu && cfg.head_dim == 256 && cfg.attn_gate;
         let special = (
             cfg.n_q,
             cfg.n_kv,

@@ -88,6 +88,48 @@ fn gate_resets_and_dumps_each_forced_history() {
 }
 
 #[test]
+fn synthetic_end_respects_both_limits() {
+    struct Closed(bool);
+    impl crate::decoder::Mold for Closed {
+        fn binds(&self) -> bool {
+            false
+        }
+        fn allows(&self, _: u32) -> bool {
+            true
+        }
+        fn take(&mut self, _: u32) {
+            self.0 = true;
+        }
+        fn must(&self, _: usize) -> Vec<u32> {
+            Vec::new()
+        }
+        fn end(&self) -> Option<u32> {
+            self.0.then_some(3)
+        }
+    }
+    let path = std::env::temp_dir().join(format!("llmk-end-{}.gguf", std::process::id()));
+    toy_identity_gguf(&path);
+    let mut session = DecodeSession::open(&path, 65536, 0, false).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    for (ctx, limit, expected) in [(4, 1, &[1][..]), (1, 4, &[1]), (4, 2, &[1, 3])] {
+        let mut seen = Vec::new();
+        let watch = Watch {
+            stop: &|| false,
+            token: &mut |id| {
+                seen.push(id);
+                true
+            },
+            mold: Some(&mut Closed(false)),
+        };
+        let (ids, timing) = session.run(&[1], ctx, limit, watch).unwrap();
+        assert_eq!(seen, expected);
+        assert_eq!(&ids[1..], expected);
+        assert_eq!(timing.gen_tokens as usize, expected.len());
+        assert_eq!(timing.finish, Finish::End);
+    }
+}
+
+#[test]
 fn greedy_decode_appends_tokens() {
     let path = std::env::temp_dir().join(format!("llmk-decode-greedy-{}.gguf", std::process::id()));
     toy_identity_gguf(&path);

@@ -16,7 +16,7 @@ pub fn gemv_q5_0(
     }
     let blocks = cols / QK;
     let row_bytes = blocks * BLOCK_BYTES;
-    if weight.len() != rows * row_bytes {
+    if !super::gemv::matrix_fits(rows, row_bytes, weight.len()) {
         return Err(GemvError::Shape);
     }
     for (row, out) in y.iter_mut().enumerate().take(rows) {

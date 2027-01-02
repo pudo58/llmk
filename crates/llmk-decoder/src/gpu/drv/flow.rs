@@ -337,15 +337,19 @@ impl FlowOps for Device {
         let kv = std::mem::take(&mut self.flow.kv)
             .into_iter()
             .map(|(slot, at, n, half)| {
-                let words = read(at, n);
                 if half {
-                    // SAFETY: `n` giá trị u16 nằm trong `n` từ u32 của vùng này.
-                    let rows = unsafe { std::slice::from_raw_parts(words.as_ptr().cast(), n) };
+                    // SAFETY: DMA đã ghi đúng `n` giá trị u16, phần đệm chưa ghi.
+                    let rows = unsafe {
+                        std::slice::from_raw_parts((self.flow.host + at) as *const u16, n)
+                    };
                     let mut row = Vec::with_capacity(n);
                     llmk_cpu::widen_half(rows, &mut row);
                     return (slot, row);
                 }
-                (slot, words.iter().map(|&w| f32::from_bits(w)).collect())
+                (
+                    slot,
+                    read(at, n).iter().map(|&w| f32::from_bits(w)).collect(),
+                )
             })
             .collect();
         (routes, kv)

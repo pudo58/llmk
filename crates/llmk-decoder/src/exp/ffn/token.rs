@@ -97,7 +97,8 @@ impl Picked<'_> {
     }
 
     /// Chạy `f` với byte các expert của token, theo thứ tự `ids`. Expert mà RAM không có, card còn giữ thì byte
-    /// rỗng, để không phải đọc đĩa (`card_first`).
+    /// rỗng, để không phải đọc đĩa (`card_first`); nó được giữ trên card tới khi `f` xong, nên không bị đẩy ra
+    /// giữa chừng.
     pub(super) fn with_blobs<R>(
         &self,
         session: &mut Session,
@@ -107,15 +108,21 @@ impl Picked<'_> {
         if !card_first(session, self.shape.total) {
             return session.with_experts(&keys, f);
         }
-        let solo = |key: &ExpertKey| !session.in_ram(*key) && crate::gpu::expert_cached(*key);
-        let solo: Vec<bool> = keys.iter().map(solo).collect();
+        let hold = |key: &ExpertKey| {
+            let gone = !session.in_ram(*key);
+            gone.then(|| crate::gpu::hold_cached(*key)).flatten()
+        };
+        let solo: Vec<Option<crate::gpu::ExpertHold>> = keys.iter().map(hold).collect();
         let need: Vec<ExpertKey> = (keys.iter().zip(&solo))
-            .filter(|(_, solo)| !**solo)
+            .filter(|(_, solo)| solo.is_none())
             .map(|(key, _)| *key)
             .collect();
         session.with_experts(&need, |got| {
             let mut got = got.iter();
-            let one = |&solo: &bool| if solo { None } else { got.next().copied() };
+            let one = |solo: &Option<_>| match solo {
+                Some(_) => None,
+                None => got.next().copied(),
+            };
             let blobs: Vec<&[u8]> = solo
                 .iter()
                 .map(one)

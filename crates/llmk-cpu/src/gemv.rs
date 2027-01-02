@@ -23,6 +23,17 @@ impl fmt::Display for GemvError {
 
 impl std::error::Error for GemvError {}
 
+pub(crate) fn matrix_fits(rows: usize, row_bytes: usize, len: usize) -> bool {
+    rows.checked_mul(row_bytes) == Some(len)
+}
+
+#[test]
+fn wrapped_matrix_bytes_do_not_fit_empty_weights() {
+    let side = 1usize << (usize::BITS / 2);
+    assert!(!matrix_fits(side, side, 0));
+    assert!(matrix_fits(2, 34, 68));
+}
+
 pub fn gemv_f32(
     weight: &[u8],
     rows: usize,
@@ -30,7 +41,7 @@ pub fn gemv_f32(
     x: &[f32],
     y: &mut [f32],
 ) -> Result<(), GemvError> {
-    if x.len() != cols || y.len() != rows || weight.len() != rows * cols * 4 {
+    if x.len() != cols || y.len() != rows || !matrix_fits(rows, cols * 4, weight.len()) {
         return Err(GemvError::Shape);
     }
     let y_ptr = RowPtr::new(y.as_mut_ptr());
@@ -56,7 +67,7 @@ pub fn gemv_bf16(
     x: &[f32],
     y: &mut [f32],
 ) -> Result<(), GemvError> {
-    if x.len() != cols || y.len() != rows || weight.len() != rows * cols * 2 {
+    if x.len() != cols || y.len() != rows || !matrix_fits(rows, cols * 2, weight.len()) {
         return Err(GemvError::Shape);
     }
     let y_ptr = RowPtr::new(y.as_mut_ptr());
@@ -87,7 +98,7 @@ pub fn gemv_q8_0(
     }
     let blocks = cols / 32;
     let row_bytes = blocks * 34;
-    if weight.len() != rows * row_bytes {
+    if !matrix_fits(rows, row_bytes, weight.len()) {
         return Err(GemvError::Shape);
     }
     let y_ptr = RowPtr::new(y.as_mut_ptr());
