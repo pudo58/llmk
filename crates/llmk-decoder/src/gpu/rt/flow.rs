@@ -27,6 +27,14 @@ impl Runtime {
                 break;
             }
         }
+        // Có cache expert: cũng vì Windows không báo thiếu VRAM, đẩy expert trước khi nới, như `prefill_reserve`.
+        if !self.experts.is_empty()
+            && self.dev.mem.fixed == 0
+            && let Some(home) = short(self)
+        {
+            let missing = super::super::drv::kv_missing(&self.dev, home, need, kv_dim);
+            self.make_free(missing.saturating_add(RESERVE))?;
+        }
         for slot in 0..self.layers.kv_slots(slots) {
             while self.dev.attn_kv_full(slot, need) {
                 match self.dev.attn_kv_reserve(slot, need, kv_dim, true) {

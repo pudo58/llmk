@@ -414,6 +414,10 @@ impl Device {
         let mut total = 0usize;
         // SAFETY: hai usize là size_t trên máy 64-bit; context đang current.
         self.check(unsafe { (self.api.mem_info)(&mut free, &mut total) })?;
+        if cfg!(windows) {
+            // Xem `WDDM_SPARE`: sát hạn mức thì Windows đẩy vùng nhớ của llmk sang RAM.
+            free = free.saturating_sub(llmk_consts::decoder::gpu::WDDM_SPARE as usize);
+        }
         if self.mem.limit != 0 {
             // Giới hạn thử nghiệm: phần còn trống không vượt hạn mức trừ phần llmk đang giữ.
             free = free.min(self.mem.room());

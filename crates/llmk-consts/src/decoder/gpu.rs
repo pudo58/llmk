@@ -215,6 +215,14 @@ pub mod drv {
 
         /// Đoạn băng ghi ngắn hơn chừng này lệnh thì chạy từng lệnh, không dựng Graph.
         pub const TAPE_MIN: usize = 3;
+
+        /// Trần tổng số lệnh trong các Graph đang giữ. Driver giữ VRAM cho từng Graph tới khi nó bị huỷ, đo
+        /// trên RTX 4060 với Windows là khoảng 8,6 KB mỗi lệnh, nên trần này là khoảng 140 MiB. Lúc viết
+        /// ổn định một token dùng chừng 20 Graph, 1.000 tới 1.500 lệnh.
+        pub const GRAPH_OPS: usize = 16_384;
+
+        /// Graph vừa phát trong chừng này lần giao băng thì không bị huỷ để nhường chỗ cho Graph mới.
+        pub const GRAPH_FRESH: u64 = 64;
     }
 
     pub mod hc {
@@ -386,6 +394,12 @@ pub mod sketch {
 
 /// Chừa chỗ cho buffer kích hoạt và allocator của driver.
 pub const RESERVE: u64 = 64 * 1024 * 1024;
+
+/// Trên Windows mỗi tiến trình có một hạn mức VRAM, và `cuMemGetInfo` báo phần còn lại của hạn mức đó. Hạn mức
+/// co lại khi ứng dụng khác dùng thêm VRAM (RTX 4060 với trình duyệt và vài cửa sổ: lên xuống cỡ 200 MiB). Tiến
+/// trình vượt hạn mức thì bị chuyển bớt vùng nhớ trên card sang RAM mà không có lỗi nào, và kernel đọc vùng đó
+/// chậm đi 10–40 lần. llmk coi chừng này byte cuối của hạn mức là không có.
+pub const WDDM_SPARE: u64 = 256 << 20;
 
 /// L11: số vị trí tối đa của kernel `attn_dec` (mảng điểm trong shared memory).
 pub const ATTN_MAX_POS: usize = 2048;

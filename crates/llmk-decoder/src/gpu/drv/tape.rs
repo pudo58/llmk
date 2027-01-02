@@ -13,7 +13,7 @@ use std::ffi::c_void;
 use super::graph::GraphApi;
 use super::ops::FlowOps;
 use super::{Cell, Device, GpuError};
-use llmk_consts::decoder::gpu::drv::graph::{GRAPH_CAP, TAPE_MIN};
+use llmk_consts::decoder::gpu::drv::graph::{GRAPH_CAP, GRAPH_FRESH, GRAPH_OPS, TAPE_MIN};
 
 /// Một lệnh. `func = 0` là chép giữa hai vùng device: tham số là đích, nguồn, số byte.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -49,7 +49,34 @@ impl Track {
 
 enum Seen {
     Once,
-    Graph { exec: usize, track: Track },
+    /// `used`: lần giao băng gần nhất đã phát graph này.
+    Graph {
+        exec: usize,
+        track: Track,
+        used: Cell<u64>,
+    },
+}
+
+/// Hash các graph phải huỷ để thêm một graph `ops` lệnh mà tổng số lệnh đang giữ không quá `most`: graph lâu
+/// chưa phát nhất đi trước. `live` là (hash, lần phát gần nhất, số lệnh) của từng graph, `tick` là lần giao
+/// băng hiện tại. `None`: muốn đủ chỗ thì phải huỷ graph vừa phát trong `GRAPH_FRESH` lần giao gần đây, tức
+/// là graph đang dùng; khi đó đừng dựng graph mới.
+fn stale(live: &[(u64, u64, usize)], ops: usize, most: usize, tick: u64) -> Option<Vec<u64>> {
+    let mut held: usize = live.iter().map(|graph| graph.2).sum();
+    let mut order: Vec<&(u64, u64, usize)> = live.iter().collect();
+    order.sort_unstable_by_key(|graph| (graph.1, graph.0));
+    let mut gone = Vec::new();
+    for &&(hash, used, size) in &order {
+        if held + ops <= most {
+            break;
+        }
+        if used + GRAPH_FRESH > tick {
+            return None;
+        }
+        held -= size;
+        gone.push(hash);
+    }
+    (held + ops <= most).then_some(gone)
 }
 
 #[derive(Default)]
@@ -62,6 +89,8 @@ pub(super) struct Tape {
     launches: Cell<u64>,
     /// Driver không ghi được graph: từ đó chỉ chạy từng lệnh.
     broken: Cell<bool>,
+    /// Số lần đã giao băng.
+    tick: Cell<u64>,
 }
 
 impl Tape {
@@ -194,21 +223,35 @@ impl TapeOps for Device {
             return self.tape_play(&track);
         };
         let hash = track.hash();
+        let tick = self.tape.tick.get() + 1;
+        self.tape.tick.set(tick);
         let mut seen = self.tape.seen.borrow_mut();
         match seen.get(&hash) {
-            Some(Seen::Graph { exec, track: old }) if *old == track => {
+            Some(Seen::Graph {
+                exec,
+                track: old,
+                used,
+            }) if *old == track => {
+                used.set(tick);
                 self.tape_launch(&api, *exec)
             }
             // Trùng hash nhưng khác lệnh: chạy từng lệnh, giữ graph cũ.
             Some(Seen::Graph { .. }) => self.tape_play(&track),
             // Gặp lần hai mới dựng graph, để đoạn chỉ chạy một lần không tốn công dựng.
-            Some(Seen::Once) => match self.tape_record(&api, &track)? {
-                Some(exec) => {
-                    seen.insert(hash, Seen::Graph { exec, track });
-                    self.tape_launch(&api, exec)
+            Some(Seen::Once) => {
+                let ops = track.ops.len();
+                if !tape_room(&api, &mut seen, ops, tick) {
+                    return self.tape_play(&track);
                 }
-                None => self.tape_play(&track),
-            },
+                match self.tape_record(&api, &track)? {
+                    Some(exec) => {
+                        let used = Cell::new(tick);
+                        seen.insert(hash, Seen::Graph { exec, track, used });
+                        self.tape_launch(&api, exec)
+                    }
+                    None => self.tape_play(&track),
+                }
+            }
             None => {
                 if seen.len() >= GRAPH_CAP {
                     tape_drop(&api, &mut seen);
@@ -292,6 +335,26 @@ impl TapeOps for Device {
     }
 }
 
+/// Huỷ graph cũ để dựng được một graph `ops` lệnh (`stale`). `false`: không dựng.
+fn tape_room(api: &GraphApi, seen: &mut HashMap<u64, Seen>, ops: usize, tick: u64) -> bool {
+    let live: Vec<(u64, u64, usize)> = (seen.iter())
+        .filter_map(|(hash, entry)| match entry {
+            Seen::Graph { track, used, .. } => Some((*hash, used.get(), track.ops.len())),
+            Seen::Once => None,
+        })
+        .collect();
+    let Some(gone) = stale(&live, ops, GRAPH_OPS, tick) else {
+        return false;
+    };
+    for hash in gone {
+        if let Some(Seen::Graph { exec, .. }) = seen.remove(&hash) {
+            // SAFETY: handle chỉ nằm ở đây; driver giữ tài nguyên tới khi lần chạy cuối xong.
+            unsafe { (api.free_exec)(exec as *mut c_void) };
+        }
+    }
+    true
+}
+
 fn tape_drop(api: &GraphApi, seen: &mut HashMap<u64, Seen>) {
     for (_, entry) in seen.drain() {
         if let Seen::Graph { exec, .. } = entry {
@@ -299,6 +362,23 @@ fn tape_drop(api: &GraphApi, seen: &mut HashMap<u64, Seen>) {
             unsafe { (api.free_exec)(exec as *mut c_void) };
         }
     }
+}
+
+#[test]
+fn stale_graphs_go_first_and_fresh_ones_stay() {
+    // (hash, lần phát gần nhất, số lệnh), đang ở lần giao 1.000.
+    let live = [(1, 10, 400), (2, 990, 300), (3, 500, 200), (4, 20, 100)];
+    // Đủ chỗ thì không huỷ gì.
+    assert_eq!(stale(&live, 24, 1024, 1000), Some(vec![]));
+    // Thiếu thì huỷ từ graph lâu chưa phát nhất, chỉ tới khi đủ.
+    assert_eq!(stale(&live, 100, 1024, 1000), Some(vec![1]));
+    assert_eq!(stale(&live, 500, 1024, 1000), Some(vec![1, 4]));
+    assert_eq!(stale(&live, 700, 1024, 1000), Some(vec![1, 4, 3]));
+    // Phải đụng tới graph vừa phát, hoặc graph mới lớn hơn cả trần: không dựng.
+    assert_eq!(stale(&live, 800, 1024, 1000), None);
+    assert_eq!(stale(&live, 2000, 1024, 1000), None);
+    assert_eq!(stale(&[], 2000, 1024, 1000), None);
+    assert_eq!(stale(&[], 1024, 1024, 0), Some(vec![]));
 }
 
 #[test]
