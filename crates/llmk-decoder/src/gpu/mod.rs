@@ -251,6 +251,8 @@ pub(crate) struct AttnJob<'a> {
     pub full: Option<FullShape>,
     pub table: &'a [f32],
     pub slot: usize,
+    /// Số lớp attention của model: nấc nới K/V tính theo K/V của mọi lớp.
+    pub slots: usize,
     pub n_q: usize,
     pub n_kv: usize,
     pub head: usize,

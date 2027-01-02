@@ -274,6 +274,9 @@ impl Runtime {
             return self.dev.attention_dense(plan, j, &mats, qn, kn).map(Some);
         }
         let need = j.keys.len() / 512 + j.selected.len();
+        // Cùng nấc với lúc viết (`kv_ahead`): K/V cấp ở đây không phải nới lại sau vài trăm token.
+        let home = self.layers.kv_slots(j.slots);
+        super::attn_full::kv_step_set(self, home, 512);
         // Như decode: thiếu VRAM thì đẩy expert LRU. Về đường từng token chậm hơn nhiều lần.
         loop {
             match self.dev.attn_kv_reserve(j.slot, need, 512, false) {
@@ -428,6 +431,8 @@ impl Runtime {
                 Some(_) => (kv_dim / 2, true),
                 None => (kv_dim, job.direct),
             };
+            let home = self.layers.kv_slots(job.slots);
+            super::attn_full::kv_step_set(self, home, row);
             match self.dev.attn_kv_reserve(job.slot, need, row, keep) {
                 Ok(()) => break,
                 Err(err) if err.code == CUDA_OOM => {

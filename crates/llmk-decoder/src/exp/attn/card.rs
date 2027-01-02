@@ -176,6 +176,7 @@ fn card_core(
         full: w.plan.full_shape(),
         table: &table,
         slot,
+        slots: state.k_cache.len(),
         n_q: cfg.n_q,
         n_kv: cfg.n_kv,
         head,

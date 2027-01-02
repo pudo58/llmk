@@ -463,7 +463,6 @@ Read this before trying a new idea. Numbers are tokens/s unless noted.
 - Giving back RAM still pauses the answer for 0.2 to 0.5 seconds: returning pages and unpinning run on the writing thread.
 - On the relay path `LLMK_PROFILE` prints only `relay_ms`, so `ref/decode_cache_check.py --profile` may fail to parse it. Inferred from the code, not run.
 - Constants tuned on the RTX 4060 (PLE reader threads, window size, experts copied ahead) have not been measured on larger cards. `llmk tune --costs` has measured `R`, `c`, `a`, `b` and `F` on the RTX 4060 and on an RTX PRO 4000 Blackwell 24 GB.
-- The first sequence after opening grows the KV cache in steps of 256, later sequences in steps of 2,048: `attention_dense` and `relay_kv` reserve KV space without calling `kv_step_set`. Only VRAM use differs, not the results.
 - The `kl` group only runs on the machine its FP32 hashes were taken on.
 - On Windows every KV growth leaves about 23 MiB of VRAM that is not reused. The cause is not known, and it has not been measured on Linux.
 - Not measured: unbuffered opening on a spinning disk, Qwen3.6 after 17 December.

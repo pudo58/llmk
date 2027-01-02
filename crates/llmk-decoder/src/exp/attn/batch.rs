@@ -121,6 +121,7 @@ pub(crate) fn dense_batch(
             weights,
             norms: w.norms(session),
             slot,
+            slots: state.k_cache.len(),
             x,
             out,
             table,

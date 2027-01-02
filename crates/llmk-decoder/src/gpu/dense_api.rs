@@ -85,6 +85,8 @@ pub(crate) struct DenseAttention<'a> {
     pub weights: [&'a [u8]; 4],
     pub norms: [&'a [u8]; 2],
     pub slot: usize,
+    /// Số lớp attention của model: nấc nới K/V tính theo K/V của mọi lớp.
+    pub slots: usize,
     pub x: u64,
     pub out: u64,
     pub table: &'a [f32],

@@ -463,7 +463,6 @@ python -X utf8 ref/check.py
 - 归还内存时回答仍会停顿 0.2 到 0.5 秒：归还页面和解除锁定都在输出线程上执行。
 - 接力路径上 `LLMK_PROFILE` 只打印 `relay_ms`，因此 `ref/decode_cache_check.py --profile` 可能无法解析。这是从代码推断的，尚未运行验证。
 - 针对 RTX 4060 调整的常量（PLE 读取线程数、窗口大小、提前复制的专家数）尚未在更大的显卡上测量。`llmk tune --costs` 已在 RTX 4060 和 RTX PRO 4000 Blackwell 24 GB 上测量过 `R`、`c`、`a`、`b`、`F`。
-- 打开后的第一个序列按 256 的级距分配 KV，之后的序列按 2,048：`attention_dense` 和 `relay_kv` 分配 KV 时没有调用 `kv_step_set`。只是显存用量不同，结果不变。
 - `kl` 组只能在取得 FP32 哈希的那台机器上运行。
 - 在 Windows 上，每次扩展 KV 都会留下约 23 MiB 无法再利用的显存。原因尚未查明，也还没有在 Linux 上测量。
 - 尚未测量：在机械硬盘上无缓冲打开模型、12 月 17 日之后的 Qwen3.6。

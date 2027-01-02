@@ -463,7 +463,6 @@ Expert được đọc bởi sáu luồng giữ sẵn (`session/early.rs`), mỗ
 - Lúc trả RAM, câu trả lời còn dừng 0,2 tới 0,5 giây: trả trang và bỏ ghim chạy ngay trên luồng viết.
 - `LLMK_PROFILE` ở đường tiếp sức chỉ in `relay_ms`, nên `ref/decode_cache_check.py --profile` có thể không đọc được. Suy từ code, chưa chạy.
 - Các hằng chỉnh theo RTX 4060 (số luồng đọc PLE, cỡ cửa sổ, số expert chép trước) chưa đo trên card lớn. `llmk tune --costs` đã đo `R`, `c`, `a`, `b`, `F` trên RTX 4060 và RTX PRO 4000 Blackwell 24 GB.
-- Chuỗi đầu sau khi mở cấp K/V theo nấc 256, các chuỗi sau theo 2.048: `attention_dense` và `relay_kv` cấp K/V mà không gọi `kv_step_set`. Chỉ khác lượng VRAM, kết quả không đổi.
 - Nhóm `kl` chỉ chạy được trên máy đã lấy mã FP32.
 - Mỗi lần nới K/V trên Windows để lại khoảng 23 MiB VRAM không dùng lại được. Chưa tìm nguyên nhân, chưa đo trên Linux.
 - Chưa đo: đọc không đệm khi mở model trên ổ quay, Qwen3.6 sau 17/12.

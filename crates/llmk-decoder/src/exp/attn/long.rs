@@ -177,6 +177,7 @@ pub(crate) fn long_batch(
     let weights = [w.proj[0], w.proj[1], w.proj[2], w.out].map(|m| m.bytes(session));
     let norms = w.norms(session);
     let mut selected = vec![Vec::new(); n];
+    let slots = state.k_cache.len();
     // Xếp attention tới hết hàng `upto` khi các hàng đó đã chọn xong.
     let mut from = None;
     let mut attend = |selected: &[Vec<u32>], upto: usize| -> Result<(), ExpError> {
@@ -186,6 +187,7 @@ pub(crate) fn long_batch(
                 weights,
                 norms,
                 slot,
+                slots,
                 x,
                 out,
                 table,
@@ -317,6 +319,7 @@ pub(super) fn long_step(
         ExpError::Layout(llmk_env::tr!("chuỗi dài cần card", "long sequences need a card").into())
     };
     let have = state.tokens.len();
+    let n_slots = state.k_cache.len();
     let table = rope_row(cfg, have);
     let fill = crate::gpu::long_box(slot).ok_or_else(gone)?;
     let long = state.long.as_mut().ok_or_else(gone)?;
@@ -339,6 +342,7 @@ pub(super) fn long_step(
         full: None,
         table: &table,
         slot,
+        slots: n_slots,
         n_q: cfg.n_q,
         n_kv: cfg.n_kv,
         head: cfg.head_dim,
