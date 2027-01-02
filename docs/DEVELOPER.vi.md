@@ -191,6 +191,8 @@ Tiếp sức cần mọi expert trong RAM và router 256/8. Không đủ thì ca
 
 - Chỉ được thử lại khi lỗi xảy ra trước mọi launch. Sau đó phải bọc `no_retry`, nếu không residual bị cộng hai lần.
 - Trên Windows, `cuMemAlloc` vẫn thành công khi VRAM đã hết và vùng mới nằm ở RAM, chậm 6–30 lần. Phải dọn chỗ trước khi cấp.
+- Trên Windows, `cuMemGetInfo` báo phần còn lại của hạn mức VRAM mà Windows cấp cho tiến trình, không phải VRAM trống của card. Hạn mức co lại khi ứng dụng khác dùng thêm VRAM, và tiến trình vượt hạn mức thì bị chuyển bớt vùng nhớ trên card sang RAM mà không có lỗi nào. `mem_info` vì vậy trừ sẵn `WDDM_SPARE` (256 MiB).
+- Driver giữ khoảng 8,6 KB VRAM cho mỗi lệnh của một CUDA Graph, ngoài sổ cấp phát, tới khi graph bị huỷ. Băng ghi chỉ giữ `GRAPH_OPS` lệnh và huỷ graph lâu chưa phát trước.
 - `cuMemFree` đợi mọi DMA, `cuMemGetInfo` chặn host.
 
 **Trạng thái và làm tròn**
@@ -311,7 +313,7 @@ Các số này cho hoà vốn ở 34–36 token, khớp `STEP_MAX` = 32, và cho
 
 - `R` lớn dần theo ngữ cảnh: 22 ms ở khoảng 2.000 token, 50 ms ở khoảng 10.000 token. Từng lần nới cũng khác nhau: năm lần liên tiếp tốn 0, 22, 9, 30 và 31 ms, và hai cặp phiên cho hai dãy gần như nhau.
 - `c` cao hơn giá của byte cuối cùng, vì thời gian theo cỡ cache là đường lồi. Bớt 459 ô đầu thì mỗi byte giá 8,0e-10 ms, bớt tiếp 765 ô thì 1,3e-9 ms.
-- Mỗi lần nới trên Windows để lại VRAM không dùng lại được. Sau 5 lần nới, phiên nấc 256 chiếm nhiều hơn phiên nền 66 MiB theo `nvidia-smi`, dù K/V của nó nhỏ hơn 50 MiB: khoảng 23 MiB mỗi lần. Ép nấc 32 thì sau khoảng 15 lần nới VRAM đã dùng lên 7.915 MiB và mọi lượt chậm đi 3–5 lần.
+- Mỗi lần nới đổi địa chỉ K/V, nên mọi đoạn băng ghi phải dựng graph mới, và driver giữ VRAM của graph cũ tới khi nó bị huỷ: khoảng 23 MiB mỗi lần nới trên Windows. Ép nấc 32 thì sau khoảng 15 lần nới VRAM đã dùng lên 7.915 MiB và mọi lượt chậm đi 3–5 lần. Băng ghi huỷ graph lâu chưa phát khi tổng số lệnh vượt `GRAPH_OPS`.
 
 Đừng tính `R` bằng tổng thời gian của hai phiên: một lượt bất kỳ có thể lệch ±50 ms, lớn hơn chính `R`, và tổng của hai phiên cùng cấu hình lệch nhau tới 0,3 giây.
 
@@ -373,6 +375,15 @@ Số token mỗi bên viết khác nhau (8.400 tới 12.400), nên tổng thời
 | llmk ở `a4005ea`, file `shrink` | 3/6 | 63 giây | 5,56 giây | 15 token/s | 0,3 GB |
 
 Mọi lượt không xong đều chạm mức 5 phút. Lượt của Strata là model lặp một lệnh gọi tool (28 yêu cầu), nên với 6 lượt thì số lượt xong của hai dòng đầu chưa cho thấy khác biệt. llmk ở `a4005ea` trả RAM 60 và 143 lần trong hai vòng, llmk 0.1.0 trả 3 lần mỗi vòng. Strata luôn chừa ít nhất 3,6 GB trống và viết 20 token/s, so với 63 khi đủ RAM. Khi đủ RAM, Strata vẫn đợi ít hơn mỗi yêu cầu (1,0 so với 1,27 giây).
+
+**Phiên agent dài, trước và sau khi giữ VRAM dưới hạn mức của Windows** (02/01/2027, RTX 4060). Phát lại 20 yêu cầu của một phiên OpenCode đã ghi qua `llmk api`: ngữ cảnh lớn dần từ 2.500 tới 14.000 token, file `shrink`, `--ctx 32768`, hai vòng xen kẽ. Bản trước là `ef6ec2f`.
+
+| | Đọc cả phiên | Viết cả phiên | Đọc, yêu cầu 13–20 | Viết, yêu cầu 13–20 |
+| --- | ---: | ---: | ---: | ---: |
+| Trước | 55,1 và 58,7 giây | 57,6 và 53,1 token/s | 189 và 154 token/s | 39,3 và 37,9 token/s |
+| Sau | 29,1 và 29,8 giây | 63,0 và 62,6 token/s | 456 và 431 token/s | 61,0 và 59,5 token/s |
+
+Bản trước lấp VRAM tới khi `cuMemGetInfo` còn 64 MiB. Trong một phiên, mức dùng vượt hạn mức ở 29 trên 157 lần đo (nhiều nhất 269 MiB), hạn mức tự đổi trong khoảng 6.854–7.049 MiB, và 131 CUDA Graph không được huỷ giữ thêm 675 MiB. Ở lô chậm, từng kernel chậm hẳn đi: `part_rows8_fast` mất 1.093 ms thay vì 117 ms cho 50 lần gọi, `mma_proj_t64` mất 2.915 ms thay vì 65 ms cho 330 lần gọi. Chừa 700 MiB bằng `LLMK_GPU_VRAM_LIMIT=6000` thì không còn lô chậm nào, dù RAM trống chỉ 1,5–2,3 GB, nên nguyên nhân là VRAM chứ không phải RAM. Với một prompt trên máy sạch (ba vòng xen kẽ, trước rồi sau): đọc 4.000 token 1.211–1.237 và 1.218–1.284 token/s, viết 300 token sau đó 64,0–65,7 và 63,1–64,6 token/s, viết sau prompt 400 token 123,8–125,5 và 120,5–121,5 token/s.
 
 **gpt-oss** (31/12/2026, RTX 4060, viết 150 token sau prompt ngắn hoặc 100 token sau prompt dài; llama.cpp b13171 với `-ub 2048` trên cùng prompt 2.766 token):
 
@@ -465,10 +476,10 @@ Expert được đọc bởi sáu luồng giữ sẵn (`session/early.rs`), mỗ
 - `LLMK_PROFILE` ở đường tiếp sức chỉ in `relay_ms`, nên `ref/decode_cache_check.py --profile` có thể không đọc được. Suy từ code, chưa chạy.
 - Các hằng chỉnh theo RTX 4060 (số luồng đọc PLE, cỡ cửa sổ, số expert chép trước) chưa đo trên card lớn. `llmk tune --costs` đã đo `R`, `c`, `a`, `b`, `F` trên RTX 4060 và RTX PRO 4000 Blackwell 24 GB.
 - Nhóm `kl` chỉ chạy được trên máy đã lấy mã FP32.
-- Mỗi lần nới K/V trên Windows để lại khoảng 23 MiB VRAM không dùng lại được. Chưa tìm nguyên nhân, chưa đo trên Linux.
+- `WDDM_SPARE` mới đo trên một máy (RTX 4060, Windows 11, đang mở trình duyệt và IDE). Chưa biết hạn mức VRAM lên xuống bao nhiêu trên máy khác. Linux không dùng khoảng chừa này, và chưa đo ở đó.
+- Giữ VRAM dưới hạn mức làm cache expert nhỏ đi 5–13%: trong phép đo một prompt, viết chậm đi 2–4%.
 - Chưa đo: đọc không đệm khi mở model trên ổ quay, Qwen3.6 sau 17/12.
 - Card trước Ampere, nhiều card, ảnh, NFC.
-- Khoá của `llmk tune` không gồm `--ctx`.
 
 ## Nguồn gốc và tài liệu cũ
 

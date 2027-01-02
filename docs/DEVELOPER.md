@@ -191,6 +191,8 @@ With 2 GB left out for all 12 passages the KL gate gives 49.25 / 2.25 / 7 (allow
 
 - Retry only if the error happened before any launch. After that wrap it in `no_retry`, or the residual is added twice.
 - On Windows `cuMemAlloc` still succeeds when VRAM is full and the new area ends up in RAM, 6–30 times slower. Make room before allocating.
+- On Windows `cuMemGetInfo` reports what is left of the VRAM budget Windows gives the process, not the card's free VRAM. The budget shrinks when other applications use more VRAM, and a process over its budget has parts of its card memory moved to RAM with no error. `mem_info` therefore subtracts `WDDM_SPARE` (256 MiB).
+- The driver keeps about 8.6 KB of VRAM for each command of a CUDA Graph, outside the allocation ledger, until the graph is destroyed. The tape keeps at most `GRAPH_OPS` commands and destroys the least recently replayed graphs first.
 - `cuMemFree` waits for all DMA, and `cuMemGetInfo` blocks the host.
 
 **State and rounding**
@@ -311,7 +313,7 @@ These numbers put the break-even at 34–36 tokens, in line with `STEP_MAX` = 32
 
 - `R` grows with the context: 22 ms at about 2,000 tokens, 50 ms at about 10,000. Single growths differ too: five in a row cost 0, 22, 9, 30 and 31 ms, and two pairs of sessions gave nearly the same sequence.
 - `c` is higher than the price of the last byte, because time against cache size is a convex curve. Removing the first 459 slots costs 8.0e-10 ms per byte, the next 765 slots 1.3e-9 ms.
-- On Windows every growth leaves VRAM that is not reused. After 5 growths the step-256 session holds 66 MiB more than the baseline according to `nvidia-smi`, although its KV cache is 50 MiB smaller: about 23 MiB per growth. With the step forced to 32, used VRAM reaches 7,915 MiB after about 15 growths and every turn gets 3–5 times slower.
+- Every growth changes the KV addresses, so every tape segment needs a new graph, and the driver keeps the VRAM of the old graphs until they are destroyed: about 23 MiB per growth on Windows. With the step forced to 32, used VRAM reached 7,915 MiB after about 15 growths and every turn got 3–5 times slower. The tape destroys the least recently replayed graphs once the total number of commands passes `GRAPH_OPS`.
 
 Do not compute `R` from the total time of the two sessions: a single turn can be off by ±50 ms, more than `R` itself, and the totals of two sessions with the same settings differ by up to 0.3 s.
 
@@ -373,6 +375,15 @@ Each server wrote a different number of tokens (8,400 to 12,400), so only large 
 | llmk at `a4005ea`, `shrink` file | 3/6 | 63 s | 5.56 s | 15 tokens/s | 0.3 GB |
 
 Every unfinished run hit the five-minute limit. Strata's was the model repeating one tool call (28 requests), so with six runs the counts in the first two rows do not show a difference. llmk at `a4005ea` gave RAM back 60 and 143 times in its two rotations, llmk 0.1.0 three times in each. Strata kept at least 3.6 GB free and wrote at 20 tokens/s, against 63 with enough RAM. With enough RAM Strata still waits less per request (1.0 s against 1.27).
+
+**A long agent session, before and after keeping VRAM under the Windows budget** (2027-01-02, RTX 4060). Twenty requests of a recorded OpenCode session replayed through `llmk api`: the context grows from 2,500 to 14,000 tokens, `shrink` file, `--ctx 32768`, two alternating rounds. "Before" is `ef6ec2f`.
+
+| | Reading, whole session | Writing, whole session | Reading, requests 13–20 | Writing, requests 13–20 |
+| --- | ---: | ---: | ---: | ---: |
+| Before | 55.1 and 58.7 s | 57.6 and 53.1 tokens/s | 189 and 154 tokens/s | 39.3 and 37.9 tokens/s |
+| After | 29.1 and 29.8 s | 63.0 and 62.6 tokens/s | 456 and 431 tokens/s | 61.0 and 59.5 tokens/s |
+
+The earlier build filled VRAM until `cuMemGetInfo` had 64 MiB left. Within one session its usage was over the budget in 29 of 157 samples (by up to 269 MiB), the budget itself moved between 6,854 and 7,049 MiB, and 131 CUDA Graphs that were never destroyed held another 675 MiB. In a slow batch single kernels slowed down sharply: `part_rows8_fast` took 1,093 ms instead of 117 ms for 50 calls, `mma_proj_t64` 2,915 ms instead of 65 ms for 330 calls. Leaving 700 MiB with `LLMK_GPU_VRAM_LIMIT=6000` removed every slow batch while free RAM was only 1.5–2.3 GB, so the cause is VRAM, not RAM. One prompt on a quiet machine (three alternating rounds, before then after): reading 4,000 tokens 1,211–1,237 and 1,218–1,284 tokens/s, writing 300 tokens after it 64.0–65.7 and 63.1–64.6 tokens/s, writing after a 400-token prompt 123.8–125.5 and 120.5–121.5 tokens/s.
 
 **gpt-oss** (2026-12-31, RTX 4060, 150 tokens written after a short prompt or 100 after the long one; llama.cpp b13171 with `-ub 2048` on the same 2,766-token prompt):
 
@@ -465,10 +476,10 @@ Read this before trying a new idea. Numbers are tokens/s unless noted.
 - On the relay path `LLMK_PROFILE` prints only `relay_ms`, so `ref/decode_cache_check.py --profile` may fail to parse it. Inferred from the code, not run.
 - Constants tuned on the RTX 4060 (PLE reader threads, window size, experts copied ahead) have not been measured on larger cards. `llmk tune --costs` has measured `R`, `c`, `a`, `b` and `F` on the RTX 4060 and on an RTX PRO 4000 Blackwell 24 GB.
 - The `kl` group only runs on the machine its FP32 hashes were taken on.
-- On Windows every KV growth leaves about 23 MiB of VRAM that is not reused. The cause is not known, and it has not been measured on Linux.
+- `WDDM_SPARE` has been measured on one machine only (RTX 4060, Windows 11, with a browser and an IDE open). How much the VRAM budget moves on other machines is not known. Linux does not use this margin and has not been measured.
+- Staying under the budget makes the expert cache 5–13% smaller: in the single-prompt measurement, writing is 2–4% slower.
 - Not measured: unbuffered opening on a spinning disk, Qwen3.6 after 17 December.
 - Cards before Ampere, several cards, images, NFC.
-- The `llmk tune` key does not include `--ctx`.
 
 ## Origins and old documents
 
