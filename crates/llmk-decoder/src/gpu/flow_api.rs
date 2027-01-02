@@ -323,6 +323,12 @@ pub(crate) fn card_holds(total: usize) -> bool {
     on_card!(rt::card_holds(total), false)
 }
 
+/// Card đủ chỗ giữ cả `total` expert, nên `fill_card` nạp đủ chúng.
+#[cfg_attr(not(any(windows, target_os = "linux")), allow(unused_variables))]
+pub(crate) fn card_fits(total: usize) -> bool {
+    on_card!(rt::card_fits(total), false)
+}
+
 /// Số expert nên nạp thêm để card giữ đủ `total`; 0 khi card không chứa hết.
 #[cfg_attr(not(any(windows, target_os = "linux")), allow(unused_variables))]
 pub(crate) fn card_missing(total: usize) -> usize {

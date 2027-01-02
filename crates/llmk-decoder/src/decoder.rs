@@ -585,6 +585,14 @@ pub(crate) fn keeps_hot(dec: &GreedyDecoder) -> bool {
     dec.model.exp.as_ref().is_some_and(ExpModel::keeps_hot)
 }
 
+/// Card đang giữ mọi expert của model: lúc viết không hỏi tới cache RAM, nên không cần đuôi đọc từng token.
+pub(crate) fn holds_experts(dec: &mut GreedyDecoder) -> bool {
+    match (&mut dec.runtime.gpu, &dec.model.exp) {
+        (Some(gpu), Some(exp)) => gpu.install(|| exp.on_card()),
+        _ => false,
+    }
+}
+
 /// Model FFN thường, không có expert, đang chạy trên card.
 pub(crate) fn plain_on_card(dec: &GreedyDecoder) -> bool {
     dec.runtime.gpu.is_some() && dec.model.exp.as_ref().is_some_and(ExpModel::plain_ffn)

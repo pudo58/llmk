@@ -329,6 +329,7 @@ python -X utf8 ref/check.py
 | RTX 4090，Linux，输出 | 156–179 token/s | 显卡放得下所有专家，LM head 草图之前 |
 | RTX PRO 4000 Blackwell 24 GB，Linux，读取 `docs_4000` | 2,752 token/s（2,654–2,766） | 5 次，2027-01-02，容器内存 24 GB，显卡放得下所有专家 |
 | RTX PRO 4000 Blackwell，Linux，输出 | 129 token/s（128–130） | 同一次测量，160 个 token；500 token 提示词之后为 140，重复文本为 130 |
+| RTX PRO 4000 Blackwell，Linux，以 `--ram 8GiB` 和 `11GiB` 读取 `docs_4000` | 2,435–2,477 token/s | 内存放不下所有专家：批处理使用显卡上的副本，不读磁盘（`exp/ffn/flow.rs::card_first`、`session/late_stream.rs`）；此前为 730–820 |
 
 **读取方面最大的提升。** 每一行是单独的一次测量，不能首尾相接。
 
@@ -463,7 +464,6 @@ python -X utf8 ref/check.py
 - 接力路径上 `LLMK_PROFILE` 只打印 `relay_ms`，因此 `ref/decode_cache_check.py --profile` 可能无法解析。这是从代码推断的，尚未运行验证。
 - 针对 RTX 4060 调整的常量（PLE 读取线程数、窗口大小、提前复制的专家数）尚未在更大的显卡上测量。`llmk tune --costs` 已在 RTX 4060 和 RTX PRO 4000 Blackwell 24 GB 上测量过 `R`、`c`、`a`、`b`、`F`。
 - 打开后的第一个序列按 256 的级距分配 KV，之后的序列按 2,048：`attention_dense` 和 `relay_kv` 分配 KV 时没有调用 `kv_step_set`。只是显存用量不同，结果不变。
-- 在放得下所有专家的 24 GB 显卡上，内存只装得下部分模型时，读取 `docs_4000` 从 2,750 降到 730–820 token/s。时间花在重新读取专家还是读取 PLE 行，尚未查明。
 - `kl` 组只能在取得 FP32 哈希的那台机器上运行。
 - 在 Windows 上，每次扩展 KV 都会留下约 23 MiB 无法再利用的显存。原因尚未查明，也还没有在 Linux 上测量。
 - 尚未测量：在机械硬盘上无缓冲打开模型、12 月 17 日之后的 Qwen3.6。

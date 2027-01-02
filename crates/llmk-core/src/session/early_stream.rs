@@ -32,6 +32,7 @@ impl ReadEarly for Session {
 }
 
 /// Phần đọc của một `ExpertStream`: expert trượt thứ `m` có khoá `keys[m]`.
+#[derive(Clone)]
 pub(super) struct Pending<'a> {
     pub early: &'a EarlyReads,
     pub keys: Vec<ExpertKey>,
@@ -88,6 +89,7 @@ pub(super) fn stream<R>(
             },
             &waited,
         )),
+        late: None,
     };
     let result = f(&stream);
     // Expert đã xếp mà `f` chưa lấy (lỗi giữa chừng) vẫn phải vào cache.

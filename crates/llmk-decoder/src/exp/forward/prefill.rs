@@ -361,7 +361,7 @@ impl ExpModel {
         };
         let mut keys = std::mem::take(&mut seq.warm_keys);
         let mut all = std::mem::take(&mut seq.warm_all);
-        if session.giving_ram() {
+        if super::super::ffn::card_first(session, self.cfg.n_layers * self.cfg.experts) {
             // Làm nóng cache không đáng để đọc lại vài GB từ đĩa vào RAM đang thiếu.
             keys.retain(|key| crate::gpu::expert_cached(*key) || session.in_ram(*key));
             all.retain(|key| session.in_ram(*key));

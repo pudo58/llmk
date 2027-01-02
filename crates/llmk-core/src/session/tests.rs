@@ -383,3 +383,51 @@ fn early_reads_give_the_same_experts() {
     drop((plain, early));
     let _ = std::fs::remove_file(&path);
 }
+
+/// Expert `idle` không có trong cache: không giữ chỗ, không đọc. Hỏi byte thì vẫn ra đúng byte, và byte đó
+/// không vào cache. Đúng cho cả đường đọc song song lẫn `EarlyReads`.
+#[test]
+fn idle_experts_outside_the_cache_are_read_only_when_asked() {
+    let (mut plain, mut early, path) = early_pair("idle");
+    let mut cold = Session::open(&path, 120_000, 0).unwrap();
+    let key = |layer, expert| ExpertKey { layer, expert };
+    let keys = [key(0, 2), key(1, 5), key(0, 6), key(1, 1), key(0, 0)];
+    let idle = [keys[1], keys[3], keys[4]];
+    let lens = PART_SIZES.map(|(_, size)| size);
+    let want: Vec<Vec<u8>> = (keys.iter())
+        .flat_map(|&key| read_parts(&mut plain, &[key]))
+        .collect();
+    for session in [&mut cold, &mut early] {
+        let got = session.with_experts_stream(&keys, &idle, |stream| {
+            assert_eq!(stream.len(), keys.len());
+            assert_eq!(&stream.order()[..3], &[1, 3, 4]);
+            assert!(stream.ready_now(4));
+            let mut out = vec![Vec::new(); keys.len()];
+            for i in [0, 2, 3, 3] {
+                out[i] = expert_parts(stream.get(i)?, &lens).unwrap().concat();
+            }
+            Ok(out)
+        });
+        let got = got.unwrap();
+        for i in [0, 2, 3] {
+            assert!(got[i] == want[i], "expert {i}");
+        }
+        for key in idle {
+            assert!(!session.expert_cache.contains(key));
+        }
+        assert!(session.expert_cache.contains(keys[0]) && session.expert_cache.contains(keys[2]));
+        // Cả lô là expert `idle`, và expert `idle` đã có trong cache thì đi đường cũ.
+        let all = session.with_experts_stream(&idle, &idle, |stream| {
+            Ok(expert_parts(stream.get(2)?, &lens).unwrap().concat())
+        });
+        assert!(all.unwrap() == want[4]);
+        assert!(read_parts(session, &[keys[1]])[0] == want[1]);
+        let kept = session.with_experts_stream(&keys[..2], &[keys[1]], |stream| {
+            Ok(expert_parts(stream.get(1)?, &lens).unwrap().concat())
+        });
+        assert!(kept.unwrap() == want[1]);
+        assert!(session.expert_cache.contains(keys[1]));
+    }
+    drop((plain, cold, early));
+    let _ = std::fs::remove_file(&path);
+}

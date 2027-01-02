@@ -27,6 +27,7 @@ use crate::plan::{ExpertMode, FilePlan, plan_file};
 mod early;
 mod early_stream;
 mod experts;
+mod late_stream;
 use early::EarlyReads;
 pub use early_stream::ReadEarly;
 mod preload;
@@ -78,6 +79,7 @@ impl StreamSync {
 static READY: StreamSync = StreamSync::new();
 
 /// Expert trúng của `ExpertStream`: byte đã có, hoặc ô cache có thể còn đang nạp.
+#[derive(Clone, Copy)]
 enum Held<'a> {
     Bytes(&'a [u8]),
     Slot(&'a crate::cache::Blob),
@@ -92,6 +94,8 @@ pub struct ExpertStream<'a> {
     sync: &'a StreamSync,
     /// Expert trượt do `EarlyReads` đọc, và nơi cộng thời gian đợi (ns).
     pending: Option<(early_stream::Pending<'a>, &'a AtomicU64)>,
+    /// Expert không giữ chỗ trong cache (`late_stream`): đọc khi `get` hỏi tới.
+    late: Option<&'a late_stream::LateReads>,
 }
 
 impl<'a> ExpertStream<'a> {
@@ -103,6 +107,7 @@ impl<'a> ExpertStream<'a> {
             order: (0..blobs.len()).collect(),
             sync: &READY,
             pending: None,
+            late: None,
         }
     }
 
@@ -158,11 +163,10 @@ impl<'a> ExpertStream<'a> {
             Some(Some(Held::Slot(blob))) => return Ok(blob.bytes()?),
             _ => {}
         }
-        let m = self.miss.get(i).copied().flatten().ok_or_else(|| {
-            SessionError::ExpertLayout(
-                llmk_env::tr!("chỉ số expert lệch", "expert index mismatch").into(),
-            )
-        })?;
+        let Some(m) = self.miss.get(i).copied().flatten() else {
+            let late = self.late.map(|late| late.get(i));
+            return late.unwrap_or_else(|| Err(late_stream::mismatch()));
+        };
         if self.pending.is_some() {
             return self.arrive(m);
         }

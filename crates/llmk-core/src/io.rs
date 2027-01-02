@@ -52,6 +52,10 @@ impl FileReader {
         })
     }
 
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+
     /// M6: lấy `n` reader phụ ra ngoài (để đọc trong lúc cache vẫn được mượn); trả bằng
     /// `put_workers`.
     pub(crate) fn take_workers(&mut self, n: usize) -> io::Result<Vec<FileReader>> {

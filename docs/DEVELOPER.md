@@ -329,6 +329,7 @@ Do not compute `R` from the total time of the two sessions: a single turn can be
 | RTX 4090, Linux, writing | 156–179 tokens/s | card holds every expert, before the LM head sketch |
 | RTX PRO 4000 Blackwell 24 GB, Linux, reading `docs_4000` | 2,752 tokens/s (2,654–2,766) | 5 runs, 2027-01-02, container with 24 GB of RAM, card holds every expert |
 | RTX PRO 4000 Blackwell, Linux, writing | 129 tokens/s (128–130) | same session, 160 tokens; 140 after a 500-token prompt, 130 on repeated text |
+| RTX PRO 4000 Blackwell, Linux, reading `docs_4000` with `--ram 8GiB` and `11GiB` | 2,435–2,477 tokens/s | RAM does not hold every expert: the batch uses the copy on the card and does not read the disk (`exp/ffn/flow.rs::card_first`, `session/late_stream.rs`); 730–820 before |
 
 **Largest gains in reading.** Each row is its own session; do not chain them.
 
@@ -463,7 +464,6 @@ Read this before trying a new idea. Numbers are tokens/s unless noted.
 - On the relay path `LLMK_PROFILE` prints only `relay_ms`, so `ref/decode_cache_check.py --profile` may fail to parse it. Inferred from the code, not run.
 - Constants tuned on the RTX 4060 (PLE reader threads, window size, experts copied ahead) have not been measured on larger cards. `llmk tune --costs` has measured `R`, `c`, `a`, `b` and `F` on the RTX 4060 and on an RTX PRO 4000 Blackwell 24 GB.
 - The first sequence after opening grows the KV cache in steps of 256, later sequences in steps of 2,048: `attention_dense` and `relay_kv` reserve KV space without calling `kv_step_set`. Only VRAM use differs, not the results.
-- On a 24 GB card that holds every expert, when RAM holds only part of the model, reading `docs_4000` drops to 730–820 tokens/s from 2,750. Whether the time goes to reading experts again or to reading PLE rows has not been looked at.
 - The `kl` group only runs on the machine its FP32 hashes were taken on.
 - On Windows every KV growth leaves about 23 MiB of VRAM that is not reused. The cause is not known, and it has not been measured on Linux.
 - Not measured: unbuffered opening on a spinning disk, Qwen3.6 after 17 December.

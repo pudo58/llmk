@@ -176,15 +176,15 @@ impl Session {
     /// (`LLMK_PAR_READ`) còn đọc expert trượt theo thứ tự (lớp, ID). `ExpertStream::get` đợi
     /// đúng expert cần; `order` là thứ tự nên dùng (trúng trước, rồi trượt theo thứ tự đọc).
     /// Slot, thứ tự LRU và byte giống hệt `with_experts`. Các expert `idle` không được đọc trước, chỉ đọc khi `f` hỏi
-    /// byte: card đang giữ bản duy nhất của chúng.
+    /// byte: card đang giữ bản duy nhất của chúng. Expert `idle` không có trong cache thì không giữ chỗ (`late_stream`).
     pub fn with_experts_stream<R>(
         &mut self,
         keys: &[ExpertKey],
         idle: &[ExpertKey],
         f: impl FnOnce(&ExpertStream<'_>) -> Result<R, SessionError>,
     ) -> Result<R, SessionError> {
-        if self.early.is_some() && !keys.is_empty() {
-            return early_stream::stream(self, keys, f);
+        if late_stream::takes(self, keys, idle) {
+            return late_stream::stream(self, keys, idle, f);
         }
         let par = FileReader::par_reads();
         let distinct = {
@@ -468,6 +468,7 @@ fn stream_of<'a>(
         order,
         sync,
         pending: None,
+        late: None,
     }
 }
 

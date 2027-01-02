@@ -329,6 +329,7 @@ Các số này cho hoà vốn ở 34–36 token, khớp `STEP_MAX` = 32, và cho
 | RTX 4090, Linux, viết | 156–179 token/s | card chứa đủ expert, trước bản phác LM head |
 | RTX PRO 4000 Blackwell 24 GB, Linux, đọc `docs_4000` | 2.752 token/s (2.654–2.766) | 5 lượt, 02/01/2027, container 24 GB RAM, card chứa đủ expert |
 | RTX PRO 4000 Blackwell, Linux, viết | 129 token/s (128–130) | cùng phiên đo, 160 token; sau prompt 500 token là 140, trên văn bản lặp là 130 |
+| RTX PRO 4000 Blackwell, Linux, đọc `docs_4000` với `--ram 8GiB` và `11GiB` | 2.435–2.477 token/s | RAM không chứa hết expert: lô dùng bản trên card và không đọc đĩa (`exp/ffn/flow.rs::card_first`, `session/late_stream.rs`); trước đó 730–820 |
 
 **Các bước tăng tốc lớn nhất khi đọc.** Mỗi dòng là một phiên đo riêng, không nối các dòng với nhau.
 
@@ -463,7 +464,6 @@ Expert được đọc bởi sáu luồng giữ sẵn (`session/early.rs`), mỗ
 - `LLMK_PROFILE` ở đường tiếp sức chỉ in `relay_ms`, nên `ref/decode_cache_check.py --profile` có thể không đọc được. Suy từ code, chưa chạy.
 - Các hằng chỉnh theo RTX 4060 (số luồng đọc PLE, cỡ cửa sổ, số expert chép trước) chưa đo trên card lớn. `llmk tune --costs` đã đo `R`, `c`, `a`, `b`, `F` trên RTX 4060 và RTX PRO 4000 Blackwell 24 GB.
 - Chuỗi đầu sau khi mở cấp K/V theo nấc 256, các chuỗi sau theo 2.048: `attention_dense` và `relay_kv` cấp K/V mà không gọi `kv_step_set`. Chỉ khác lượng VRAM, kết quả không đổi.
-- Trên card 24 GB chứa đủ expert, khi RAM chỉ chứa một phần model thì đọc `docs_4000` còn 730–820 token/s so với 2.750. Chưa tìm xem phần chậm là đọc lại expert hay đọc hàng PLE.
 - Nhóm `kl` chỉ chạy được trên máy đã lấy mã FP32.
 - Mỗi lần nới K/V trên Windows để lại khoảng 23 MiB VRAM không dùng lại được. Chưa tìm nguyên nhân, chưa đo trên Linux.
 - Chưa đo: đọc không đệm khi mở model trên ổ quay, Qwen3.6 sau 17/12.

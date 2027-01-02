@@ -300,10 +300,20 @@ pub(crate) fn card_holds(total: usize) -> bool {
         .is_some_and(|rt| total > 0 && rt.experts.len() >= total)
 }
 
+/// Card đủ chỗ giữ cả `total` expert, lúc đọc lẫn lúc viết.
+fn fits(rt: &Runtime, total: usize) -> bool {
+    total > 0 && !rt.broken && rt.cap >= total && rt.decode_cap >= total
+}
+
+/// Xem `fits`.
+pub(crate) fn card_fits(total: usize) -> bool {
+    access().as_ref().is_some_and(|rt| fits(rt, total))
+}
+
 /// Số expert còn thiếu để card giữ đủ `total`, khi sức chứa decode đủ cho tất cả; không thì 0.
 pub(crate) fn card_missing(total: usize) -> usize {
     access()
         .as_ref()
-        .filter(|rt| total > 0 && !rt.broken && rt.cap >= total && rt.decode_cap >= total)
+        .filter(|rt| fits(rt, total))
         .map_or(0, |rt| total.saturating_sub(rt.experts.len()))
 }

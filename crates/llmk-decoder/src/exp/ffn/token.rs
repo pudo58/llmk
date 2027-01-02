@@ -12,6 +12,8 @@ pub(super) struct Shape<'a> {
     pub(super) hidden: usize,
     pub(super) intermediate: usize,
     pub(super) oss: Option<&'a FfnOss>,
+    /// Số expert routed của cả model.
+    pub(super) total: usize,
 }
 
 impl<'a> Shape<'a> {
@@ -23,6 +25,7 @@ impl<'a> Shape<'a> {
             hidden: cfg.hidden,
             intermediate: cfg.ffn,
             oss: w.oss.as_ref(),
+            total: cfg.n_layers * cfg.experts,
         }
     }
 
@@ -93,15 +96,15 @@ impl Picked<'_> {
         self.ids.iter().map(|&id| self.shape.key(id)).collect()
     }
 
-    /// Chạy `f` với byte các expert của token, theo thứ tự `ids`. Expert mà RAM đã trả, card còn giữ thì byte
-    /// rỗng, để không phải đọc đĩa.
+    /// Chạy `f` với byte các expert của token, theo thứ tự `ids`. Expert mà RAM không có, card còn giữ thì byte
+    /// rỗng, để không phải đọc đĩa (`card_first`).
     pub(super) fn with_blobs<R>(
         &self,
         session: &mut Session,
         f: impl FnOnce(&[&[u8]]) -> Result<R, SessionError>,
     ) -> Result<R, SessionError> {
         let keys = self.keys();
-        if !session.giving_ram() {
+        if !card_first(session, self.shape.total) {
             return session.with_experts(&keys, f);
         }
         let solo = |key: &ExpertKey| !session.in_ram(*key) && crate::gpu::expert_cached(*key);

@@ -45,7 +45,7 @@ impl MissJob<'_> {
     }
 }
 
-/// Expert của lô mà RAM đã trả, card còn giữ. Giữ chúng suốt pha trượt để không phải đọc đĩa.
+/// Expert của lô mà RAM không có, card còn giữ (`card_first`). Giữ chúng suốt pha trượt để không phải đọc đĩa.
 struct Solo {
     at: Vec<bool>,
     keys: Vec<ExpertKey>,
@@ -53,13 +53,13 @@ struct Solo {
 }
 
 impl Solo {
-    fn hold(session: &Session, unique: &[ExpertKey], on_card: bool) -> Self {
+    fn hold(session: &Session, unique: &[ExpertKey], on: bool) -> Self {
         let mut solo = Self {
             at: vec![false; unique.len()],
             keys: Vec::new(),
             _holds: Vec::new(),
         };
-        if !on_card || !session.giving_ram() {
+        if !on {
             return solo;
         }
         for (at, &key) in solo.at.iter_mut().zip(unique) {
@@ -144,7 +144,8 @@ pub(crate) fn chunk_cpu(
         return Ok((vec![None; toks.len()], 0));
     }
     let budget = insert_budget();
-    let solo = Solo::hold(session, &unique, gbuf != 0);
+    let skip_ram = gbuf != 0 && card_first(session, cfg.n_layers * cfg.experts);
+    let solo = Solo::hold(session, &unique, skip_ram);
     let job = MissJob {
         toks,
         plans: &plans,
