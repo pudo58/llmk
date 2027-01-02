@@ -29,6 +29,19 @@ impl<T: Plain, const W: usize> Rows<T, W> {
 }
 
 impl LongState {
+    /// Tổng số byte của `raw` cho chuỗi `len` vị trí trên `slots` lớp, tính mà không cấp bộ nhớ.
+    pub(crate) fn disk_bytes(len: usize, compress: usize, slots: usize) -> Option<usize> {
+        use llmk_consts::decoder::exp::long::{LANE, LANE_BYTES};
+        let rows = len.div_ceil(BLOCK).checked_mul(slots)?;
+        let lanes = (len.checked_div(compress)?)
+            .div_ceil(LANE)
+            .div_ceil(BLOCK)
+            .checked_mul(slots)?;
+        let kv = rows.checked_mul(BLOCK * (KV_ROW + 4 * KV_HEADS))?;
+        let index = lanes.checked_mul(BLOCK * (LANE_BYTES + 4 * LANE))?;
+        kv.checked_add(index)
+    }
+
     /// Chuỗi `len` vị trí chưa có nội dung. `raw`: xem `LongSlot::raw`, mỗi lớp một phần tử.
     pub(crate) fn blank(len: usize, compress: usize, raw: &[Vec<f32>]) -> Self {
         let slots: Vec<LongSlot> = raw
@@ -73,4 +86,17 @@ impl LongState {
         }
         out
     }
+}
+
+#[test]
+fn disk_bytes_match_what_raw_holds() {
+    for len in [1, BLOCK, BLOCK + 1, BLOCK * 8 * 4 + 4] {
+        for loose in [vec![], vec![0f32; 128]] {
+            let long = LongState::blank(len, 4, &[loose.clone(), loose]);
+            let held: usize = long.raw().iter().map(|block| block.len()).sum();
+            assert_eq!(LongState::disk_bytes(len, 4, 2), Some(held), "{len}");
+        }
+    }
+    assert_eq!(LongState::disk_bytes(usize::MAX, 4, 2), None);
+    assert_eq!(LongState::disk_bytes(BLOCK, 0, 2), None);
 }

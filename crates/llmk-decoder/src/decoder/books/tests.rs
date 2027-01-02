@@ -21,6 +21,52 @@ fn the_oldest_documents_make_room() {
     assert_eq!(room(&[], 4 * GIB, 6 * GIB), None);
 }
 
+/// File bị thay bằng file của model khác, hoặc của mốc khác, thì không được dùng theo danh mục cũ.
+#[test]
+fn a_replaced_book_must_match_the_index() {
+    let path = std::env::temp_dir().join(format!("llmk-swap-{}.llmk-book", std::process::id()));
+    let mut head = Head {
+        model: 7,
+        small: HEAD as u64,
+        small_bytes: 0,
+        small_sum: 0,
+        marks: vec![(1, 1)],
+    };
+    std::fs::write(&path, head.write()).unwrap();
+    let (model, book) = glance(&path).unwrap();
+    assert!(open_book(&book, model).unwrap().is_some());
+    head.model += 1;
+    std::fs::write(&path, head.write()).unwrap();
+    assert!(open_book(&book, model).unwrap().is_none());
+    head.model = model;
+    head.marks[0].0 = 2;
+    std::fs::write(&path, head.write()).unwrap();
+    assert!(open_book(&book, model).unwrap().is_none());
+    std::fs::remove_file(path).unwrap();
+}
+
+/// Vị trí và độ dài phần nhỏ cộng lại tràn số thì file bị bỏ ngay lúc quét.
+#[test]
+fn book_ranges_cannot_wrap() {
+    let path = std::env::temp_dir().join(format!("llmk-wrap-{}.llmk-book", std::process::id()));
+    for (small, small_bytes) in [
+        (HEAD as u64 + 1, u64::MAX),
+        (HEAD as u64 - 8, 8),
+        (0, HEAD as u64),
+    ] {
+        let head = Head {
+            model: 7,
+            small,
+            small_bytes,
+            small_sum: 0,
+            marks: vec![(1, 1)],
+        };
+        std::fs::write(&path, head.write()).unwrap();
+        assert!(glance(&path).is_none(), "{small} {small_bytes}");
+    }
+    std::fs::remove_file(path).unwrap();
+}
+
 #[test]
 fn a_head_survives_the_trip_and_damage_is_seen() {
     let head = Head {

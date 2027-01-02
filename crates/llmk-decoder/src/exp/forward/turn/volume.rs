@@ -105,10 +105,14 @@ impl Volume {
         pen.0
     }
 
-    /// Chuỗi trống có đúng cỡ của `meta`, để đọc các khối lớn vào `pieces_mut`.
-    pub(crate) fn blank(exp: &ExpModel, meta: &[u8]) -> Option<Self> {
+    /// Chuỗi trống có đúng cỡ của `meta`, để đọc các khối lớn vào `pieces_mut`. `payload` là số byte khối lớn
+    /// file thật sự có: cỡ tính từ `meta` phải đúng bằng nó, nên bộ nhớ cấp ra không vượt cỡ file.
+    pub(crate) fn blank(exp: &ExpModel, meta: &[u8], payload: u64) -> Option<Self> {
         let cfg = &exp.cfg;
         let state = ExpState::new(cfg);
+        if state.compress == 0 {
+            return None;
+        }
         let recurrent = [&state.ssm_s, &state.ssm_conv]
             .map(|rows| rows.iter().map(|row| row.len() * 4).sum::<usize>());
         let slots = state.k_cache.len();
@@ -147,6 +151,11 @@ impl Volume {
         let last = marks.last()?;
         let sorted = marks.is_sorted_by(|a, b| a.tokens() < b.tokens());
         if !eye.0.is_empty() || !sorted || last.tokens() != tokens.len() {
+            return None;
+        }
+        let long = LongState::disk_bytes(tokens.len(), state.compress, slots)?;
+        let homes = marks.len().checked_mul(recurrent.iter().sum::<usize>())?;
+        if long.checked_add(homes)? as u64 != payload {
             return None;
         }
         Some(Self {

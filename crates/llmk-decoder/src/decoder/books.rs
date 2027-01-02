@@ -7,7 +7,7 @@
 //! sau cùng, vào file tạm rồi mới đổi tên.
 
 use std::fs::File;
-use std::io::{self, Seek, SeekFrom, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -18,7 +18,6 @@ use llmk_consts::decoder::decode::TURN_MARKS;
 use llmk_consts::decoder::decode::books::{
     GAIN, HEAD, LEAST, MAGIC, MOST, PIECE, READERS, SPARE, STALE, VERSION,
 };
-use llmk_core::RandomRead;
 
 /// Trộn từng 8 byte vào bốn dòng chạy song song. Để phát hiện file hỏng và so nhanh, không chống giả mạo.
 fn digest(bytes: &[u8]) -> u64 {
@@ -224,8 +223,9 @@ impl Books {
         }
         let since = Instant::now();
         let book = &mut self.found[i];
-        let volume = match read(&book.path, exp) {
-            Ok(volume) => volume,
+        let volume = match read(book, self.model, exp) {
+            Ok(Some(volume)) => volume,
+            Ok(None) => return None,
             Err(err) => {
                 llmk_env::say!(
                     "llmk: bỏ {} ({err})",
@@ -379,12 +379,12 @@ fn drop_stale(path: &Path) {
 
 /// Đọc phần đầu của một file: dấu model, và những gì cần để tìm nó.
 fn glance(path: &Path) -> Option<(u64, Book)> {
-    let about = std::fs::metadata(path).ok()?;
+    let mut file = File::open(path).ok()?;
+    let about = file.metadata().ok()?;
     let mut bytes = vec![0; HEAD];
-    let mut file = llmk_core::FileReader::open(path).ok()?;
-    file.read_at(0, &mut bytes).ok()?;
+    file.read_exact(&mut bytes).ok()?;
     let head = Head::read(&bytes)?;
-    if head.small + head.small_bytes != about.len() {
+    if head.small < HEAD as u64 || head.small.checked_add(head.small_bytes)? != about.len() {
         return None;
     }
     let book = Book {
@@ -451,43 +451,95 @@ fn write(dir: &Path, model: u64, volume: &Volume) -> io::Result<Book> {
     })
 }
 
-fn read(path: &Path, exp: &ExpModel) -> Result<Volume, String> {
-    let open = || llmk_core::FileReader::open(path).map_err(|err| err.to_string());
-    let broken = || llmk_env::tr!("file hỏng", "corrupt file").to_string();
-    let mut file = open()?;
+/// Đọc `piece` ở vị trí `at` của chính file đang mở, không đụng con trỏ chung của nó.
+fn read_piece(file: &File, at: u64, piece: &mut [u8]) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileExt;
+        file.read_exact_at(piece, at)
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::FileExt;
+        let mut done = 0;
+        while done < piece.len() {
+            let n = file.seek_read(&mut piece[done..], at + done as u64)?;
+            if n == 0 {
+                return Err(io::ErrorKind::UnexpectedEof.into());
+            }
+            done += n;
+        }
+        Ok(())
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (file, at, piece);
+        Err(io::ErrorKind::Unsupported.into())
+    }
+}
+
+/// Mở file của `book` và kiểm nó vẫn là file đã xếp vào danh mục: cùng model, cùng mốc, cùng cỡ. `None`: đường dẫn
+/// giờ là file khác, chẳng hạn một tiến trình chạy model khác vừa ghi đè.
+fn open_book(book: &Book, model: u64) -> Result<Option<(File, Head)>, String> {
+    let io = |err: io::Error| err.to_string();
+    let mut file = File::open(&book.path).map_err(io)?;
+    let size = file.metadata().map_err(io)?.len();
     let mut bytes = vec![0; HEAD];
-    file.read_at(0, &mut bytes).map_err(|e| e.to_string())?;
-    let head = Head::read(&bytes).ok_or_else(broken)?;
+    file.read_exact(&mut bytes).map_err(io)?;
+    let head =
+        Head::read(&bytes).ok_or_else(|| llmk_env::tr!("file hỏng", "corrupt file").to_string())?;
+    if head.model != model || head.marks != book.marks || size != book.bytes {
+        return Ok(None);
+    }
+    Ok(Some((file, head)))
+}
+
+/// `None`: xem `open_book`. Mọi khối được đọc từ chính file vừa kiểm, và chỉ cấp bộ nhớ theo những gì file có.
+fn read(book: &Book, model: u64, exp: &ExpModel) -> Result<Option<Volume>, String> {
+    let broken = || llmk_env::tr!("file hỏng", "corrupt file").to_string();
+    let io = |err: io::Error| err.to_string();
+    let Some((mut file, head)) = open_book(book, model)? else {
+        return Ok(None);
+    };
+    let payload = head.small.checked_sub(HEAD as u64).ok_or_else(broken)?;
+    if head.small.checked_add(head.small_bytes) != Some(book.bytes) {
+        return Err(broken());
+    }
     let mut small = vec![0; usize::try_from(head.small_bytes).map_err(|_| broken())?];
-    file.read_at(head.small, &mut small)
-        .map_err(|e| e.to_string())?;
+    file.seek(SeekFrom::Start(head.small)).map_err(io)?;
+    file.read_exact(&mut small).map_err(io)?;
     let (count, rest) = small.split_first_chunk::<8>().ok_or_else(broken)?;
     let count = usize::try_from(u64::from_le_bytes(*count)).map_err(|_| broken())?;
     if digest(&small) != head.small_sum || count > rest.len() {
         return Err(broken());
     }
     let (sums, meta) = rest.split_at(count);
-    let mut volume = Volume::blank(exp, meta).ok_or_else(broken)?;
+    let mut volume = Volume::blank(exp, meta, payload).ok_or_else(broken)?;
     let mut at = HEAD as u64;
     let mut jobs = Vec::new();
-    for (piece, sum) in volume.pieces_mut().into_iter().zip(sums.as_chunks::<8>().0) {
+    let pieces = volume.pieces_mut();
+    // Mỗi khối một mã kiểm: khối thiếu mã sẽ không được đọc và giữ nguyên số 0.
+    if pieces.len().checked_mul(8) != Some(count) {
+        return Err(broken());
+    }
+    for (piece, sum) in pieces.into_iter().zip(sums.as_chunks::<8>().0) {
         let bytes = piece.len() as u64;
         jobs.push((at, piece, u64::from_le_bytes(*sum)));
         at += bytes;
     }
-    if at != head.small || jobs.len() * 8 != count {
+    if at != head.small {
         return Err(broken());
     }
-    // Mỗi luồng một handle, lấy khối kế khi rảnh.
+    // Mỗi luồng lấy khối kế khi rảnh, đọc theo vị trí trên cùng một handle.
+    let file = &file;
     let queue = std::sync::Mutex::new(jobs.into_iter());
     let work = || -> Result<(), String> {
-        let mut file = open()?;
         loop {
             let next = queue.lock().unwrap_or_else(|e| e.into_inner()).next();
             let Some((at, piece, sum)) = next else {
                 return Ok(());
             };
-            file.read_at(at, piece).map_err(|err| err.to_string())?;
+            read_piece(file, at, piece).map_err(io)?;
             if digest(piece) != sum {
                 return Err(broken());
             }
@@ -499,7 +551,7 @@ fn read(path: &Path, exp: &ExpModel) -> Result<Volume, String> {
             .try_for_each(|run| run.join().unwrap_or_else(|_| Err(broken())))
     })?;
     debug_assert!(volume.pieces().iter().all(|piece| piece.len() <= PIECE));
-    Ok(volume)
+    Ok(Some(volume))
 }
 
 #[cfg(test)]
