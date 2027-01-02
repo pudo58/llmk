@@ -48,6 +48,11 @@ pub(crate) struct Ledger {
 }
 
 impl Ledger {
+    /// Địa chỉ gốc của mọi vùng chưa trả.
+    pub(crate) fn bases(&self) -> Vec<u64> {
+        self.live.keys().copied().collect()
+    }
+
     pub(crate) fn size_of(&self, ptr: u64) -> usize {
         self.live.get(&ptr).copied().unwrap_or(0)
     }

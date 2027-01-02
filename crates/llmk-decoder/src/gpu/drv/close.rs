@@ -83,6 +83,11 @@ impl Drop for Device {
                 unsafe { (self.api.host_free)(buf as *mut c_void) };
             }
         }
+        // Vùng còn trong sổ là vùng chưa ai trả, như bản phác LM head và K/V của lớp khách: trả nốt, để
+        // context còn sống sau `Device` này không giữ chúng mãi.
+        for ptr in self.mem.bases() {
+            self.free_ptr(ptr);
+        }
         if self.stream != 0 {
             // SAFETY: stream do open tạo, mọi kernel đã sync trước khi drop.
             unsafe { (self.api.stream_destroy)(self.stream as *mut c_void) };

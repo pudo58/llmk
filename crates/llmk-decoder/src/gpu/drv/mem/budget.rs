@@ -96,6 +96,20 @@ fn budget_depends_only_on_card_size() {
     assert_eq!(auto_budget(1280 * MIB), 0);
 }
 
+/// Sổ chỉ nhận địa chỉ gốc còn giữ: vùng đã trả và địa chỉ nằm giữa một khối không có trong đó.
+#[test]
+fn the_ledger_lists_only_live_bases() {
+    let mut ledger = Ledger::default();
+    for ptr in [1024, 2048, 4096, 8192] {
+        ledger.take(ptr, 512);
+    }
+    ledger.give(2048);
+    assert_eq!(ledger.size_of(1024 + 256), 0);
+    let mut bases = ledger.bases();
+    bases.sort_unstable();
+    assert_eq!(bases, [1024, 4096, 8192]);
+}
+
 #[test]
 fn fixed_ledger_counts_pages_and_hides_driver_oom() {
     let oom = || GpuError::cuda(CUDA_OOM, "hết");

@@ -505,7 +505,10 @@ impl Drop for Runtime {
             .chain(self.ckpt.iter().flatten().copied())
             .collect();
         for ptr in ptrs {
-            self.dev.free_ptr(ptr);
+            // Ma trận xếp chung một khối có địa chỉ nằm giữa khối: chỉ địa chỉ gốc mới trả được.
+            if self.dev.mem.size_of(ptr) > 0 {
+                self.dev.free_ptr(ptr);
+            }
         }
     }
 }
