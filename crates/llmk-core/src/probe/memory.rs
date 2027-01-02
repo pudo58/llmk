@@ -60,41 +60,49 @@ fn linux_memory() -> io::Result<MemoryStatus> {
 
 /// Giới hạn và mức dùng RAM của cgroup chứa tiến trình (container như Docker, RunPod).
 /// `/proc/meminfo` trong container báo RAM của cả máy chủ, nên phải chặn theo cgroup.
-/// Mức dùng trừ page cache không hoạt động (`inactive_file`), vì kernel thu hồi được nó;
-/// nếu không, file model vừa đọc làm RAM trống trông như bằng 0.
+/// Mức dùng đã trừ page cache, xem `cgroup_used`.
 /// `None` khi không có giới hạn. Đọc cgroup v2 trước, rồi v1.
 #[cfg(target_os = "linux")]
 fn cgroup_memory() -> Option<(u64, u64)> {
     let read =
         |path: &str| -> Option<u64> { std::fs::read_to_string(path).ok()?.trim().parse().ok() };
-    let stat_kb = |path: &str, key: &str| -> u64 {
-        let text = std::fs::read_to_string(path).unwrap_or_default();
-        text.lines()
-            .find_map(|line| line.strip_prefix(key)?.trim().parse().ok())
-            .unwrap_or(0)
-    };
     let groups = [
         (
             "/sys/fs/cgroup/memory.max",
             "/sys/fs/cgroup/memory.current",
             "/sys/fs/cgroup/memory.stat",
-            "inactive_file ",
+            ["inactive_file", "active_file"],
         ),
         (
             "/sys/fs/cgroup/memory/memory.limit_in_bytes",
             "/sys/fs/cgroup/memory/memory.usage_in_bytes",
             "/sys/fs/cgroup/memory/memory.stat",
-            "total_inactive_file ",
+            ["total_inactive_file", "total_active_file"],
         ),
     ];
-    for (max, cur, stat, key) in groups {
+    for (max, cur, stat, keys) in groups {
         // "max" (v2) không parse được: không giới hạn. v1 không giới hạn là số cực lớn.
         if let Some(limit) = read(max).filter(|&v| v < 1 << 60) {
-            let used = read(cur).unwrap_or(0).saturating_sub(stat_kb(stat, key));
-            return Some((limit, used));
+            let stat = std::fs::read_to_string(stat).unwrap_or_default();
+            return Some((limit, cgroup_used(read(cur).unwrap_or(0), &stat, keys)));
         }
     }
     None
+}
+
+/// Mức dùng của cgroup sau khi trừ page cache ở cả hai danh sách `keys` của `memory.stat`:
+/// kernel thu hồi được cả hai. File model đọc lần đầu nằm ở `inactive_file`, đọc lại thì sang
+/// `active_file`; chỉ trừ danh sách đầu thì sau vài lượt chạy RAM trống trông như còn một nửa.
+/// Vùng tmpfs và trang bị khoá nằm ở danh sách khác nên vẫn tính là đang dùng.
+#[cfg(any(target_os = "linux", test))]
+fn cgroup_used(current: u64, stat: &str, keys: [&str; 2]) -> u64 {
+    let cache: u64 = stat
+        .lines()
+        .filter_map(|line| line.split_once(' '))
+        .filter(|(key, _)| keys.contains(key))
+        .filter_map(|(_, value)| value.trim().parse::<u64>().ok())
+        .sum();
+    current.saturating_sub(cache)
 }
 
 #[cfg(target_os = "linux")]
@@ -189,4 +197,28 @@ fn windows_memory() -> io::Result<MemoryStatus> {
         available_bytes: status.avail_phys,
         total_bytes: status.total_phys,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::cgroup_used;
+
+    /// Số thật của một container 24 GB sau vài lượt chạy: phần lớn file model đã sang `active_file`.
+    #[test]
+    fn page_cache_on_both_lists_is_not_counted_as_used() {
+        let stat = "anon 77946880\nfile 13164990464\nshmem 8192\ninactive_anon 19378176\n\
+                    active_anon 58449920\ninactive_file 1902243840\nactive_file 11262738432\n";
+        let used = cgroup_used(13_337_980_928, stat, ["inactive_file", "active_file"]);
+        assert_eq!(used, 13_337_980_928 - 1_902_243_840 - 11_262_738_432);
+        assert!(used < 200 << 20);
+    }
+
+    #[test]
+    fn cgroup_v1_names_and_missing_lines() {
+        let stat = "total_inactive_file 100\ntotal_active_file 50\ninactive_file 7\n";
+        let keys = ["total_inactive_file", "total_active_file"];
+        assert_eq!(cgroup_used(1000, stat, keys), 850);
+        assert_eq!(cgroup_used(1000, "", keys), 1000);
+        assert_eq!(cgroup_used(100, stat, keys), 0);
+    }
 }
