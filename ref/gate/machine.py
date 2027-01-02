@@ -44,12 +44,6 @@ def stamp(model):
     return {"bytes": size, "sum": digest.hexdigest()}
 
 
-def alive(pid):
-    if os.name == "nt":
-        return f'"{pid}"' in text("tasklist", "/FI", f"PID eq {pid}", "/FO", "CSV", "/NH")
-    return Path(f"/proc/{pid}").exists()
-
-
 def others():
     """Các tiến trình llmk khác: chúng giữ VRAM nên lượt kiểm sẽ thiếu chỗ."""
     if os.name == "nt":
@@ -60,19 +54,17 @@ def others():
 
 @contextlib.contextmanager
 def lock():
+    """Giữ khoá đến khi đóng file. Không xoá đường dẫn vì tiến trình khác có thể đã mở nó."""
     path = Path(tempfile.gettempdir()) / "llmk-check.lock"
-    while True:
+    with path.open("a+b") as handle:
+        handle.seek(0)
         try:
-            handle = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-            break
-        except FileExistsError:
-            pid = path.read_text().strip()
-            if pid.isdigit() and alive(int(pid)):
-                raise SystemExit(f"một lượt kiểm khác đang chạy (tiến trình {pid})") from None
-            path.unlink(missing_ok=True)
-    os.write(handle, str(os.getpid()).encode())
-    os.close(handle)
-    try:
+            if os.name == "nt":
+                import msvcrt
+                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except (BlockingIOError, PermissionError):
+            raise SystemExit("một lượt kiểm khác đang chạy / another check is running") from None
         yield
-    finally:
-        path.unlink(missing_ok=True)
