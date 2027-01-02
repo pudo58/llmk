@@ -42,6 +42,30 @@ fn file_round_trips() {
 }
 
 #[test]
+fn tune_only_accepts_performance_settings() {
+    let good = TuneFile {
+        entries: vec![entry(key())],
+    }
+    .render();
+    for name in [
+        "LLMK_HABIT",
+        "LLMK_BOOKS",
+        "LLMK_ROUTE_TRACE",
+        "LLMK_LOGITS_DUMP",
+        "LLMK_TEST_GPU",
+        "LLMK_PROFILE",
+        "LLMK_TIMING",
+    ] {
+        let text = good.replace("\nend\n", &format!("\nset={name}=1\nend\n"));
+        assert!(TuneFile::parse(&text).is_err(), "{name}");
+    }
+    for (var, value) in GPU_TRIALS {
+        check_setting(var.name, value).unwrap();
+    }
+    check_setting("LLMK_THREADS", "1").unwrap();
+}
+
+#[test]
 fn damaged_files_are_rejected_whole() {
     let good = TuneFile {
         entries: vec![entry(key())],

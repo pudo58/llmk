@@ -1,5 +1,38 @@
 pub const MAGIC: &str = "llmk-tune 1";
 
+/// Chỉ nhận tham số hiệu năng từ file đặt cạnh model.
+pub const TUNABLE: &[&llmk_env::Var] = &{
+    use llmk_env::*;
+    [
+        &THREADS,
+        &LOAD_READ,
+        &PAR_READ,
+        &READ_GAP,
+        &READ_RUN,
+        &ROW_READ,
+        &PREFILL_BATCH,
+        &PREFILL_TAIL,
+        &PREFILL_WARM,
+        &PREFILL_GPU,
+        &GPU_PLE_READ,
+        &GPU_HC_MMA,
+        &GPU_DENSE_WINDOW,
+        &GPU_MOE_MMA_MIN,
+        &GPU_EXPERT_CAP,
+        &GPU_KV_STEP,
+        &GPU_INSERT,
+        &GPU_ADMIT,
+        &GPU_G1,
+        &GPU_G3,
+        &GPU_G4,
+        &GPU_FLOW,
+        &VERIFY,
+        &GPU_PIN_RAM,
+        &GPU_PREFETCH_RING,
+        &GPU_PREFETCH_MAX,
+    ]
+};
+
 /// Cấu hình thử mặc định trên GPU. Mỗi mục khác mặc định đúng một biến.
 pub const GPU_TRIALS: &[(&llmk_env::Var, &str)] = &[
     (&llmk_env::VERIFY, "14"),

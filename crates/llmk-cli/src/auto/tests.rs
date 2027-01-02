@@ -49,6 +49,28 @@ fn serve_gets_a_context_without_a_prompt() {
 }
 
 #[test]
+fn failed_wide_probe_keeps_the_working_budget() {
+    let base = AutoRam {
+        budget: 100,
+        mode: ExpertMode::Preload,
+        over: 0,
+        missing: 0,
+        machine_fits: true,
+    };
+    let lru = AutoRam {
+        mode: ExpertMode::Lru,
+        ..base
+    };
+    assert_eq!(
+        wider(base, 4, 32, |_| Err(Stop::Data(String::new()))),
+        (base, 4)
+    );
+    assert_eq!(wider(lru, 4, 32, |_| panic!()), (lru, 4));
+    assert_eq!(wider(base, 4, 32, |_| Ok(lru)), (base, 4));
+    assert_eq!(wider(base, 4, 32, |_| Ok(base)), (base, 32));
+}
+
+#[test]
 fn advice_matches_the_machine() {
     let got = |mode, over: u64, missing: u64, machine_fits| AutoRam {
         budget: 22 << 30,

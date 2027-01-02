@@ -90,6 +90,15 @@ impl Draft {
 fn check_setting(name: &str, value: &str) -> Result<&'static llmk_env::Var, String> {
     let var = llmk_env::find(name)
         .ok_or_else(|| llmk_env::text!("{name}: biến không tồn tại", "{name}: no such variable"))?;
+    if !llmk_consts::cli::tune::TUNABLE
+        .iter()
+        .any(|v| v.name == name)
+    {
+        return Err(llmk_env::text!(
+            "{name}: không phải tham số hiệu năng cho tune",
+            "{name}: not a performance setting for tune"
+        ));
+    }
     if value.trim().is_empty() {
         return Err(llmk_env::text!(
             "{name}: thiếu giá trị",

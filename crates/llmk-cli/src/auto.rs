@@ -154,10 +154,7 @@ fn pick_budget(
     let mut got = budget(job.ctx)?;
     let wide_ctx = SERVE_WIDE.min(most);
     if open && job.auto.ctx && job.gpu && wide_ctx > job.ctx {
-        let wide = budget(wide_ctx)?;
-        if wide.mode == ExpertMode::Preload {
-            (got, job.ctx) = (wide, wide_ctx);
-        }
+        (got, job.ctx) = wider(got, job.ctx, wide_ctx, budget);
     }
     if job.gpu && job.ctx > most {
         llmk_env::say!(
@@ -176,6 +173,22 @@ fn pick_budget(
         eprintln!("llmk: {advice}");
     }
     Ok(())
+}
+
+/// Chỉ mở rộng ngữ cảnh nếu vẫn nạp được toàn bộ model.
+fn wider(
+    got: AutoRam,
+    ctx: u32,
+    wide: u32,
+    budget: impl FnOnce(u32) -> Result<AutoRam, Stop>,
+) -> (AutoRam, u32) {
+    if got.mode == ExpertMode::Preload
+        && let Ok(next) = budget(wide)
+        && next.mode == ExpertMode::Preload
+    {
+        return (next, wide);
+    }
+    (got, ctx)
 }
 
 fn ram_line(got: &AutoRam) -> String {
