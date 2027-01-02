@@ -90,7 +90,7 @@ cargo build --release
 | Platform | CPU | GPU |
 | --- | --- | --- |
 | Windows x86-64 | ✅ AVX2/FMA with scalar fallback | ✅ |
-| Linux x86-64 | ✅ | ✅ Run on RTX 4090 and L40 |
+| Linux x86-64 | ✅ | ✅ Run on RTX 4090, L40 and RTX PRO 4000 Blackwell |
 | Linux aarch64 | ✅ Builds, scalar path | ⚠️ Builds, not run |
 
 Cards older than Ampere (RTX 20xx, GTX 16xx) do not work. In a Linux container the RAM budget follows the container's memory limit.

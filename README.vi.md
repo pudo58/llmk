@@ -88,7 +88,7 @@ cargo build --release
 | Nền tảng | CPU | Card |
 | --- | --- | --- |
 | Windows x86-64 | ✅ AVX2/FMA, có đường scalar dự phòng | ✅ |
-| Linux x86-64 | ✅ | ✅ Đã chạy trên RTX 4090 và L40 |
+| Linux x86-64 | ✅ | ✅ Đã chạy trên RTX 4090, L40 và RTX PRO 4000 Blackwell |
 | Linux aarch64 | ✅ Biên dịch được, đường scalar | ⚠️ Biên dịch được, chưa chạy |
 
 Card cũ hơn Ampere (RTX 20xx, GTX 16xx) không dùng được. Trong container Linux, trần RAM theo giới hạn bộ nhớ của container.

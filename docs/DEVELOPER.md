@@ -226,7 +226,7 @@ Pick groups by name, as in `ref/check.py code unit`, and texts with `--only docs
 
 **Changing the last digits on purpose** requires the `kl` group. Four FP32 variants that differ only in the order of additions show how much noise is unavoidable, and a new build may not deviate more than that: at most 60 steps over the ceiling, 4 texts over the mean, 8 new top-token errors. **Do not relax these.** The current build already uses 54.5 / 3.0 / 7.0. Once it passes, store the new hashes with `--save --exe PASSING_BUILD` and record the KL numbers in the patch.
 
-**Other machines.** Hashes are tied to the card and CPU. On a machine without hashes, compare with a build of `main`: `ref/check.py prompts configs --old llmk-main.exe`.
+**Other machines.** Hashes are tied to the card and CPU. On a machine without hashes, compare with a build of `main`: `ref/check.py prompts configs --old llmk-main.exe`. The `kl` group is the same: the FP32 run depends on the card and CPU, so on another machine it reports that the FP32 run no longer matches the locked one. On 2 January 2027, on an RTX PRO 4000 Blackwell 24 GB with an EPYC 7443 (Linux, container with 24 GB of RAM), hashes were taken with `--save`; on the next run `prompts`, `loading` and `configs` all matched, and `unit` and `chat` passed. None of its hashes equals one from the RTX 4060.
 
 **Not covered automatically:** Qwen3.6, dense models, CPU runs, routers other than 256/8, and the GPU on Linux. If you change shared code, compare these by hand. `ref/sub/make_sub.py` cuts small models for testing, and `ref/sub/make_qwen3.py` makes a random-weight `qwen3moe` model.
 
@@ -300,14 +300,14 @@ On the card: the RTX 4060 has 272 GB/s of VRAM bandwidth on paper and large GEMV
 
 **Measuring the coefficients on another machine: `llmk tune --costs`** (`llmk-cli/src/tune/costs.rs`). Each measurement round runs three `llmk serve` sessions over the same 40 `next` turns, each reading 24 tokens and writing 8: a baseline with a KV step of 4,096, a session with a step of 256, and one with the expert cache cut to 3/4. The baseline then runs 24 more turns that read 8 to 128 tokens. `LLMK_GPU_KV_STEP` forces the KV step.
 
-| Coefficient | How it is measured | RTX 4060, 2 January 2027, context of 1,400–2,600 tokens |
-| --- | --- | --- |
-| `R` | How much slower a turn is when only the step-256 session grows the KV cache, against the same turn of the baseline, minus the median difference of the turns with no growth. The card reports the KV capacity in the `kv_cap` field of the `LLMK_GPU_MEM` line | 22 ms (19.8–24.4 over three rounds of 5 growths each). A separate single round gave 14.1 |
-| `c` | The extra time of the small-cache session, divided by the tokens and by the cache bytes removed | 7.6e-10 ms (7.4–7.8e-10 over three runs of three rounds). A separate single round gave 5.3e-10 |
-| `a` | The baseline turns that read up to 32 tokens: total seconds over total tokens | 10.4 ms |
-| `F`, `b` | The turns that read 48 to 128 tokens: a straight-line fit | 272–289 ms and 2.3–2.4 ms |
+| Coefficient | How it is measured | RTX 4060, 2 January 2027, context of 1,400–2,600 tokens | RTX PRO 4000 Blackwell 24 GB, Linux, same day |
+| --- | --- | --- | --- |
+| `R` | How much slower a turn is when only the step-256 session grows the KV cache, against the same turn of the baseline, minus the median difference of the turns with no growth. The card reports the KV capacity in the `kv_cap` field of the `LLMK_GPU_MEM` line | 22 ms (19.8–24.4 over three rounds of 5 growths each). A separate single round gave 14.1 | 20 ms (18.8–23.9) |
+| `c` | The extra time of the small-cache session, divided by the tokens and by the cache bytes removed | 7.6e-10 ms (7.4–7.8e-10 over three runs of three rounds). A separate single round gave 5.3e-10 | 3.5e-11 ms (3.3–4.7e-11) |
+| `a` | The baseline turns that read up to 32 tokens: total seconds over total tokens | 10.4 ms | 5.1 ms |
+| `F`, `b` | The turns that read 48 to 128 tokens: a straight-line fit | 272–289 ms and 2.3–2.4 ms | 149 ms (141–167) and 1.8 ms |
 
-These numbers put the break-even at 34–36 tokens, in line with `STEP_MAX` = 32, and give a KV step of 1,024 at a short context. The default stays at 2,048, because of three things a short measurement does not see:
+These numbers put the break-even at 34–36 tokens, in line with `STEP_MAX` = 32, and give a KV step of 1,024 at a short context. On the 24 GB card that holds every expert the break-even is 44 tokens and the KV step 4,096: `c` is about 20 times smaller, because a cache cut by a quarter still holds 8,407 of the 10,240 experts. The default stays at 2,048, between the two machines. On the RTX 4060 there are also three things a short measurement does not see:
 
 - `R` grows with the context: 22 ms at about 2,000 tokens, 50 ms at about 10,000. Single growths differ too: five in a row cost 0, 22, 9, 30 and 31 ms, and two pairs of sessions gave nearly the same sequence.
 - `c` is higher than the price of the last byte, because time against cache size is a convex curve. Removing the first 459 slots costs 8.0e-10 ms per byte, the next 765 slots 1.3e-9 ms.
@@ -327,6 +327,8 @@ Do not compute `R` from the total time of the two sessions: a single turn can be
 | Qwen3.6, reading `docs_4000` | 1,317 tokens/s | 3 pairs, 2026-12-17 |
 | RTX 4090, Linux, reading `docs_4000` | 2,570 tokens/s | 2026-12-23 |
 | RTX 4090, Linux, writing | 156–179 tokens/s | card holds every expert, before the LM head sketch |
+| RTX PRO 4000 Blackwell 24 GB, Linux, reading `docs_4000` | 2,752 tokens/s (2,654–2,766) | 5 runs, 2027-01-02, container with 24 GB of RAM, card holds every expert |
+| RTX PRO 4000 Blackwell, Linux, writing | 129 tokens/s (128–130) | same session, 160 tokens; 140 after a 500-token prompt, 130 on repeated text |
 
 **Largest gains in reading.** Each row is its own session; do not chain them.
 
@@ -459,9 +461,12 @@ Read this before trying a new idea. Numbers are tokens/s unless noted.
 - Several tokens are not guessed at once in conversations over 16,384 tokens.
 - Giving back RAM pauses the answer for 1 to 3 seconds, mostly in `DiscardVirtualMemory` and unpinning.
 - On the relay path `LLMK_PROFILE` prints only `relay_ms`, so `ref/decode_cache_check.py --profile` may fail to parse it. Inferred from the code, not run.
-- Constants tuned on the RTX 4060 (PLE reader threads, window size, experts copied ahead, `R` and `c` of the KV growth step) have not been measured on larger cards. `llmk tune --costs` measures `R`, `c`, `a`, `b` and `F` on any machine, but has only been run on the RTX 4060.
+- Constants tuned on the RTX 4060 (PLE reader threads, window size, experts copied ahead) have not been measured on larger cards. `llmk tune --costs` has measured `R`, `c`, `a`, `b` and `F` on the RTX 4060 and on an RTX PRO 4000 Blackwell 24 GB.
+- The first sequence after opening grows the KV cache in steps of 256, later sequences in steps of 2,048: `attention_dense` and `relay_kv` reserve KV space without calling `kv_step_set`. Only VRAM use differs, not the results.
+- On a 24 GB card that holds every expert, when RAM holds only part of the model, reading `docs_4000` drops to 730–820 tokens/s from 2,750. Whether the time goes to reading experts again or to reading PLE rows has not been looked at.
+- The `kl` group only runs on the machine its FP32 hashes were taken on.
 - On Windows every KV growth leaves about 23 MiB of VRAM that is not reused. The cause is not known, and it has not been measured on Linux.
-- Not measured: the current prompt reader on Linux, unbuffered opening on a spinning disk, Qwen3.6 after 17 December.
+- Not measured: unbuffered opening on a spinning disk, Qwen3.6 after 17 December.
 - Cards before Ampere, several cards, images, NFC.
 - The `llmk tune` key does not include `--ctx`.
 

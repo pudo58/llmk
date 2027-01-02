@@ -88,7 +88,7 @@ cargo build --release
 | 平台 | CPU | 显卡 |
 | --- | --- | --- |
 | Windows x86-64 | ✅ AVX2/FMA，带标量回退 | ✅ |
-| Linux x86-64 | ✅ | ✅ 已在 RTX 4090 和 L40 上运行 |
+| Linux x86-64 | ✅ | ✅ 已在 RTX 4090、L40 和 RTX PRO 4000 Blackwell 上运行 |
 | Linux aarch64 | ✅ 可编译，标量路径 | ⚠️ 可编译，尚未运行 |
 
 早于 Ampere 的显卡（RTX 20xx、GTX 16xx）无法使用。在 Linux 容器中，内存预算遵循容器的内存限制。
