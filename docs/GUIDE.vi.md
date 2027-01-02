@@ -299,7 +299,7 @@ quit                         -> thoát
 
 Expert nằm trên card tính trên card, expert khác tính trên CPU, và hai bên làm tròn khác nhau. Vì vậy cùng một câu hỏi có thể cho câu trả lời hơi khác giữa hai lần chạy, tuỳ VRAM lúc đó còn trống bao nhiêu.
 
-Cần trùng hẳn thì đặt `LLMK_DETERMINISTIC=1`. llmk dùng một ngân sách VRAM cố định (RTX 4060: 6.784 MiB) thay cho số trống lúc chạy, và báo lỗi thay vì đổi cách tính khi thiếu chỗ. Viết chậm hơn vài phần trăm, và các tính năng giữ hội thoại, đọc trước, nhường máy, nhớ thói quen đều tắt. So hai máy khác dung lượng card thì đặt cùng `LLMK_GPU_VRAM_LIMIT`.
+Cần trùng hẳn thì đặt `LLMK_DETERMINISTIC=1`. llmk dùng một ngân sách VRAM cố định (RTX 4060: 6.784 MiB) thay cho số trống lúc chạy, và báo lỗi thay vì đổi cách tính khi thiếu chỗ. Viết chậm hơn vài phần trăm, và các tính năng giữ hội thoại, đọc trước, nhường máy, nhớ thói quen đều tắt. Card chứa đủ mọi expert cũng không nạp sẵn chúng: expert lên card khi được dùng, như trên card nhỏ. So hai máy khác dung lượng card thì đặt cùng `LLMK_GPU_VRAM_LIMIT`.
 
 **So logits.** Thêm `--force-ids FILE` (đúng `--max-new` ID) vào `run` hoặc `bench` và đặt `LLMK_LOGITS_DUMP` tới một file mới. Mỗi bước tính logits rồi nối ID ép vào, nên hai bản được so trên cùng một chuỗi. Nhiều prompt trong một lần mở model thì dùng `bench --gate-list jobs.tsv`: mỗi dòng ba đường dẫn cách nhau bằng tab là prompt, ID ép và file dump mới.
 

@@ -70,6 +70,9 @@ pub(crate) fn settle_route(
 
 /// Card chứa được mọi expert của model thì nạp nốt expert còn thiếu, theo lớp rồi ID. Trả số
 /// expert đã nạp; 0 khi card không đủ chỗ hoặc đã đủ.
+///
+/// `LLMK_DETERMINISTIC` không nạp nốt. Ngân sách VRAM cố định của chế độ đó có thể chỉ vừa gần đủ, và
+/// nạp tới khi hết chỗ thì tập expert trên card tuỳ vào các lần cấp trước: chuỗi đầu khác chuỗi sau `reset`.
 pub(crate) fn fill_card(
     session: &mut Session,
     cfg: &ExpConfig,
@@ -77,7 +80,7 @@ pub(crate) fn fill_card(
 ) -> Result<usize, ExpError> {
     const CHUNK: usize = 32;
     let total = layers.len() * cfg.experts;
-    if crate::gpu::card_missing(total) == 0 {
+    if llmk_env::DETERMINISTIC.on() || crate::gpu::card_missing(total) == 0 {
         return Ok(0);
     }
     let started = std::time::Instant::now();

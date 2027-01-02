@@ -299,7 +299,7 @@ quit                         -> exits
 
 Experts held on the card are computed on the card and the others on the CPU, and the two round differently. The same question can therefore get a slightly different answer from one run to the next, depending on how much VRAM happens to be free.
 
-Set `LLMK_DETERMINISTIC=1` when you need identical results. llmk then uses a fixed VRAM budget (6,784 MiB on an RTX 4060) instead of what is free at the time, and reports an error rather than switching to another computation path when space runs out. Writing is a few percent slower, and keeping conversations, reading ahead, sharing the machine and learning habits are all off. To compare two machines with different cards, set the same `LLMK_GPU_VRAM_LIMIT`.
+Set `LLMK_DETERMINISTIC=1` when you need identical results. llmk then uses a fixed VRAM budget (6,784 MiB on an RTX 4060) instead of what is free at the time, and reports an error rather than switching to another computation path when space runs out. Writing is a few percent slower, and keeping conversations, reading ahead, sharing the machine and learning habits are all off. A card large enough for every expert does not preload them either: experts go to the card as they are used, as on a small card. To compare two machines with different cards, set the same `LLMK_GPU_VRAM_LIMIT`.
 
 **Comparing logits.** Add `--force-ids FILE` (exactly `--max-new` ids) to `run` or `bench` and point `LLMK_LOGITS_DUMP` at a new file. Each step computes logits and then appends the forced id, so two builds are compared on the same sequence. For many prompts in one session use `bench --gate-list jobs.tsv`: three tab-separated paths per line, for the prompt, the forced ids and a new dump file.
 
