@@ -267,6 +267,20 @@ impl LayerRuntime for Runtime {
         let away = self.layers.away(layer);
         let cell = self.guest_put(session, layer)?;
         self.dev.guest_enter(cell)?;
+        // K/V trước, ma trận sau: thiếu VRAM cho K/V thì lớp chưa được coi là ở trên card, và chạy trên CPU.
+        // `leave` đưa K/V cũ về lại ô.
+        if away[0] {
+            if self.dev.attn_kv.len() <= layer {
+                self.dev.attn_kv.resize(layer + 1, (0, 0, 0));
+            }
+            let (ptr, cap) = std::mem::take(&mut self.layers.kv[cell]);
+            self.dev.attn_kv[layer] = (ptr, cap, 0);
+            if cap < need {
+                self.make_free((need.next_multiple_of(256) * kv_dim * 4) as u64 + RESERVE)?;
+                // FP16: một hàng chiếm chỗ của nửa số f32.
+                self.dev.attn_kv_reserve(layer, need, kv_dim / 2, false)?;
+            }
+        }
         let base = self.dev.guest_at(cell);
         let mats = self.layers.mats[layer].iter();
         for mat in mats.filter(|mat| away[mat.part]) {
@@ -277,19 +291,6 @@ impl LayerRuntime for Runtime {
                 kind: mat.kind,
             };
             self.resident.insert(mat.key, on_card);
-        }
-        if !away[0] {
-            return Ok(());
-        }
-        if self.dev.attn_kv.len() <= layer {
-            self.dev.attn_kv.resize(layer + 1, (0, 0, 0));
-        }
-        let (ptr, cap) = std::mem::take(&mut self.layers.kv[cell]);
-        self.dev.attn_kv[layer] = (ptr, cap, 0);
-        if cap < need {
-            self.make_free((need.next_multiple_of(256) * kv_dim * 4) as u64 + RESERVE)?;
-            // FP16: một hàng chiếm chỗ của nửa số f32.
-            self.dev.attn_kv_reserve(layer, need, kv_dim / 2, false)?;
         }
         Ok(())
     }
