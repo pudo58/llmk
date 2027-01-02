@@ -19,6 +19,9 @@ pub mod read {
 
     /// Tổng byte mảng chuỗi giữ trong một lần mở, kể cả tiền tố độ dài.
     pub const MAX_KEPT_STRING_BYTES: u64 = 32 * 1024 * 1024;
+
+    /// Tổng byte giữ lại cho khoá, tên tensor, chuỗi và mảng trong một file.
+    pub const MAX_META_BYTES: u64 = 64 * 1024 * 1024;
 }
 
 pub const MAGIC: u32 = 0x4655_4747;

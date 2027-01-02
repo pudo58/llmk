@@ -51,6 +51,15 @@ fn cooled_experts_leave_first() {
 }
 
 #[test]
+fn duplicate_misses_do_not_reserve_two_slots() {
+    let mut cache = ExpertCache::new(reader(), 2);
+    let key = |expert| ExpertKey { layer: 0, expert };
+    assert!(cache.reserve_batch(&[key(1), key(1)], 16).is_err());
+    let batch = cache.reserve_batch(&[key(1), key(2)], 16).unwrap();
+    cache.abort_batch(batch);
+}
+
+#[test]
 fn acquire_batch_matches_sequential_acquire() {
     let mut seq = ExpertCache::new(reader(), 3);
     let mut bat = ExpertCache::new(reader(), 3);

@@ -9,13 +9,15 @@ use super::index::{GgufIndex, MetaValue, TensorInfo};
 use super::layout::{align_up, alignment_of, validate_ranges};
 use super::{MAGIC, VERSION};
 use llmk_consts::engine::gguf::read::{
-    MAX_ARRAY, MAX_DIMS, MAX_KEPT_ARRAY_BYTES, MAX_KEPT_STRING_BYTES, MAX_KV, MAX_META_DEPTH,
-    MAX_META_ELEMS, MAX_STRING, MAX_TENSORS,
+    MAX_ARRAY, MAX_DIMS, MAX_KEPT_ARRAY_BYTES, MAX_KEPT_STRING_BYTES, MAX_KV, MAX_META_BYTES,
+    MAX_META_DEPTH, MAX_META_ELEMS, MAX_STRING, MAX_TENSORS,
 };
 
 struct Track<R> {
     inner: R,
     pos: u64,
+    file_len: u64,
+    meta_bytes_left: u64,
     meta_elems_left: u64,
     string_bytes_left: u64,
 }
@@ -41,8 +43,37 @@ impl<R: Read> Track<R> {
         Ok(u64::from_le_bytes(buf))
     }
 
+    fn remaining(&self, n: u64) -> Result<(), GgufError> {
+        if n > self.file_len.saturating_sub(self.pos) {
+            return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof).into());
+        }
+        Ok(())
+    }
+
+    fn keep(&mut self, n: u64) -> Result<(), GgufError> {
+        self.meta_bytes_left = self.meta_bytes_left.checked_sub(n).ok_or_else(|| {
+            GgufError::Limit(llmk_env::text!(
+                "metadata giữ lại vượt {MAX_META_BYTES} byte",
+                "retained metadata exceeds {MAX_META_BYTES} bytes"
+            ))
+        })?;
+        Ok(())
+    }
+
     fn bytes(&mut self, n: usize) -> Result<Vec<u8>, GgufError> {
-        let mut buf = vec![0u8; n];
+        self.remaining(n as u64)?;
+        self.keep(n as u64)?;
+        let mut buf = Vec::new();
+        buf.try_reserve_exact(n).map_err(|_| {
+            GgufError::Limit(
+                llmk_env::tr!(
+                    "không đủ bộ nhớ cho metadata",
+                    "not enough memory for metadata"
+                )
+                .into(),
+            )
+        })?;
+        buf.resize(n, 0);
         self.read_exact(&mut buf)?;
         Ok(buf)
     }
@@ -74,6 +105,8 @@ impl<R: Read> Track<R> {
                 continue;
             }
             let size = 8 + len;
+            self.remaining(len)?;
+            self.keep(size)?;
             self.string_bytes_left = self.string_bytes_left.checked_sub(size).ok_or_else(|| {
                 GgufError::Limit(
                     llmk_env::tr!(
@@ -146,9 +179,12 @@ impl<R: Read> Track<R> {
             let nbytes = len.checked_mul(size).ok_or(GgufError::Overflow)?;
             if nbytes <= MAX_KEPT_ARRAY_BYTES {
                 let n = usize::try_from(nbytes).map_err(|_| GgufError::Overflow)?;
-                let mut buf = vec![0u8; n];
-                self.read_exact(&mut buf)?;
-                buf
+                if depth == 0 {
+                    self.bytes(n)?
+                } else {
+                    self.discard(nbytes)?;
+                    Vec::new()
+                }
             } else {
                 self.discard(nbytes)?;
                 Vec::new()
@@ -224,6 +260,8 @@ pub(super) fn open_with_limit(
     let mut reader = Track {
         inner: BufReader::new(file),
         pos: 0,
+        file_len,
+        meta_bytes_left: MAX_META_BYTES,
         meta_elems_left: MAX_META_ELEMS,
         string_bytes_left,
     };
@@ -347,6 +385,8 @@ mod tests {
         let mut track = Track {
             inner: reader,
             pos: 0,
+            file_len: u64::MAX,
+            meta_bytes_left: MAX_META_BYTES,
             meta_elems_left: MAX_META_ELEMS,
             string_bytes_left: MAX_KEPT_STRING_BYTES,
         };
@@ -386,6 +426,34 @@ mod tests {
             }
             Ok(filled)
         }
+    }
+
+    #[test]
+    fn strings_and_arrays_share_the_byte_budget() {
+        let mut raw = 3u64.to_le_bytes().to_vec();
+        raw.extend(b"key");
+        raw.extend(4u32.to_le_bytes());
+        raw.extend(1u64.to_le_bytes());
+        raw.extend(7u32.to_le_bytes());
+        raw.extend(1u64.to_le_bytes());
+        raw.push(b'x');
+        let mut track = Track {
+            file_len: raw.len() as u64,
+            inner: Cursor::new(raw),
+            pos: 0,
+            meta_bytes_left: 7,
+            meta_elems_left: MAX_META_ELEMS,
+            string_bytes_left: MAX_KEPT_STRING_BYTES,
+        };
+        assert_eq!(track.string().unwrap(), "key");
+        assert_eq!(track.consume_array(0, false).unwrap().2, 7u32.to_le_bytes());
+        assert!(matches!(track.string(), Err(GgufError::Limit(_))));
+        assert_eq!(track.pos, track.file_len - 1);
+        track.meta_bytes_left = MAX_META_BYTES;
+        assert!(
+            matches!(Track::bytes(&mut track, MAX_STRING as usize), Err(GgufError::Io(e)) if e.kind() == io::ErrorKind::UnexpectedEof)
+        );
+        assert_eq!(track.meta_bytes_left, MAX_META_BYTES);
     }
 
     #[test]

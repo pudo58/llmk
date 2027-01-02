@@ -135,6 +135,44 @@ mod pdh {
         value: Value,
     }
 
+    /// Chỉ nhận số đo hợp lệ và tên kết thúc ngay trong vùng chuỗi PDH cấp.
+    fn row(item: &Item, names: &[u16]) -> Option<(String, u64)> {
+        if !matches!(item.value.status, 0 | 1) || item.name.is_null() || !item.name.is_aligned() {
+            return None;
+        }
+        let offset = item.name.addr().checked_sub(names.as_ptr().addr())?;
+        let rest = names.get(offset / 2..)?;
+        let end = rest.iter().position(|&c| c == 0)?;
+        (end > 0).then(|| {
+            (
+                String::from_utf16_lossy(&rest[..end]),
+                item.value.large.max(0) as u64,
+            )
+        })
+    }
+
+    #[test]
+    fn invalid_counter_rows_are_skipped() {
+        let names = [65, 0, 66];
+        let check = |name, status| {
+            row(
+                &Item {
+                    name,
+                    value: Value { status, large: 42 },
+                },
+                &names,
+            )
+        };
+        let name = names.as_ptr();
+        assert_eq!(check(name, 0), Some(("A".to_string(), 42)));
+        assert_eq!(check(name, 1), check(name, 0));
+        assert_eq!(check(name, 2), None);
+        assert_eq!(check(std::ptr::null(), 0), None);
+        for i in 1..=4 {
+            assert_eq!(check(name.wrapping_add(i), 0), None);
+        }
+    }
+
     #[link(name = "pdh")]
     unsafe extern "system" {
         fn PdhOpenQueryW(source: *const u16, user: usize, query: *mut Handle) -> u32;
@@ -247,19 +285,19 @@ mod pdh {
             if code != 0 {
                 return None;
             }
-            let row = |at: usize| {
-                // SAFETY: PDH vừa ghi `count` phần tử, tên là chuỗi UTF-16 kết thúc bằng 0 trong `room`.
-                unsafe {
-                    let item = &*items.add(at);
-                    let len = (0..).take_while(|&i| *item.name.add(i) != 0).count();
-                    let name = std::slice::from_raw_parts(item.name, len);
-                    (
-                        String::from_utf16_lossy(name),
-                        item.value.large.max(0) as u64,
-                    )
-                }
+            let used = (count as usize).checked_mul(size_of::<Item>())?;
+            if used > bytes as usize || bytes as usize > std::mem::size_of_val(&room[..]) {
+                return None;
+            }
+            // SAFETY: hai lát không chồng nhau, căn đúng và đều nằm trong vùng đã kiểm.
+            let (items, names) = unsafe {
+                let names = items.add(count as usize).cast::<u16>();
+                (
+                    std::slice::from_raw_parts(items, count as usize),
+                    std::slice::from_raw_parts(names, (bytes as usize - used) / 2),
+                )
             };
-            Some((0..count as usize).map(row).collect())
+            Some(items.iter().filter_map(|item| row(item, names)).collect())
         }
 
         pub fn read(&mut self) -> Option<VramDemand> {

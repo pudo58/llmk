@@ -257,9 +257,13 @@ impl EarlyReads {
         self.shared.work.notify_all();
     }
 
-    /// Lấy expert `key` nếu đã đọc xong. `None`: còn đang đọc.
+    /// Chỉ lấy byte khi đọc thành công, giữ lỗi cho người đợi.
     pub fn take(&self, key: ExpertKey) -> Option<Result<Vec<u8>, String>> {
-        Self::claim(&mut self.shared.desk(), key)
+        let mut desk = self.shared.desk();
+        if desk.entries.get(&key)?.failed.is_some() {
+            return None;
+        }
+        Self::claim(&mut desk, key)
     }
 
     /// Như `take` nhưng đợi.

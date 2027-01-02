@@ -19,6 +19,12 @@ pub(super) fn mismatch() -> SessionError {
 }
 
 impl LateReads {
+    pub(super) fn ready(&self, i: usize) -> bool {
+        self.items
+            .iter()
+            .any(|(at, _, cell)| *at == i && cell.get().is_some())
+    }
+
     /// Byte của expert ở vị trí `i` của lô. Mỗi lúc một luồng đọc, expert đã đọc thì giữ tới hết lô.
     pub(super) fn get(&self, i: usize) -> Result<&[u8], SessionError> {
         let late = self.items.iter().find(|late| late.0 == i);
@@ -69,8 +75,14 @@ impl<'a> ExpertStream<'a> {
 
 /// Lô không đi đường đọc song song của cache: phiên đọc bằng `EarlyReads`, hoặc lô có expert `idle` ngoài cache.
 pub(super) fn takes(session: &Session, keys: &[ExpertKey], idle: &[ExpertKey]) -> bool {
-    (session.early.is_some() && !keys.is_empty())
-        || !away(&session.expert_cache, keys, idle).is_empty()
+    let takes = (session.early.is_some() && !keys.is_empty())
+        || !away(&session.expert_cache, keys, idle).is_empty();
+    // Lô trùng khoá đi đường tuần tự. Không cấp thêm bảng băm cho lô đọc sớm.
+    takes
+        && keys
+            .iter()
+            .enumerate()
+            .all(|(i, key)| !keys[..i].contains(key))
 }
 
 /// Vị trí trong `keys`, tăng dần, của các expert `idle` không có trong cache.

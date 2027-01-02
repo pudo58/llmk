@@ -152,7 +152,14 @@ impl<'a> ExpertStream<'a> {
                     _ => false,
                 }
             }),
-            None => true,
+            None => match self.direct.get(i) {
+                Some(Some(Held::Slot(crate::cache::Blob::Lazy { all, expert }))) => {
+                    all.held(*expert) > 0
+                }
+                Some(Some(_)) => true,
+                Some(None) => self.late.is_some_and(|late| late.ready(i)),
+                None => false,
+            },
         }
     }
 

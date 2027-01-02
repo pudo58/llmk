@@ -140,10 +140,14 @@ pub fn tensor_nbytes(ty: GgmlType, dims: &[u64]) -> Result<u64, String> {
         })?;
     }
     let (block, bytes) = ty.block();
-    if !n.is_multiple_of(block) {
+    if block > 1
+        && !dims
+            .first()
+            .is_some_and(|width| width.is_multiple_of(block))
+    {
         return Err(llmk_env::text!(
-            "{n} phần tử không chia hết cho khối {block}",
-            "{n} elements is not a multiple of block size {block}"
+            "chiều đầu phải chia hết cho khối {block}",
+            "first dimension must be a multiple of block size {block}"
         ));
     }
     (n / block)
@@ -154,6 +158,13 @@ pub fn tensor_nbytes(ty: GgmlType, dims: &[u64]) -> Result<u64, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn quantized_blocks_cannot_span_rows() {
+        assert!(tensor_nbytes(GgmlType::Q4K, &[128, 2]).is_err());
+        assert!(tensor_nbytes(GgmlType::Q8_0, &[16, 4]).is_err());
+        assert_eq!(tensor_nbytes(GgmlType::Q4K, &[256, 2]).unwrap(), 288);
+    }
 
     #[test]
     fn q4k_block_is_144_bytes() {

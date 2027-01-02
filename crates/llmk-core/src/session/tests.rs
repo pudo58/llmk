@@ -346,6 +346,42 @@ fn early_reads_survive_a_storm_of_guesses() {
 }
 
 #[test]
+fn early_stream_accepts_duplicate_keys() {
+    let (plain, mut early, path) = early_pair("duplicate");
+    let k = ExpertKey {
+        layer: 1,
+        expert: 2,
+    };
+    let parts = read_parts(&mut early, &[k, k]);
+    assert_eq!(parts[0], parts[1]);
+    drop((plain, early));
+    let _ = std::fs::remove_file(path);
+}
+
+#[test]
+fn polling_preserves_early_errors() {
+    let (plain, mut early, path) = early_pair("poll");
+    let k = ExpertKey {
+        layer: 1,
+        expert: 99,
+    };
+    let read = |early: &mut Session, poll| {
+        early
+            .with_experts_stream(&[k], &[], |stream| {
+                if poll {
+                    assert!(!stream.ready_now(0));
+                }
+                stream.get(0).map(drop)
+            })
+            .unwrap_err()
+            .to_string()
+    };
+    assert_eq!(read(&mut early, false), read(&mut early, true));
+    drop((plain, early));
+    let _ = std::fs::remove_file(path);
+}
+
+#[test]
 fn early_reads_give_the_same_experts() {
     let (mut plain, mut early, path) = early_pair("early");
     let key = |layer, expert| ExpertKey { layer, expert };
@@ -401,10 +437,11 @@ fn idle_experts_outside_the_cache_are_read_only_when_asked() {
         let got = session.with_experts_stream(&keys, &idle, |stream| {
             assert_eq!(stream.len(), keys.len());
             assert_eq!(&stream.order()[..3], &[1, 3, 4]);
-            assert!(stream.ready_now(4));
+            assert!(!stream.ready_now(4));
             let mut out = vec![Vec::new(); keys.len()];
             for i in [0, 2, 3, 3] {
                 out[i] = expert_parts(stream.get(i)?, &lens).unwrap().concat();
+                assert!(stream.ready_now(i));
             }
             Ok(out)
         });

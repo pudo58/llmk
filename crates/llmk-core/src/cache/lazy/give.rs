@@ -21,11 +21,14 @@ impl LazyExperts {
         experts.sort_unstable();
         // Giữ khoá tới khi trả trang xong: chưa luồng đọc nào nhận được việc ghi vào vùng này.
         let mut desk = self.desk();
+        experts.retain(|&expert| self.ready[expert].swap(false, Ordering::AcqRel));
+        if experts.is_empty() {
+            return 0;
+        }
         desk.hold = true;
         desk.dense = 0..0;
         let mut bytes = 0;
         for &expert in &experts {
-            self.ready[expert].store(false, Ordering::Release);
             desk.parts_left[expert] = None;
             let layer = expert / self.experts;
             desk.layer_left[layer] += 1;
@@ -59,18 +62,48 @@ pub(crate) fn span(all: &LazyExperts, expert: usize) -> (usize, usize) {
     (place.block.ptr as usize + start, place.len)
 }
 
+fn whole_pages(ptr: *mut u8, len: usize, page: usize) -> Option<(usize, usize)> {
+    if !page.is_power_of_two() {
+        return None;
+    }
+    let skip = ptr.align_offset(page);
+    let bytes = len.checked_sub(skip)? / page * page;
+    (bytes > 0).then_some((skip, bytes))
+}
+
+#[test]
+fn discard_excludes_shared_pages() {
+    for page in [4096, 16384, 65536] {
+        let at = std::ptr::without_provenance_mut(65536);
+        let len = 2_580_480;
+        assert_eq!(whole_pages(at, len, page), Some((0, len / page * page)));
+        assert_eq!(whole_pages(at.wrapping_add(1), page, page), None);
+        assert_eq!(
+            whole_pages(at.wrapping_add(1), 2 * page, page),
+            Some((page - 1, page))
+        );
+    }
+}
+
 /// Trả các trang nằm trọn trong `[ptr, ptr + len)`. Hệ điều hành từ chối thì RAM vẫn bị giữ, không hỏng gì.
 /// Trang nào được ghi lại sau đó thì hệ điều hành giữ như trang thường.
 ///
 /// # Safety
 /// Vùng do `Block` cấp, không ai đọc hay ghi trong lúc gọi, và nội dung không cần nữa.
 unsafe fn discard(ptr: *mut u8, len: usize) {
-    const PAGE: usize = 4096;
-    let skip = ptr.align_offset(PAGE);
-    if len < skip + PAGE {
+    #[cfg(target_os = "linux")]
+    let page = {
+        unsafe extern "C" {
+            fn getpagesize() -> std::ffi::c_int;
+        }
+        // SAFETY: hàm không nhận đối số.
+        unsafe { getpagesize() as usize }
+    };
+    #[cfg(not(target_os = "linux"))]
+    let page = 4096;
+    let Some((skip, len)) = whole_pages(ptr, len, page) else {
         return;
-    }
-    let len = (len - skip) / PAGE * PAGE;
+    };
     // SAFETY: `skip + len` không vượt vùng.
     let at = unsafe { ptr.add(skip) }.cast::<std::ffi::c_void>();
     #[cfg(windows)]

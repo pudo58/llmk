@@ -1,3 +1,4 @@
+mod duplicates;
 mod lazy;
 mod order;
 mod row_cache;
@@ -364,7 +365,8 @@ impl<R: RandomRead> ExpertCache<R> {
                 continue;
             }
             let t = self.profile.then(Instant::now);
-            let (slot, recycled) = match self.take_slot() {
+            let taken = duplicates::check(&batch, key).and_then(|()| self.take_slot());
+            let (slot, recycled) = match taken {
                 Ok(taken) => taken,
                 Err(err) => {
                     self.abort_batch(batch);
@@ -623,7 +625,9 @@ impl<R: RandomRead> LazySlots for ExpertCache<R> {
                 continue;
             };
             // Expert card đang giữ chỉ được chọn ở lượt đầu, trong hạn mức `most`.
-            if copied != twin.contains(&held.key) || (copied && out.twins.len() >= plan.most) {
+            if copied != twin.contains(&held.key)
+                || (copied && duplicates::skip(plan, &out, twin.len(), held.key))
+            {
                 continue;
             }
             let Blob::Lazy { all, expert } = &held.data else {

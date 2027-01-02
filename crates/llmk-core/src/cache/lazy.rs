@@ -466,6 +466,22 @@ mod tests {
     }
 
     #[test]
+    fn forget_counts_only_ready_experts_once() {
+        let all = shelf(1, 2);
+        all.done(&all.take(1).unwrap(), Ok(()));
+        // SAFETY: không ai đang dùng byte của hai expert.
+        unsafe {
+            assert_eq!(all.forget(vec![0, 0]), 12);
+            assert_eq!(all.forget(vec![0]), 0);
+        }
+        assert_eq!(all.left(), 12);
+        all.hold(false);
+        all.done(&all.take(1).unwrap(), Ok(()));
+        assert!(all.layer_full(0));
+        assert_eq!(all.left(), 0);
+    }
+
+    #[test]
     fn a_waited_expert_goes_before_background_groups() {
         let all = shelf(3, 2 * LOAD_GROUP);
         let first = all.take(1).unwrap();

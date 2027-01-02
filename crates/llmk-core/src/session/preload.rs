@@ -174,7 +174,8 @@ impl ExpertLoad {
         }
         // SAFETY: `&mut Session` nên không ai mượn byte của expert; phần card do caller bảo đảm.
         let given = unsafe { self.all.forget(given.experts) };
-        self.start_readers(session)?;
+        self.start_readers(session)
+            .inspect_err(|_| self.all.stop())?;
         Ok(given)
     }
 
@@ -251,7 +252,9 @@ impl ShareRam for Session {
             (!busy && all.held(expert) > 0).then_some(expert)
         };
         let experts: Vec<usize> = keys.iter().filter_map(idle).collect();
-        if let Some((all, _, _)) = keys.first().and_then(|key| cache.place(*key)) {
+        if !experts.is_empty()
+            && let Some((all, _, _)) = keys.iter().find_map(|key| cache.place(*key))
+        {
             // SAFETY: `&mut Session` nên không ai mượn byte; phần card do caller bảo đảm.
             unsafe { all.forget(experts) };
         }
@@ -415,6 +418,35 @@ mod tests {
         drop(load);
         drop(session);
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn restart_failure_stops_waiters() {
+        let path = model("restart");
+        let mut session = Session::open(&path, 1 << 24, 0).unwrap();
+        let mut load = ExpertLoad::begin(&mut session).unwrap().unwrap();
+        load.wait_layers(load.layers()).unwrap();
+        for thread in load.threads.drain(..) {
+            thread.join().unwrap();
+        }
+        let key = ExpertKey {
+            layer: 0,
+            expert: 1,
+        };
+        let given = load.pick(
+            &session,
+            &GivePlan {
+                first: &[key, key],
+                most: 2,
+                bytes: 1200,
+                loose: &|_, _| true,
+            },
+        );
+        assert_eq!(given.twins, [key]);
+        std::fs::remove_file(&path).unwrap();
+        // SAFETY: không có card trong test này.
+        assert!(unsafe { load.give(&mut session, given) }.is_err());
+        assert!(load.wait_layers(load.layers()).is_err());
     }
 
     #[test]
