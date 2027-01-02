@@ -362,7 +362,10 @@ fn run_available(shared: &Shared) {
             // SAFETY: `func` trỏ tới closure của `join_n`, còn sống đến khi mọi worker xong.
             unsafe { (call.0)(call.1, i) }
         }));
-        if jumped.is_err() {
+        if let Err(payload) = jumped {
+            // Không huỷ payload: hàm huỷ của nó mà panic thì luồng này thoát trước khi báo `finished`, trong
+            // lúc luồng khác còn dùng closure.
+            std::mem::forget(payload);
             shared.panicked.store(true, Ordering::Relaxed);
         }
     }
@@ -435,6 +438,33 @@ impl Drop for WorkerPool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Payload của panic tự panic khi huỷ: job vẫn kết thúc đủ, và pool dùng tiếp được.
+    #[test]
+    fn a_panicking_payload_cannot_skip_the_barrier() {
+        struct Bomb;
+        impl Drop for Bomb {
+            fn drop(&mut self) {
+                panic!("payload");
+            }
+        }
+        let pool = WorkerPool::new(2);
+        let both = std::sync::Barrier::new(2);
+        let caller = std::thread::current().id();
+        for on_caller in [true, false] {
+            let job = |_| {
+                both.wait();
+                if (std::thread::current().id() == caller) == on_caller {
+                    std::panic::panic_any(Bomb);
+                }
+            };
+            let result = catch_unwind(AssertUnwindSafe(|| pool.join_n(2, &job)));
+            assert!(result.is_err());
+            assert!(pool.shared.func.load(Ordering::Acquire).is_null());
+            assert_eq!(pool.shared.finished.load(Ordering::Acquire), 2);
+            pool.join_n(2, &|_| {});
+        }
+    }
 
     #[test]
     fn join_covers_every_index_once() {

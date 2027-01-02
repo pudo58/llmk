@@ -92,7 +92,8 @@ fn widen_part(src: &[u16], out: &mut [MaybeUninit<f32>]) {
     }
 }
 
-/// Làm tròn `src` về f16 như card (`cvt.rn`). CPU không có F16C thì theo `f32_to_f16`.
+/// Làm tròn `src` về f16 như card (`cvt.rn`), cùng một cách ở mọi vị trí của mảng. CPU không có F16C thì
+/// cả mảng theo `f32_to_f16`.
 pub fn narrow_half(src: &[f32]) -> Vec<u16> {
     let mut out = vec![0u16; src.len()];
     let mut done = 0;
@@ -100,6 +101,16 @@ pub fn narrow_half(src: &[f32]) -> Vec<u16> {
     if std::arch::is_x86_feature_detected!("f16c") && std::arch::is_x86_feature_detected!("avx") {
         // SAFETY: vừa kiểm F16C và AVX.
         done = unsafe { half::narrow(src, &mut out) };
+        let rest = src.len() - done;
+        if rest > 0 {
+            // Phần lẻ cũng qua F16C: `f32_to_f16` làm tròn số dưới chuẩn theo hướng khác.
+            let (mut wide, mut half) = ([0f32; 8], [0u16; 8]);
+            wide[..rest].copy_from_slice(&src[done..]);
+            // SAFETY: như trên.
+            unsafe { half::narrow(&wide, &mut half) };
+            out[done..].copy_from_slice(&half[..rest]);
+            done = src.len();
+        }
     }
     for (x, y) in src[done..].iter().zip(&mut out[done..]) {
         *y = f32_to_f16(*x);
@@ -161,6 +172,16 @@ mod tests {
         assert_eq!(narrow_half(&wide[1..]), all);
         // Giữa hai giá trị thì về số chẵn.
         assert_eq!(narrow_half(&[1.0 + 2f32.powi(-11); 9]), [0x3c00; 9]);
+    }
+
+    /// Phần lẻ của mảng làm tròn như phần đi theo từng tám giá trị.
+    #[test]
+    fn the_tail_of_a_slice_rounds_like_its_head() {
+        for tie in [2f32.powi(-25), 5.0 * 2f32.powi(-25), -(2f32.powi(-25))] {
+            let got = narrow_half(&[tie; 9]);
+            assert!(got.iter().all(|&h| h == got[0]), "{tie:e}: {got:?}");
+            assert_eq!(narrow_half(&[tie; 3]), got[..3]);
+        }
     }
 
     #[test]
