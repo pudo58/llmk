@@ -8,6 +8,7 @@ fn key() -> Key {
         model: "m.gguf".into(),
         model_id: "100-00000000000000aa".into(),
         ram: 24 << 30,
+        ctx: 4096,
     }
 }
 
@@ -57,6 +58,7 @@ fn damaged_files_are_rejected_whole() {
         good.replace("set=LLMK_VERIFY=14", "set=LLMK_VERIFY=nhiều"),
         good.replace("set=LLMK_VERIFY=14", "set=LLMK_VERIFY"),
         good.replace("backend=gpu", "backend=tpu"),
+        good.replace("ctx=4096", "ctx=0"),
         good.replace("runs=3", "lượt=3"),
         good.replace("\nentry\n", "\nentry\nentry\n"),
         format!("{good}model=x\n"),
@@ -89,12 +91,55 @@ fn lookup_needs_every_key_field() {
     let mut card = key();
     card.device = "NVIDIA GeForce RTX 5070 (12282 MiB)".into();
     assert!(file.lookup(&card).unwrap_err().contains("card hiện là"));
+    let mut ctx = key();
+    ctx.ctx = 8192;
+    let why = file.lookup(&ctx).unwrap_err();
+    assert!(
+        why.contains("ngữ cảnh hiện là 8192, lúc tune là 4096"),
+        "{why}"
+    );
     let mut cpu = key();
     cpu.backend = "cpu".into();
     assert!(
         file.lookup(&cpu)
             .unwrap_err()
             .contains("chưa có cấu hình cpu")
+    );
+}
+
+/// File ghi khi khoá chưa có ngữ cảnh vẫn đọc được và khớp mọi ngữ cảnh, sau mục đúng ngữ cảnh.
+#[test]
+fn entries_without_a_context_match_any_context() {
+    let mut old = entry(key());
+    old.key.ctx = 0;
+    old.tuned = 51.0;
+    let text = TuneFile {
+        entries: vec![entry(key())],
+    }
+    .render()
+    .replace("ctx=4096\n", "");
+    let mut file = TuneFile::parse(&text).unwrap();
+    assert_eq!(file.entries[0].key.ctx, 0);
+    assert_eq!(file.render(), text);
+    file.entries[0].tuned = 51.0;
+    let mut wide = key();
+    wide.ctx = 32_768;
+    assert_eq!(file.lookup(&wide).unwrap().tuned, 51.0);
+    assert_eq!(file.lookup(&key()).unwrap().tuned, 51.0);
+    // Đo lại ở 4.096: mục mới chỉ cho 4.096, mục cũ còn dùng cho ngữ cảnh khác.
+    assert_eq!(file.upsert(entry(key())), 0);
+    assert_eq!(file.lookup(&key()).unwrap().tuned, 58.25);
+    assert_eq!(file.lookup(&wide).unwrap().tuned, 51.0);
+    assert_eq!(file.entries.len(), 2);
+    assert_eq!(TuneFile::parse(&file.render()).unwrap(), file);
+    // Khác trần RAM thì mục cũ cũng không khớp, và không nói gì về ngữ cảnh.
+    let mut ram = wide.clone();
+    ram.ram = 8 << 30;
+    file.entries.truncate(1);
+    let why = file.lookup(&ram).unwrap_err();
+    assert!(
+        why.contains("trần RAM") && !why.contains("ngữ cảnh"),
+        "{why}"
     );
 }
 

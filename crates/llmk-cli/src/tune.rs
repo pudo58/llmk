@@ -27,6 +27,8 @@ pub(crate) struct Key {
     /// Kích thước và hash phần đầu file model.
     pub model_id: String,
     pub ram: u64,
+    /// Ngữ cảnh lúc đo. 0: mục ghi khi khoá chưa có ngữ cảnh, khớp mọi ngữ cảnh.
+    pub ctx: u32,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -52,6 +54,7 @@ struct Draft {
     model: Option<String>,
     model_id: Option<String>,
     ram: Option<u64>,
+    ctx: Option<u32>,
     set: Vec<(String, String)>,
     base: Option<f64>,
     tuned: Option<f64>,
@@ -72,6 +75,7 @@ impl Draft {
                 model: need(self.model, "model")?,
                 model_id: need(self.model_id, "model_id")?,
                 ram: need(self.ram, "ram")?,
+                ctx: self.ctx.unwrap_or(0),
             },
             set: self.set,
             base: need(self.base, "base_tok_s")?,
@@ -192,6 +196,15 @@ impl TuneFile {
                         "model" => draft.model = text()?,
                         "model_id" => draft.model_id = text()?,
                         "ram" => draft.ram = Some(whole()?),
+                        "ctx" => {
+                            let ctx = u32::try_from(whole()?).ok().filter(|&ctx| ctx > 0);
+                            draft.ctx = Some(ctx.ok_or_else(|| {
+                                fail(llmk_env::text!(
+                                    "ctx: `{value}` ngoài khoảng",
+                                    "ctx: `{value}` is out of range"
+                                ))
+                            })?);
+                        }
                         "base_tok_s" => draft.base = Some(number()?),
                         "tuned_tok_s" => draft.tuned = Some(number()?),
                         "runs" => draft.runs = Some(whole()? as u32),
@@ -237,6 +250,9 @@ impl TuneFile {
                 "\nentry\nbackend={}\ndevice={}\ndriver={}\nmodel={}\nmodel_id={}\nram={}\n",
                 key.backend, key.device, key.driver, key.model, key.model_id, key.ram
             ));
+            if key.ctx > 0 {
+                out.push_str(&format!("ctx={}\n", key.ctx));
+            }
             for (name, value) in &entry.set {
                 out.push_str(&format!("set={name}={value}\n"));
             }
@@ -248,9 +264,15 @@ impl TuneFile {
         out
     }
 
-    /// Chỉ trả cấu hình khớp đủ card, driver, model và trần RAM. `Err` nêu chỗ lệch.
+    /// Chỉ trả cấu hình khớp đủ card, driver, model, trần RAM và ngữ cảnh. Mục không ghi ngữ cảnh khớp mọi
+    /// ngữ cảnh, xét sau mục đúng ngữ cảnh. `Err` nêu chỗ lệch.
     pub(crate) fn lookup(&self, key: &Key) -> Result<&Entry, String> {
-        if let Some(entry) = self.entries.iter().find(|e| e.key == *key) {
+        let any = Key {
+            ctx: 0,
+            ..key.clone()
+        };
+        let exact = |want: &Key| self.entries.iter().find(|e| e.key == *want);
+        if let Some(entry) = exact(key).or_else(|| exact(&any)) {
             return Ok(entry);
         }
         let near = self
@@ -282,6 +304,13 @@ impl TuneFile {
             &key.ram.to_string(),
             &near.key.ram.to_string(),
         );
+        if near.key.ctx > 0 {
+            note(
+                llmk_env::tr!("ngữ cảnh", "context"),
+                &key.ctx.to_string(),
+                &near.key.ctx.to_string(),
+            );
+        }
         Err(diff.join("; "))
     }
 
@@ -496,6 +525,7 @@ fn key(job: &Job) -> Result<Key, String> {
             .unwrap_or_default(),
         model_id: format!("{len}-{:016x}", fnv(&head)),
         ram: job.ram,
+        ctx: job.ctx,
     })
 }
 
