@@ -461,6 +461,7 @@ Read this before trying a new idea. Numbers are tokens/s unless noted.
 
 - Several tokens are not guessed at once in conversations over 16,384 tokens.
 - Giving back RAM still pauses the answer for 0.2 to 0.5 seconds: returning pages and unpinning run on the writing thread.
+- Five points from the 2027-01-02 review are not fixed: the conversation cache file (`decoder/books.rs`) does not check the checksum count, the model and the sizes before allocating; runtime teardown leaves the sketch buffer and guest-layer KV allocated, and frees addresses inside a block; a guest layer publishes its matrices before its KV is reserved (`gpu/rt/guest.rs`); `WorkerPool::join_n` does not survive a panic payload that panics when dropped; the scalar f32-to-f16 conversion rounds subnormal ties differently from the F16C one (`llmk-cpu/src/convert.rs`).
 - On the relay path `LLMK_PROFILE` prints only `relay_ms`, so `ref/decode_cache_check.py --profile` may fail to parse it. Inferred from the code, not run.
 - Constants tuned on the RTX 4060 (PLE reader threads, window size, experts copied ahead) have not been measured on larger cards. `llmk tune --costs` has measured `R`, `c`, `a`, `b` and `F` on the RTX 4060 and on an RTX PRO 4000 Blackwell 24 GB.
 - The `kl` group only runs on the machine its FP32 hashes were taken on.

@@ -461,6 +461,7 @@ Expert được đọc bởi sáu luồng giữ sẵn (`session/early.rs`), mỗ
 
 - Đoán trước nhiều token chưa chạy cho hội thoại quá 16.384 token.
 - Lúc trả RAM, câu trả lời còn dừng 0,2 tới 0,5 giây: trả trang và bỏ ghim chạy ngay trên luồng viết.
+- Năm điểm từ lượt review 02/01/2027 chưa sửa: file lưu hội thoại (`decoder/books.rs`) chưa kiểm đủ số mã kiểm, model và kích thước trước khi cấp bộ nhớ; huỷ runtime không trả vùng sketch và K/V của lớp khách, và gọi trả cả địa chỉ nằm giữa một khối; lớp khách công bố ma trận trước khi cấp được K/V (`gpu/rt/guest.rs`); `WorkerPool::join_n` chưa chịu được payload panic tự panic khi huỷ; bản vô hướng của phép đổi f32 sang f16 làm tròn số dưới chuẩn khác bản F16C (`llmk-cpu/src/convert.rs`).
 - `LLMK_PROFILE` ở đường tiếp sức chỉ in `relay_ms`, nên `ref/decode_cache_check.py --profile` có thể không đọc được. Suy từ code, chưa chạy.
 - Các hằng chỉnh theo RTX 4060 (số luồng đọc PLE, cỡ cửa sổ, số expert chép trước) chưa đo trên card lớn. `llmk tune --costs` đã đo `R`, `c`, `a`, `b`, `F` trên RTX 4060 và RTX PRO 4000 Blackwell 24 GB.
 - Nhóm `kl` chỉ chạy được trên máy đã lấy mã FP32.

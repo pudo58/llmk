@@ -461,6 +461,7 @@ python -X utf8 ref/check.py
 
 - 超过 16,384 token 的对话还不能一次猜测多个 token。
 - 归还内存时回答仍会停顿 0.2 到 0.5 秒：归还页面和解除锁定都在输出线程上执行。
+- 2027-01-02 代码审查中有五点尚未修复：会话缓存文件（`decoder/books.rs`）在分配内存前没有核对校验和数量、模型和大小；销毁运行时不释放 sketch 缓冲区和客层的 KV，并且会释放位于某个块内部的地址；客层在 KV 分配成功之前就公开了矩阵（`gpu/rt/guest.rs`）；`WorkerPool::join_n` 无法承受在销毁时自身 panic 的 panic 负载；f32 转 f16 的标量实现对次正规数的舍入与 F16C 实现不同（`llmk-cpu/src/convert.rs`）。
 - 接力路径上 `LLMK_PROFILE` 只打印 `relay_ms`，因此 `ref/decode_cache_check.py --profile` 可能无法解析。这是从代码推断的，尚未运行验证。
 - 针对 RTX 4060 调整的常量（PLE 读取线程数、窗口大小、提前复制的专家数）尚未在更大的显卡上测量。`llmk tune --costs` 已在 RTX 4060 和 RTX PRO 4000 Blackwell 24 GB 上测量过 `R`、`c`、`a`、`b`、`F`。
 - `kl` 组只能在取得 FP32 哈希的那台机器上运行。
