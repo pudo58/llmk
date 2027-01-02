@@ -301,24 +301,41 @@ fn fits(len: usize, ctx: u32) -> Result<usize, Refusal> {
     Ok(room)
 }
 
+/// Hai luồng IPv4 và IPv6 dùng chung hạn mức.
+fn admit(open: &AtomicUsize) -> bool {
+    open.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+        (n < MAX_CONNECTIONS).then_some(n + 1)
+    })
+    .is_ok()
+}
+
+#[test]
+fn full_server_reserves_no_worker() {
+    let open = AtomicUsize::new(MAX_CONNECTIONS - 1);
+    assert!(admit(&open));
+    assert!(!admit(&open));
+    assert_eq!(open.load(Ordering::Relaxed), MAX_CONNECTIONS);
+}
+
 fn accept(listener: &TcpListener, hub: &Arc<Hub>) {
     for stream in listener.incoming() {
         let Ok(stream) = stream else {
             continue;
         };
-        let mine = hub.clone();
-        let busy = hub.open.fetch_add(1, Ordering::Relaxed) >= MAX_CONNECTIONS;
-        let spawned = std::thread::Builder::new().spawn(move || {
-            let _ = stream.set_nodelay(true);
-            let served = if busy {
-                Err(Refusal::new(
+        if !admit(&hub.open) {
+            if stream.set_nonblocking(true).is_ok() {
+                let busy = Refusal::new(
                     503,
                     llmk_env::tr!("quá nhiều kết nối cùng lúc", "too many connections at once"),
-                ))
-            } else {
-                handle(&stream, &mine)
-            };
-            if let Err(refusal) = served {
+                );
+                refuse(&stream, &busy, None);
+            }
+            continue;
+        }
+        let mine = hub.clone();
+        let spawned = std::thread::Builder::new().spawn(move || {
+            let _ = stream.set_nodelay(true);
+            if let Err(refusal) = handle(&stream, &mine) {
                 refuse(&stream, &refusal, None);
             }
             http::close(&stream);

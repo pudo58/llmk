@@ -3,7 +3,7 @@
 //! Văn phạm là một đồ thị nút. Trạng thái là một tập ngăn xếp, vì có lúc chưa biết đang đi nhánh nào
 //! (`anyOf` hai object cùng tên trường). Đỉnh mỗi ngăn xếp luôn là nút đang đợi byte; ngăn xếp rỗng là đã xong.
 
-use llmk_consts::cli::form::{FIELDS_MAX, STACK_MAX, chars};
+use llmk_consts::cli::form::{EXPANSION_MAX, FIELDS_MAX, STACK_MAX, STACKS_MAX, chars};
 
 pub(super) type Id = u32;
 
@@ -85,6 +85,28 @@ struct Frame {
 }
 
 type Stack = Vec<Frame>;
+
+/// Tính cả nhánh không sinh ngăn xếp và chi phí sao chép khung. Vượt mức thì bỏ cả bước.
+#[derive(Default)]
+struct Expansion {
+    stacks: Vec<Stack>,
+    work: usize,
+}
+
+impl Expansion {
+    fn visit(&mut self, stack: &Stack) -> Option<()> {
+        self.work += 1 + stack.len();
+        (self.work <= EXPANSION_MAX).then_some(())
+    }
+
+    fn push(&mut self, stack: Stack) -> Option<()> {
+        if self.stacks.len() >= STACKS_MAX {
+            return None;
+        }
+        self.stacks.push(stack);
+        Some(())
+    }
+}
 
 #[derive(Debug, Default)]
 pub(super) struct Grammar {
@@ -183,15 +205,18 @@ impl Grammar {
     }
 
     pub fn start(&self, root: Id) -> State {
-        let mut out = Vec::new();
-        self.enter(root, Vec::new(), 0, &mut out);
-        State(out)
+        let mut out = Expansion::default();
+        if self.enter(root, Vec::new(), 0, &mut out).is_none() {
+            return State::default();
+        }
+        State(out.stacks)
     }
 
     /// Vào nút `id` với `stack` là phần còn lại phải viết sau nó. `depth` chặn schema tự trỏ mà không viết gì.
-    fn enter(&self, id: Id, mut stack: Stack, depth: usize, out: &mut Vec<Stack>) {
+    fn enter(&self, id: Id, mut stack: Stack, depth: usize, out: &mut Expansion) -> Option<()> {
+        out.visit(&stack)?;
         if depth > STACK_MAX || stack.len() > STACK_MAX {
-            return;
+            return Some(());
         }
         let depth = depth + 1;
         let frame = Frame {
@@ -204,35 +229,37 @@ impl Grammar {
             Node::Text(text) if text.is_empty() => self.leave(stack, depth, out),
             Node::Text(_) | Node::Class(_) | Node::Until(_) | Node::Chars { .. } => {
                 stack.push(frame);
-                out.push(stack);
+                out.push(stack)
             }
             Node::Seq(list) => match list.as_slice() {
                 [] => self.leave(stack, depth, out),
                 [one] => self.enter(*one, stack, depth, out),
                 [first, ..] => {
                     stack.push(frame);
-                    self.enter(*first, stack, depth, out);
+                    self.enter(*first, stack, depth, out)
                 }
             },
             Node::Alt(list) => {
                 for &one in list {
-                    self.enter(one, stack.clone(), depth, out);
+                    self.enter(one, stack.clone(), depth, out)?;
                 }
+                Some(())
             }
             Node::Repeat { body, min, max, .. } => {
                 if *min == 0 {
-                    self.leave(stack.clone(), depth, out);
+                    self.leave(stack.clone(), depth, out)?;
                 }
                 if *max > 0 {
                     stack.push(frame);
-                    self.enter(*body, stack, depth, out);
+                    self.enter(*body, stack, depth, out)?;
                 }
+                Some(())
             }
             Node::Fields(fields) => {
                 if fields.enough(0) {
-                    self.leave(stack.clone(), depth, out);
+                    self.leave(stack.clone(), depth, out)?;
                 }
-                self.choose(fields, frame, &stack, depth, out);
+                self.choose(fields, frame, &stack, depth, out)
             }
         }
     }
@@ -243,8 +270,8 @@ impl Grammar {
         frame: Frame,
         stack: &Stack,
         depth: usize,
-        out: &mut Vec<Stack>,
-    ) {
+        out: &mut Expansion,
+    ) -> Option<()> {
         for i in fields.open(frame.count, frame.at as usize) {
             let mut next = stack.clone();
             next.push(Frame {
@@ -252,15 +279,16 @@ impl Grammar {
                 gap: false,
                 ..frame
             });
-            self.enter(fields.body(i), next, depth, out);
+            self.enter(fields.body(i), next, depth, out)?;
         }
+        Some(())
     }
 
     /// Vừa viết xong một nút: đi tiếp theo khung ở đỉnh.
-    fn leave(&self, mut stack: Stack, depth: usize, out: &mut Vec<Stack>) {
+    fn leave(&self, mut stack: Stack, depth: usize, out: &mut Expansion) -> Option<()> {
+        out.visit(&stack)?;
         let Some(mut frame) = stack.pop() else {
-            out.push(stack);
-            return;
+            return out.push(stack);
         };
         match &self.nodes[frame.node as usize] {
             Node::Seq(list) => {
@@ -269,7 +297,7 @@ impl Grammar {
                 if frame.at as usize + 1 < list.len() {
                     stack.push(frame);
                 }
-                self.enter(next, stack, depth, out);
+                self.enter(next, stack, depth, out)?;
             }
             Node::Repeat {
                 body,
@@ -284,7 +312,7 @@ impl Grammar {
                 }
                 let done = frame.count + 1;
                 if done >= u128::from(*min) {
-                    self.leave(stack.clone(), depth, out);
+                    self.leave(stack.clone(), depth, out)?;
                 }
                 if done < u128::from(*max) {
                     // Không có trần thì đếm quá `min` là thừa, chỉ làm các trạng thái giống nhau thành khác.
@@ -296,7 +324,7 @@ impl Grammar {
                     };
                     frame.gap = true;
                     stack.push(frame);
-                    self.enter(*sep, stack, depth, out);
+                    self.enter(*sep, stack, depth, out)?;
                 }
             }
             Node::Fields(fields) => {
@@ -308,20 +336,21 @@ impl Grammar {
                     frame.at += 1;
                 }
                 if fields.enough(frame.count) {
-                    self.leave(stack.clone(), depth, out);
+                    self.leave(stack.clone(), depth, out)?;
                 }
                 if !fields.open(frame.count, frame.at as usize).is_empty() {
                     frame.gap = true;
                     stack.push(frame);
-                    self.enter(fields.sep, stack, depth, out);
+                    self.enter(fields.sep, stack, depth, out)?;
                 }
             }
             _ => unreachable!("nút đợi byte không có nút con"),
         }
+        Some(())
     }
 
     pub fn step(&self, state: &State, byte: u8) -> State {
-        let mut out = Vec::new();
+        let mut out = Expansion::default();
         for stack in &state.0 {
             let Some(mut frame) = stack.last().copied() else {
                 continue;
@@ -367,14 +396,18 @@ impl Grammar {
                 _ => unreachable!("đỉnh ngăn xếp phải là nút đợi byte"),
             };
             let mut next = stack.clone();
-            if done {
+            let expanded = if done {
                 next.pop();
-                self.leave(next, 0, &mut out);
+                self.leave(next, 0, &mut out)
             } else {
                 *next.last_mut().expect("vừa đọc đỉnh") = frame;
-                out.push(next);
+                out.push(next)
+            };
+            if expanded.is_none() {
+                return State::default();
             }
         }
+        let mut out = out.stacks;
         if out.len() > 1 {
             out.sort_unstable();
             out.dedup();
@@ -444,8 +477,11 @@ impl Grammar {
         while out.len() < most
             && let Some(byte) = self.only(&state)
         {
-            out.push(byte);
             state = self.step(&state, byte);
+            if !state.alive() {
+                return (Vec::new(), state);
+            }
+            out.push(byte);
         }
         (out, state)
     }

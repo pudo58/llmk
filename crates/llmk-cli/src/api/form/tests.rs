@@ -150,6 +150,33 @@ fn arrays_count_their_items() {
 }
 
 #[test]
+fn expansion_is_bounded_at_start_and_after_a_byte() {
+    let mut defs = vec![r#""0":{"type":"string"}"#.to_string()];
+    for i in 1..=30 {
+        let link = format!(r##"{{"$ref":"#/$defs/{}"}}"##, i - 1);
+        defs.push(format!(r#""{i}":{{"anyOf":[{link},{link}]}}"#));
+    }
+    let defs = defs.join(",");
+    let root = r##"{"$ref":"#/$defs/30"}"##;
+    let nested = format!(r#"{{"type":"array","items":{root},"$defs":{{{defs}}}}}"#);
+    let top = format!(r##"{{"$ref":"#/$defs/30","$defs":{{{defs}}}}}"##);
+    for tree in [
+        &top,
+        r##"{"anyOf":[{"$ref":"#"},{"$ref":"#"},{"type":"string"}]}"##,
+        r##"{"anyOf":[{"$ref":"#"},{"$ref":"#"}]}"##,
+    ] {
+        let request = format!(r#"{{"response_format":{{"type":"json_schema","schema":{tree}}}}}"#);
+        assert_eq!(
+            Format::read(&Json::parse(&request).unwrap())
+                .unwrap_err()
+                .status,
+            400
+        );
+    }
+    assert_eq!(check(&schema(&nested).unwrap(), "["), None);
+}
+
+#[test]
 fn references_may_recurse() {
     let text = r##"{"$ref":"#/$defs/node","$defs":{"node":{"type":"object","properties":
         {"v":{"type":"integer"},"next":{"anyOf":[{"$ref":"#/$defs/node"},{"type":"null"}]}},
@@ -362,6 +389,23 @@ fn forced_tokens_stop_before_free_text() {
     assert_eq!(form.must(99), [close]);
     form.take(close);
     assert!(!form.binds() && form.allows(tok.eos_id()));
+}
+
+#[test]
+fn turn_keeps_split_utf8_in_tool_names() {
+    let (_, marks) = crate::text::tests::turn_fixture("split-name");
+    let tools = Json::parse(r#"{"tools":[{"function":{"name":"tìm"}}]}"#).unwrap();
+    let tools = Tools::read(&tools).unwrap();
+    let turns = Turns::new(&mut Grammar::default(), marks, &tools, false);
+    let mut head = Phase::Head(Default::default());
+    for byte in " to=functions.tìm".bytes() {
+        let Phase::Head(bytes) = head else { panic!() };
+        head = turns
+            .head(&bytes, byte.into(), Some(&[byte]), None)
+            .unwrap();
+    }
+    let Phase::Head(bytes) = head else { panic!() };
+    assert!(turns.head(&bytes, marks.message, None, None).is_some());
 }
 
 /// gpt-oss: tên tool ở đầu lượt phải có thật, tham số theo khuôn, và `<call>` chỉ được đóng khi đã trọn.

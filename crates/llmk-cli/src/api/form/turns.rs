@@ -40,8 +40,8 @@ impl Turns {
     }
 
     /// Đang viết tên tool, hoặc tên kênh khi `strict`.
-    pub fn binds(&self, head: &str) -> bool {
-        self.strict || target(head).is_some()
+    pub fn binds(&self, head: &[u8]) -> bool {
+        self.strict || !std::str::from_utf8(head).is_ok_and(|text| target(text).is_none())
     }
 
     fn known(&self, name: &str) -> bool {
@@ -83,22 +83,40 @@ impl Turns {
     /// Phần sau `head` khi nhận `id`; `piece` là byte của nó, `None` với token điều khiển.
     pub fn head(
         &self,
-        head: &str,
+        head: &[u8],
         id: u32,
         piece: Option<&[u8]>,
         answer: Option<&State>,
     ) -> Option<Phase> {
         if let Some(piece) = piece {
-            let head = head.to_string() + &String::from_utf8_lossy(piece);
-            // Tên có dấu có thể bị cắt giữa một ký tự: khi đó không so được, cứ cho qua.
-            let cut = head.contains(char::REPLACEMENT_CHARACTER);
-            return (cut || self.fits(&head)).then_some(Phase::Head(head));
+            let mut bytes = head.to_vec();
+            bytes.extend_from_slice(piece);
+            let fits = match std::str::from_utf8(&bytes) {
+                Ok(text) => self.fits(text),
+                Err(err) if err.error_len().is_none() => {
+                    let prefix = std::str::from_utf8(&bytes[..err.valid_up_to()]).ok()?;
+                    match target(prefix) {
+                        Some(name) => {
+                            let start = prefix.len() - name.len();
+                            self.tools.iter().any(|(tool, _)| {
+                                format!("={FUNCTIONS}{tool}")
+                                    .as_bytes()
+                                    .starts_with(&bytes[start..])
+                            })
+                        }
+                        None => !self.strict,
+                    }
+                }
+                Err(_) => false,
+            };
+            return fits.then_some(Phase::Head(bytes));
         }
+        let head = std::str::from_utf8(head).ok()?;
         if !self.settled(head) {
             return None;
         }
         if id != self.marks.message {
-            return Some(Phase::Head(format!("{head} ")));
+            return Some(Phase::Head(format!("{head} ").into_bytes()));
         }
         match (Turn::of(head), answer) {
             (Turn::Call(name), _) => {

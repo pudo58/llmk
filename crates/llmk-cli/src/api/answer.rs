@@ -189,6 +189,8 @@ pub(super) struct Live<'a> {
     sampling: Option<Sampling>,
     /// Số đo của phần suy nghĩ khi `head` được viết sau nó.
     before: Option<DecodeTiming>,
+    /// Giới hạn đã chạm ngay lúc dừng để mở lời gọi.
+    limit: Option<Finish>,
 }
 
 fn server(err: impl ToString) -> Refusal {
@@ -267,7 +269,7 @@ impl<'a> Live<'a> {
         let asked = chat.messages.iter().filter(|m| m.role != Role::Assistant);
         let used = asked.fold(0, |all, m| all | llmk_tok::scripts(&m.content));
         let sampling = chat.choice.sampling(session.sampling(), used);
-        let max_new = room(&ids, ctx, chat.max_new, 0)?;
+        let max_new = room(ids.len(), ctx, chat.max_new, 0)?;
         let stop = || gone.load(Ordering::Relaxed);
         let talk = session
             .open_talk(&ids, marks, ctx, max_new, sampling, &stop)
@@ -283,6 +285,7 @@ impl<'a> Live<'a> {
             prompt,
             sampling,
             before: None,
+            limit: None,
         })
     }
 
@@ -317,10 +320,21 @@ impl<'a> Live<'a> {
             return Ok(true);
         };
         // Nghĩ xong: mở lời gọi rồi viết tiếp ngay sau đó.
+        let spent = self.talk.timing().gen_tokens;
+        let len = ids.len().saturating_add(more.len());
+        let max_new = match room(len, self.ctx, self.chat.max_new, spent) {
+            Ok(0) => {
+                self.limit = Some(Finish::MaxNew);
+                return Ok(true);
+            }
+            Err(_) => {
+                self.limit = Some(Finish::Ctx);
+                return Ok(true);
+            }
+            Ok(n) => n,
+        };
         follow(&mut self.form, &more);
         let ids = [ids, &more].concat();
-        let timing = *self.talk.timing();
-        let max_new = room(&ids, self.ctx, self.chat.max_new, timing.gen_tokens)?;
         let marks = Marks::default();
         let next = session
             .carry_on(&mut self.talk, &ids, marks, max_new, self.sampling)
@@ -341,7 +355,10 @@ impl<'a> Live<'a> {
         session: &mut DecodeSession,
         history: &mut History,
     ) -> Result<Event, Refusal> {
-        let (all, last) = session.close(self.talk).map_err(server)?;
+        let (all, mut last) = session.close(self.talk).map_err(server)?;
+        if let Some(limit) = self.limit {
+            last.finish = limit;
+        }
         let timing = self.before.map_or(last, |old| DecodeTiming {
             gen_tokens: old.gen_tokens + last.gen_tokens,
             gen_secs: old.gen_secs + last.gen_secs,
@@ -380,9 +397,17 @@ fn follow(form: &mut Option<Form<'_>>, ids: &[u32]) {
     }
 }
 
-/// Số token còn được viết sau `ids`, khi câu trả lời đã có `spent` token.
-fn room(ids: &[u32], ctx: u32, asked: Option<u32>, spent: u32) -> Result<u32, Refusal> {
+/// Số token còn được viết khi câu trả lời đã có `spent` token.
+fn room(len: usize, ctx: u32, asked: Option<u32>, spent: u32) -> Result<u32, Refusal> {
     // Token cuối sinh ra không cần chỗ trong ngữ cảnh.
-    let room = u32::try_from(fits(ids.len(), ctx)? + 1).unwrap_or(u32::MAX);
-    Ok(asked.map_or(room, |n| n.saturating_sub(spent).max(1).min(room)))
+    let room = u32::try_from(fits(len, ctx)? + 1).unwrap_or(u32::MAX);
+    Ok(asked.map_or(room, |n| n.saturating_sub(spent).min(room)))
+}
+
+#[test]
+fn thinking_can_spend_the_last_token() {
+    assert_eq!(room(20, 30, Some(16), 16), Ok(0));
+    assert_eq!(room(20, 30, Some(16), 15), Ok(1));
+    assert_eq!(room(29, 30, None, 16), Ok(2));
+    assert!(room(30, 30, None, 16).is_err());
 }

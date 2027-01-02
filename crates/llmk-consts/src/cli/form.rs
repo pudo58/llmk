@@ -6,6 +6,10 @@ pub const FIELDS_MAX: usize = 128;
 /// Số tầng tối đa của văn phạm đang viết dở. Schema tự trỏ sâu hơn mức này thì nhánh đó bị bỏ.
 pub const STACK_MAX: usize = 256;
 
+/// Giới hạn chung cho mọi nhánh lúc bắt đầu hoặc khi đọc một byte.
+pub const EXPANSION_MAX: usize = 65_536;
+pub const STACKS_MAX: usize = 4096;
+
 /// Số byte bắt buộc xem trước mỗi lần, đủ cho lô đoán dài nhất.
 pub const AHEAD_BYTES: usize = 96;
 

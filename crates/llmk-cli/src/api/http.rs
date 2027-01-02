@@ -2,7 +2,7 @@
 
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{Shutdown, TcpStream};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use llmk_consts::cli::api::{LOCAL_NAMES, MAX_BODY, MAX_HEAD, SOCKET_TIMEOUT};
 
@@ -33,6 +33,47 @@ impl Refusal {
     }
 }
 
+/// Dùng chung một hạn cho mọi lần đọc, kể cả khi bên gửi nhỏ giọt từng byte.
+struct Timed<'a> {
+    stream: &'a TcpStream,
+    end: Instant,
+}
+
+impl Read for Timed<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let left = self.end.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        self.stream.set_read_timeout(Some(left))?;
+        self.stream.read(buf)
+    }
+}
+
+fn body(reader: impl Read, length: usize, bytes: &mut Vec<u8>) -> Result<(), Refusal> {
+    match reader.take(length as u64).read_to_end(bytes) {
+        Ok(n) if n == length => Ok(()),
+        Err(e)
+            if matches!(
+                e.kind(),
+                io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+            ) =>
+        {
+            Err(Refusal::new(
+                408,
+                llmk_env::tr!("đọc yêu cầu quá lâu", "reading the request took too long"),
+            ))
+        }
+        _ => Err(Refusal::new(
+            400,
+            llmk_env::tr!(
+                "nội dung ngắn hơn Content-Length",
+                "body is shorter than Content-Length"
+            ),
+        )),
+    }
+}
+
 impl Request {
     pub fn header(&self, name: &str) -> Option<&str> {
         self.headers
@@ -43,9 +84,11 @@ impl Request {
 
     /// `None` khi bên gọi đóng kết nối mà chưa gửi gì.
     pub fn read(stream: &TcpStream) -> Result<Option<Self>, Refusal> {
-        let _ = stream.set_read_timeout(Some(SOCKET_TIMEOUT));
         let _ = stream.set_write_timeout(Some(SOCKET_TIMEOUT));
-        let mut reader = BufReader::new(stream);
+        let mut reader = BufReader::new(Timed {
+            stream,
+            end: Instant::now() + SOCKET_TIMEOUT,
+        });
         let mut request = match Self::head(&mut (&mut reader).take(MAX_HEAD as u64))? {
             Some(request) => request,
             None => return Ok(None),
@@ -81,16 +124,7 @@ impl Request {
             let mut out = stream;
             let _ = out.write_all(b"HTTP/1.1 100 Continue\r\n\r\n");
         }
-        request.body.resize(length, 0);
-        reader.read_exact(&mut request.body).map_err(|_| {
-            Refusal::new(
-                400,
-                llmk_env::tr!(
-                    "nội dung ngắn hơn Content-Length",
-                    "body is shorter than Content-Length"
-                ),
-            )
-        })?;
+        body(reader, length, &mut request.body)?;
         Ok(Some(request))
     }
 
@@ -280,7 +314,33 @@ pub(super) fn is_gone(stream: &TcpStream) -> bool {
 /// Đóng sau khi bên gọi nhận đủ: Windows bỏ phần chưa gửi nếu còn dữ liệu đến mà chưa đọc.
 pub(super) fn close(stream: &TcpStream) {
     let _ = stream.shutdown(Shutdown::Write);
-    let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
-    let mut rest = stream.take(MAX_BODY as u64);
+    let end = Instant::now() + Duration::from_millis(200);
+    let mut rest = Timed { stream, end }.take(MAX_BODY as u64);
     let _ = io::copy(&mut rest, &mut io::sink());
+}
+
+#[test]
+fn body_grows_only_as_bytes_arrive() {
+    let mut bytes = Vec::new();
+    assert_eq!(
+        body(&b"x"[..], MAX_BODY, &mut bytes).unwrap_err().status,
+        400
+    );
+    assert!(bytes.capacity() < MAX_BODY);
+    bytes.clear();
+    body(&b"abcdef"[..], 3, &mut bytes).unwrap();
+    assert_eq!(bytes, b"abc");
+}
+
+#[test]
+fn expired_request_cannot_keep_reading() {
+    let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    client.write_all(b"x").unwrap();
+    let (stream, _) = listener.accept().unwrap();
+    let timed = Timed {
+        stream: &stream,
+        end: Instant::now(),
+    };
+    assert_eq!(body(timed, 1, &mut Vec::new()).unwrap_err().status, 408);
 }

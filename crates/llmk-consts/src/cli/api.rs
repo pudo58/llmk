@@ -27,7 +27,7 @@ pub const MAX_HEAD: usize = 64 << 10;
 
 pub const MAX_BODY: usize = 16 << 20;
 
-/// Bên gọi im lặng chừng này khi đang gửi yêu cầu, hoặc không chịu nhận câu trả lời, thì đóng kết nối.
+/// Hạn đọc toàn bộ yêu cầu và hạn đợi mỗi lần ghi câu trả lời.
 pub const SOCKET_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Trong lúc chưa có chữ mới, cứ chừng này lại xem bên gọi còn đó không.

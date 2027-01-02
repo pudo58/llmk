@@ -110,7 +110,7 @@ enum Phase {
     /// Chữ thường, tới khi gặp thẻ mở lời gọi.
     Free,
     /// Đầu một lượt của gpt-oss, tới `<|message|>`. Mỗi token điều khiển là một dấu cách.
-    Head(String),
+    Head(Vec<u8>),
     /// Câu trả lời theo `response_format`, và số byte đã viết.
     Answer(State, usize),
     Call(State),
@@ -209,7 +209,7 @@ impl<'a> Form<'a> {
     fn begin(&mut self) {
         self.phase = match &self.answer {
             // Model còn phải mở lượt và chọn kênh.
-            _ if self.turns.is_some() => Phase::Head(String::new()),
+            _ if self.turns.is_some() => Phase::Head(Vec::new()),
             Some(start) => Phase::Answer(start.clone(), 0),
             None => Phase::Free,
         };
@@ -279,7 +279,7 @@ impl<'a> Form<'a> {
                 turns.head(head, id, self.piece(id), self.answer.as_ref())
             }
             Phase::Free if self.turns.as_ref().is_some_and(|t| t.marks.start == id) => {
-                Some(Phase::Head(String::new()))
+                Some(Phase::Head(Vec::new()))
             }
             Phase::Call(state) if self.close() == Some(id) => {
                 state.complete().then_some(Phase::Free)
